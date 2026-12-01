@@ -40,7 +40,7 @@ export async function findExecutionIdByTokenHash(tokenHash: string): Promise<str
 
 /**
  * Status-agnostic token→execution_id lookup. Used ONLY by the dead_letter
- * signal (PATCH /status='dead_letter', dispatch-contract amendment 2026-06-03):
+ * signal (/status='dead_letter', dispatch-contract amendment 2026-06-03):
  * the authoritative dead_letter transition (ADR-019 Amendment 1) must resolve
  * terminal executions that `findExecutionIdByTokenHash` excludes.
  */
@@ -54,7 +54,7 @@ export async function findExecutionIdByTokenHashAnyStatus(
   return row?.id ?? null;
 }
 
-/** PATCH /status — map harness status to internal execution status. */
+/** /status (POST; PATCH alias) — map harness status to internal execution status. */
 export async function applyStatusTransition(
   id: string,
   status: "running" | "paused" | "cancelled",
@@ -75,7 +75,7 @@ export type DeadLetterOutcome =
   | "not_found";
 
 /**
- * PATCH /status='dead_letter' — authoritative, idempotent terminal transition
+ * /status='dead_letter' — authoritative, idempotent terminal transition
  * (ADR-019 Amendment 1, aceito 2026-06-03). Wins over `error` and any non-`done`
  * state; idempotent no-op over `dead_letter`/`cancelled`; NEVER overwrites a
  * successful `done` (records an anomaly AuditEvent instead). Emits

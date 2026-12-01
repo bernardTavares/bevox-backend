@@ -2472,15 +2472,18 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /** Callback do harness — transição de status da execução */
-        patch: {
+        /**
+         * Callback do harness — transição de status da execução
+         * @description Método do contrato do harness (`openapi/agent-harness-v1.yaml` do
+         *     bevox-agent-harness declara `post`; o harness envia POST).
+         */
+        post: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    /** @description Enviado pelo harness no sinal `dead_letter` (ADR-023). */
+                    "Idempotency-Key"?: string;
+                };
                 path: {
                     id: components["parameters"]["ResourceId"];
                 };
@@ -2500,6 +2503,58 @@ export interface paths {
                     content: {
                         "application/json": {
                             ok?: boolean;
+                            /**
+                             * @description Só no `dead_letter`.
+                             * @enum {string}
+                             */
+                            outcome?: "transitioned" | "noop_idempotent" | "noop_done_anomaly";
+                        };
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Alias de compatibilidade do POST /status
+         * @deprecated
+         * @description Mesmo handler do `POST`. Mantido para não quebrar clientes antigos.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Enviado pelo harness no sinal `dead_letter` (ADR-023). */
+                    "Idempotency-Key"?: string;
+                };
+                path: {
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ExecutionStatusCallback"];
+                };
+            };
+            responses: {
+                /** @description Transição aplicada */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            ok?: boolean;
+                            /**
+                             * @description Só no `dead_letter`.
+                             * @enum {string}
+                             */
+                            outcome?: "transitioned" | "noop_idempotent" | "noop_done_anomaly";
                         };
                     };
                 };
@@ -4655,8 +4710,17 @@ export interface components {
         };
         ResourceList: components["schemas"]["GenericResource"][];
         ExecutionStatusCallback: {
+            /**
+             * @description `dead_letter` é a transição autoritativa de retry esgotado
+             *     (ADR-019 Amendment 1); o harness a acompanha de `action`,
+             *     `failedReason` e `attemptsMade`.
+             * @enum {string}
+             */
+            status: "running" | "paused" | "cancelled" | "dead_letter";
             /** @enum {string} */
-            status: "running" | "paused" | "cancelled";
+            action?: "retry_exhausted";
+            failedReason?: string;
+            attemptsMade?: number;
         };
         ExecutionTracesCallback: {
             traces: {

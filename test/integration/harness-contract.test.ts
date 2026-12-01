@@ -280,7 +280,7 @@ describe("staff-ops lineage — findExecutionForAction surfaces original_executi
 });
 
 // Dispatch-contract amendment (PRD §10.4 + ADR-019 Amendment 1, aceito
-// 2026-06-03): PATCH /status='dead_letter' is the authoritative, idempotent
+// 2026-06-03): /status='dead_letter' is the authoritative, idempotent
 // terminal transition. It wins over `error` (and any non-`done` state), is a
 // no-op over `done`/`cancelled`/`dead_letter`, and NEVER overwrites `done`.
 // Its token auth resolves the execution regardless of status (Option 2 —
@@ -299,9 +299,11 @@ describe("harness → backend /status dead_letter (authoritative transition)", (
     );
     return { id, token };
   }
-  function patchDeadLetter(id: string, token: string) {
+  // POST is the contract method (bevox-agent-harness openapi/agent-harness-v1.yaml
+  // declares `post` on /status; the harness `updateStatus` sends POST).
+  function postDeadLetter(id: string, token: string) {
     return app.inject({
-      method: "PATCH",
+      method: "POST",
       url: `/api/v1/executions/${id}/status`,
       headers: { "x-execution-token": token },
       payload: { status: "dead_letter" },
@@ -324,7 +326,7 @@ describe("harness → backend /status dead_letter (authoritative transition)", (
 
   it("wins over 'error' → dead_letter (200) + one retry_exhausted audit", async () => {
     const { id, token } = await makeExecutionAt("error");
-    const res = await patchDeadLetter(id, token);
+    const res = await postDeadLetter(id, token);
     expect(res.statusCode, res.body).toBe(200);
     expect(await statusOf(id)).toBe("dead_letter");
     expect(await retryExhaustedCount(id)).toBe(1);
@@ -332,21 +334,21 @@ describe("harness → backend /status dead_letter (authoritative transition)", (
 
   it("wins over a live state ('processing') → dead_letter", async () => {
     const { id, token } = await makeExecutionAt("processing");
-    expect((await patchDeadLetter(id, token)).statusCode).toBe(200);
+    expect((await postDeadLetter(id, token)).statusCode).toBe(200);
     expect(await statusOf(id)).toBe("dead_letter");
   });
 
   it("NEVER overwrites 'done' (stays done, 200, no retry_exhausted)", async () => {
     const { id, token } = await makeExecutionAt("done");
-    expect((await patchDeadLetter(id, token)).statusCode).toBe(200);
+    expect((await postDeadLetter(id, token)).statusCode).toBe(200);
     expect(await statusOf(id)).toBe("done");
     expect(await retryExhaustedCount(id)).toBe(0);
   });
 
   it("is idempotent on re-POST (still dead_letter, exactly one retry_exhausted)", async () => {
     const { id, token } = await makeExecutionAt("error");
-    await patchDeadLetter(id, token);
-    const res2 = await patchDeadLetter(id, token);
+    await postDeadLetter(id, token);
+    const res2 = await postDeadLetter(id, token);
     expect(res2.statusCode).toBe(200);
     expect(await statusOf(id)).toBe("dead_letter");
     expect(await retryExhaustedCount(id)).toBe(1);
@@ -354,7 +356,7 @@ describe("harness → backend /status dead_letter (authoritative transition)", (
 
   it("no-ops on 'cancelled' (human decision prevails, 200)", async () => {
     const { id, token } = await makeExecutionAt("cancelled");
-    expect((await patchDeadLetter(id, token)).statusCode).toBe(200);
+    expect((await postDeadLetter(id, token)).statusCode).toBe(200);
     expect(await statusOf(id)).toBe("cancelled");
   });
 });
@@ -455,7 +457,50 @@ describe("harness → backend callbacks (X-Execution-Token)", () => {
     expect(res.statusCode).toBe(401);
   });
 
-  it("PATCH /status with valid token transitions execution", async () => {
+  // Contract: agent-harness-v1.yaml declares `post` on /status and the
+  // harness sends POST (src/integration/bevox-callback.ts). Before the fix
+  // the backend served only PATCH, so every harness status call was a 404.
+  it("POST /status (contract method) running → 200, execution → processing", async () => {
+    const { id, token } = await makeExecution();
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/status`,
+      headers: { "x-execution-token": token },
+      payload: { status: "running" },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    const row = await pool.query<{ status: string }>(
+      `SELECT status FROM executions WHERE id = $1`,
+      [id],
+    );
+    expect(row.rows[0]!.status).toBe("processing");
+  });
+
+  it("POST /status dead_letter with the harness's exact body + Idempotency-Key → 200", async () => {
+    const { id, token } = await makeExecution();
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/status`,
+      headers: {
+        "x-execution-token": token,
+        "idempotency-key": `harness:${id}:0:dead-letter`,
+      },
+      payload: {
+        status: "dead_letter",
+        action: "retry_exhausted",
+        failedReason: "boom",
+        attemptsMade: 7,
+      },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    const row = await pool.query<{ status: string }>(
+      `SELECT status FROM executions WHERE id = $1`,
+      [id],
+    );
+    expect(row.rows[0]!.status).toBe("dead_letter");
+  });
+
+  it("PATCH /status stays as a backward-compatible alias", async () => {
     const { id, token } = await makeExecution();
     const res = await app.inject({
       method: "PATCH",

@@ -2,7 +2,7 @@
  * The 4 harness → backend callback routes (PRD §10.4). All authenticated
  * via the execution-token plugin (`X-Execution-Token`):
  *
- *   - PATCH /api/v1/executions/:id/status
+ *   - POST  /api/v1/executions/:id/status   (PATCH kept as alias)
  *   - POST  /api/v1/executions/:id/traces
  *   - POST  /api/v1/executions/:id/stream
  *   - POST  /api/v1/executions/:id/complete   (Marco-1 STUB)
@@ -47,32 +47,36 @@ const idParamSchema = z.object({
 });
 
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
-  // PATCH /api/v1/executions/:id/status
+  // POST /api/v1/executions/:id/status  (PATCH kept as a backward-compatible alias)
+  //
+  // The harness contract (bevox-agent-harness `openapi/agent-harness-v1.yaml`)
+  // declares `post` on /status and the harness sends POST. This route used to
+  // be PATCH-only, so every harness status call (running, dead_letter) was a
+  // 404. Both methods share one handler.
   //
   // Dead-letter-aware auth (dispatch-contract amendment 2026-06-03, Option 2):
   // the 3 other callbacks keep the default terminal-excluding token resolution;
   // only `status='dead_letter'` resolves regardless of status, because the
   // authoritative dead_letter transition (ADR-019 Amendment 1) must act on
   // terminal executions (e.g. `error`).
-  app.patch(
-    "/api/v1/executions/:id/status",
-    {
-      preHandler: async (req) => {
-        const headerVal = req.headers["x-execution-token"];
-        const token = Array.isArray(headerVal) ? headerVal[0] : headerVal;
-        if (typeof token !== "string" || token.length === 0) {
-          throw errors.unauthenticated("Missing X-Execution-Token header");
-        }
-        const status = (req.body as { status?: unknown } | undefined)?.status;
-        const ctx =
-          status === "dead_letter"
-            ? await resolveExecutionTokenAnyStatus(token)
-            : await resolveExecutionToken(token);
-        assertTokenBoundToRoute(req.params, ctx);
-        req.executionContext = ctx;
-      },
+  app.route({
+    method: ["POST", "PATCH"],
+    url: "/api/v1/executions/:id/status",
+    preHandler: async (req) => {
+      const headerVal = req.headers["x-execution-token"];
+      const token = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+      if (typeof token !== "string" || token.length === 0) {
+        throw errors.unauthenticated("Missing X-Execution-Token header");
+      }
+      const status = (req.body as { status?: unknown } | undefined)?.status;
+      const ctx =
+        status === "dead_letter"
+          ? await resolveExecutionTokenAnyStatus(token)
+          : await resolveExecutionToken(token);
+      assertTokenBoundToRoute(req.params, ctx);
+      req.executionContext = ctx;
     },
-    async (req, reply) => {
+    handler: async (req, reply) => {
       const { id } = idParamSchema.parse(req.params);
       const body = StatusCallbackSchema.parse(req.body);
       if (body.status === "dead_letter") {
@@ -84,7 +88,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
       if (!ok) throw errors.notFound("Execution", id);
       return reply.status(200).send({ ok: true });
     },
-  );
+  });
 
   // POST /api/v1/executions/:id/traces
   app.post(

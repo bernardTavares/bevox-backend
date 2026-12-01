@@ -32,7 +32,7 @@ Endpoints em `src/modules/executions/routes.ts`:
 
 | Endpoint | Quando | Body |
 |---|---|---|
-| `PATCH /v1/executions/:id/status` | mudança de status (running/done/error/dead_letter) | `{ status, meta? }` |
+| `POST /v1/executions/:id/status` (PATCH aceito como alias) | mudança de status (running/done/error/dead_letter) | `{ status, meta? }` |
 | `POST /v1/executions/:id/traces` | trace estruturado (tool call, reasoning step) | `{ trace }` |
 | `POST /v1/executions/:id/stream` | streaming de tokens LLM | `{ chunk }` |
 | `POST /v1/executions/:id/complete` | desfecho terminal | `{ result, proposals?, strategy }` |

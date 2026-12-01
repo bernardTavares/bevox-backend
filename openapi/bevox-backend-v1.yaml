@@ -295,7 +295,14 @@ components:
       properties:
         status:
           type: string
-          enum: [running, paused, cancelled]
+          enum: [running, paused, cancelled, dead_letter]
+          description: |
+            `dead_letter` é a transição autoritativa de retry esgotado
+            (ADR-019 Amendment 1); o harness a acompanha de `action`,
+            `failedReason` e `attemptsMade`.
+        action: { type: string, enum: [retry_exhausted] }
+        failedReason: { type: string }
+        attemptsMade: { type: integer }
     ExecutionTracesCallback:
       type: object
       required: [traces]
@@ -1819,13 +1826,21 @@ paths:
         "409": { $ref: "#/components/responses/Conflict" }
 
   /api/v1/executions/{id}/status:
-    patch:
+    post:
       tags: [harness]
       summary: Callback do harness — transição de status da execução
+      description: |
+        Método do contrato do harness (`openapi/agent-harness-v1.yaml` do
+        bevox-agent-harness declara `post`; o harness envia POST).
       security:
         - executionToken: []
       parameters:
         - $ref: "#/components/parameters/ResourceId"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Enviado pelo harness no sinal `dead_letter` (ADR-023).
+          schema: { type: string }
       requestBody:
         required: true
         content:
@@ -1841,6 +1856,46 @@ paths:
                 type: object
                 properties:
                   ok: { type: boolean }
+                  outcome:
+                    type: string
+                    description: Só no `dead_letter`.
+                    enum: [transitioned, noop_idempotent, noop_done_anomaly]
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [harness]
+      deprecated: true
+      summary: Alias de compatibilidade do POST /status
+      description: Mesmo handler do `POST`. Mantido para não quebrar clientes antigos.
+      security:
+        - executionToken: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Enviado pelo harness no sinal `dead_letter` (ADR-023).
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExecutionStatusCallback"
+      responses:
+        "200":
+          description: Transição aplicada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  outcome:
+                    type: string
+                    description: Só no `dead_letter`.
+                    enum: [transitioned, noop_idempotent, noop_done_anomaly]
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
