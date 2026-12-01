@@ -12,6 +12,8 @@ import { getDb } from "@/db/client.js";
 import { encrypt, decrypt } from "@/lib/aead.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
+import { toMetaApiChannel, type MetaApiChannel } from "./provider-vocabulary.js";
+
 export interface SubscriptionRow {
   id: string;
   appId: string;
@@ -128,7 +130,7 @@ export async function listOrgsMissingMetaApiTenant(): Promise<string[]> {
 
 export interface DeliveryContext {
   channelConnectionId: string | null;
-  provider: "whatsapp" | "instagram" | null;
+  provider: MetaApiChannel | null;
   externalAccountId: string | null;
   customerPhone: string | null;
   customerId: string | null;
@@ -194,10 +196,10 @@ export async function findExecutionDeliveryContext(
   const rows = res.rows as unknown as DeliveryContextRow[];
   if (rows.length === 0) return null;
   const r = rows[0]!;
-  const provider = r.provider === "whatsapp" || r.provider === "instagram" ? r.provider : null;
   return {
     channelConnectionId: r.channel_connection_id,
-    provider,
+    // Stored "wa"/"ig" → meta-api "whatsapp"/"instagram" (single boundary).
+    provider: toMetaApiChannel(r.provider),
     externalAccountId: r.external_account_id,
     customerId: r.customer_id,
     // primary_phone PRIMARY; customer_channels.phone_number fallback (per spec §3.8)

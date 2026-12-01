@@ -11,6 +11,8 @@
  *   (d) failed_retryable_exhausted on persistent META_UNAVAILABLE (4 tentativas).
  *   (e) IG plumb (task #20): provider=instagram → mocked INTERNAL →
  *       failed_retryable_exhausted channel=instagram.
+ *   (f) inbound vocabulary: channel stored as "wa"/"ig" (what normalize.ts
+ *       persists) → meta-api send with channel "whatsapp"/"instagram".
  *
  * Convenção idêntica a channels-metaapi-inbound.test.ts (M4 P1, T16): env()
  * setado ANTES de qualquer import dinâmico que toque config/db. Mock do
@@ -67,7 +69,9 @@ function sha256(s: string): string {
 interface SeedOpts {
   customerPhone: string | null;
   withTenantMapping: boolean;
-  provider?: "whatsapp" | "instagram";
+  // "wa" | "ig" is what the inbound webhook actually persists (normalize.ts);
+  // "whatsapp" | "instagram" is the meta-api send vocabulary.
+  provider?: "whatsapp" | "instagram" | "wa" | "ig";
 }
 
 /**
@@ -123,7 +127,7 @@ async function seed(opts: SeedOpts): Promise<{ executionId: string; conversation
       ORG_ID_STATIC,
       customerId,
       provider,
-      provider === "instagram" ? "ig_psid_abc" : "5511999999999",
+      provider === "instagram" || provider === "ig" ? "ig_psid_abc" : "5511999999999",
       opts.customerPhone,
     ],
   );
@@ -237,6 +241,37 @@ afterEach(async () => {
 });
 
 describe("deliverToChannel — integration (M4 P2 outbound full flow)", () => {
+  it.each([
+    ["wa", "whatsapp"],
+    ["ig", "instagram"],
+  ] as const)(
+    "(f) channel stored as %s by the inbound webhook → sent with meta-api channel %s",
+    async (stored, channel) => {
+      mockSendMessage.mockResolvedValue({
+        status: "sent",
+        channel,
+        message_id: "msg_f",
+        provider_message_id: "wamid.f",
+      });
+      const { executionId, conversationId } = await seed({
+        customerPhone: "5511999999999",
+        withTenantMapping: true,
+        provider: stored,
+      });
+
+      const r = await deliverToChannel({
+        organizationId: ORG_ID_STATIC,
+        conversationId,
+        responseText: "Olá!",
+        executionId,
+      });
+
+      expect(r.status).toBe("sent");
+      expect(mockSendMessage).toHaveBeenCalledTimes(1);
+      expect(mockSendMessage.mock.calls[0]![0].body.channel).toBe(channel);
+    },
+  );
+
   it("(a) happy WA path: real DB seed + mocked sendMessage → sent + audit row", async () => {
     mockSendMessage.mockResolvedValue({
       status: "sent",
