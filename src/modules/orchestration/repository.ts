@@ -236,6 +236,47 @@ export async function releasePipelineClaim(conversationId: string): Promise<void
   );
 }
 
+export type TerminalExecutionOutcome = "done" | "error" | "cancelled" | "dead_letter";
+
+/**
+ * Releases the per-conversation single-execution guard when the execution
+ * holding it reaches a terminal outcome (done / error / cancelled /
+ * dead_letter). claimPipelineForCutoff requires `active_execution_id IS
+ * NULL`, so without this the conversation stays locked after its first
+ * conclusion and no later cutoff ever dispatches.
+ *
+ * CAS on ownership: only clears when the guard still points to THIS
+ * execution (a staff replay/override may have repointed it to a newer one).
+ * Bumps `version` (optimistic lock), like releasePipelineClaim and
+ * handoffConversationOnTimeout. Returns true when the guard was released.
+ *
+ * Callers run this AFTER the execution's terminal write, as a separate
+ * statement (no tx helper in the codebase). If it fails, the conversation
+ * stays locked (the pre-fix behaviour); it never opens a double dispatch.
+ *
+ * NOT called for waiting_approval (not terminal) nor for human handoffs
+ * (request-human, staff override-human): there the held guard is what keeps
+ * the AI from answering while a human attends.
+ */
+export async function releaseConversationGuard(
+  executionId: string,
+  outcome: TerminalExecutionOutcome,
+): Promise<boolean> {
+  const res = await getDb().execute(
+    sql`UPDATE conversation_pipeline_state cps
+        SET active_execution_id = NULL,
+            version = (CAST(cps.version AS bigint) + 1)::text,
+            lease_owner = NULL, lease_expires_at = NULL,
+            pipeline_status = ${outcome}, updated_at = now()
+        FROM executions e
+        WHERE e.id = ${executionId}
+          AND cps.conversation_id = e.conversation_id
+          AND cps.active_execution_id = ${executionId}
+        RETURNING cps.id`,
+  );
+  return res.rows.length > 0;
+}
+
 export async function closeBufferWindow(input: {
   bufferWindowId: string;
   executionId: string | null;

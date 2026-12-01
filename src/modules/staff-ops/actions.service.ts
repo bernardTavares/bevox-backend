@@ -17,6 +17,7 @@
  * Follow-on: envolver em transação quando existir tx helper compartilhado
  * (paridade com a nota de handoffConversationOnTimeout).
  */
+import { releaseConversationGuard } from "@/modules/orchestration/repository.js";
 import { errors } from "@/shared/errors.js";
 import {
   clearPipelineLease,
@@ -90,6 +91,7 @@ export async function cancel(id: string, reason: string, actorStaffId: string) {
       execution_id: id,
       status: row.status,
     });
+  await releaseConversationGuard(id, "cancelled");
   await ledger(row, "cancel", reason, actorStaffId, { status: "cancelled" });
   return { ok: true };
 }
@@ -104,6 +106,8 @@ export async function overrideAi(id: string, reason: string, actorStaffId: strin
   return { ok: true, new_execution_id: newId };
 }
 
+// Human handoff: the guard is intentionally NOT released here (it keeps the
+// AI quiet while a human attends) — same open decision as request-human.
 export async function overrideHuman(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
   await setConversationWaitingHuman(row.conversation_id);
@@ -118,7 +122,8 @@ export async function unlock(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
   await clearPipelineLease(row.conversation_id);
   if (row.status === "processing") {
-    await guardedSetStatus(id, ["processing"], "error");
+    const won = await guardedSetStatus(id, ["processing"], "error");
+    if (won) await releaseConversationGuard(id, "error");
   }
   await ledger(row, "unlock", reason, actorStaffId, { lease: "cleared" });
   return { ok: true };

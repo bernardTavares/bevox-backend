@@ -516,3 +516,154 @@ describe("harness → backend callbacks (X-Execution-Token)", () => {
     expect(row.rows[0]!.status).toBe("processing");
   });
 });
+
+// Per-conversation guard (conversation_pipeline_state.active_execution_id).
+// claimPipelineForCutoff requires it to be NULL, so an execution that ends
+// without releasing it locks the conversation: the next cutoff never fires.
+// Terminal outcomes done / error / cancelled / dead_letter must release it
+// (CAS on ownership + version bump). Not released, on purpose:
+//   - waiting_approval (not terminal: a human still has to decide);
+//   - request-human handoff (the held guard is what keeps the AI quiet while
+//     a human attends; changing that is a product decision, not this fix).
+describe("conversation guard release on terminal outcomes", () => {
+  async function guardedConversation(opts: {
+    mode: "manual_assisted" | "autonomous_supervised";
+    status: string;
+  }): Promise<{ conversationId: string; executionId: string; token: string }> {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const customerId = uuidv7();
+    await pool.query(
+      `INSERT INTO customers (id, organization_id, full_name) VALUES ($1,$2,'Cliente G')`,
+      [customerId, orgId],
+    );
+    const conversationId = uuidv7();
+    await pool.query(
+      `INSERT INTO conversations
+         (id, organization_id, customer_id, status, current_owner_type)
+       VALUES ($1,$2,$3,'open','ai')`,
+      [conversationId, orgId, customerId],
+    );
+    const executionId = uuidv7();
+    const token = randomBytes(32).toString("hex");
+    await pool.query(
+      `INSERT INTO executions
+         (id, organization_id, conversation_id, execution_mode, status,
+          execution_token_hash, processing_endpoint_url, processing_timeout_ms)
+       VALUES ($1,$2,$3,$4,$5,$6,'http://h.local',120000)`,
+      [executionId, orgId, conversationId, opts.mode, opts.status, sha256(token)],
+    );
+    await pool.query(
+      `INSERT INTO conversation_pipeline_state
+         (id, organization_id, conversation_id, conversation_key, pipeline_status,
+          version, active_execution_id)
+       VALUES ($1,$2,$3,$4,'processing','5',$5)`,
+      [uuidv7(), orgId, conversationId, `channel:wa:acc-g:${conversationId}`, executionId],
+    );
+    return { conversationId, executionId, token };
+  }
+
+  async function guardOf(
+    conversationId: string,
+  ): Promise<{ active_execution_id: string | null; version: string }> {
+    const r = await pool.query<{ active_execution_id: string | null; version: string }>(
+      `SELECT active_execution_id, version FROM conversation_pipeline_state
+        WHERE conversation_id = $1`,
+      [conversationId],
+    );
+    return r.rows[0]!;
+  }
+
+  async function nextCutoffClaims(conversationId: string): Promise<boolean> {
+    const { claimPipelineForCutoff } = await import("@/modules/orchestration/repository.js");
+    const claim = await claimPipelineForCutoff({
+      conversationId,
+      leaseOwner: "cutoff:test",
+      leaseMs: 60_000,
+    });
+    return claim.claimed;
+  }
+
+  function complete(id: string, token: string, strategy = "direct") {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/complete`,
+      headers: { "x-execution-token": token },
+      payload: {
+        response_text: "Tenho às 14h.",
+        sentiment: "neutral",
+        strategy,
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+      },
+    });
+  }
+
+  function postStatus(id: string, token: string, status: string) {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/status`,
+      headers: { "x-execution-token": token },
+      payload: { status },
+    });
+  }
+
+  it("autonomous /complete (done) releases the guard and the next cutoff can claim", async () => {
+    const g = await guardedConversation({ mode: "autonomous_supervised", status: "processing" });
+    const res = await complete(g.executionId, g.token);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body).status).toBe("done");
+
+    const guard = await guardOf(g.conversationId);
+    expect(guard.active_execution_id).toBeNull();
+    expect(Number(guard.version)).toBeGreaterThan(5);
+    expect(await nextCutoffClaims(g.conversationId)).toBe(true);
+  });
+
+  it("POST /status cancelled releases the guard", async () => {
+    const g = await guardedConversation({ mode: "autonomous_supervised", status: "processing" });
+    expect((await postStatus(g.executionId, g.token, "cancelled")).statusCode).toBe(200);
+    expect((await guardOf(g.conversationId)).active_execution_id).toBeNull();
+    expect(await nextCutoffClaims(g.conversationId)).toBe(true);
+  });
+
+  it("POST /status dead_letter releases the guard", async () => {
+    const g = await guardedConversation({ mode: "autonomous_supervised", status: "processing" });
+    expect((await postStatus(g.executionId, g.token, "dead_letter")).statusCode).toBe(200);
+    expect((await guardOf(g.conversationId)).active_execution_id).toBeNull();
+    expect(await nextCutoffClaims(g.conversationId)).toBe(true);
+  });
+
+  it("manual_assisted /complete → waiting_approval keeps the guard (not terminal)", async () => {
+    const g = await guardedConversation({ mode: "manual_assisted", status: "processing" });
+    const res = await complete(g.executionId, g.token);
+    expect(JSON.parse(res.body).status).toBe("waiting_approval");
+    expect((await guardOf(g.conversationId)).active_execution_id).toBe(g.executionId);
+  });
+
+  it("request-human /complete keeps the guard (handoff: unchanged pending a product decision)", async () => {
+    const g = await guardedConversation({ mode: "autonomous_supervised", status: "processing" });
+    const res = await complete(g.executionId, g.token, "request-human");
+    expect(JSON.parse(res.body).status).toBe("done");
+    expect((await guardOf(g.conversationId)).active_execution_id).toBe(g.executionId);
+    expect(await nextCutoffClaims(g.conversationId)).toBe(false);
+  });
+
+  it("does not clear a guard that already points to a newer execution", async () => {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const g = await guardedConversation({ mode: "autonomous_supervised", status: "processing" });
+    // A staff replay/override repointed the guard to a newer execution.
+    const newer = uuidv7();
+    await pool.query(
+      `INSERT INTO executions
+         (id, organization_id, conversation_id, execution_mode, status,
+          execution_token_hash, processing_endpoint_url, processing_timeout_ms)
+       VALUES ($1,$2,$3,'autonomous_supervised','dispatching',$4,'http://h.local',120000)`,
+      [newer, orgId, g.conversationId, sha256(randomBytes(32).toString("hex"))],
+    );
+    await pool.query(
+      `UPDATE conversation_pipeline_state SET active_execution_id = $1 WHERE conversation_id = $2`,
+      [newer, g.conversationId],
+    );
+    expect((await complete(g.executionId, g.token)).statusCode).toBe(200);
+    expect((await guardOf(g.conversationId)).active_execution_id).toBe(newer);
+  });
+});

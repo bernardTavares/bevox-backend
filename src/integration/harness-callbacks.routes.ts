@@ -17,6 +17,7 @@ import type { FastifyInstance, FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 
 import { resolveComplete } from "@/modules/executions/complete-service.js";
+import { releaseConversationGuard } from "@/modules/orchestration/repository.js";
 import { getRedis } from "@/lib/redis.js";
 import { publishRealtime } from "@/modules/realtime/publish.js";
 import {
@@ -82,10 +83,12 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
       if (body.status === "dead_letter") {
         const outcome = await markExecutionDeadLetter(id);
         if (outcome === "not_found") throw errors.notFound("Execution", id);
+        if (outcome === "transitioned") await releaseConversationGuard(id, "dead_letter");
         return reply.status(200).send({ ok: true, outcome });
       }
       const ok = await applyStatusTransition(id, body.status);
       if (!ok) throw errors.notFound("Execution", id);
+      if (body.status === "cancelled") await releaseConversationGuard(id, "cancelled");
       return reply.status(200).send({ ok: true });
     },
   });
@@ -190,6 +193,11 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         ...outcome.resultPayloadExtra,
       };
       await finalizeCompletion(id, outcome.finalStatus, resultPayload);
+      // Terminal outcome → hand the conversation back to the pipeline so the
+      // next cutoff can dispatch (see CompleteOutcome.releaseConversationGuard).
+      if (outcome.releaseConversationGuard && outcome.finalStatus !== "waiting_approval") {
+        await releaseConversationGuard(id, outcome.finalStatus);
+      }
 
       await insertExecutionAudit({
         organizationId,

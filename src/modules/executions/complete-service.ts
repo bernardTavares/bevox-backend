@@ -35,6 +35,15 @@ export interface CompleteOutcome {
   finalStatus: "done" | "waiting_approval" | "error";
   suggestionType: SuggestionType | null;
   resultPayloadExtra: Record<string, unknown>;
+  /**
+   * Whether the route releases the conversation guard
+   * (conversation_pipeline_state.active_execution_id) after finalizing.
+   * true only for terminal outcomes that hand the conversation back to the
+   * pipeline (autonomous reply → done | error). false for waiting_approval
+   * (a human still decides) and for the request-human handoff (the held
+   * guard keeps the AI quiet while a human attends — open product decision).
+   */
+  releaseConversationGuard: boolean;
 }
 
 /**
@@ -67,6 +76,7 @@ export async function resolveComplete(input: {
         finalStatus: "done",
         suggestionType: null,
         resultPayloadExtra: { escalated: "request_human" },
+        releaseConversationGuard: false,
       };
     }
     // conversation_id é NOT NULL no schema (executions); este ramo é
@@ -76,6 +86,7 @@ export async function resolveComplete(input: {
       finalStatus: "done",
       suggestionType: null,
       resultPayloadExtra: { escalated: "skipped_no_conversation" },
+      releaseConversationGuard: false,
     };
   }
 
@@ -106,6 +117,7 @@ export async function resolveComplete(input: {
         proposal_execution: proposalExecution,
         delivery,
       },
+      releaseConversationGuard: true,
     };
   }
 
@@ -118,5 +130,6 @@ export async function resolveComplete(input: {
     finalStatus: "waiting_approval",
     suggestionType,
     resultPayloadExtra: { suggestion_type: suggestionType },
+    releaseConversationGuard: false,
   };
 }
