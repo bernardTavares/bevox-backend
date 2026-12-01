@@ -165,6 +165,57 @@ describe("backend → harness dispatch (BullMQ)", () => {
     expect(DispatchPayloadSchema.parse(job!.data).organization_id).toBe(orgId);
   });
 
+  // Contract: bevox-agent-harness `openapi/agent-harness-v1.yaml`,
+  // `ConversationMessage` = `{role, content}`; the harness accepts extra keys
+  // (passthrough). `message_id` is an opaque id: the backend fills it with the
+  // native channel id (`message_records.external_message_id`), never a UUID.
+  it("dispatches messages whose message_id is a native WhatsApp id (wamid…)", async () => {
+    const { dispatchExecution } = await import("@/integration/harness-dispatcher.js");
+    const { getExecutionDispatchQueue } = await import("@/lib/queues.js");
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const wamid = "wamid.HBgNNTUxMTk4ODg4Nzc3NxUCABIYFjNFQjBGNDY4QzJBRTE5NkU5RDcwOEEA";
+
+    const { execution_id, payload } = await dispatchExecution({
+      organizationId: orgId,
+      executionMode: "manual_assisted",
+      conversation: { id: convId, channel_account_id: uuidv7() },
+      messages: [{ role: "user", content: "Oi, tem horário amanhã?", message_id: wamid }],
+      context: { timezone: "America/Sao_Paulo", locale: "pt-BR" },
+      agentConfig: { default_model: "openai/gpt-4o-mini", system_prompt: "x" },
+    });
+
+    expect(payload.messages[0]?.message_id).toBe(wamid);
+    const job = await getExecutionDispatchQueue().getJob(execution_id);
+    expect(job?.data.messages[0]?.message_id).toBe(wamid);
+  });
+
+  it("a payload rejected by wire validation leaves no orphan 'pending' execution", async () => {
+    const { dispatchExecution } = await import("@/integration/harness-dispatcher.js");
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const countForConv = async () =>
+      Number(
+        (
+          await pool.query<{ n: string }>(
+            `SELECT count(*)::text AS n FROM executions WHERE conversation_id = $1`,
+            [convId],
+          )
+        ).rows[0]!.n,
+      );
+
+    const before = await countForConv();
+    await expect(
+      dispatchExecution({
+        organizationId: orgId,
+        executionMode: "manual_assisted",
+        conversation: { id: convId, channel_account_id: uuidv7() },
+        messages: [], // violates DispatchPayloadSchema.messages.min(1)
+        context: { timezone: "America/Sao_Paulo", locale: "pt-BR" },
+        agentConfig: { default_model: "openai/gpt-4o-mini", system_prompt: "x" },
+      }),
+    ).rejects.toThrow();
+    expect(await countForConv()).toBe(before);
+  });
+
   // Dispatch-contract amendment (PRD §10.4, aceito 2026-06-03).
   it("carries deadline_ms = dispatched_at(DB) + processing_timeout_ms and threads original_execution_id on replay", async () => {
     const { dispatchExecution } = await import("@/integration/harness-dispatcher.js");

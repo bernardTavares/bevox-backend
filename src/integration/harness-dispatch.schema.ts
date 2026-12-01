@@ -16,10 +16,16 @@ const Uuid = z.string().uuid();
 
 export const ExecutionModeSchema = z.enum(["manual_assisted", "copilot", "autonomous_supervised"]);
 
+// The harness contract (bevox-agent-harness `openapi/agent-harness-v1.yaml`,
+// `ConversationMessage`) defines a message as `{role, content}` and accepts
+// extra keys. `message_id` is outside the contract, so it is an OPAQUE id:
+// `buildDispatchMessages` fills it with the native channel message id
+// (`message_records.external_message_id`, e.g. WhatsApp `wamid.…`), which is
+// never a UUID. The harness stores message ids as TEXT.
 export const DispatchMessageSchema = z.object({
   role: z.enum(["user", "assistant", "system"]),
   content: z.string(),
-  message_id: Uuid.optional(),
+  message_id: z.string().optional(),
 });
 
 export const DispatchPayloadSchema = z.object({

@@ -122,6 +122,34 @@ describe("buildDispatchMessages — media-only guard", () => {
   });
 });
 
+// Contract (bevox-agent-harness `openapi/agent-harness-v1.yaml`,
+// `components.schemas.ConversationMessage`): a message is `{role, content}`
+// and the harness accepts extra keys (`messageSchema.passthrough()`).
+// `message_id` is NOT part of the contract, so the backend treats it as an
+// opaque string. `buildDispatchMessages` fills it with the native channel
+// id (`message_records.external_message_id`, e.g. WhatsApp `wamid.…`),
+// which is never a UUID.
+describe("DispatchMessageSchema.message_id — opaque native channel id", () => {
+  const WAMID = "wamid.HBgNNTUxMTk4ODg4Nzc3NxUCABIYFjNFQjBGNDY4QzJBRTE5NkU5RDcwOEEA";
+
+  it("accepts a WhatsApp wamid as message_id", () => {
+    expect(
+      DispatchMessageSchema.safeParse({ role: "user", content: "Oi", message_id: WAMID }).success,
+    ).toBe(true);
+  });
+
+  it("the output of buildDispatchMessages validates against DispatchPayloadSchema", async () => {
+    dbReturning([
+      { external_message_id: WAMID, direction: "incoming", content_text: "Oi, tem horário?" },
+      { external_message_id: "wamid.out.2", direction: "outgoing", content_text: "Tenho às 14h." },
+    ]);
+    const messages = await buildDispatchMessages("channel:wa:acc:5511988887777");
+    const parsed = DispatchPayloadSchema.safeParse({ ...baseValidPayload(), messages });
+    expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+    expect(parsed.data?.messages[0]?.message_id).toBe(WAMID);
+  });
+});
+
 // Dispatch-contract amendment (canon PRD §10.4 + ADR-019 Amendment 1, aceito
 // 2026-06-03): the wire payload carries an absolute wall-clock `deadline_ms`
 // and, on replay, the lineage root `original_execution_id`.
