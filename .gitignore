@@ -27,13 +27,12 @@ scripts/**/*.js.map
 coverage/
 .vitest-cache/
 
-# Env files (commitar só .env.example)
+# Env files (commitar só .env.example — nomes com valor vazio ou fictício)
 .env
-.env.local
-.env.*.local
-.env.development
-.env.production
-.env.test
+.env.*
+!.env.example
+.envrc
+*.secret.env
 
 # Editor / IDE
 .idea/
@@ -61,7 +60,10 @@ Thumbs.db
 .taskmaster/reports/
 .taskmaster/state.json
 
-# Chaves locais de dev (NUNCA commitar)
+# Chaves, certificados e segredos locais (NUNCA commitar)
 *.pem
 *.key
+*.p12
+*.pfx
 keys/
+secrets/
