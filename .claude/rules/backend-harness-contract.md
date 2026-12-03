@@ -48,3 +48,10 @@ Todos validam header `X-Execution-Token`. Token inválido → 401.
 ## Breaking changes
 
 Mudança em campo obrigatório do payload ou shape de callback = breaking → bump major + ADR no canon (`30_adr/_shared/` ou `30_adr/bevox-harness/`).
+
+## Contrato vendorizado
+
+- `openapi/vendor/agent-harness-v1.yaml` é cópia byte a byte do OpenAPI do harness. Não editar aqui: a mudança começa no repositório do harness; depois `cp` + `pnpm openapi:harness-types`.
+- `src/types/harness-contract.ts` é gerado dessa cópia.
+- `test/unit/harness-contract-types.test.ts` quebra o `pnpm typecheck` quando os schemas Zod dos callbacks divergem do contrato (enum de `strategy`, `handoff_reason`, `idempotency_key` das propostas).
+- `/complete`: nove valores de `strategy` (`direct`, `react`, `plan-execute`, `rewoo`, `workflow`, `request-human`, `failed`, `aborted_timeout`, `aborted_cost`) e `handoff_reason` opcional (até 500 caracteres) com `request-human`.
