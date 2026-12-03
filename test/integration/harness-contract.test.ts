@@ -469,6 +469,180 @@ describe("harness → backend /status dead_letter (authoritative transition)", (
   });
 });
 
+// A dead letter is a failed execution, so it follows the rule of a failed
+// /complete: the conversation goes to the human queue, an audit event records
+// why, and nothing is sent to the customer. Only while the AI still owns the
+// conversation, and before the guard is released, so that a message that
+// arrived meanwhile is not dispatched to the AI.
+describe("harness → backend /status dead_letter hands the conversation to the queue", () => {
+  function postDeadLetter(executionId: string, token: string) {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${executionId}/status`,
+      headers: { "x-execution-token": token },
+      payload: { status: "dead_letter" },
+    });
+  }
+
+  async function executionStatus(executionId: string): Promise<string> {
+    const r = await pool.query<{ status: string }>(`SELECT status FROM executions WHERE id = $1`, [
+      executionId,
+    ]);
+    return r.rows[0]!.status;
+  }
+
+  interface HandoffEvent {
+    action: string;
+    actor_type: string;
+    reason: string | null;
+    execution_id: string | null;
+  }
+
+  async function handoffEvents(conversationId: string): Promise<HandoffEvent[]> {
+    const r = await pool.query<HandoffEvent>(
+      `SELECT action, actor_type::text AS actor_type, after_json->>'reason' AS reason,
+              execution_id
+         FROM audit_events
+        WHERE entity_type = 'conversation' AND entity_id = $1
+        ORDER BY created_at`,
+      [conversationId],
+    );
+    return r.rows;
+  }
+
+  it("moves an AI-owned conversation to the queue and audits the reason once", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+
+    const res = await postDeadLetter(e.executionId, e.token);
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ ok: true, outcome: "transitioned" });
+    expect(await executionStatus(e.executionId)).toBe("dead_letter");
+    expect(await ownerOf(c.conversationId)).toEqual({
+      status: "waiting_human",
+      current_owner_type: "queue",
+    });
+    expect(await handoffEvents(c.conversationId)).toEqual([
+      {
+        action: "conversation.handoff_execution_failed",
+        actor_type: "system",
+        reason: "dead_letter",
+        execution_id: e.executionId,
+      },
+    ]);
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+  });
+
+  it("closes a pending window instead of dispatching it to the AI", async () => {
+    const { getBufferCutoffQueue } = await import("@/lib/queues.js");
+    const { cutoffReleaseJobId } = await import("@/modules/orchestration/constants.js");
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    const res = await postDeadLetter(e.executionId, e.token);
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(await windowOf(windowId)).toEqual({
+      state: "closed",
+      latest_execution_status: "skipped_owner",
+    });
+    expect(
+      await getBufferCutoffQueue().getJob(cutoffReleaseJobId(windowId, e.executionId)),
+    ).toBeUndefined();
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+  });
+
+  it("after a failed /complete the execution still becomes dead_letter, with no second handoff event", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    const completed = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${e.executionId}/complete`,
+      headers: { "x-execution-token": e.token },
+      payload: {
+        response_text: "",
+        sentiment: "neutral",
+        strategy: "failed",
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+      },
+    });
+    expect(completed.statusCode, completed.body).toBe(200);
+    expect(await executionStatus(e.executionId)).toBe("error");
+
+    const res = await postDeadLetter(e.executionId, e.token);
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ ok: true, outcome: "transitioned" });
+    expect(await executionStatus(e.executionId)).toBe("dead_letter");
+    expect(await ownerOf(c.conversationId)).toEqual({
+      status: "waiting_human",
+      current_owner_type: "queue",
+    });
+    expect(await handoffEvents(c.conversationId)).toEqual([
+      {
+        action: "conversation.handoff_execution_failed",
+        actor_type: "system",
+        reason: "failed",
+        execution_id: e.executionId,
+      },
+    ]);
+  });
+
+  it("leaves a conversation a person took with that person", async () => {
+    const c = await seedConversation({ owner: "user" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+
+    const res = await postDeadLetter(e.executionId, e.token);
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ ok: true, outcome: "transitioned" });
+    expect(await executionStatus(e.executionId)).toBe("dead_letter");
+    expect(await ownerOf(c.conversationId)).toEqual({
+      status: "waiting_human",
+      current_owner_type: "user",
+    });
+    expect(await handoffEvents(c.conversationId)).toEqual([]);
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+  });
+
+  it.each([
+    ["dead_letter", "noop_idempotent"],
+    ["cancelled", "noop_idempotent"],
+    ["done", "noop_done_anomaly"],
+  ])(
+    "an execution already '%s' (%s) leaves the conversation with the AI",
+    async (status, outcome) => {
+      const c = await seedConversation({ owner: "ai" });
+      const e = await seedGuardedExecution(c.conversationId, {
+        mode: "autonomous_supervised",
+        status,
+      });
+
+      const res = await postDeadLetter(e.executionId, e.token);
+
+      expect(res.statusCode, res.body).toBe(200);
+      expect(JSON.parse(res.body)).toEqual({ ok: true, outcome });
+      expect(await executionStatus(e.executionId)).toBe(status);
+      expect(await ownerOf(c.conversationId)).toEqual({ status: "open", current_owner_type: "ai" });
+      expect(await handoffEvents(c.conversationId)).toEqual([]);
+    },
+  );
+});
+
 describe("harness → backend callbacks (X-Execution-Token)", () => {
   async function makeExecution(): Promise<{ id: string; token: string }> {
     const { uuidv7 } = await import("@/shared/uuid.js");
@@ -733,11 +907,11 @@ describe("conversation guard release on terminal outcomes", () => {
     expect(await nextCutoffClaims(g.conversationId)).toBe(true);
   });
 
-  it("POST /status dead_letter releases the guard", async () => {
+  it("POST /status dead_letter releases the guard; the owner (queue) is what blocks the next cutoff", async () => {
     const g = await guardedConversation({ mode: "autonomous_supervised", status: "processing" });
     expect((await postStatus(g.executionId, g.token, "dead_letter")).statusCode).toBe(200);
     expect((await guardOf(g.conversationId)).active_execution_id).toBeNull();
-    expect(await nextCutoffClaims(g.conversationId)).toBe(true);
+    expect(await nextCutoffClaims(g.conversationId)).toBe(false);
   });
 
   it("manual_assisted /complete → waiting_approval keeps the guard (not terminal)", async () => {

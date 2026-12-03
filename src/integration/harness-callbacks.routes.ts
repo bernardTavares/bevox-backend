@@ -36,7 +36,9 @@ import {
 import {
   applyStatusTransition,
   findExecution,
+  findExecutionContext,
   finalizeCompletion,
+  handoffAiConversationToQueue,
   insertExecutionAudit,
   insertExecutionTraces,
   lockForCompletion,
@@ -46,6 +48,33 @@ import {
 const idParamSchema = z.object({
   id: z.string().uuid(),
 });
+
+/**
+ * A dead letter is a failed execution, so it follows the rule of a failed
+ * /complete: the conversation goes to the human queue and an audit event
+ * records why. Nothing is sent to the customer.
+ *
+ * Only while the AI still owns the conversation: after a failed /complete it
+ * is already in the queue (no second event), and one a person took stays
+ * with that person.
+ */
+async function handoffDeadLetteredConversation(executionId: string): Promise<void> {
+  const [execution, context] = await Promise.all([
+    findExecution(executionId),
+    findExecutionContext(executionId),
+  ]);
+  // Both exist for an execution that was just transitioned
+  // (executions.conversation_id is NOT NULL); otherwise there is no
+  // conversation to hand off.
+  if (!execution || !context) return;
+  await handoffAiConversationToQueue({
+    organizationId: execution.organization_id,
+    conversationId: context.conversation_id,
+    executionId,
+    action: "conversation.handoff_execution_failed",
+    reason: "dead_letter",
+  });
+}
 
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   // POST /api/v1/executions/:id/status  (PATCH kept as a backward-compatible alias)
@@ -83,7 +112,20 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
       if (body.status === "dead_letter") {
         const outcome = await markExecutionDeadLetter(id);
         if (outcome === "not_found") throw errors.notFound("Execution", id);
-        if (outcome === "transitioned") await releaseGuardAndPromote(id, "dead_letter");
+        if (outcome === "transitioned") {
+          // Handoff BEFORE the release: the release settles a pending open
+          // buffer window by the conversation owner, so the window is closed
+          // (skipped_owner) instead of being dispatched to the AI.
+          // A handoff that fails must not keep the guard held: the harness
+          // retry of this callback is an idempotent no-op and would never
+          // release it. The failure is logged and the release goes ahead.
+          try {
+            await handoffDeadLetteredConversation(id);
+          } catch (err) {
+            req.log.error({ err, execution_id: id }, "dead letter: conversation handoff failed");
+          }
+          await releaseGuardAndPromote(id, "dead_letter");
+        }
         return reply.status(200).send({ ok: true, outcome });
       }
       const ok = await applyStatusTransition(id, body.status);
