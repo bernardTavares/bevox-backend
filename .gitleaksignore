@@ -1,0 +1,12 @@
+# Findings triaged as obviously fake test values. One exact fingerprint per
+# line (<commit>:<file>:<rule-id>:<line>), copied from the "Fingerprint:" line
+# of `gitleaks git --redact -v`. Never add a real credential here: rotate it.
+# How to add an entry: .claude/rules/public-repo-secrets.md
+
+# Dummy webhook-signing secret of the integration test (readable words, used
+# only against the testcontainers stack).
+2e248fdfa295eac89b8a4e1e565512058ea210c2:test/integration/channels-metaapi-inbound.test.ts:generic-api-key:38
+
+# Dummy Clerk/Svix webhook secret set in the test environment; the payload
+# after the prefix decodes to a readable placeholder, not random bytes.
+2e248fdfa295eac89b8a4e1e565512058ea210c2:test/integration/staff-rbac.test.ts:generic-api-key:86
