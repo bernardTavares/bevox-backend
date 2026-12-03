@@ -43,6 +43,114 @@ function sha256(s: string): string {
   return createHash("sha256").update(s).digest("hex");
 }
 
+/** Seeds a customer, a conversation and its pipeline row (guard free). */
+async function seedConversation(opts: {
+  owner: "ai" | "queue" | "user";
+}): Promise<{ conversationId: string; conversationKey: string }> {
+  const { uuidv7 } = await import("@/shared/uuid.js");
+  const customerId = uuidv7();
+  await pool.query(
+    `INSERT INTO customers (id, organization_id, full_name) VALUES ($1,$2,'Cliente O')`,
+    [customerId, orgId],
+  );
+  const conversationId = uuidv7();
+  await pool.query(
+    `INSERT INTO conversations
+       (id, organization_id, customer_id, status, current_owner_type)
+     VALUES ($1,$2,$3,$4,$5)`,
+    [conversationId, orgId, customerId, opts.owner === "ai" ? "open" : "waiting_human", opts.owner],
+  );
+  const conversationKey = `channel:wa:acc-o:${conversationId}`;
+  await pool.query(
+    `INSERT INTO conversation_pipeline_state
+       (id, organization_id, conversation_id, conversation_key, pipeline_status,
+        version, active_execution_id)
+     VALUES ($1,$2,$3,$4,'idle','1',NULL)`,
+    [uuidv7(), orgId, conversationId, conversationKey],
+  );
+  return { conversationId, conversationKey };
+}
+
+/** Inserts an execution of the conversation and points the guard at it. */
+async function seedGuardedExecution(
+  conversationId: string,
+  opts: { mode: "manual_assisted" | "autonomous_supervised"; status: string },
+): Promise<{ executionId: string; token: string }> {
+  const { uuidv7 } = await import("@/shared/uuid.js");
+  const executionId = uuidv7();
+  const token = randomBytes(32).toString("hex");
+  await pool.query(
+    `INSERT INTO executions
+       (id, organization_id, conversation_id, execution_mode, status,
+        execution_token_hash, processing_endpoint_url, processing_timeout_ms)
+     VALUES ($1,$2,$3,$4,$5,$6,'http://h.local',120000)`,
+    [executionId, orgId, conversationId, opts.mode, opts.status, sha256(token)],
+  );
+  await pool.query(
+    `UPDATE conversation_pipeline_state
+        SET active_execution_id = $1, pipeline_status = 'processing'
+      WHERE conversation_id = $2`,
+    [executionId, conversationId],
+  );
+  return { executionId, token };
+}
+
+/** Opens a buffer window with one message already counted. */
+async function seedOpenWindow(conversationId: string, conversationKey: string): Promise<string> {
+  const { uuidv7 } = await import("@/shared/uuid.js");
+  const id = uuidv7();
+  await pool.query(
+    `INSERT INTO buffer_windows
+       (id, organization_id, conversation_id, conversation_key, window_sequence,
+        state, cutoff_at, message_count)
+     VALUES ($1,$2,$3,$4,1,'open', now(), 1)`,
+    [id, orgId, conversationId, conversationKey],
+  );
+  return id;
+}
+
+/** Inserts `count` inbound text messages, oldest first ("message 1" … "message N"). */
+async function seedMessages(conversationKey: string, count: number): Promise<void> {
+  const { uuidv7 } = await import("@/shared/uuid.js");
+  for (let i = 1; i <= count; i++) {
+    await pool.query(
+      `INSERT INTO message_records
+         (id, conversation_key, external_message_id, direction, content_text,
+          message_created_at)
+       VALUES ($1,$2,$3,'incoming',$4, now() - make_interval(secs => $5))`,
+      [uuidv7(), conversationKey, `wamid.${uuidv7()}`, `message ${i}`, count - i],
+    );
+  }
+}
+
+async function ownerOf(
+  conversationId: string,
+): Promise<{ status: string; current_owner_type: string }> {
+  const r = await pool.query<{ status: string; current_owner_type: string }>(
+    `SELECT status, current_owner_type FROM conversations WHERE id = $1`,
+    [conversationId],
+  );
+  return r.rows[0]!;
+}
+
+async function windowOf(
+  bufferWindowId: string,
+): Promise<{ state: string; latest_execution_status: string | null }> {
+  const r = await pool.query<{ state: string; latest_execution_status: string | null }>(
+    `SELECT state, latest_execution_status FROM buffer_windows WHERE id = $1`,
+    [bufferWindowId],
+  );
+  return r.rows[0]!;
+}
+
+async function activeExecutionOf(conversationId: string): Promise<string | null> {
+  const r = await pool.query<{ active_execution_id: string | null }>(
+    `SELECT active_execution_id FROM conversation_pipeline_state WHERE conversation_id = $1`,
+    [conversationId],
+  );
+  return r.rows[0]!.active_execution_id;
+}
+
 beforeAll(async () => {
   pgContainer = await new GenericContainer(PG_IMAGE)
     .withEnvironment({
@@ -665,5 +773,64 @@ describe("conversation guard release on terminal outcomes", () => {
     );
     expect((await complete(g.executionId, g.token)).statusCode).toBe(200);
     expect((await guardOf(g.conversationId)).active_execution_id).toBe(newer);
+  });
+});
+
+describe("buffer cutoff job ids (BullMQ)", () => {
+  it("BullMQ rejects the old 'cutoff:<window>' id and accepts the new format", async () => {
+    const { getBufferCutoffQueue } = await import("@/lib/queues.js");
+    const { CUTOFF_JOB_NAME, cutoffJobId } = await import("@/modules/orchestration/constants.js");
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const windowId = uuidv7();
+    const data = { buffer_window_id: windowId, conversation_id: convId };
+
+    await expect(
+      getBufferCutoffQueue().add(CUTOFF_JOB_NAME, data, {
+        delay: 60_000,
+        jobId: `cutoff:${windowId}`,
+      }),
+    ).rejects.toThrow(/Custom Id cannot contain :/);
+
+    const job = await getBufferCutoffQueue().add(CUTOFF_JOB_NAME, data, {
+      delay: 60_000,
+      jobId: cutoffJobId(windowId, 1),
+    });
+    expect(job.id).toBe(cutoffJobId(windowId, 1));
+  });
+
+  it("each message of a window gets its own job", async () => {
+    const { getBufferCutoffQueue } = await import("@/lib/queues.js");
+    const { CUTOFF_JOB_NAME, cutoffJobId } = await import("@/modules/orchestration/constants.js");
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const windowId = uuidv7();
+    const data = { buffer_window_id: windowId, conversation_id: convId };
+    const queue = getBufferCutoffQueue();
+
+    await queue.add(CUTOFF_JOB_NAME, data, { delay: 60_000, jobId: cutoffJobId(windowId, 1) });
+    await queue.add(CUTOFF_JOB_NAME, data, { delay: 60_000, jobId: cutoffJobId(windowId, 2) });
+
+    expect(await queue.getJob(cutoffJobId(windowId, 1))).toBeDefined();
+    expect(await queue.getJob(cutoffJobId(windowId, 2))).toBeDefined();
+  });
+
+  it("openOrExtendBufferWindow reports the message count of the window", async () => {
+    const { openOrExtendBufferWindow } = await import("@/modules/orchestration/repository.js");
+    const c = await seedConversation({ owner: "ai" });
+    const input = {
+      conversationId: c.conversationId,
+      conversationKey: c.conversationKey,
+      organizationId: orgId,
+      channelConnectionId: null,
+      bufferSeconds: 5,
+    };
+
+    const first = await openOrExtendBufferWindow(input);
+    const second = await openOrExtendBufferWindow(input);
+
+    expect(first.isNew).toBe(true);
+    expect(first.messageCount).toBe(1);
+    expect(second.isNew).toBe(false);
+    expect(second.bufferWindowId).toBe(first.bufferWindowId);
+    expect(second.messageCount).toBe(2);
   });
 });

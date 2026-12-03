@@ -117,7 +117,7 @@ export async function openOrExtendBufferWindow(input: {
   organizationId: string;
   channelConnectionId: string | null;
   bufferSeconds: number;
-}): Promise<{ bufferWindowId: string; isNew: boolean }> {
+}): Promise<{ bufferWindowId: string; isNew: boolean; messageCount: number }> {
   const db = getDb();
   const open = await db.execute(
     sql`SELECT id FROM buffer_windows
@@ -126,13 +126,15 @@ export async function openOrExtendBufferWindow(input: {
   );
   const openRow = open.rows[0] as { id: string } | undefined;
   if (openRow) {
-    await db.execute(
+    const upd = await db.execute(
       sql`UPDATE buffer_windows
           SET message_count = message_count + 1,
               cutoff_at = now() + (${input.bufferSeconds} * interval '1 second')
-          WHERE id = ${openRow.id}`,
+          WHERE id = ${openRow.id}
+          RETURNING message_count`,
     );
-    return { bufferWindowId: openRow.id, isNew: false };
+    const messageCount = Number((upd.rows[0] as { message_count: number }).message_count);
+    return { bufferWindowId: openRow.id, isNew: false, messageCount };
   }
   const seqRow = await db.execute(
     sql`SELECT COALESCE(MAX(window_sequence), 0) + 1 AS next_seq
@@ -148,7 +150,7 @@ export async function openOrExtendBufferWindow(input: {
                 ${input.conversationId}, ${input.conversationKey}, ${nextSeq},
                 'open', now() + (${input.bufferSeconds} * interval '1 second'), 1)`,
   );
-  return { bufferWindowId: windowId, isNew: true };
+  return { bufferWindowId: windowId, isNew: true, messageCount: 1 };
 }
 
 export async function getPromotableWindow(
