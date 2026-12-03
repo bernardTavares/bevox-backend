@@ -259,12 +259,18 @@ export async function releasePipelineClaim(conversationId: string): Promise<void
   );
 }
 
-export type TerminalExecutionOutcome = "done" | "error" | "cancelled" | "dead_letter";
+export type TerminalExecutionOutcome =
+  | "done"
+  | "error"
+  | "cancelled"
+  | "dead_letter"
+  | "rejected"
+  | "expired";
 
 /**
  * Releases the per-conversation single-execution guard when the execution
  * holding it reaches a terminal outcome (done / error / cancelled /
- * dead_letter). claimPipelineForCutoff requires `active_execution_id IS
+ * dead_letter / rejected / expired). claimPipelineForCutoff requires `active_execution_id IS
  * NULL`, so without this the conversation stays locked after its first
  * conclusion and no later cutoff ever dispatches.
  *
@@ -277,9 +283,9 @@ export type TerminalExecutionOutcome = "done" | "error" | "cancelled" | "dead_le
  * statement (no tx helper in the codebase). If it fails, the conversation
  * stays locked (the pre-fix behaviour); it never opens a double dispatch.
  *
- * NOT called for waiting_approval (not terminal) nor for human handoffs
- * (request-human, staff override-human): there the held guard is what keeps
- * the AI from answering while a human attends.
+ * NOT called for waiting_approval, which is not terminal. Every terminal
+ * outcome releases the guard, human handoffs included: what keeps the AI
+ * quiet after a handoff is the conversation owner (see getConversationOwner).
  */
 export async function releaseConversationGuard(
   executionId: string,

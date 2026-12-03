@@ -106,14 +106,17 @@ export async function overrideAi(id: string, reason: string, actorStaffId: strin
   return { ok: true, new_execution_id: newId };
 }
 
-// Human handoff: the guard is intentionally NOT released here (it keeps the
-// AI quiet while a human attends) — same open decision as request-human.
+// Human handoff: the conversation owner ('user') is what keeps the AI quiet
+// from here on, so the guard is released like on any other terminal outcome.
+// A window left open by a message that arrived meanwhile is closed as
+// skipped_owner by releaseGuardAndPromote.
 export async function overrideHuman(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
   await setConversationWaitingHuman(row.conversation_id);
   if (["dispatching", "processing"].includes(row.status)) {
     await guardedSetStatus(id, ["dispatching", "processing"], "cancelled");
   }
+  await releaseGuardAndPromote(id, "cancelled");
   await ledger(row, "override_human", reason, actorStaffId, { conversation: "waiting_human" });
   return { ok: true };
 }

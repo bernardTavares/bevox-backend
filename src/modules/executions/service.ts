@@ -145,6 +145,9 @@ export async function reject(
   }
   const won = await transitionRejected(orgId, id);
   if (!won) throw errors.conflict("Execution is not awaiting approval", { execution_id: id });
+  // Rejected is terminal: free the conversation. Its owner does not change,
+  // so the AI answers the customer's next message.
+  await releaseGuardAndPromote(id, "rejected");
   await insertApprovalAudit({
     organizationId: orgId,
     executionId: id,

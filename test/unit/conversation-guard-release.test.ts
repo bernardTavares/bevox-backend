@@ -3,12 +3,12 @@
  * harness callbacks (the callbacks are covered against Postgres in
  * test/integration/harness-contract.test.ts):
  *
- *   - human approval: approve/edit → done | error;
- *   - staff ops: cancel → cancelled, unlock (processing) → error.
+ *   - human approval: approve/edit → done | error; reject → rejected;
+ *   - staff ops: cancel → cancelled, unlock (processing) → error,
+ *     override-human → cancelled.
  *
- * Deliberately NOT released: staff override-human (the conversation is
- * handed to a human; the held guard is what keeps the AI quiet — same open
- * product decision as the request-human handoff).
+ * The guard is concurrency control only. What keeps the AI quiet after a
+ * handoff is the conversation owner, so no terminal outcome keeps it held.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -66,7 +66,7 @@ vi.mock("@/modules/staff-ops/actions.repository.js", () => ({
   writeManualActionAndAudit: mocks.writeManualActionAndAudit,
 }));
 
-import { approve } from "@/modules/executions/service.js";
+import { approve, reject } from "@/modules/executions/service.js";
 import { cancel, overrideHuman, unlock } from "@/modules/staff-ops/actions.service.js";
 
 beforeEach(() => {
@@ -105,6 +105,20 @@ describe("human approval → terminal outcome releases the guard", () => {
     await expect(approve("org-1", "ex-1", "clerk_1")).rejects.toThrow();
     expect(mocks.releaseGuardAndPromote).not.toHaveBeenCalled();
   });
+
+  it("reject → rejected releases the guard", async () => {
+    const r = await reject("org-1", "ex-1", { rejection_reason_code: "wrong_tone" }, "clerk_1");
+    expect(r.status).toBe("rejected");
+    expect(mocks.releaseGuardAndPromote).toHaveBeenCalledWith("ex-1", "rejected");
+  });
+
+  it("a lost reject transition (409) does not release anything", async () => {
+    mocks.transitionRejected.mockResolvedValueOnce(false);
+    await expect(
+      reject("org-1", "ex-1", { rejection_reason_code: "wrong_tone" }, "clerk_1"),
+    ).rejects.toThrow();
+    expect(mocks.releaseGuardAndPromote).not.toHaveBeenCalled();
+  });
 });
 
 describe("staff ops → terminal outcome releases the guard", () => {
@@ -130,9 +144,10 @@ describe("staff ops → terminal outcome releases the guard", () => {
     expect(mocks.releaseGuardAndPromote).toHaveBeenCalledWith("ex-1", "error");
   });
 
-  it("override-human keeps the guard (handoff: pending product decision)", async () => {
+  it("override-human releases the guard: the owner ('user') is what keeps the AI quiet", async () => {
     mocks.findExecutionForAction.mockResolvedValue(row("processing"));
     await overrideHuman("ex-1", "human takes over", "staff-1");
-    expect(mocks.releaseGuardAndPromote).not.toHaveBeenCalled();
+    expect(mocks.setConversationWaitingHuman).toHaveBeenCalledWith("conv-1");
+    expect(mocks.releaseGuardAndPromote).toHaveBeenCalledWith("ex-1", "cancelled");
   });
 });
