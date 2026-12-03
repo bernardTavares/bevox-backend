@@ -10,3 +10,13 @@
 # Dummy Clerk/Svix webhook secret set in the test environment; the payload
 # after the prefix decodes to a readable placeholder, not random bytes.
 2e248fdfa295eac89b8a4e1e565512058ea210c2:test/integration/staff-rbac.test.ts:generic-api-key:86
+
+# Synthetic example values of the vendored harness contract and of its type
+# test, which arrive with the contract fix: an `idempotency_key` made of the
+# hexadecimal digits 0 to f in order, repeated, and two `execution_token`
+# values inside OpenAPI `examples:` blocks. Listed without a commit so the
+# entries survive a rebase or a squash of that branch.
+test/unit/harness-contract-types.test.ts:generic-api-key:58
+openapi/vendor/agent-harness-v1.yaml:generic-api-key:92
+openapi/vendor/agent-harness-v1.yaml:generic-api-key:118
+openapi/vendor/agent-harness-v1.yaml:generic-api-key:408
