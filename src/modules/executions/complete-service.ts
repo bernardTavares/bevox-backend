@@ -6,6 +6,7 @@
  */
 import {
   findExecutionContext,
+  handoffAiConversationToQueue,
   handoffConversationToQueue,
   type QueueHandoffAction,
 } from "@/integration/harness-callbacks.repository.js";
@@ -59,7 +60,8 @@ const FAILURE_STRATEGIES = new Set(["failed", "aborted_timeout", "aborted_cost"]
  *  - failed | aborted_* | empty answer    → conversation to the queue, 'error'.
  *    Nothing is delivered: a run with no answer never reaches the customer.
  *  - autonomous_supervised & reply        → seams (proposals + delivery),
- *    'done', or 'error' when the delivery fails.
+ *    'done'. When the delivery fails: 'error' and conversation to the queue,
+ *    the same rule as a failed run.
  *  - otherwise                            → 'waiting_approval' + realtime.
  */
 export async function resolveComplete(input: {
@@ -136,14 +138,44 @@ export async function resolveComplete(input: {
     // PRD §8.1: a failed delivery (META rejected / retries exhausted) makes
     // the execution 'error', not 'done'. Skips (missing recipient / tenant)
     // are an intentional no-op and keep 'done'; they are audited in the seam.
-    const finalStatus: "done" | "error" = isDeliveryFailure(delivery) ? "error" : "done";
+    if (!isDeliveryFailure(delivery)) {
+      return {
+        finalStatus: "done",
+        suggestionType,
+        resultPayloadExtra: {
+          suggestion_type: suggestionType,
+          proposal_execution: proposalExecution,
+          delivery,
+        },
+        releaseConversationGuard: true,
+      };
+    }
+
+    // The answer exists but did not reach the customer: a person takes the
+    // conversation, as after a failed run. Done here, before the route
+    // releases the guard, so a pending open window is closed instead of
+    // dispatched. Only while the AI still owns the conversation: one that a
+    // person already took stays with that person.
+    let escalated = "skipped_no_conversation";
+    if (conversationId) {
+      const handedOff = await handoffAiConversationToQueue({
+        organizationId: input.organizationId,
+        conversationId,
+        executionId: input.executionId,
+        action: "conversation.handoff_execution_failed",
+        reason: "delivery_failed",
+      });
+      escalated = handedOff ? "execution_failed" : "skipped_owner";
+    }
     return {
-      finalStatus,
+      finalStatus: "error",
       suggestionType,
       resultPayloadExtra: {
         suggestion_type: suggestionType,
         proposal_execution: proposalExecution,
         delivery,
+        escalated,
+        failure_reason: "delivery_failed",
       },
       releaseConversationGuard: true,
     };

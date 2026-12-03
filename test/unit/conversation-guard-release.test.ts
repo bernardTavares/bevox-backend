@@ -39,6 +39,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/modules/orchestration/guard.js", () => ({
   releaseGuardAndPromote: mocks.releaseGuardAndPromote,
 }));
+vi.mock("@/integration/harness-callbacks.repository.js", () => ({
+  handoffAiConversationToQueue: vi.fn(async () => true),
+}));
 vi.mock("@/modules/executions/seams.js", async () => {
   const actual = await vi.importActual<typeof executionsSeamsTypes>(
     "@/modules/executions/seams.js",

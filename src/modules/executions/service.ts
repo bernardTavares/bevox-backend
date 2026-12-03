@@ -3,8 +3,10 @@
  * reject → rejected. Idempotente: a transição só dispara de
  * waiting_approval (reaplicar = 409 conflict).
  */
+import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
 import { releaseGuardAndPromote } from "@/modules/orchestration/guard.js";
 import { errors } from "@/shared/errors.js";
+import { logger } from "@/shared/logger.js";
 import { deliverToChannel, executeProposals, isDeliveryFailure, type Proposal } from "./seams.js";
 import {
   findApprovable,
@@ -100,6 +102,24 @@ async function runApproval(
     const wonError = await transitionError(orgId, id, nextPayload);
     if (!wonError) {
       throw errors.conflict("Execution is not awaiting approval", { execution_id: id });
+    }
+    // The answer did not reach the customer: a person takes the conversation,
+    // as after a failed run. Before the guard is released, so a pending open
+    // window is closed (skipped_owner) instead of dispatched. Only while the
+    // AI still owns the conversation: one that a person already took stays
+    // with that person.
+    // A handoff that fails must not keep the guard held: the execution is
+    // already 'error' and no later call would release it.
+    try {
+      await handoffAiConversationToQueue({
+        organizationId: orgId,
+        conversationId: row.conversation_id,
+        executionId: id,
+        action: "conversation.handoff_execution_failed",
+        reason: "delivery_failed",
+      });
+    } catch (err) {
+      logger().error({ err, execution_id: id }, "delivery failure: conversation handoff failed");
     }
     await releaseGuardAndPromote(id, "error");
     await insertApprovalAudit({

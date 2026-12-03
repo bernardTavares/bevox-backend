@@ -1679,3 +1679,143 @@ describe("dispatch history is bounded", () => {
     expect(await activeExecutionOf(c.conversationId)).not.toBeNull();
   });
 });
+
+// An answer that exists but does not reach the customer is an execution
+// failure: a person has to take the conversation. Skips (no recipient, no
+// tenant, empty text) are not failures; the suites above cover them, since
+// their conversations have no channel recipient.
+describe("a delivery failure hands the conversation to the queue", () => {
+  // Gateway settings that cannot work: every send attempt fails before any
+  // request leaves the process.
+  const GATEWAY_ENV: Record<string, string> = {
+    META_API_BASE_URL: "http://test-meta-api.invalid",
+    META_API_APP_ID: "test-app",
+    META_API_KEY_ID: "test-key-id",
+    META_API_PRIVATE_KEY_PEM: "dummy-pem-not-used-in-test",
+  };
+  const previousEnv: Record<string, string | undefined> = {};
+
+  beforeAll(async () => {
+    for (const [name, value] of Object.entries(GATEWAY_ENV)) {
+      previousEnv[name] = process.env[name];
+      process.env[name] = value;
+    }
+    await pool.query(
+      `INSERT INTO organization_meta_api_tenant (organization_id, meta_api_tenant_id)
+       VALUES ($1, 'metaapi_tenant_delivery_failure_test')`,
+      [orgId],
+    );
+  });
+
+  afterAll(async () => {
+    await pool.query(`DELETE FROM organization_meta_api_tenant WHERE organization_id = $1`, [
+      orgId,
+    ]);
+    for (const [name, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  /** An AI-owned conversation whose answer has somewhere to go: a channel and a customer phone. */
+  async function seedDeliverableConversation(): Promise<{
+    conversationId: string;
+    conversationKey: string;
+  }> {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const c = await seedConversation({ owner: "ai" });
+    const channelConnectionId = uuidv7();
+    await pool.query(
+      `INSERT INTO channel_connections
+         (id, organization_id, provider, external_account_id, status)
+       VALUES ($1,$2,'wa',$3,'connected')`,
+      [channelConnectionId, orgId, `acc-${channelConnectionId}`],
+    );
+    await pool.query(`UPDATE conversations SET channel_connection_id = $1 WHERE id = $2`, [
+      channelConnectionId,
+      c.conversationId,
+    ]);
+    await pool.query(
+      `UPDATE customers SET primary_phone = '5500000000000'
+        WHERE id = (SELECT customer_id FROM conversations WHERE id = $1)`,
+      [c.conversationId],
+    );
+    return c;
+  }
+
+  // Takes about 7s: the delivery seam really retries (1s + 2s + 4s) before
+  // it gives up.
+  it("autonomous /complete whose delivery fails → execution error, conversation to the queue, guard free", async () => {
+    const c = await seedDeliverableConversation();
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    // A message that arrived while the AI was busy.
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${e.executionId}/complete`,
+      headers: { "x-execution-token": e.token },
+      payload: {
+        response_text: "We open at 10am.",
+        sentiment: "neutral",
+        strategy: "react",
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+      },
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body).status).toBe("error");
+
+    const execution = await pool.query<{
+      status: string;
+      delivery_status: string | null;
+      failure_reason: string | null;
+      escalated: string | null;
+    }>(
+      `SELECT status,
+              result_payload->'delivery'->>'status' AS delivery_status,
+              result_payload->>'failure_reason' AS failure_reason,
+              result_payload->>'escalated' AS escalated
+         FROM executions WHERE id = $1`,
+      [e.executionId],
+    );
+    // A real delivery failure, not a skip.
+    expect(execution.rows[0]).toMatchObject({
+      status: "error",
+      delivery_status: "failed_retryable_exhausted",
+    });
+
+    expect(await ownerOf(c.conversationId)).toEqual({
+      status: "waiting_human",
+      current_owner_type: "queue",
+    });
+    const audit = await pool.query<{ action: string; actor_type: string; reason: string | null }>(
+      `SELECT action, actor_type::text AS actor_type, after_json->>'reason' AS reason
+         FROM audit_events
+        WHERE entity_type = 'conversation' AND entity_id = $1`,
+      [c.conversationId],
+    );
+    expect(audit.rows).toEqual([
+      {
+        action: "conversation.handoff_execution_failed",
+        actor_type: "system",
+        reason: "delivery_failed",
+      },
+    ]);
+    expect(execution.rows[0]).toMatchObject({
+      failure_reason: "delivery_failed",
+      escalated: "execution_failed",
+    });
+
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+    // Handed off before the guard was released: the pending message is not
+    // dispatched to the AI.
+    expect(await windowOf(windowId)).toEqual({
+      state: "closed",
+      latest_execution_status: "skipped_owner",
+    });
+  });
+});
