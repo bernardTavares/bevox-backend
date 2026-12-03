@@ -4785,7 +4785,7 @@ export interface components {
         };
         ExecutionProposal: {
             /** @enum {string} */
-            action: "create-appointment" | "cancel-appointment" | "reschedule-appointment" | "create-charge" | "send-message" | "waitlist-add";
+            action: "create-appointment" | "cancel-appointment" | "reschedule-appointment" | "create-charge" | "create-refund" | "send-message" | "waitlist-add";
             params: {
                 [key: string]: unknown;
             };
@@ -4795,8 +4795,20 @@ export interface components {
             response_text: string;
             /** @enum {string} */
             sentiment: "positive" | "neutral" | "negative" | "frustrated" | "angry" | "confused";
-            /** @enum {string} */
-            strategy: "direct" | "react" | "plan-execute" | "rewoo" | "workflow" | "request-human" | "failed";
+            /**
+             * @description Os nove valores do contrato do harness
+             *     (`bevox-harness:openapi/agent-harness-v1.yaml`, `CompletePayload`).
+             *     Com resposta: direct, react, plan-execute, rewoo, workflow. Sem
+             *     resposta (`response_text` vazio): request-human, failed,
+             *     aborted_timeout, aborted_cost.
+             * @enum {string}
+             */
+            strategy: "direct" | "react" | "plan-execute" | "rewoo" | "workflow" | "request-human" | "failed" | "aborted_timeout" | "aborted_cost";
+            /**
+             * @description Motivo do pedido de atendimento humano, como o agente informou.
+             *     Opcional. Presente apenas com `strategy: request-human`.
+             */
+            handoff_reason?: string;
             usage: {
                 prompt_tokens: number;
                 completion_tokens: number;

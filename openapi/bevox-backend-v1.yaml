@@ -333,6 +333,7 @@ components:
             - cancel-appointment
             - reschedule-appointment
             - create-charge
+            - create-refund
             - send-message
             - waitlist-add
         params:
@@ -352,7 +353,28 @@ components:
           enum: [positive, neutral, negative, frustrated, angry, confused]
         strategy:
           type: string
-          enum: [direct, react, plan-execute, rewoo, workflow, request-human, failed]
+          description: |
+            Os nove valores do contrato do harness
+            (`bevox-harness:openapi/agent-harness-v1.yaml`, `CompletePayload`).
+            Com resposta: direct, react, plan-execute, rewoo, workflow. Sem
+            resposta (`response_text` vazio): request-human, failed,
+            aborted_timeout, aborted_cost.
+          enum:
+            - direct
+            - react
+            - plan-execute
+            - rewoo
+            - workflow
+            - request-human
+            - failed
+            - aborted_timeout
+            - aborted_cost
+        handoff_reason:
+          type: string
+          maxLength: 500
+          description: |
+            Motivo do pedido de atendimento humano, como o agente informou.
+            Opcional. Presente apenas com `strategy: request-human`.
         usage:
           type: object
           required: [prompt_tokens, completion_tokens]

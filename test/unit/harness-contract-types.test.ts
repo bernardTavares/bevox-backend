@@ -5,7 +5,9 @@
  *
  * Two layers:
  *  - compile time: `ContractAssertions` fails `pnpm typecheck` when an enum
- *    or a field of the schema drifts from the contract;
+ *    or a field of the schema drifts from the contract, and
+ *    `BackendOpenApiAssertions` does the same against the backend's own
+ *    OpenAPI (src/types/api.ts);
  *  - run time: payloads typed by the contract must parse with the schema.
  */
 import { describe, expect, it } from "vitest";
@@ -15,6 +17,7 @@ import {
   CompleteCallbackSchema,
   type ProposalSchema,
 } from "@/integration/harness-callbacks.schema.js";
+import type { components as BackendApi } from "@/types/api.js";
 import type { components } from "@/types/harness-contract.js";
 
 type Equal<A, B> =
@@ -35,6 +38,19 @@ export type ContractAssertions = [
   Expect<Equal<ContractProposal["idempotency_key"], BackendProposal["idempotency_key"]>>,
   // The backend accepts at least the sentiments the contract declares.
   Expect<ContractComplete["sentiment"] extends BackendComplete["sentiment"] ? true : false>,
+];
+
+// The backend's own OpenAPI (openapi/bevox-backend-v1.yaml) describes the same
+// callback a third time. It must say exactly what the Zod schema accepts.
+type DocumentedComplete = BackendApi["schemas"]["ExecutionCompleteCallback"];
+type DocumentedProposal = BackendApi["schemas"]["ExecutionProposal"];
+
+export type BackendOpenApiAssertions = [
+  Expect<Equal<DocumentedComplete["strategy"], BackendComplete["strategy"]>>,
+  Expect<Equal<DocumentedComplete["sentiment"], BackendComplete["sentiment"]>>,
+  Expect<Equal<DocumentedComplete["handoff_reason"], BackendComplete["handoff_reason"]>>,
+  Expect<Equal<DocumentedProposal["action"], BackendProposal["action"]>>,
+  Expect<Equal<DocumentedProposal["idempotency_key"], BackendProposal["idempotency_key"]>>,
 ];
 
 const usage = { prompt_tokens: 0, completion_tokens: 0 };
