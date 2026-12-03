@@ -898,6 +898,64 @@ describe("conversation ownership gates the dispatch", () => {
   });
 });
 
+describe("handoff only while the AI owns the conversation", () => {
+  async function handoffEvents(conversationId: string): Promise<string[]> {
+    const r = await pool.query<{ reason: string }>(
+      `SELECT after_json->>'reason' AS reason FROM audit_events
+        WHERE entity_type = 'conversation' AND entity_id = $1
+          AND action = 'conversation.handoff_execution_failed'
+        ORDER BY created_at`,
+      [conversationId],
+    );
+    return r.rows.map((row) => row.reason);
+  }
+
+  async function handoff(conversationId: string, executionId: string, reason: string) {
+    const { handoffAiConversationToQueue } =
+      await import("@/integration/harness-callbacks.repository.js");
+    return handoffAiConversationToQueue({
+      organizationId: orgId,
+      conversationId,
+      executionId,
+      action: "conversation.handoff_execution_failed",
+      reason,
+    });
+  }
+
+  it("hands an AI-owned conversation to the queue and audits it once", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "error",
+    });
+
+    expect(await handoff(c.conversationId, e.executionId, "dead_letter")).toBe(true);
+
+    expect(await ownerOf(c.conversationId)).toEqual({
+      status: "waiting_human",
+      current_owner_type: "queue",
+    });
+    expect(await handoffEvents(c.conversationId)).toEqual(["dead_letter"]);
+  });
+
+  it.each(["queue", "user"] as const)(
+    "does nothing when the conversation is already owned by '%s'",
+    async (owner) => {
+      const c = await seedConversation({ owner });
+      const before = await ownerOf(c.conversationId);
+      const e = await seedGuardedExecution(c.conversationId, {
+        mode: "autonomous_supervised",
+        status: "error",
+      });
+
+      expect(await handoff(c.conversationId, e.executionId, "dead_letter")).toBe(false);
+
+      expect(await ownerOf(c.conversationId)).toEqual(before);
+      expect(await handoffEvents(c.conversationId)).toEqual([]);
+    },
+  );
+});
+
 describe("releasing the guard never strands a pending window", () => {
   it("re-queues the open window when the AI still owns the conversation", async () => {
     const { releaseGuardAndPromote } = await import("@/modules/orchestration/guard.js");
