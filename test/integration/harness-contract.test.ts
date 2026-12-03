@@ -1309,6 +1309,161 @@ describe("staff: who owns the conversation", () => {
   });
 });
 
+describe("a pending approval is only approved while the AI owns the conversation", () => {
+  async function staffHeaders(): Promise<{ authorization: string }> {
+    const { signStaffAccessToken } = await import("@/plugins/staff-auth.js");
+    const token = await signStaffAccessToken({ staff_id: "staff-test-1", role: "bevox_support" });
+    return { authorization: `Bearer ${token}` };
+  }
+
+  /**
+   * An AI answer waiting for approval in a conversation that a staff member
+   * then takes over: the owner becomes 'user', the execution stays pending.
+   */
+  async function seedApprovalTakenOverByStaff(): Promise<{
+    conversationId: string;
+    executionId: string;
+  }> {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "manual_assisted",
+      status: "waiting_approval",
+    });
+    await pool.query(`UPDATE executions SET result_payload = $1::jsonb WHERE id = $2`, [
+      JSON.stringify({ response_text: "answer written by the AI", proposals: [] }),
+      e.executionId,
+    ]);
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/executions/${e.executionId}/override-human`,
+      headers: await staffHeaders(),
+      payload: { reason: "customer asked for a person" },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect((await ownerOf(c.conversationId)).current_owner_type).toBe("user");
+    expect(await statusOf(e.executionId)).toBe("waiting_approval");
+
+    return { conversationId: c.conversationId, executionId: e.executionId };
+  }
+
+  /** The decision of the organization's approver (Clerk test seam). */
+  async function decide(
+    executionId: string,
+    action: "approve" | "edit" | "reject",
+    payload?: Record<string, unknown>,
+  ) {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${orgId}/executions/${executionId}/${action}`,
+      headers: {
+        "x-test-clerk-organization": orgId,
+        "idempotency-key": `${action}-${uuidv7()}`,
+      },
+      payload,
+    });
+  }
+
+  async function statusOf(executionId: string): Promise<string> {
+    const r = await pool.query<{ status: string }>(`SELECT status FROM executions WHERE id = $1`, [
+      executionId,
+    ]);
+    return r.rows[0]!.status;
+  }
+
+  /** Audit actions written by the outbound delivery of this execution. */
+  async function deliveryAuditsOf(executionId: string): Promise<string[]> {
+    const r = await pool.query<{ action: string }>(
+      `SELECT action FROM audit_events WHERE entity_type = 'metaapi_send' AND entity_id = $1`,
+      [executionId],
+    );
+    return r.rows.map((row) => row.action);
+  }
+
+  /** Audit actions of the approval cycle (approved / edited / rejected). */
+  async function approvalAuditsOf(executionId: string): Promise<string[]> {
+    const r = await pool.query<{ action: string }>(
+      `SELECT action FROM audit_events
+        WHERE entity_type = 'execution' AND entity_id = $1 AND action LIKE 'execution.%'`,
+      [executionId],
+    );
+    return r.rows.map((row) => row.action);
+  }
+
+  it("approve is refused with 409 after staff took the conversation, and nothing is delivered", async () => {
+    const s = await seedApprovalTakenOverByStaff();
+
+    const res = await decide(s.executionId, "approve");
+
+    expect(res.statusCode, res.body).toBe(409);
+    expect(JSON.parse(res.body).error).toMatchObject({
+      code: "CONFLICT",
+      message: "Conversation is no longer owned by the AI",
+      details: { execution_id: s.executionId, conversation_id: s.conversationId },
+    });
+    expect(await statusOf(s.executionId)).toBe("waiting_approval");
+    expect(await deliveryAuditsOf(s.executionId)).toEqual([]);
+    expect(await approvalAuditsOf(s.executionId)).toEqual([]);
+    expect((await ownerOf(s.conversationId)).current_owner_type).toBe("user");
+  });
+
+  it("edit is refused with 409 after staff took the conversation", async () => {
+    const s = await seedApprovalTakenOverByStaff();
+
+    const res = await decide(s.executionId, "edit", { response_text: "answer edited by a person" });
+
+    expect(res.statusCode, res.body).toBe(409);
+    expect(JSON.parse(res.body).error).toMatchObject({
+      code: "CONFLICT",
+      details: { execution_id: s.executionId, conversation_id: s.conversationId },
+    });
+    expect(await statusOf(s.executionId)).toBe("waiting_approval");
+    expect(await deliveryAuditsOf(s.executionId)).toEqual([]);
+    expect(await approvalAuditsOf(s.executionId)).toEqual([]);
+  });
+
+  it("reject still works after staff took the conversation", async () => {
+    const s = await seedApprovalTakenOverByStaff();
+
+    const res = await decide(s.executionId, "reject", {
+      rejection_reason_code: "handled_by_staff",
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ id: s.executionId, status: "rejected" });
+    expect(await statusOf(s.executionId)).toBe("rejected");
+    expect(await approvalAuditsOf(s.executionId)).toEqual(["execution.rejected"]);
+    expect(await deliveryAuditsOf(s.executionId)).toEqual([]);
+    expect((await ownerOf(s.conversationId)).current_owner_type).toBe("user");
+  });
+
+  it("approve works again once the conversation is returned to the AI", async () => {
+    const s = await seedApprovalTakenOverByStaff();
+    const refused = await decide(s.executionId, "approve");
+    expect(refused.statusCode, refused.body).toBe(409);
+
+    const returned = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/conversations/${s.conversationId}/return-to-ai`,
+      headers: await staffHeaders(),
+      payload: { reason: "the person is done, the AI answers again" },
+    });
+    expect(returned.statusCode, returned.body).toBe(200);
+    expect((await ownerOf(s.conversationId)).current_owner_type).toBe("ai");
+
+    const res = await decide(s.executionId, "approve");
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ id: s.executionId, status: "done" });
+    expect(await statusOf(s.executionId)).toBe("done");
+    expect(await approvalAuditsOf(s.executionId)).toEqual(["execution.approved"]);
+    // The delivery step ran this time. The seeded conversation has no channel,
+    // so it is audited as skipped; the refused attempt above left no such row.
+    expect(await deliveryAuditsOf(s.executionId)).toEqual(["metaapi.send.skipped"]);
+  });
+});
+
 describe("dispatch history is bounded", () => {
   it("sends the 50 most recent text messages, oldest first", async () => {
     const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");

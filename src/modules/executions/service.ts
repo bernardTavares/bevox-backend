@@ -36,6 +36,17 @@ async function runApproval(
   if (row.status !== "waiting_approval") {
     throw errors.conflict("Execution is not awaiting approval", { execution_id: id });
   }
+  // The AI's answer only goes into a conversation the AI still owns. Once a
+  // person or the queue has it, approve/edit are refused before any proposal
+  // runs or anything is delivered; reject stays available. A row without the
+  // owner counts as AI-owned: the column is NOT NULL, so a real row always
+  // has it and only a test double of findApprovable can leave it out.
+  if ((row.current_owner_type ?? "ai") !== "ai") {
+    throw errors.conflict("Conversation is no longer owned by the AI", {
+      execution_id: id,
+      conversation_id: row.conversation_id,
+    });
+  }
   const payload = (row.result_payload ?? {}) as Record<string, unknown>;
   const responseText =
     responseTextOverride ??

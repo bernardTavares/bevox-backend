@@ -1792,7 +1792,11 @@ paths:
         delivery) e transiciona para `done`. 409 se a execução não
         estiver em `waiting_approval` (reaprovar = conflict; idempotência
         de transição é guarded). 409 também em `slot_conflict` quando o
-        slot proposto pela IA já foi ocupado (ADR-011 §133).
+        slot proposto pela IA já foi ocupado (ADR-011 §133). 409 também
+        quando a conversa não pertence mais à IA (dono `user` ou `queue`,
+        por exemplo após um override-human do staff): nada é executado nem
+        entregue, e a execução continua `waiting_approval` — pode ser
+        rejeitada, ou aprovada depois que a conversa voltar para a IA.
       security:
         - clerkBearer: []
       parameters:
