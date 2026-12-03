@@ -20,6 +20,7 @@ import {
   claimPipelineForCutoff,
   closeBufferWindow,
   fillPipelineActiveExecution,
+  getConversationOwner,
   getOrCreateAgentConfig,
   getOrgContext,
   getPromotableWindow,
@@ -36,6 +37,21 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
 
   const win = await getPromotableWindow(buffer_window_id);
   if (!win) return; // debounce: window extended/closed → newer job owns it
+
+  // Only a conversation owned by the AI is dispatched. When a person or the
+  // human queue owns it, the messages stay in message_records and this
+  // window is closed without an execution; after the conversation is
+  // returned to the AI, the next inbound message opens a new window and is
+  // dispatched with the history.
+  const owner = await getConversationOwner(conversation_id);
+  if (owner !== null && owner !== "ai") {
+    await closeBufferWindow({
+      bufferWindowId: buffer_window_id,
+      executionId: null,
+      status: "skipped_owner",
+    });
+    return;
+  }
 
   const claim = await claimPipelineForCutoff({
     conversationId: conversation_id,

@@ -165,6 +165,19 @@ export async function getPromotableWindow(
 }
 
 /**
+ * Who owns the conversation: 'ai', 'user' (a person) or 'queue' (waiting for
+ * a person). Null when the row does not exist. Only a conversation owned by
+ * the AI is dispatched; this is what keeps the AI quiet after a handoff.
+ */
+export async function getConversationOwner(conversationId: string): Promise<string | null> {
+  const res = await getDb().execute(
+    sql`SELECT current_owner_type FROM conversations WHERE id = ${conversationId} LIMIT 1`,
+  );
+  const row = res.rows[0] as { current_owner_type: string } | undefined;
+  return row?.current_owner_type ?? null;
+}
+
+/**
  * Compare-and-swap claim of the pipeline for cutoff dispatch. The CAS is a
  * single atomic UPDATE (the prior SELECT only seeds the expected version);
  * it guarantees exactly one of two concurrent same-conversation cutoffs
@@ -197,6 +210,14 @@ export async function claimPipelineForCutoff(input: {
           AND version = ${c.version}
           AND active_execution_id IS NULL
           AND (lease_expires_at IS NULL OR lease_expires_at < now())
+          -- Ownership gate, inside the same atomic statement as the claim: a
+          -- handoff that lands between the cutoff's owner read and this
+          -- UPDATE still wins.
+          AND NOT EXISTS (
+            SELECT 1 FROM conversations conv
+             WHERE conv.id = conversation_pipeline_state.conversation_id
+               AND conv.current_owner_type <> 'ai'
+          )
         RETURNING id`,
   );
   if (upd.rows.length === 0) {

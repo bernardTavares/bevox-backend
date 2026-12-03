@@ -834,3 +834,66 @@ describe("buffer cutoff job ids (BullMQ)", () => {
     expect(second.messageCount).toBe(2);
   });
 });
+
+describe("conversation ownership gates the dispatch", () => {
+  async function runCutoff(bufferWindowId: string, conversationId: string): Promise<void> {
+    const { handleCutoff } = await import("@/modules/orchestration/cutoff.js");
+    await handleCutoff({
+      data: { buffer_window_id: bufferWindowId, conversation_id: conversationId },
+    } as never);
+  }
+
+  async function executionsOf(conversationId: string): Promise<number> {
+    const r = await pool.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM executions WHERE conversation_id = $1`,
+      [conversationId],
+    );
+    return Number(r.rows[0]!.n);
+  }
+
+  it.each(["queue", "user"] as const)(
+    "does not dispatch a conversation owned by '%s' and closes its window",
+    async (owner) => {
+      const c = await seedConversation({ owner });
+      await seedMessages(c.conversationKey, 1);
+      const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+      await runCutoff(windowId, c.conversationId);
+
+      expect(await executionsOf(c.conversationId)).toBe(0);
+      expect(await windowOf(windowId)).toEqual({
+        state: "closed",
+        latest_execution_status: "skipped_owner",
+      });
+      expect(await activeExecutionOf(c.conversationId)).toBeNull();
+    },
+  );
+
+  it("dispatches a conversation owned by the AI", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 2);
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    await runCutoff(windowId, c.conversationId);
+
+    expect(await executionsOf(c.conversationId)).toBe(1);
+    expect(await activeExecutionOf(c.conversationId)).not.toBeNull();
+    expect(await windowOf(windowId)).toEqual({
+      state: "closed",
+      latest_execution_status: "dispatching",
+    });
+  });
+
+  it("claimPipelineForCutoff refuses a conversation the AI does not own, even with a free guard", async () => {
+    const { claimPipelineForCutoff } = await import("@/modules/orchestration/repository.js");
+    const c = await seedConversation({ owner: "queue" });
+
+    const claim = await claimPipelineForCutoff({
+      conversationId: c.conversationId,
+      leaseOwner: "cutoff-test",
+      leaseMs: 60_000,
+    });
+
+    expect(claim.claimed).toBe(false);
+  });
+});
