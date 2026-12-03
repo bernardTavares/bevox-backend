@@ -224,23 +224,29 @@ export async function findExecutionContext(
   );
 }
 
+export type QueueHandoffAction =
+  | "conversation.handoff_request_human"
+  | "conversation.handoff_execution_failed";
+
 /**
- * request-human: escala a conversa own-domain (precedente B2 timeout).
+ * Hands the conversation to the human queue and records why (own-domain;
+ * precedent: the B2 timeout handoff). From here on the cutoff does not
+ * dispatch the conversation: only one owned by the AI is dispatched.
  *
- * Performs TWO sequential writes with NO transaction (no tx helper exists in
- * the codebase — same pattern as handoffConversationOnTimeout): (1)
- * conversations → waiting_human/queue, (2) audit_events insert. Invoked from
+ * Two sequential writes with NO transaction (no tx helper exists in the
+ * codebase, same pattern as handoffConversationOnTimeout): (1) conversations
+ * → waiting_human/queue, (2) audit_events insert. Invoked from
  * resolveComplete BEFORE the route's finalizeCompletion, so the same non-tx
- * partial-failure window applies: if a later step (finalizeCompletion) fails,
- * the conversation may be escalated while the execution stays in 'completing'
- * — bounded by the Marco-1 lock; no external side effect since the seams are
- * no-ops. Follow-on: wrap the 2 writes in a transaction once a shared tx
- * helper exists (tracked, parity with handoffConversationOnTimeout's note).
+ * partial-failure window applies: if a later step fails, the conversation
+ * may be handed off while the execution stays in 'completing', bounded by
+ * the Marco-1 lock.
  */
-export async function escalateConversationRequestHuman(input: {
+export async function handoffConversationToQueue(input: {
   organizationId: string;
   conversationId: string;
   executionId: string;
+  action: QueueHandoffAction;
+  reason: string;
 }): Promise<void> {
   const db = getDb();
   await db.execute(
@@ -249,12 +255,14 @@ export async function escalateConversationRequestHuman(input: {
               current_owner_id = NULL, updated_at = now()
         WHERE id = ${input.conversationId}`,
   );
+  // The agent asked for a person; a failed run is the system's decision.
+  const actorType = input.action === "conversation.handoff_request_human" ? "ai" : "system";
   await db.execute(
     sql`INSERT INTO audit_events
           (organization_id, entity_type, entity_id, action,
            actor_type, actor_id, execution_id, after_json)
         VALUES (${input.organizationId}, 'conversation', ${input.conversationId},
-                'conversation.handoff_request_human', 'ai', NULL, ${input.executionId},
-                ${JSON.stringify({ reason: "strategy_request_human" })}::jsonb)`,
+                ${input.action}, ${actorType}, NULL, ${input.executionId},
+                ${JSON.stringify({ reason: input.reason })}::jsonb)`,
   );
 }

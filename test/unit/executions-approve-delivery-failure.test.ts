@@ -38,7 +38,7 @@ const mocks = vi.hoisted(() => ({
   transitionError: vi.fn(async () => true),
   transitionRejected: vi.fn(),
   findExecutionContext: vi.fn(async () => ({ conversation_id: "conv-1" })),
-  escalateConversationRequestHuman: vi.fn(async () => undefined),
+  handoffConversationToQueue: vi.fn(async () => undefined),
   publishRealtime: vi.fn(async () => undefined),
 }));
 vi.mock("@/modules/executions/seams.js", async () => {
@@ -62,7 +62,7 @@ vi.mock("@/modules/executions/repository.js", () => ({
 }));
 vi.mock("@/integration/harness-callbacks.repository.js", () => ({
   findExecutionContext: mocks.findExecutionContext,
-  escalateConversationRequestHuman: mocks.escalateConversationRequestHuman,
+  handoffConversationToQueue: mocks.handoffConversationToQueue,
 }));
 vi.mock("@/modules/realtime/publish.js", () => ({
   publishRealtime: mocks.publishRealtime,
@@ -273,9 +273,7 @@ describe("PRD §8.1 — resolveComplete (autonomous_supervised reply) honra deli
     expect(outcome.finalStatus).toBe("done");
   });
 
-  it("autonomous_supervised + reply + delivery.skipped_empty_text → finalStatus='done' (skip = no-op)", async () => {
-    mocks.deliverToChannel.mockResolvedValueOnce({ status: "skipped_empty_text" });
-
+  it("autonomous_supervised + empty text and no proposals → 'error', handed to the queue, nothing delivered", async () => {
     const outcome = await resolveComplete({
       organizationId: "org-1",
       executionId: "ex-1",
@@ -285,6 +283,15 @@ describe("PRD §8.1 — resolveComplete (autonomous_supervised reply) honra deli
       proposals: [],
     });
 
-    expect(outcome.finalStatus).toBe("done");
+    expect(outcome.finalStatus).toBe("error");
+    expect(outcome.releaseConversationGuard).toBe(true);
+    expect(mocks.deliverToChannel).not.toHaveBeenCalled();
+    expect(mocks.handoffConversationToQueue).toHaveBeenCalledWith({
+      organizationId: "org-1",
+      conversationId: "conv-1",
+      executionId: "ex-1",
+      action: "conversation.handoff_execution_failed",
+      reason: "empty_response",
+    });
   });
 });

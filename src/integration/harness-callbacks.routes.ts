@@ -182,6 +182,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         strategy: body.strategy,
         responseText: body.response_text,
         proposals: body.proposals ?? [],
+        handoffReason: body.handoff_reason,
       });
 
       const resultPayload = {
@@ -190,6 +191,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         strategy: body.strategy,
         usage: body.usage,
         proposals: body.proposals ?? [],
+        ...(body.handoff_reason ? { handoff_reason: body.handoff_reason } : {}),
         ...outcome.resultPayloadExtra,
       };
       await finalizeCompletion(id, outcome.finalStatus, resultPayload);
