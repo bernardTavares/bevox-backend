@@ -3,7 +3,7 @@
  * reject → rejected. Idempotente: a transição só dispara de
  * waiting_approval (reaplicar = 409 conflict).
  */
-import { releaseConversationGuard } from "@/modules/orchestration/repository.js";
+import { releaseGuardAndPromote } from "@/modules/orchestration/guard.js";
 import { errors } from "@/shared/errors.js";
 import { deliverToChannel, executeProposals, isDeliveryFailure, type Proposal } from "./seams.js";
 import {
@@ -90,7 +90,7 @@ async function runApproval(
     if (!wonError) {
       throw errors.conflict("Execution is not awaiting approval", { execution_id: id });
     }
-    await releaseConversationGuard(id, "error");
+    await releaseGuardAndPromote(id, "error");
     await insertApprovalAudit({
       organizationId: orgId,
       executionId: id,
@@ -108,7 +108,7 @@ async function runApproval(
 
   const won = await transitionApproved(orgId, id, nextPayload);
   if (!won) throw errors.conflict("Execution is not awaiting approval", { execution_id: id });
-  await releaseConversationGuard(id, "done");
+  await releaseGuardAndPromote(id, "done");
 
   await insertApprovalAudit({
     organizationId: orgId,

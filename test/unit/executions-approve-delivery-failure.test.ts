@@ -67,8 +67,8 @@ vi.mock("@/integration/harness-callbacks.repository.js", () => ({
 vi.mock("@/modules/realtime/publish.js", () => ({
   publishRealtime: mocks.publishRealtime,
 }));
-vi.mock("@/modules/orchestration/repository.js", () => ({
-  releaseConversationGuard: vi.fn(async () => true),
+vi.mock("@/modules/orchestration/guard.js", () => ({
+  releaseGuardAndPromote: vi.fn(async () => true),
 }));
 
 import { approve, edit } from "@/modules/executions/service.js";

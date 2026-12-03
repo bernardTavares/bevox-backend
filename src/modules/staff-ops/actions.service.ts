@@ -17,7 +17,7 @@
  * Follow-on: envolver em transação quando existir tx helper compartilhado
  * (paridade com a nota de handoffConversationOnTimeout).
  */
-import { releaseConversationGuard } from "@/modules/orchestration/repository.js";
+import { releaseGuardAndPromote } from "@/modules/orchestration/guard.js";
 import { errors } from "@/shared/errors.js";
 import {
   clearPipelineLease,
@@ -91,7 +91,7 @@ export async function cancel(id: string, reason: string, actorStaffId: string) {
       execution_id: id,
       status: row.status,
     });
-  await releaseConversationGuard(id, "cancelled");
+  await releaseGuardAndPromote(id, "cancelled");
   await ledger(row, "cancel", reason, actorStaffId, { status: "cancelled" });
   return { ok: true };
 }
@@ -123,7 +123,7 @@ export async function unlock(id: string, reason: string, actorStaffId: string) {
   await clearPipelineLease(row.conversation_id);
   if (row.status === "processing") {
     const won = await guardedSetStatus(id, ["processing"], "error");
-    if (won) await releaseConversationGuard(id, "error");
+    if (won) await releaseGuardAndPromote(id, "error");
   }
   await ledger(row, "unlock", reason, actorStaffId, { lease: "cleared" });
   return { ok: true };

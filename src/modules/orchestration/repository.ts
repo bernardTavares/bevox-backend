@@ -300,6 +300,38 @@ export async function releaseConversationGuard(
   return res.rows.length > 0;
 }
 
+/**
+ * The open buffer window of the conversation an execution belongs to, with
+ * the conversation's current owner. Null when no window is open. Used after
+ * a guard release to decide what to do with messages that arrived while the
+ * execution was running.
+ */
+export async function findOpenWindowOfExecution(executionId: string): Promise<{
+  bufferWindowId: string;
+  conversationId: string;
+  ownerType: string;
+} | null> {
+  const res = await getDb().execute(
+    sql`SELECT bw.id AS buffer_window_id, e.conversation_id, conv.current_owner_type
+          FROM executions e
+          JOIN conversations conv ON conv.id = e.conversation_id
+          JOIN buffer_windows bw
+            ON bw.conversation_id = e.conversation_id AND bw.state = 'open'
+         WHERE e.id = ${executionId}
+         ORDER BY bw.window_sequence DESC
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as
+    | { buffer_window_id: string; conversation_id: string; current_owner_type: string }
+    | undefined;
+  if (!row) return null;
+  return {
+    bufferWindowId: row.buffer_window_id,
+    conversationId: row.conversation_id,
+    ownerType: row.current_owner_type,
+  };
+}
+
 export async function closeBufferWindow(input: {
   bufferWindowId: string;
   executionId: string | null;

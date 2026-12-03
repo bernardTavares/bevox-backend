@@ -21,8 +21,8 @@ vi.mock("@/integration/harness-callbacks.repository.js", () => ({
   lockForCompletion: vi.fn(),
   markExecutionDeadLetter: vi.fn(async () => "marked"),
 }));
-vi.mock("@/modules/orchestration/repository.js", () => ({
-  releaseConversationGuard: vi.fn(async () => true),
+vi.mock("@/modules/orchestration/guard.js", () => ({
+  releaseGuardAndPromote: vi.fn(async () => true),
 }));
 vi.mock("@/modules/realtime/publish.js", () => ({ publishRealtime: vi.fn(async () => undefined) }));
 vi.mock("@/lib/redis.js", () => ({
@@ -36,7 +36,7 @@ import executionToken, {
 } from "@/plugins/execution-token.js";
 import { harnessCallbackRoutes } from "@/integration/harness-callbacks.routes.js";
 import * as repo from "@/integration/harness-callbacks.repository.js";
-import * as orchestrationRepo from "@/modules/orchestration/repository.js";
+import * as orchestrationGuard from "@/modules/orchestration/guard.js";
 
 const EXEC_A = "00000000-0000-7000-8000-00000000000a";
 const EXEC_B = "00000000-0000-7000-8000-00000000000b";
@@ -127,6 +127,6 @@ describe("execution token is bound to its own execution", () => {
     });
     expect(res.statusCode).toBe(200);
     expect(repo.applyStatusTransition).toHaveBeenCalledWith(EXEC_A, "cancelled");
-    expect(orchestrationRepo.releaseConversationGuard).toHaveBeenCalledWith(EXEC_A, "cancelled");
+    expect(orchestrationGuard.releaseGuardAndPromote).toHaveBeenCalledWith(EXEC_A, "cancelled");
   });
 });

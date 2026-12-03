@@ -897,3 +897,104 @@ describe("conversation ownership gates the dispatch", () => {
     expect(claim.claimed).toBe(false);
   });
 });
+
+describe("releasing the guard never strands a pending window", () => {
+  it("re-queues the open window when the AI still owns the conversation", async () => {
+    const { releaseGuardAndPromote } = await import("@/modules/orchestration/guard.js");
+    const { getBufferCutoffQueue } = await import("@/lib/queues.js");
+    const { cutoffReleaseJobId } = await import("@/modules/orchestration/constants.js");
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "done",
+    });
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    expect(await releaseGuardAndPromote(e.executionId, "done")).toBe(true);
+
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+    const job = await getBufferCutoffQueue().getJob(cutoffReleaseJobId(windowId, e.executionId));
+    expect(job?.data).toEqual({ buffer_window_id: windowId, conversation_id: c.conversationId });
+    expect((await windowOf(windowId)).state).toBe("open");
+  });
+
+  it("closes the open window when the conversation no longer belongs to the AI", async () => {
+    const { releaseGuardAndPromote } = await import("@/modules/orchestration/guard.js");
+    const c = await seedConversation({ owner: "queue" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "done",
+    });
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    expect(await releaseGuardAndPromote(e.executionId, "done")).toBe(true);
+
+    expect(await windowOf(windowId)).toEqual({
+      state: "closed",
+      latest_execution_status: "skipped_owner",
+    });
+  });
+
+  it("does nothing more when there is no open window", async () => {
+    const { releaseGuardAndPromote } = await import("@/modules/orchestration/guard.js");
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "done",
+    });
+
+    expect(await releaseGuardAndPromote(e.executionId, "done")).toBe(true);
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+  });
+
+  it("leaves the window alone when the guard belongs to a newer execution", async () => {
+    const { releaseGuardAndPromote } = await import("@/modules/orchestration/guard.js");
+    const { getBufferCutoffQueue } = await import("@/lib/queues.js");
+    const { cutoffReleaseJobId } = await import("@/modules/orchestration/constants.js");
+    const c = await seedConversation({ owner: "ai" });
+    const older = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "done",
+    });
+    const newer = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    expect(await releaseGuardAndPromote(older.executionId, "done")).toBe(false);
+
+    expect(await activeExecutionOf(c.conversationId)).toBe(newer.executionId);
+    expect(
+      await getBufferCutoffQueue().getJob(cutoffReleaseJobId(windowId, older.executionId)),
+    ).toBeUndefined();
+  });
+
+  it("an autonomous /complete re-queues a message that arrived while the AI was busy", async () => {
+    const { getBufferCutoffQueue } = await import("@/lib/queues.js");
+    const { cutoffReleaseJobId } = await import("@/modules/orchestration/constants.js");
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${e.executionId}/complete`,
+      headers: { "x-execution-token": e.token },
+      payload: {
+        response_text: "Tenho às 14h.",
+        sentiment: "neutral",
+        strategy: "react",
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+      },
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(
+      await getBufferCutoffQueue().getJob(cutoffReleaseJobId(windowId, e.executionId)),
+    ).toBeDefined();
+  });
+});

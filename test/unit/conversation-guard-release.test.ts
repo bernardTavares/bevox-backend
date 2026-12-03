@@ -16,7 +16,7 @@ import type { DeliveryResult } from "@/modules/executions/seams.js";
 import type * as executionsSeamsTypes from "@/modules/executions/seams.js";
 
 const mocks = vi.hoisted(() => ({
-  releaseConversationGuard: vi.fn(async () => true),
+  releaseGuardAndPromote: vi.fn(async () => true),
   // executions
   executeProposals: vi.fn(async () => ({ status: "executed", results: [] })),
   deliverToChannel: vi.fn<() => Promise<DeliveryResult>>(async () => ({
@@ -36,8 +36,8 @@ const mocks = vi.hoisted(() => ({
   writeManualActionAndAudit: vi.fn(async () => undefined),
 }));
 
-vi.mock("@/modules/orchestration/repository.js", () => ({
-  releaseConversationGuard: mocks.releaseConversationGuard,
+vi.mock("@/modules/orchestration/guard.js", () => ({
+  releaseGuardAndPromote: mocks.releaseGuardAndPromote,
 }));
 vi.mock("@/modules/executions/seams.js", async () => {
   const actual = await vi.importActual<typeof executionsSeamsTypes>(
@@ -85,7 +85,7 @@ describe("human approval → terminal outcome releases the guard", () => {
   it("approve → done releases the guard held by this execution", async () => {
     const r = await approve("org-1", "ex-1", "clerk_1");
     expect(r.status).toBe("done");
-    expect(mocks.releaseConversationGuard).toHaveBeenCalledWith("ex-1", "done");
+    expect(mocks.releaseGuardAndPromote).toHaveBeenCalledWith("ex-1", "done");
   });
 
   it("approve with a delivery failure → error releases the guard", async () => {
@@ -97,13 +97,13 @@ describe("human approval → terminal outcome releases the guard", () => {
     });
     const r = await approve("org-1", "ex-1", "clerk_1");
     expect(r.status).toBe("error");
-    expect(mocks.releaseConversationGuard).toHaveBeenCalledWith("ex-1", "error");
+    expect(mocks.releaseGuardAndPromote).toHaveBeenCalledWith("ex-1", "error");
   });
 
   it("a lost transition (409) does not release anything", async () => {
     mocks.transitionApproved.mockResolvedValueOnce(false);
     await expect(approve("org-1", "ex-1", "clerk_1")).rejects.toThrow();
-    expect(mocks.releaseConversationGuard).not.toHaveBeenCalled();
+    expect(mocks.releaseGuardAndPromote).not.toHaveBeenCalled();
   });
 });
 
@@ -121,18 +121,18 @@ describe("staff ops → terminal outcome releases the guard", () => {
   it("cancel → cancelled releases the guard", async () => {
     mocks.findExecutionForAction.mockResolvedValue(row("processing"));
     await cancel("ex-1", "stuck", "staff-1");
-    expect(mocks.releaseConversationGuard).toHaveBeenCalledWith("ex-1", "cancelled");
+    expect(mocks.releaseGuardAndPromote).toHaveBeenCalledWith("ex-1", "cancelled");
   });
 
   it("unlock of a processing execution → error releases the guard", async () => {
     mocks.findExecutionForAction.mockResolvedValue(row("processing"));
     await unlock("ex-1", "stuck", "staff-1");
-    expect(mocks.releaseConversationGuard).toHaveBeenCalledWith("ex-1", "error");
+    expect(mocks.releaseGuardAndPromote).toHaveBeenCalledWith("ex-1", "error");
   });
 
   it("override-human keeps the guard (handoff: pending product decision)", async () => {
     mocks.findExecutionForAction.mockResolvedValue(row("processing"));
     await overrideHuman("ex-1", "human takes over", "staff-1");
-    expect(mocks.releaseConversationGuard).not.toHaveBeenCalled();
+    expect(mocks.releaseGuardAndPromote).not.toHaveBeenCalled();
   });
 });

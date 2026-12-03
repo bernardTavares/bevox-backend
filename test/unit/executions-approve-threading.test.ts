@@ -30,8 +30,8 @@ vi.mock("@/modules/executions/repository.js", () => ({
   transitionError: mocks.transitionError,
   transitionRejected: mocks.transitionRejected,
 }));
-vi.mock("@/modules/orchestration/repository.js", () => ({
-  releaseConversationGuard: vi.fn(async () => true),
+vi.mock("@/modules/orchestration/guard.js", () => ({
+  releaseGuardAndPromote: vi.fn(async () => true),
 }));
 
 import { approve } from "@/modules/executions/service.js";
