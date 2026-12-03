@@ -1045,6 +1045,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/staff/conversations/{id}/return-to-ai": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Return to AI — conversa volta para a IA (dono ai, status open)
+         * @description Devolve à IA uma conversa que estava com uma pessoa ou na fila de
+         *     humano. Não despacha nada: a próxima mensagem do cliente é despachada
+         *     com o histórico. 409 quando a IA já é a dona.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffOpsActionBody"];
+                };
+            };
+            responses: {
+                /** @description Conversa devolvida à IA (ledger + AuditEvent emitido) */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffOpsActionResult"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/staff/executions/{id}/unlock": {
         parameters: {
             query?: never;

@@ -1150,3 +1150,103 @@ describe("/complete outcomes hand the conversation to the right owner", () => {
     });
   });
 });
+
+describe("staff: who owns the conversation", () => {
+  async function staffToken(
+    role: "bevox_admin" | "bevox_support" | "bevox_observer" = "bevox_support",
+  ): Promise<string> {
+    const { signStaffAccessToken } = await import("@/plugins/staff-auth.js");
+    return signStaffAccessToken({ staff_id: "staff-test-1", role });
+  }
+
+  function returnToAi(
+    conversationId: string,
+    token: string,
+    body: Record<string, unknown> = { reason: "customer is waiting for the bot" },
+  ) {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/staff/conversations/${conversationId}/return-to-ai`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: body,
+    });
+  }
+
+  it("returns a queued conversation to the AI, audits it, and the next cutoff can claim", async () => {
+    const { claimPipelineForCutoff } = await import("@/modules/orchestration/repository.js");
+    const c = await seedConversation({ owner: "queue" });
+
+    const res = await returnToAi(c.conversationId, await staffToken());
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ ok: true });
+    expect(await ownerOf(c.conversationId)).toEqual({ status: "open", current_owner_type: "ai" });
+
+    const audit = await pool.query<{ action: string; reason_text: string; staff: string }>(
+      `SELECT action, reason_text, after_json->>'actor_staff_id' AS staff
+         FROM audit_events WHERE entity_type = 'conversation' AND entity_id = $1`,
+      [c.conversationId],
+    );
+    expect(audit.rows).toEqual([
+      {
+        action: "conversation.returned_to_ai",
+        reason_text: "customer is waiting for the bot",
+        staff: "staff-test-1",
+      },
+    ]);
+
+    const claim = await claimPipelineForCutoff({
+      conversationId: c.conversationId,
+      leaseOwner: "cutoff-test",
+      leaseMs: 60_000,
+    });
+    expect(claim.claimed).toBe(true);
+  });
+
+  it("also returns a conversation a person had taken", async () => {
+    const c = await seedConversation({ owner: "user" });
+    const res = await returnToAi(c.conversationId, await staffToken("bevox_admin"));
+    expect(res.statusCode, res.body).toBe(200);
+    expect((await ownerOf(c.conversationId)).current_owner_type).toBe("ai");
+  });
+
+  it("409 when the AI already owns the conversation", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const res = await returnToAi(c.conversationId, await staffToken());
+    expect(res.statusCode).toBe(409);
+  });
+
+  it("404 for a conversation that does not exist", async () => {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const res = await returnToAi(uuidv7(), await staffToken());
+    expect(res.statusCode).toBe(404);
+  });
+
+  it("403 for an observer and 400 without a reason", async () => {
+    const c = await seedConversation({ owner: "queue" });
+    const asObserver = await returnToAi(c.conversationId, await staffToken("bevox_observer"));
+    expect(asObserver.statusCode).toBe(403);
+    const withoutReason = await returnToAi(c.conversationId, await staffToken(), {});
+    expect(withoutReason.statusCode).toBe(400);
+    expect((await ownerOf(c.conversationId)).current_owner_type).toBe("queue");
+  });
+
+  it("a staff replay hands the conversation back to the AI", async () => {
+    const c = await seedConversation({ owner: "queue" });
+    await seedMessages(c.conversationKey, 1);
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "error",
+    });
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/executions/${e.executionId}/replay`,
+      headers: { authorization: `Bearer ${await staffToken()}` },
+      payload: { reason: "transient LLM error" },
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(await ownerOf(c.conversationId)).toEqual({ status: "open", current_owner_type: "ai" });
+  });
+});

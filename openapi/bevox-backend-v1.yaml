@@ -1051,6 +1051,36 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/staff/conversations/{id}/return-to-ai:
+    post:
+      tags: [staff-ops]
+      summary: Return to AI — conversa volta para a IA (dono ai, status open)
+      description: |
+        Devolve à IA uma conversa que estava com uma pessoa ou na fila de
+        humano. Não despacha nada: a próxima mensagem do cliente é despachada
+        com o histórico. 409 quando a IA já é a dona.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StaffOpsActionBody"
+      responses:
+        "200":
+          description: Conversa devolvida à IA (ledger + AuditEvent emitido)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffOpsActionResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
   /api/v1/staff/executions/{id}/unlock:
     post:
       tags: [staff-ops]

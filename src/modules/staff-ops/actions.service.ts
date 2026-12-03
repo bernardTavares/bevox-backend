@@ -21,10 +21,13 @@ import { releaseGuardAndPromote } from "@/modules/orchestration/guard.js";
 import { errors } from "@/shared/errors.js";
 import {
   clearPipelineLease,
+  findConversationForAction,
   findExecutionForAction,
   guardedSetStatus,
   redispatchExecution,
+  returnConversationToAi,
   setConversationWaitingHuman,
+  writeConversationActionAndAudit,
   writeManualActionAndAudit,
   type OpsExecutionRow,
 } from "./actions.repository.js";
@@ -129,5 +132,35 @@ export async function unlock(id: string, reason: string, actorStaffId: string) {
     if (won) await releaseGuardAndPromote(id, "error");
   }
   await ledger(row, "unlock", reason, actorStaffId, { lease: "cleared" });
+  return { ok: true };
+}
+
+/**
+ * Returns a conversation to the AI after a handoff. Does not dispatch: the
+ * customer's next message opens a window and is dispatched with the history,
+ * which includes what arrived while a person had the conversation.
+ */
+export async function returnToAi(conversationId: string, reason: string, actorStaffId: string) {
+  const conversation = await findConversationForAction(conversationId);
+  if (!conversation) throw errors.notFound("Conversation", conversationId);
+  if (conversation.current_owner_type === "ai") {
+    throw errors.conflict("Conversation is already owned by the AI", {
+      conversation_id: conversationId,
+    });
+  }
+  const won = await returnConversationToAi(conversationId);
+  if (!won) {
+    throw errors.conflict("Conversation is already owned by the AI", {
+      conversation_id: conversationId,
+    });
+  }
+  await writeConversationActionAndAudit({
+    organizationId: conversation.organization_id,
+    conversationId,
+    actionType: "return_to_ai",
+    auditAction: "conversation.returned_to_ai",
+    reason,
+    actorStaffId,
+  });
   return { ok: true };
 }

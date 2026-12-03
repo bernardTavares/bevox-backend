@@ -74,6 +74,78 @@ export async function setConversationWaitingHuman(conversationId: string): Promi
      WHERE id = ${conversationId}`);
 }
 
+/**
+ * Puts the AI back in charge of the conversation: owner 'ai', status 'open'.
+ * Used by every staff action that is an explicit decision to have the AI
+ * act (replay, dead-letter replay, override-ai).
+ */
+export async function setConversationOwnerAi(conversationId: string): Promise<void> {
+  await getDb().execute(sql`
+    UPDATE conversations
+       SET status = 'open', current_owner_type = 'ai',
+           current_owner_id = NULL, updated_at = now()
+     WHERE id = ${conversationId}`);
+}
+
+export interface ConversationActionRow {
+  id: string;
+  organization_id: string;
+  current_owner_type: string;
+}
+
+export async function findConversationForAction(
+  conversationId: string,
+): Promise<ConversationActionRow | null> {
+  const r = await getDb().execute(sql`
+    SELECT id, organization_id, current_owner_type
+      FROM conversations WHERE id = ${conversationId} LIMIT 1`);
+  return (r.rows[0] as ConversationActionRow | undefined) ?? null;
+}
+
+/**
+ * Guarded return to the AI: only acts when a person or the queue owns the
+ * conversation. Returns false when the AI already owned it (lost race → 409).
+ */
+export async function returnConversationToAi(conversationId: string): Promise<boolean> {
+  const r = await getDb().execute(sql`
+    UPDATE conversations
+       SET status = 'open', current_owner_type = 'ai',
+           current_owner_id = NULL, updated_at = now()
+     WHERE id = ${conversationId} AND current_owner_type <> 'ai'
+    RETURNING id`);
+  return r.rows.length > 0;
+}
+
+/**
+ * Ledger + audit of a staff action on a conversation (no execution). Same
+ * non-transactional pattern as writeManualActionAndAudit.
+ */
+export async function writeConversationActionAndAudit(input: {
+  organizationId: string;
+  conversationId: string;
+  actionType: string;
+  auditAction: string;
+  reason: string;
+  actorStaffId: string;
+}): Promise<void> {
+  const db = getDb();
+  await db.execute(sql`
+    INSERT INTO staff_manual_actions
+      (id, organization_id, execution_id, buffer_window_id, action_type, reason,
+       actor_staff_id, request_payload_json, result_snapshot_json)
+    VALUES (${uuidv7()}, ${input.organizationId}, NULL, NULL,
+            ${input.actionType}, ${input.reason}, ${input.actorStaffId},
+            ${JSON.stringify({ reason: input.reason, conversation_id: input.conversationId })}::jsonb,
+            ${JSON.stringify({ conversation: "open", owner: "ai" })}::jsonb)`);
+  await db.execute(sql`
+    INSERT INTO audit_events
+      (organization_id, entity_type, entity_id, action, actor_type,
+       actor_id, reason_text, execution_id, after_json)
+    VALUES (${input.organizationId}, 'conversation', ${input.conversationId},
+            ${input.auditAction}, 'user', NULL, ${input.reason}, NULL,
+            ${JSON.stringify({ actor_staff_id: input.actorStaffId })}::jsonb)`);
+}
+
 export async function clearPipelineLease(conversationId: string): Promise<void> {
   await getDb().execute(sql`
     UPDATE conversation_pipeline_state
@@ -148,6 +220,10 @@ export async function redispatchExecution(row: OpsExecutionRow): Promise<string>
     originalExecutionId: row.original_execution_id ?? row.id,
   });
   await repointPipeline(row.conversation_id, result.execution_id);
+  // A staff re-dispatch is an explicit decision to have the AI act on this
+  // conversation, so the AI owns it again (it may have been handed to the
+  // queue when the original execution failed).
+  await setConversationOwnerAi(row.conversation_id);
   return result.execution_id;
 }
 
