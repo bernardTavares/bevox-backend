@@ -40,3 +40,11 @@ export function cutoffJobId(bufferWindowId: string, messageCount: number): strin
 export function cutoffReleaseJobId(bufferWindowId: string, executionId: string): string {
   return `cutoff-${bufferWindowId}-r-${executionId}`;
 }
+
+/**
+ * How many of the most recent text messages of a conversation go into a
+ * dispatch. The harness rejects a payload with more than 100 messages
+ * (MAX_MESSAGES / `messages.maxItems` in the contract); 50 leaves room and
+ * keeps the prompt small.
+ */
+export const DISPATCH_HISTORY_LIMIT = 50;

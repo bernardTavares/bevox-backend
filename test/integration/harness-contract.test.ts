@@ -1250,3 +1250,45 @@ describe("staff: who owns the conversation", () => {
     expect(await ownerOf(c.conversationId)).toEqual({ status: "open", current_owner_type: "ai" });
   });
 });
+
+describe("dispatch history is bounded", () => {
+  it("sends the 50 most recent text messages, oldest first", async () => {
+    const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");
+    const { DISPATCH_HISTORY_LIMIT } = await import("@/modules/orchestration/constants.js");
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 120);
+
+    const messages = await buildDispatchMessages(c.conversationKey);
+
+    expect(DISPATCH_HISTORY_LIMIT).toBe(50);
+    expect(messages).toHaveLength(50);
+    expect(messages[0]!.content).toBe("message 71");
+    expect(messages[49]!.content).toBe("message 120");
+    expect(messages.map((m) => m.content)).toEqual(
+      Array.from({ length: 50 }, (_, i) => `message ${71 + i}`),
+    );
+  });
+
+  it("sends everything when the conversation is shorter than the limit", async () => {
+    const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 3);
+
+    const messages = await buildDispatchMessages(c.conversationKey);
+
+    expect(messages.map((m) => m.content)).toEqual(["message 1", "message 2", "message 3"]);
+  });
+
+  it("a conversation with 120 messages still dispatches (the harness caps messages at 100)", async () => {
+    const { handleCutoff } = await import("@/modules/orchestration/cutoff.js");
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 120);
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    await handleCutoff({
+      data: { buffer_window_id: windowId, conversation_id: c.conversationId },
+    } as never);
+
+    expect(await activeExecutionOf(c.conversationId)).not.toBeNull();
+  });
+});

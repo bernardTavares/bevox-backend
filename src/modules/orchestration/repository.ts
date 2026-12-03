@@ -12,7 +12,7 @@ import { getDb } from "@/db/client.js";
 import { parseRoutingConfig } from "@/modules/channels/routing-config.schema.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
-import { DEFAULT_SYSTEM_PROMPT } from "./constants.js";
+import { DEFAULT_SYSTEM_PROMPT, DISPATCH_HISTORY_LIMIT } from "./constants.js";
 
 /** incoming → user; outgoing → assistant; anything else → user. */
 export function directionToRole(direction: string): "user" | "assistant" {
@@ -493,11 +493,19 @@ export class EmptyDispatchMessagesError extends Error {
 export async function buildDispatchMessages(
   conversationKey: string,
 ): Promise<Array<{ role: "user" | "assistant"; content: string; message_id: string }>> {
+  // The most recent DISPATCH_HISTORY_LIMIT text messages, returned oldest
+  // first. The inner ORDER BY is the exact reverse of the outer one, so the
+  // LIMIT keeps the tail of the conversation.
   const res = await getDb().execute(
     sql`SELECT external_message_id, direction, content_text
-        FROM message_records
-        WHERE conversation_key = ${conversationKey} AND content_text IS NOT NULL
-        ORDER BY message_created_at ASC NULLS LAST, external_message_id ASC`,
+          FROM (
+            SELECT external_message_id, direction, content_text, message_created_at
+              FROM message_records
+             WHERE conversation_key = ${conversationKey} AND content_text IS NOT NULL
+             ORDER BY message_created_at DESC NULLS FIRST, external_message_id DESC
+             LIMIT ${DISPATCH_HISTORY_LIMIT}
+          ) recent
+         ORDER BY message_created_at ASC NULLS LAST, external_message_id ASC`,
   );
   const messages = (
     res.rows as unknown as Array<{
