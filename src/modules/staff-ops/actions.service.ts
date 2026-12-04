@@ -99,10 +99,18 @@ export async function cancel(id: string, reason: string, actorStaffId: string) {
   return { ok: true };
 }
 
+// What an overridden execution may still have alive: work in flight, or a
+// reply waiting for approval.
+const REPLACED_BY_OVERRIDE_AI = ["dispatching", "processing", "waiting_approval"];
+
+// The new attempt replaces the overridden execution. A reply still waiting
+// for approval is cancelled with it, so it cannot be approved next to the
+// answer of the new attempt. The guard is not released here: the re-dispatch
+// points it at the new execution.
 export async function overrideAi(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
-  if (["dispatching", "processing"].includes(row.status)) {
-    await guardedSetStatus(id, ["dispatching", "processing"], "cancelled");
+  if (REPLACED_BY_OVERRIDE_AI.includes(row.status)) {
+    await guardedSetStatus(id, REPLACED_BY_OVERRIDE_AI, "cancelled");
   }
   const newId = await redispatchExecution(row);
   await ledger(row, "override_ai", reason, actorStaffId, { new_execution_id: newId });

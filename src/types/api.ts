@@ -960,7 +960,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Override AI — cancela ativo (se houver) e re-dispatcha */
+        /**
+         * Override AI — cancela ativo (se houver) e re-dispatcha
+         * @description A execução informada é cancelada quando está em dispatching, processing ou waiting_approval. Uma resposta que aguardava aprovação deixa de poder ser aprovada: a nova tentativa a substitui.
+         */
         post: {
             parameters: {
                 query?: never;

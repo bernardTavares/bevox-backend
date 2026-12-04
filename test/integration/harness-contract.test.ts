@@ -1636,6 +1636,47 @@ describe("a pending approval is only approved while the AI owns the conversation
     // so it is audited as skipped; the refused attempt above left no such row.
     expect(await deliveryAuditsOf(s.executionId)).toEqual(["metaapi.send.skipped"]);
   });
+
+  it("staff override-ai cancels the pending approval it replaces", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 1);
+    const pending = await seedGuardedExecution(c.conversationId, {
+      mode: "manual_assisted",
+      status: "waiting_approval",
+    });
+    await pool.query(`UPDATE executions SET result_payload = $1::jsonb WHERE id = $2`, [
+      JSON.stringify({ response_text: "answer written by the AI", proposals: [] }),
+      pending.executionId,
+    ]);
+
+    const overridden = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/executions/${pending.executionId}/override-ai`,
+      headers: await staffHeaders(),
+      payload: { reason: "the suggestion is wrong, have the AI try again" },
+    });
+
+    expect(overridden.statusCode, overridden.body).toBe(200);
+    const newExecutionId = (JSON.parse(overridden.body) as { new_execution_id: string })
+      .new_execution_id;
+    expect(newExecutionId).not.toBe(pending.executionId);
+    expect(await statusOf(pending.executionId)).toBe("cancelled");
+    // The guard now belongs to the new attempt, and the AI owns the conversation.
+    expect(await activeExecutionOf(c.conversationId)).toBe(newExecutionId);
+    expect((await ownerOf(c.conversationId)).current_owner_type).toBe("ai");
+
+    // The replaced reply can no longer be approved next to the new attempt.
+    const res = await decide(pending.executionId, "approve");
+
+    expect(res.statusCode, res.body).toBe(409);
+    expect(JSON.parse(res.body).error).toMatchObject({
+      code: "CONFLICT",
+      message: "Execution is not awaiting approval",
+    });
+    expect(await statusOf(pending.executionId)).toBe("cancelled");
+    expect(await deliveryAuditsOf(pending.executionId)).toEqual([]);
+    expect(await approvalAuditsOf(pending.executionId)).toEqual([]);
+  });
 });
 
 describe("dispatch history is bounded", () => {

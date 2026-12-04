@@ -1025,6 +1025,10 @@ paths:
     post:
       tags: [staff-ops]
       summary: Override AI — cancela ativo (se houver) e re-dispatcha
+      description: >-
+        A execução informada é cancelada quando está em dispatching, processing
+        ou waiting_approval. Uma resposta que aguardava aprovação deixa de poder
+        ser aprovada: a nova tentativa a substitui.
       security:
         - staffBearer: []
       parameters:
