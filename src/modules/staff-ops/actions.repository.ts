@@ -197,7 +197,7 @@ export async function redispatchExecution(row: OpsExecutionRow): Promise<string>
     channelConnectionId: row.channel_connection_id,
   });
   const agent = await getOrCreateAgentConfig(row.organization_id);
-  const messages = await buildDispatchMessages(row.conversation_key ?? "");
+  const messages = await buildDispatchMessages(row.conversation_key ?? "", row.conversation_id);
   const orgCtx = await getOrgContext(row.organization_id);
   const result = await dispatchExecution({
     organizationId: row.organization_id,

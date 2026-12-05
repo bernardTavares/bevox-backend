@@ -10,9 +10,16 @@ import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
 import { parseRoutingConfig } from "@/modules/channels/routing-config.schema.js";
-import { uuidv7 } from "@/shared/uuid.js";
+import { uuidv7, uuidv7Timestamp } from "@/shared/uuid.js";
 
 import { DEFAULT_SYSTEM_PROMPT, DISPATCH_HISTORY_LIMIT } from "./constants.js";
+import {
+  OWNER_EVENT_ACTIONS,
+  withOwnerEvents,
+  type DispatchHistoryMessage,
+  type OwnerEvent,
+  type RecordedMessage,
+} from "./dispatch-history.js";
 
 /** incoming → user; outgoing → assistant; anything else → user. */
 export function directionToRole(direction: string): "user" | "assistant" {
@@ -490,16 +497,22 @@ export class EmptyDispatchMessagesError extends Error {
   }
 }
 
+/**
+ * The conversation as the harness receives it: the most recent text messages
+ * and, between them, the changes of who held the conversation (handed to the
+ * human team, returned to the AI) as `system` messages.
+ */
 export async function buildDispatchMessages(
   conversationKey: string,
-): Promise<Array<{ role: "user" | "assistant"; content: string; message_id: string }>> {
+  conversationId: string,
+): Promise<DispatchHistoryMessage[]> {
   // The most recent DISPATCH_HISTORY_LIMIT text messages, returned oldest
   // first. The inner ORDER BY is the exact reverse of the outer one, so the
   // LIMIT keeps the tail of the conversation.
   const res = await getDb().execute(
-    sql`SELECT external_message_id, direction, content_text
+    sql`SELECT id, external_message_id, direction, content_text
           FROM (
-            SELECT external_message_id, direction, content_text, message_created_at
+            SELECT id, external_message_id, direction, content_text, message_created_at
               FROM message_records
              WHERE conversation_key = ${conversationKey} AND content_text IS NOT NULL
              ORDER BY message_created_at DESC NULLS FIRST, external_message_id DESC
@@ -507,8 +520,13 @@ export async function buildDispatchMessages(
           ) recent
          ORDER BY message_created_at ASC NULLS LAST, external_message_id ASC`,
   );
-  const messages = (
+  // The channel stamps a customer message in whole seconds, so a message that
+  // arrives in the same second as an event would sort before it. Events are
+  // placed by when the backend recorded each message: the timestamp inside
+  // the row's UUIDv7.
+  const messages: RecordedMessage[] = (
     res.rows as unknown as Array<{
+      id: string;
       external_message_id: string;
       direction: string;
       content_text: string;
@@ -517,11 +535,35 @@ export async function buildDispatchMessages(
     role: directionToRole(m.direction),
     content: m.content_text,
     message_id: m.external_message_id,
+    recordedAtMs: uuidv7Timestamp(m.id),
   }));
   if (messages.length === 0) {
     throw new EmptyDispatchMessagesError(conversationKey);
   }
-  return messages;
+  return withOwnerEvents(messages, await findOwnerEvents(conversationId));
+}
+
+/**
+ * The most recent changes of who held the conversation, from the audit trail.
+ * The audit trail is where every handoff and every return is recorded with
+ * its time; there is no other table of conversation events.
+ */
+async function findOwnerEvents(conversationId: string): Promise<OwnerEvent[]> {
+  const res = await getDb().execute(
+    sql`SELECT action, floor(extract(epoch FROM created_at) * 1000)::float8 AS at_ms
+          FROM audit_events
+         WHERE entity_type = 'conversation' AND entity_id = ${conversationId}
+           AND action IN (${sql.join(
+             OWNER_EVENT_ACTIONS.map((action) => sql`${action}`),
+             sql`, `,
+           )})
+         ORDER BY created_at DESC
+         LIMIT ${DISPATCH_HISTORY_LIMIT}`,
+  );
+  return (res.rows as unknown as Array<{ action: string; at_ms: number }>).map((row) => ({
+    action: row.action,
+    atMs: Number(row.at_ms),
+  }));
 }
 
 export interface TimedOutExecution {

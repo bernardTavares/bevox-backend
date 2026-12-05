@@ -1686,7 +1686,7 @@ describe("dispatch history is bounded", () => {
     const c = await seedConversation({ owner: "ai" });
     await seedMessages(c.conversationKey, 120);
 
-    const messages = await buildDispatchMessages(c.conversationKey);
+    const messages = await buildDispatchMessages(c.conversationKey, c.conversationId);
 
     expect(DISPATCH_HISTORY_LIMIT).toBe(50);
     expect(messages).toHaveLength(50);
@@ -1702,7 +1702,7 @@ describe("dispatch history is bounded", () => {
     const c = await seedConversation({ owner: "ai" });
     await seedMessages(c.conversationKey, 3);
 
-    const messages = await buildDispatchMessages(c.conversationKey);
+    const messages = await buildDispatchMessages(c.conversationKey, c.conversationId);
 
     expect(messages.map((m) => m.content)).toEqual(["message 1", "message 2", "message 3"]);
   });
@@ -1718,6 +1718,155 @@ describe("dispatch history is bounded", () => {
     } as never);
 
     expect(await activeExecutionOf(c.conversationId)).not.toBeNull();
+  });
+});
+
+// The harness shows the model the whole conversation. A request for a person
+// that the team already handled must not look like a new one, so the dispatch
+// says when the conversation went to the team and when it came back.
+describe("dispatch history says who held the conversation", () => {
+  const HANDED = "The AI assistant handed the conversation to the human team.";
+  const RETURNED = "The human team returned the conversation to the AI assistant.";
+
+  /** A UUIDv7 whose timestamp is `atMs`: a message recorded at that instant. */
+  async function recordedAt(atMs: number): Promise<string> {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const hex = atMs.toString(16).padStart(12, "0");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${uuidv7().slice(14)}`;
+  }
+
+  async function seedMessageAt(
+    conversationKey: string,
+    content: string,
+    opts: { recordedAtMs: number; channelAtMs: number; direction?: "incoming" | "outgoing" },
+  ): Promise<void> {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    await pool.query(
+      `INSERT INTO message_records
+         (id, conversation_key, external_message_id, direction, content_text,
+          message_created_at)
+       VALUES ($1,$2,$3,$4,$5, to_timestamp($6::double precision / 1000))`,
+      [
+        await recordedAt(opts.recordedAtMs),
+        conversationKey,
+        `wamid.${uuidv7()}`,
+        opts.direction ?? "incoming",
+        content,
+        opts.channelAtMs,
+      ],
+    );
+  }
+
+  async function seedOwnerAudit(conversationId: string, action: string, atMs: number) {
+    await pool.query(
+      `INSERT INTO audit_events
+         (organization_id, entity_type, entity_id, action, actor_type, created_at)
+       VALUES ($1,'conversation',$2,$3,'system', to_timestamp($4::double precision / 1000))`,
+      [orgId, conversationId, action, atMs],
+    );
+  }
+
+  it("interleaves the handoff and the return with the messages, by when each was recorded", async () => {
+    const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");
+    const c = await seedConversation({ owner: "ai" });
+    const t0 = Math.floor((Date.now() - 60_000) / 1000) * 1000;
+
+    await seedMessageAt(c.conversationKey, "quero um atendente", {
+      recordedAtMs: t0 + 100,
+      channelAtMs: t0,
+    });
+    await seedOwnerAudit(c.conversationId, "conversation.handoff_request_human", t0 + 3_000);
+    await seedMessageAt(c.conversationKey, "alguém aí?", {
+      recordedAtMs: t0 + 9_100,
+      channelAtMs: t0 + 9_000,
+    });
+    await seedOwnerAudit(c.conversationId, "conversation.returned_to_ai", t0 + 15_200);
+    // The channel stamps whole seconds: by its clock this message is older
+    // than the return that came just before it.
+    await seedMessageAt(c.conversationKey, "vocês abrem aos sábados?", {
+      recordedAtMs: t0 + 15_600,
+      channelAtMs: t0 + 15_000,
+    });
+
+    const messages = await buildDispatchMessages(c.conversationKey, c.conversationId);
+
+    expect(messages.map((m) => ({ role: m.role, content: m.content }))).toEqual([
+      { role: "user", content: "quero um atendente" },
+      { role: "system", content: HANDED },
+      { role: "user", content: "alguém aí?" },
+      { role: "system", content: RETURNED },
+      { role: "user", content: "vocês abrem aos sábados?" },
+    ]);
+    expect(messages.filter((m) => m.role === "system").every((m) => !("message_id" in m))).toBe(
+      true,
+    );
+  });
+
+  it("leaves out the events of another conversation and the audit of anything else", async () => {
+    const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");
+    const c = await seedConversation({ owner: "ai" });
+    const other = await seedConversation({ owner: "ai" });
+    const t0 = Date.now() - 60_000;
+    await seedMessageAt(c.conversationKey, "oi", { recordedAtMs: t0, channelAtMs: t0 });
+    await seedOwnerAudit(other.conversationId, "conversation.returned_to_ai", t0 + 1_000);
+    await seedOwnerAudit(c.conversationId, "conversation.something_else", t0 + 1_000);
+
+    const messages = await buildDispatchMessages(c.conversationKey, c.conversationId);
+
+    expect(messages.map((m) => ({ role: m.role, content: m.content }))).toEqual([
+      { role: "user", content: "oi" },
+    ]);
+  });
+
+  it("reads the events the real handoff and the real return write", async () => {
+    const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");
+    const { signStaffAccessToken } = await import("@/plugins/staff-auth.js");
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    const now = () => Date.now();
+
+    await seedMessageAt(c.conversationKey, "quero um atendente", {
+      recordedAtMs: now(),
+      channelAtMs: now(),
+    });
+    const handoff = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${e.executionId}/complete`,
+      headers: { "x-execution-token": e.token },
+      payload: {
+        response_text: "",
+        sentiment: "neutral",
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+        strategy: "request-human",
+        handoff_reason: "Customer asked for a person.",
+      },
+    });
+    expect(handoff.statusCode, handoff.body).toBe(200);
+    const back = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/conversations/${c.conversationId}/return-to-ai`,
+      headers: {
+        authorization: `Bearer ${await signStaffAccessToken({ staff_id: "staff-test-1", role: "bevox_support" })}`,
+      },
+      payload: { reason: "handled by phone" },
+    });
+    expect(back.statusCode, back.body).toBe(200);
+    await seedMessageAt(c.conversationKey, "vocês abrem aos sábados?", {
+      recordedAtMs: now(),
+      channelAtMs: now(),
+    });
+
+    const messages = await buildDispatchMessages(c.conversationKey, c.conversationId);
+
+    expect(messages.map((m) => ({ role: m.role, content: m.content }))).toEqual([
+      { role: "user", content: "quero um atendente" },
+      { role: "system", content: HANDED },
+      { role: "system", content: RETURNED },
+      { role: "user", content: "vocês abrem aos sábados?" },
+    ]);
   });
 });
 

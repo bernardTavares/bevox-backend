@@ -80,9 +80,16 @@ describe("DispatchPayloadSchema.messages (.min(1) guard)", () => {
   });
 });
 
-function dbReturning(rows: unknown[]) {
+const CONVERSATION_ID = "01956b00-0000-7000-8000-0000000000c1";
+
+// buildDispatchMessages runs two queries: the text messages, then the
+// changes of who held the conversation (from the audit trail).
+function dbReturning(messageRows: unknown[], ownerEventRows: unknown[] = []) {
   mockGetDb.mockReturnValue({
-    execute: vi.fn().mockResolvedValue({ rows }),
+    execute: vi
+      .fn()
+      .mockResolvedValueOnce({ rows: messageRows })
+      .mockResolvedValueOnce({ rows: ownerEventRows }),
   } as unknown as ReturnType<typeof getDb>);
 }
 
@@ -92,15 +99,15 @@ describe("buildDispatchMessages — media-only guard", () => {
     // clause filters out the image-only inbound at the SQL layer, so
     // the helper sees an empty rowset.
     dbReturning([]);
-    await expect(buildDispatchMessages("conv-key-media-only")).rejects.toBeInstanceOf(
-      EmptyDispatchMessagesError,
-    );
+    await expect(
+      buildDispatchMessages("conv-key-media-only", CONVERSATION_ID),
+    ).rejects.toBeInstanceOf(EmptyDispatchMessagesError);
   });
 
   it("includes the conversation key in the error for observability", async () => {
     dbReturning([]);
     try {
-      await buildDispatchMessages("conv-key-xyz");
+      await buildDispatchMessages("conv-key-xyz", CONVERSATION_ID);
       expect.unreachable("expected EmptyDispatchMessagesError");
     } catch (err) {
       expect(err).toBeInstanceOf(EmptyDispatchMessagesError);
@@ -112,12 +119,13 @@ describe("buildDispatchMessages — media-only guard", () => {
   it("returns mapped messages when at least one text row exists", async () => {
     dbReturning([
       {
+        id: "01956b00-0000-7000-8000-000000000001",
         external_message_id: "wamid.text.1",
         direction: "incoming",
         content_text: "Olá",
       },
     ]);
-    const msgs = await buildDispatchMessages("conv-key-with-text");
+    const msgs = await buildDispatchMessages("conv-key-with-text", CONVERSATION_ID);
     expect(msgs).toEqual([{ role: "user", content: "Olá", message_id: "wamid.text.1" }]);
   });
 });
@@ -140,13 +148,46 @@ describe("DispatchMessageSchema.message_id — opaque native channel id", () => 
 
   it("the output of buildDispatchMessages validates against DispatchPayloadSchema", async () => {
     dbReturning([
-      { external_message_id: WAMID, direction: "incoming", content_text: "Oi, tem horário?" },
-      { external_message_id: "wamid.out.2", direction: "outgoing", content_text: "Tenho às 14h." },
+      {
+        id: "01956b00-0000-7000-8000-000000000001",
+        external_message_id: WAMID,
+        direction: "incoming",
+        content_text: "Oi, tem horário?",
+      },
+      {
+        id: "01956b00-0001-7000-8000-000000000002",
+        external_message_id: "wamid.out.2",
+        direction: "outgoing",
+        content_text: "Tenho às 14h.",
+      },
     ]);
-    const messages = await buildDispatchMessages("channel:wa:acc:5511988887777");
+    const messages = await buildDispatchMessages("channel:wa:acc:5511988887777", CONVERSATION_ID);
     const parsed = DispatchPayloadSchema.safeParse({ ...baseValidPayload(), messages });
     expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
     expect(parsed.data?.messages[0]?.message_id).toBe(WAMID);
+  });
+
+  it("a conversation event is a system message with no message_id, valid on the wire", async () => {
+    // The UUIDv7 of the row says when the backend recorded the message.
+    const recordedAtMs = Number.parseInt("01956b000000", 16);
+    dbReturning(
+      [
+        {
+          id: "01956b00-0000-7000-8000-000000000001",
+          external_message_id: WAMID,
+          direction: "incoming",
+          content_text: "Quero falar com uma pessoa.",
+        },
+      ],
+      [{ action: "conversation.handoff_request_human", at_ms: recordedAtMs + 3_000 }],
+    );
+    const messages = await buildDispatchMessages("channel:wa:acc:5511988887777", CONVERSATION_ID);
+    expect(messages).toEqual([
+      { role: "user", content: "Quero falar com uma pessoa.", message_id: WAMID },
+      { role: "system", content: "The AI assistant handed the conversation to the human team." },
+    ]);
+    const parsed = DispatchPayloadSchema.safeParse({ ...baseValidPayload(), messages });
+    expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
   });
 });
 

@@ -67,7 +67,7 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
       channelConnectionId: claim.channelConnectionId,
     });
     const agent = await getOrCreateAgentConfig(claim.organizationId);
-    const messages = await buildDispatchMessages(win.conversationKey);
+    const messages = await buildDispatchMessages(win.conversationKey, conversation_id);
     const orgCtx = await getOrgContext(claim.organizationId);
 
     const result = await dispatchExecution({

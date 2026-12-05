@@ -21,7 +21,10 @@ Schema em `src/integration/harness-dispatch.schema.ts`. Campos obrigatórios:
 - `execution_token: string` (token efêmero; backend valida em callbacks via `X-Execution-Token`)
 - `organization_id: string` (UUID; ADR-021 canon)
 - `execution_mode: "manual_assisted" | "copilot" | "autonomous_supervised"` (ADR-006)
-- `messages: Array<...>` (histórico recente)
+- `messages: Array<...>` (histórico recente, em ordem). `role`: `user` = fala do
+  cliente; `assistant` = resposta enviada; `system` = evento da conversa (foi
+  para a equipe humana, voltou para a IA), montado por `buildDispatchMessages`
+  a partir da auditoria da conversa (`modules/orchestration/dispatch-history.ts`)
 - `agent_config: { system_prompt, default_model? }`
 - `skills: string[]` (allowlist plana de tool names — PERM-05)
 - `account_denied_tools: string[]` (blacklist plana — opcional)
