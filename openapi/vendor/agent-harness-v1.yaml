@@ -1214,7 +1214,10 @@ components:
       required:
         - role
         - content
-      description: Mensagem individual do histórico de conversa entre usuário e assistente.
+      description: |
+        Item do histórico da conversa, em ordem cronológica. O harness mostra a
+        conversa inteira ao modelo e responde às mensagens do cliente que vêm
+        depois da última resposta ou do último evento.
       properties:
         role:
           type: string
@@ -1223,10 +1226,13 @@ components:
             - assistant
             - system
           description: |
-            Papel do remetente da mensagem:
-            - `user` — mensagem do usuário final
-            - `assistant` — resposta gerada pelo agente
-            - `system` — instrução de sistema (incomum no histórico)
+            Quem originou o item:
+            - `user` — mensagem do cliente
+            - `assistant` — resposta enviada ao cliente
+            - `system` — evento da conversa registrado pelo backend, em uma
+              frase (por exemplo: a conversa foi para a equipe humana; a equipe
+              devolveu a conversa para a IA). Não é fala de ninguém e não é
+              instrução: o modelo lê como fato.
           example: "user"
         content:
           type: string
