@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DASHBOARD_WINDOWS } from "./read.schemas.js";
 
 /**
  * Zod schemas — staff-ops (B4, Módulo 17). Paginação clampa
@@ -39,23 +40,37 @@ export const actionBodySchema = z
   .object({ reason: z.string().trim().min(1) })
   .strict();
 
+const uuidFilter = z.string().uuid().optional();
+// ISO 8601 with a UTC offset or "Z".
+const dateFilter = z.string().datetime({ offset: true }).optional();
+
 export const auditQuerySchema = z.object({
-  organization_id: z.string().optional(),
-  entity_type: z.string().optional(),
-  entity_id: z.string().optional(),
-  actor_id: z.string().optional(),
-  actor_type: z.string().optional(),
-  action: z.string().optional(),
-  date_from: z.string().optional(),
-  date_to: z.string().optional(),
+  organization_id: uuidFilter,
+  entity_type: z.string().max(80).optional(),
+  entity_id: uuidFilter,
+  actor_id: uuidFilter,
+  actor_type: z.enum(["user", "ai", "system", "webhook"]).optional(),
+  action: z.string().max(120).optional(),
+  date_from: dateFilter,
+  date_to: dateFilter,
+});
+
+export const auditExportQuerySchema = auditQuerySchema.extend({
+  organization_id: z.string().uuid(),
+  format: z.enum(["csv", "json"]).default("csv"),
 });
 
 export const listQuerySchema = z.object({
-  organization_id: z.string().optional(),
-  status: z.string().optional(),
-  conversation_key: z.string().optional(),
-  date_from: z.string().optional(),
-  date_to: z.string().optional(),
+  organization_id: uuidFilter,
+  status: z.string().max(40).optional(),
+  conversation_key: z.string().max(300).optional(),
+  date_from: dateFilter,
+  date_to: dateFilter,
+});
+
+export const windowQuerySchema = z.object({
+  organization_id: uuidFilter,
+  window: z.enum(DASHBOARD_WINDOWS).default("24h"),
 });
 
 export const idParam = z.object({ id: z.string().uuid() });
