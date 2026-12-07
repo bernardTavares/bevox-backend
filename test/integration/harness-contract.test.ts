@@ -43,6 +43,114 @@ function sha256(s: string): string {
   return createHash("sha256").update(s).digest("hex");
 }
 
+/** Seeds a customer, a conversation and its pipeline row (guard free). */
+async function seedConversation(opts: {
+  owner: "ai" | "queue" | "user";
+}): Promise<{ conversationId: string; conversationKey: string }> {
+  const { uuidv7 } = await import("@/shared/uuid.js");
+  const customerId = uuidv7();
+  await pool.query(
+    `INSERT INTO customers (id, organization_id, full_name) VALUES ($1,$2,'Cliente O')`,
+    [customerId, orgId],
+  );
+  const conversationId = uuidv7();
+  await pool.query(
+    `INSERT INTO conversations
+       (id, organization_id, customer_id, status, current_owner_type)
+     VALUES ($1,$2,$3,$4,$5)`,
+    [conversationId, orgId, customerId, opts.owner === "ai" ? "open" : "waiting_human", opts.owner],
+  );
+  const conversationKey = `channel:wa:acc-o:${conversationId}`;
+  await pool.query(
+    `INSERT INTO conversation_pipeline_state
+       (id, organization_id, conversation_id, conversation_key, pipeline_status,
+        version, active_execution_id)
+     VALUES ($1,$2,$3,$4,'idle','1',NULL)`,
+    [uuidv7(), orgId, conversationId, conversationKey],
+  );
+  return { conversationId, conversationKey };
+}
+
+/** Inserts an execution of the conversation and points the guard at it. */
+async function seedGuardedExecution(
+  conversationId: string,
+  opts: { mode: "manual_assisted" | "autonomous_supervised"; status: string },
+): Promise<{ executionId: string; token: string }> {
+  const { uuidv7 } = await import("@/shared/uuid.js");
+  const executionId = uuidv7();
+  const token = randomBytes(32).toString("hex");
+  await pool.query(
+    `INSERT INTO executions
+       (id, organization_id, conversation_id, execution_mode, status,
+        execution_token_hash, processing_endpoint_url, processing_timeout_ms)
+     VALUES ($1,$2,$3,$4,$5,$6,'http://h.local',120000)`,
+    [executionId, orgId, conversationId, opts.mode, opts.status, sha256(token)],
+  );
+  await pool.query(
+    `UPDATE conversation_pipeline_state
+        SET active_execution_id = $1, pipeline_status = 'processing'
+      WHERE conversation_id = $2`,
+    [executionId, conversationId],
+  );
+  return { executionId, token };
+}
+
+/** Opens a buffer window with one message already counted. */
+async function seedOpenWindow(conversationId: string, conversationKey: string): Promise<string> {
+  const { uuidv7 } = await import("@/shared/uuid.js");
+  const id = uuidv7();
+  await pool.query(
+    `INSERT INTO buffer_windows
+       (id, organization_id, conversation_id, conversation_key, window_sequence,
+        state, cutoff_at, message_count)
+     VALUES ($1,$2,$3,$4,1,'open', now(), 1)`,
+    [id, orgId, conversationId, conversationKey],
+  );
+  return id;
+}
+
+/** Inserts `count` inbound text messages, oldest first ("message 1" … "message N"). */
+async function seedMessages(conversationKey: string, count: number): Promise<void> {
+  const { uuidv7 } = await import("@/shared/uuid.js");
+  for (let i = 1; i <= count; i++) {
+    await pool.query(
+      `INSERT INTO message_records
+         (id, conversation_key, external_message_id, direction, content_text,
+          message_created_at)
+       VALUES ($1,$2,$3,'incoming',$4, now() - make_interval(secs => $5))`,
+      [uuidv7(), conversationKey, `wamid.${uuidv7()}`, `message ${i}`, count - i],
+    );
+  }
+}
+
+async function ownerOf(
+  conversationId: string,
+): Promise<{ status: string; current_owner_type: string }> {
+  const r = await pool.query<{ status: string; current_owner_type: string }>(
+    `SELECT status, current_owner_type FROM conversations WHERE id = $1`,
+    [conversationId],
+  );
+  return r.rows[0]!;
+}
+
+async function windowOf(
+  bufferWindowId: string,
+): Promise<{ state: string; latest_execution_status: string | null }> {
+  const r = await pool.query<{ state: string; latest_execution_status: string | null }>(
+    `SELECT state, latest_execution_status FROM buffer_windows WHERE id = $1`,
+    [bufferWindowId],
+  );
+  return r.rows[0]!;
+}
+
+async function activeExecutionOf(conversationId: string): Promise<string | null> {
+  const r = await pool.query<{ active_execution_id: string | null }>(
+    `SELECT active_execution_id FROM conversation_pipeline_state WHERE conversation_id = $1`,
+    [conversationId],
+  );
+  return r.rows[0]!.active_execution_id;
+}
+
 beforeAll(async () => {
   pgContainer = await new GenericContainer(PG_IMAGE)
     .withEnvironment({
@@ -165,6 +273,57 @@ describe("backend → harness dispatch (BullMQ)", () => {
     expect(DispatchPayloadSchema.parse(job!.data).organization_id).toBe(orgId);
   });
 
+  // Contract: bevox-agent-harness `openapi/agent-harness-v1.yaml`,
+  // `ConversationMessage` = `{role, content}`; the harness accepts extra keys
+  // (passthrough). `message_id` is an opaque id: the backend fills it with the
+  // native channel id (`message_records.external_message_id`), never a UUID.
+  it("dispatches messages whose message_id is a native WhatsApp id (wamid…)", async () => {
+    const { dispatchExecution } = await import("@/integration/harness-dispatcher.js");
+    const { getExecutionDispatchQueue } = await import("@/lib/queues.js");
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const wamid = "wamid.HBgNNTUxMTk4ODg4Nzc3NxUCABIYFjNFQjBGNDY4QzJBRTE5NkU5RDcwOEEA";
+
+    const { execution_id, payload } = await dispatchExecution({
+      organizationId: orgId,
+      executionMode: "manual_assisted",
+      conversation: { id: convId, channel_account_id: uuidv7() },
+      messages: [{ role: "user", content: "Oi, tem horário amanhã?", message_id: wamid }],
+      context: { timezone: "America/Sao_Paulo", locale: "pt-BR" },
+      agentConfig: { default_model: "openai/gpt-4o-mini", system_prompt: "x" },
+    });
+
+    expect(payload.messages[0]?.message_id).toBe(wamid);
+    const job = await getExecutionDispatchQueue().getJob(execution_id);
+    expect(job?.data.messages[0]?.message_id).toBe(wamid);
+  });
+
+  it("a payload rejected by wire validation leaves no orphan 'pending' execution", async () => {
+    const { dispatchExecution } = await import("@/integration/harness-dispatcher.js");
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const countForConv = async () =>
+      Number(
+        (
+          await pool.query<{ n: string }>(
+            `SELECT count(*)::text AS n FROM executions WHERE conversation_id = $1`,
+            [convId],
+          )
+        ).rows[0]!.n,
+      );
+
+    const before = await countForConv();
+    await expect(
+      dispatchExecution({
+        organizationId: orgId,
+        executionMode: "manual_assisted",
+        conversation: { id: convId, channel_account_id: uuidv7() },
+        messages: [], // violates DispatchPayloadSchema.messages.min(1)
+        context: { timezone: "America/Sao_Paulo", locale: "pt-BR" },
+        agentConfig: { default_model: "openai/gpt-4o-mini", system_prompt: "x" },
+      }),
+    ).rejects.toThrow();
+    expect(await countForConv()).toBe(before);
+  });
+
   // Dispatch-contract amendment (PRD §10.4, aceito 2026-06-03).
   it("carries deadline_ms = dispatched_at(DB) + processing_timeout_ms and threads original_execution_id on replay", async () => {
     const { dispatchExecution } = await import("@/integration/harness-dispatcher.js");
@@ -229,7 +388,7 @@ describe("staff-ops lineage — findExecutionForAction surfaces original_executi
 });
 
 // Dispatch-contract amendment (PRD §10.4 + ADR-019 Amendment 1, aceito
-// 2026-06-03): PATCH /status='dead_letter' is the authoritative, idempotent
+// 2026-06-03): /status='dead_letter' is the authoritative, idempotent
 // terminal transition. It wins over `error` (and any non-`done` state), is a
 // no-op over `done`/`cancelled`/`dead_letter`, and NEVER overwrites `done`.
 // Its token auth resolves the execution regardless of status (Option 2 —
@@ -248,9 +407,11 @@ describe("harness → backend /status dead_letter (authoritative transition)", (
     );
     return { id, token };
   }
-  function patchDeadLetter(id: string, token: string) {
+  // POST is the contract method (bevox-agent-harness openapi/agent-harness-v1.yaml
+  // declares `post` on /status; the harness `updateStatus` sends POST).
+  function postDeadLetter(id: string, token: string) {
     return app.inject({
-      method: "PATCH",
+      method: "POST",
       url: `/api/v1/executions/${id}/status`,
       headers: { "x-execution-token": token },
       payload: { status: "dead_letter" },
@@ -273,7 +434,7 @@ describe("harness → backend /status dead_letter (authoritative transition)", (
 
   it("wins over 'error' → dead_letter (200) + one retry_exhausted audit", async () => {
     const { id, token } = await makeExecutionAt("error");
-    const res = await patchDeadLetter(id, token);
+    const res = await postDeadLetter(id, token);
     expect(res.statusCode, res.body).toBe(200);
     expect(await statusOf(id)).toBe("dead_letter");
     expect(await retryExhaustedCount(id)).toBe(1);
@@ -281,21 +442,21 @@ describe("harness → backend /status dead_letter (authoritative transition)", (
 
   it("wins over a live state ('processing') → dead_letter", async () => {
     const { id, token } = await makeExecutionAt("processing");
-    expect((await patchDeadLetter(id, token)).statusCode).toBe(200);
+    expect((await postDeadLetter(id, token)).statusCode).toBe(200);
     expect(await statusOf(id)).toBe("dead_letter");
   });
 
   it("NEVER overwrites 'done' (stays done, 200, no retry_exhausted)", async () => {
     const { id, token } = await makeExecutionAt("done");
-    expect((await patchDeadLetter(id, token)).statusCode).toBe(200);
+    expect((await postDeadLetter(id, token)).statusCode).toBe(200);
     expect(await statusOf(id)).toBe("done");
     expect(await retryExhaustedCount(id)).toBe(0);
   });
 
   it("is idempotent on re-POST (still dead_letter, exactly one retry_exhausted)", async () => {
     const { id, token } = await makeExecutionAt("error");
-    await patchDeadLetter(id, token);
-    const res2 = await patchDeadLetter(id, token);
+    await postDeadLetter(id, token);
+    const res2 = await postDeadLetter(id, token);
     expect(res2.statusCode).toBe(200);
     expect(await statusOf(id)).toBe("dead_letter");
     expect(await retryExhaustedCount(id)).toBe(1);
@@ -303,9 +464,183 @@ describe("harness → backend /status dead_letter (authoritative transition)", (
 
   it("no-ops on 'cancelled' (human decision prevails, 200)", async () => {
     const { id, token } = await makeExecutionAt("cancelled");
-    expect((await patchDeadLetter(id, token)).statusCode).toBe(200);
+    expect((await postDeadLetter(id, token)).statusCode).toBe(200);
     expect(await statusOf(id)).toBe("cancelled");
   });
+});
+
+// A dead letter is a failed execution, so it follows the rule of a failed
+// /complete: the conversation goes to the human queue, an audit event records
+// why, and nothing is sent to the customer. Only while the AI still owns the
+// conversation, and before the guard is released, so that a message that
+// arrived meanwhile is not dispatched to the AI.
+describe("harness → backend /status dead_letter hands the conversation to the queue", () => {
+  function postDeadLetter(executionId: string, token: string) {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${executionId}/status`,
+      headers: { "x-execution-token": token },
+      payload: { status: "dead_letter" },
+    });
+  }
+
+  async function executionStatus(executionId: string): Promise<string> {
+    const r = await pool.query<{ status: string }>(`SELECT status FROM executions WHERE id = $1`, [
+      executionId,
+    ]);
+    return r.rows[0]!.status;
+  }
+
+  interface HandoffEvent {
+    action: string;
+    actor_type: string;
+    reason: string | null;
+    execution_id: string | null;
+  }
+
+  async function handoffEvents(conversationId: string): Promise<HandoffEvent[]> {
+    const r = await pool.query<HandoffEvent>(
+      `SELECT action, actor_type::text AS actor_type, after_json->>'reason' AS reason,
+              execution_id
+         FROM audit_events
+        WHERE entity_type = 'conversation' AND entity_id = $1
+        ORDER BY created_at`,
+      [conversationId],
+    );
+    return r.rows;
+  }
+
+  it("moves an AI-owned conversation to the queue and audits the reason once", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+
+    const res = await postDeadLetter(e.executionId, e.token);
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ ok: true, outcome: "transitioned" });
+    expect(await executionStatus(e.executionId)).toBe("dead_letter");
+    expect(await ownerOf(c.conversationId)).toEqual({
+      status: "waiting_human",
+      current_owner_type: "queue",
+    });
+    expect(await handoffEvents(c.conversationId)).toEqual([
+      {
+        action: "conversation.handoff_execution_failed",
+        actor_type: "system",
+        reason: "dead_letter",
+        execution_id: e.executionId,
+      },
+    ]);
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+  });
+
+  it("closes a pending window instead of dispatching it to the AI", async () => {
+    const { getBufferCutoffQueue } = await import("@/lib/queues.js");
+    const { cutoffReleaseJobId } = await import("@/modules/orchestration/constants.js");
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    const res = await postDeadLetter(e.executionId, e.token);
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(await windowOf(windowId)).toEqual({
+      state: "closed",
+      latest_execution_status: "skipped_owner",
+    });
+    expect(
+      await getBufferCutoffQueue().getJob(cutoffReleaseJobId(windowId, e.executionId)),
+    ).toBeUndefined();
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+  });
+
+  it("after a failed /complete the execution still becomes dead_letter, with no second handoff event", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    const completed = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${e.executionId}/complete`,
+      headers: { "x-execution-token": e.token },
+      payload: {
+        response_text: "",
+        sentiment: "neutral",
+        strategy: "failed",
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+      },
+    });
+    expect(completed.statusCode, completed.body).toBe(200);
+    expect(await executionStatus(e.executionId)).toBe("error");
+
+    const res = await postDeadLetter(e.executionId, e.token);
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ ok: true, outcome: "transitioned" });
+    expect(await executionStatus(e.executionId)).toBe("dead_letter");
+    expect(await ownerOf(c.conversationId)).toEqual({
+      status: "waiting_human",
+      current_owner_type: "queue",
+    });
+    expect(await handoffEvents(c.conversationId)).toEqual([
+      {
+        action: "conversation.handoff_execution_failed",
+        actor_type: "system",
+        reason: "failed",
+        execution_id: e.executionId,
+      },
+    ]);
+  });
+
+  it("leaves a conversation a person took with that person", async () => {
+    const c = await seedConversation({ owner: "user" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+
+    const res = await postDeadLetter(e.executionId, e.token);
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ ok: true, outcome: "transitioned" });
+    expect(await executionStatus(e.executionId)).toBe("dead_letter");
+    expect(await ownerOf(c.conversationId)).toEqual({
+      status: "waiting_human",
+      current_owner_type: "user",
+    });
+    expect(await handoffEvents(c.conversationId)).toEqual([]);
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+  });
+
+  it.each([
+    ["dead_letter", "noop_idempotent"],
+    ["cancelled", "noop_idempotent"],
+    ["done", "noop_done_anomaly"],
+  ])(
+    "an execution already '%s' (%s) leaves the conversation with the AI",
+    async (status, outcome) => {
+      const c = await seedConversation({ owner: "ai" });
+      const e = await seedGuardedExecution(c.conversationId, {
+        mode: "autonomous_supervised",
+        status,
+      });
+
+      const res = await postDeadLetter(e.executionId, e.token);
+
+      expect(res.statusCode, res.body).toBe(200);
+      expect(JSON.parse(res.body)).toEqual({ ok: true, outcome });
+      expect(await executionStatus(e.executionId)).toBe(status);
+      expect(await ownerOf(c.conversationId)).toEqual({ status: "open", current_owner_type: "ai" });
+      expect(await handoffEvents(c.conversationId)).toEqual([]);
+    },
+  );
 });
 
 describe("harness → backend callbacks (X-Execution-Token)", () => {
@@ -404,7 +739,50 @@ describe("harness → backend callbacks (X-Execution-Token)", () => {
     expect(res.statusCode).toBe(401);
   });
 
-  it("PATCH /status with valid token transitions execution", async () => {
+  // Contract: agent-harness-v1.yaml declares `post` on /status and the
+  // harness sends POST (src/integration/bevox-callback.ts). Before the fix
+  // the backend served only PATCH, so every harness status call was a 404.
+  it("POST /status (contract method) running → 200, execution → processing", async () => {
+    const { id, token } = await makeExecution();
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/status`,
+      headers: { "x-execution-token": token },
+      payload: { status: "running" },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    const row = await pool.query<{ status: string }>(
+      `SELECT status FROM executions WHERE id = $1`,
+      [id],
+    );
+    expect(row.rows[0]!.status).toBe("processing");
+  });
+
+  it("POST /status dead_letter with the harness's exact body + Idempotency-Key → 200", async () => {
+    const { id, token } = await makeExecution();
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/status`,
+      headers: {
+        "x-execution-token": token,
+        "idempotency-key": `harness:${id}:0:dead-letter`,
+      },
+      payload: {
+        status: "dead_letter",
+        action: "retry_exhausted",
+        failedReason: "boom",
+        attemptsMade: 7,
+      },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    const row = await pool.query<{ status: string }>(
+      `SELECT status FROM executions WHERE id = $1`,
+      [id],
+    );
+    expect(row.rows[0]!.status).toBe("dead_letter");
+  });
+
+  it("PATCH /status stays as a backward-compatible alias", async () => {
     const { id, token } = await makeExecution();
     const res = await app.inject({
       method: "PATCH",
@@ -418,5 +796,1216 @@ describe("harness → backend callbacks (X-Execution-Token)", () => {
       [id],
     );
     expect(row.rows[0]!.status).toBe("processing");
+  });
+});
+
+// Per-conversation guard (conversation_pipeline_state.active_execution_id).
+// claimPipelineForCutoff requires it to be NULL, so an execution that ends
+// without releasing it locks the conversation: the next cutoff never fires.
+// Terminal outcomes done / error / cancelled / dead_letter must release it
+// (CAS on ownership + version bump). Not released, on purpose:
+//   - waiting_approval (not terminal: a human still has to decide);
+//   - request-human handoff (the held guard is what keeps the AI quiet while
+//     a human attends; changing that is a product decision, not this fix).
+describe("conversation guard release on terminal outcomes", () => {
+  async function guardedConversation(opts: {
+    mode: "manual_assisted" | "autonomous_supervised";
+    status: string;
+  }): Promise<{ conversationId: string; executionId: string; token: string }> {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const customerId = uuidv7();
+    await pool.query(
+      `INSERT INTO customers (id, organization_id, full_name) VALUES ($1,$2,'Cliente G')`,
+      [customerId, orgId],
+    );
+    const conversationId = uuidv7();
+    await pool.query(
+      `INSERT INTO conversations
+         (id, organization_id, customer_id, status, current_owner_type)
+       VALUES ($1,$2,$3,'open','ai')`,
+      [conversationId, orgId, customerId],
+    );
+    const executionId = uuidv7();
+    const token = randomBytes(32).toString("hex");
+    await pool.query(
+      `INSERT INTO executions
+         (id, organization_id, conversation_id, execution_mode, status,
+          execution_token_hash, processing_endpoint_url, processing_timeout_ms)
+       VALUES ($1,$2,$3,$4,$5,$6,'http://h.local',120000)`,
+      [executionId, orgId, conversationId, opts.mode, opts.status, sha256(token)],
+    );
+    await pool.query(
+      `INSERT INTO conversation_pipeline_state
+         (id, organization_id, conversation_id, conversation_key, pipeline_status,
+          version, active_execution_id)
+       VALUES ($1,$2,$3,$4,'processing','5',$5)`,
+      [uuidv7(), orgId, conversationId, `channel:wa:acc-g:${conversationId}`, executionId],
+    );
+    return { conversationId, executionId, token };
+  }
+
+  async function guardOf(
+    conversationId: string,
+  ): Promise<{ active_execution_id: string | null; version: string }> {
+    const r = await pool.query<{ active_execution_id: string | null; version: string }>(
+      `SELECT active_execution_id, version FROM conversation_pipeline_state
+        WHERE conversation_id = $1`,
+      [conversationId],
+    );
+    return r.rows[0]!;
+  }
+
+  async function nextCutoffClaims(conversationId: string): Promise<boolean> {
+    const { claimPipelineForCutoff } = await import("@/modules/orchestration/repository.js");
+    const claim = await claimPipelineForCutoff({
+      conversationId,
+      leaseOwner: "cutoff:test",
+      leaseMs: 60_000,
+    });
+    return claim.claimed;
+  }
+
+  function complete(id: string, token: string, strategy = "direct") {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/complete`,
+      headers: { "x-execution-token": token },
+      payload: {
+        response_text: "Tenho às 14h.",
+        sentiment: "neutral",
+        strategy,
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+      },
+    });
+  }
+
+  function postStatus(id: string, token: string, status: string) {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/status`,
+      headers: { "x-execution-token": token },
+      payload: { status },
+    });
+  }
+
+  it("autonomous /complete (done) releases the guard and the next cutoff can claim", async () => {
+    const g = await guardedConversation({ mode: "autonomous_supervised", status: "processing" });
+    const res = await complete(g.executionId, g.token);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body).status).toBe("done");
+
+    const guard = await guardOf(g.conversationId);
+    expect(guard.active_execution_id).toBeNull();
+    expect(Number(guard.version)).toBeGreaterThan(5);
+    expect(await nextCutoffClaims(g.conversationId)).toBe(true);
+  });
+
+  it("POST /status cancelled releases the guard", async () => {
+    const g = await guardedConversation({ mode: "autonomous_supervised", status: "processing" });
+    expect((await postStatus(g.executionId, g.token, "cancelled")).statusCode).toBe(200);
+    expect((await guardOf(g.conversationId)).active_execution_id).toBeNull();
+    expect(await nextCutoffClaims(g.conversationId)).toBe(true);
+  });
+
+  it("POST /status dead_letter releases the guard; the owner (queue) is what blocks the next cutoff", async () => {
+    const g = await guardedConversation({ mode: "autonomous_supervised", status: "processing" });
+    expect((await postStatus(g.executionId, g.token, "dead_letter")).statusCode).toBe(200);
+    expect((await guardOf(g.conversationId)).active_execution_id).toBeNull();
+    expect(await nextCutoffClaims(g.conversationId)).toBe(false);
+  });
+
+  it("manual_assisted /complete → waiting_approval keeps the guard (not terminal)", async () => {
+    const g = await guardedConversation({ mode: "manual_assisted", status: "processing" });
+    const res = await complete(g.executionId, g.token);
+    expect(JSON.parse(res.body).status).toBe("waiting_approval");
+    expect((await guardOf(g.conversationId)).active_execution_id).toBe(g.executionId);
+  });
+
+  it("request-human /complete releases the guard; the owner (queue) is what blocks the next cutoff", async () => {
+    const g = await guardedConversation({ mode: "autonomous_supervised", status: "processing" });
+    const res = await complete(g.executionId, g.token, "request-human");
+    expect(JSON.parse(res.body).status).toBe("done");
+    expect((await guardOf(g.conversationId)).active_execution_id).toBeNull();
+    expect(await nextCutoffClaims(g.conversationId)).toBe(false);
+  });
+
+  it("does not clear a guard that already points to a newer execution", async () => {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const g = await guardedConversation({ mode: "autonomous_supervised", status: "processing" });
+    // A staff replay/override repointed the guard to a newer execution.
+    const newer = uuidv7();
+    await pool.query(
+      `INSERT INTO executions
+         (id, organization_id, conversation_id, execution_mode, status,
+          execution_token_hash, processing_endpoint_url, processing_timeout_ms)
+       VALUES ($1,$2,$3,'autonomous_supervised','dispatching',$4,'http://h.local',120000)`,
+      [newer, orgId, g.conversationId, sha256(randomBytes(32).toString("hex"))],
+    );
+    await pool.query(
+      `UPDATE conversation_pipeline_state SET active_execution_id = $1 WHERE conversation_id = $2`,
+      [newer, g.conversationId],
+    );
+    expect((await complete(g.executionId, g.token)).statusCode).toBe(200);
+    expect((await guardOf(g.conversationId)).active_execution_id).toBe(newer);
+  });
+});
+
+describe("buffer cutoff job ids (BullMQ)", () => {
+  it("BullMQ rejects the old 'cutoff:<window>' id and accepts the new format", async () => {
+    const { getBufferCutoffQueue } = await import("@/lib/queues.js");
+    const { CUTOFF_JOB_NAME, cutoffJobId } = await import("@/modules/orchestration/constants.js");
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const windowId = uuidv7();
+    const data = { buffer_window_id: windowId, conversation_id: convId };
+
+    await expect(
+      getBufferCutoffQueue().add(CUTOFF_JOB_NAME, data, {
+        delay: 60_000,
+        jobId: `cutoff:${windowId}`,
+      }),
+    ).rejects.toThrow(/Custom Id cannot contain :/);
+
+    const job = await getBufferCutoffQueue().add(CUTOFF_JOB_NAME, data, {
+      delay: 60_000,
+      jobId: cutoffJobId(windowId, 1),
+    });
+    expect(job.id).toBe(cutoffJobId(windowId, 1));
+  });
+
+  it("each message of a window gets its own job", async () => {
+    const { getBufferCutoffQueue } = await import("@/lib/queues.js");
+    const { CUTOFF_JOB_NAME, cutoffJobId } = await import("@/modules/orchestration/constants.js");
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const windowId = uuidv7();
+    const data = { buffer_window_id: windowId, conversation_id: convId };
+    const queue = getBufferCutoffQueue();
+
+    await queue.add(CUTOFF_JOB_NAME, data, { delay: 60_000, jobId: cutoffJobId(windowId, 1) });
+    await queue.add(CUTOFF_JOB_NAME, data, { delay: 60_000, jobId: cutoffJobId(windowId, 2) });
+
+    expect(await queue.getJob(cutoffJobId(windowId, 1))).toBeDefined();
+    expect(await queue.getJob(cutoffJobId(windowId, 2))).toBeDefined();
+  });
+
+  it("openOrExtendBufferWindow reports the message count of the window", async () => {
+    const { openOrExtendBufferWindow } = await import("@/modules/orchestration/repository.js");
+    const c = await seedConversation({ owner: "ai" });
+    const input = {
+      conversationId: c.conversationId,
+      conversationKey: c.conversationKey,
+      organizationId: orgId,
+      channelConnectionId: null,
+      bufferSeconds: 5,
+    };
+
+    const first = await openOrExtendBufferWindow(input);
+    const second = await openOrExtendBufferWindow(input);
+
+    expect(first.isNew).toBe(true);
+    expect(first.messageCount).toBe(1);
+    expect(second.isNew).toBe(false);
+    expect(second.bufferWindowId).toBe(first.bufferWindowId);
+    expect(second.messageCount).toBe(2);
+  });
+});
+
+describe("conversation ownership gates the dispatch", () => {
+  async function runCutoff(bufferWindowId: string, conversationId: string): Promise<void> {
+    const { handleCutoff } = await import("@/modules/orchestration/cutoff.js");
+    await handleCutoff({
+      data: { buffer_window_id: bufferWindowId, conversation_id: conversationId },
+    } as never);
+  }
+
+  async function executionsOf(conversationId: string): Promise<number> {
+    const r = await pool.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM executions WHERE conversation_id = $1`,
+      [conversationId],
+    );
+    return Number(r.rows[0]!.n);
+  }
+
+  it.each(["queue", "user"] as const)(
+    "does not dispatch a conversation owned by '%s' and closes its window",
+    async (owner) => {
+      const c = await seedConversation({ owner });
+      await seedMessages(c.conversationKey, 1);
+      const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+      await runCutoff(windowId, c.conversationId);
+
+      expect(await executionsOf(c.conversationId)).toBe(0);
+      expect(await windowOf(windowId)).toEqual({
+        state: "closed",
+        latest_execution_status: "skipped_owner",
+      });
+      expect(await activeExecutionOf(c.conversationId)).toBeNull();
+    },
+  );
+
+  it("dispatches a conversation owned by the AI", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 2);
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    await runCutoff(windowId, c.conversationId);
+
+    expect(await executionsOf(c.conversationId)).toBe(1);
+    expect(await activeExecutionOf(c.conversationId)).not.toBeNull();
+    expect(await windowOf(windowId)).toEqual({
+      state: "closed",
+      latest_execution_status: "dispatching",
+    });
+  });
+
+  it("claimPipelineForCutoff refuses a conversation the AI does not own, even with a free guard", async () => {
+    const { claimPipelineForCutoff } = await import("@/modules/orchestration/repository.js");
+    const c = await seedConversation({ owner: "queue" });
+
+    const claim = await claimPipelineForCutoff({
+      conversationId: c.conversationId,
+      leaseOwner: "cutoff-test",
+      leaseMs: 60_000,
+    });
+
+    expect(claim.claimed).toBe(false);
+  });
+});
+
+describe("handoff only while the AI owns the conversation", () => {
+  async function handoffEvents(conversationId: string): Promise<string[]> {
+    const r = await pool.query<{ reason: string }>(
+      `SELECT after_json->>'reason' AS reason FROM audit_events
+        WHERE entity_type = 'conversation' AND entity_id = $1
+          AND action = 'conversation.handoff_execution_failed'
+        ORDER BY created_at`,
+      [conversationId],
+    );
+    return r.rows.map((row) => row.reason);
+  }
+
+  async function handoff(conversationId: string, executionId: string, reason: string) {
+    const { handoffAiConversationToQueue } =
+      await import("@/integration/harness-callbacks.repository.js");
+    return handoffAiConversationToQueue({
+      organizationId: orgId,
+      conversationId,
+      executionId,
+      action: "conversation.handoff_execution_failed",
+      reason,
+    });
+  }
+
+  it("hands an AI-owned conversation to the queue and audits it once", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "error",
+    });
+
+    expect(await handoff(c.conversationId, e.executionId, "dead_letter")).toBe(true);
+
+    expect(await ownerOf(c.conversationId)).toEqual({
+      status: "waiting_human",
+      current_owner_type: "queue",
+    });
+    expect(await handoffEvents(c.conversationId)).toEqual(["dead_letter"]);
+  });
+
+  it.each(["queue", "user"] as const)(
+    "does nothing when the conversation is already owned by '%s'",
+    async (owner) => {
+      const c = await seedConversation({ owner });
+      const before = await ownerOf(c.conversationId);
+      const e = await seedGuardedExecution(c.conversationId, {
+        mode: "autonomous_supervised",
+        status: "error",
+      });
+
+      expect(await handoff(c.conversationId, e.executionId, "dead_letter")).toBe(false);
+
+      expect(await ownerOf(c.conversationId)).toEqual(before);
+      expect(await handoffEvents(c.conversationId)).toEqual([]);
+    },
+  );
+});
+
+describe("releasing the guard never strands a pending window", () => {
+  it("re-queues the open window when the AI still owns the conversation", async () => {
+    const { releaseGuardAndPromote } = await import("@/modules/orchestration/guard.js");
+    const { getBufferCutoffQueue } = await import("@/lib/queues.js");
+    const { cutoffReleaseJobId } = await import("@/modules/orchestration/constants.js");
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "done",
+    });
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    expect(await releaseGuardAndPromote(e.executionId, "done")).toBe(true);
+
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+    const job = await getBufferCutoffQueue().getJob(cutoffReleaseJobId(windowId, e.executionId));
+    expect(job?.data).toEqual({ buffer_window_id: windowId, conversation_id: c.conversationId });
+    expect((await windowOf(windowId)).state).toBe("open");
+  });
+
+  it("closes the open window when the conversation no longer belongs to the AI", async () => {
+    const { releaseGuardAndPromote } = await import("@/modules/orchestration/guard.js");
+    const c = await seedConversation({ owner: "queue" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "done",
+    });
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    expect(await releaseGuardAndPromote(e.executionId, "done")).toBe(true);
+
+    expect(await windowOf(windowId)).toEqual({
+      state: "closed",
+      latest_execution_status: "skipped_owner",
+    });
+  });
+
+  it("does nothing more when there is no open window", async () => {
+    const { releaseGuardAndPromote } = await import("@/modules/orchestration/guard.js");
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "done",
+    });
+
+    expect(await releaseGuardAndPromote(e.executionId, "done")).toBe(true);
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+  });
+
+  it("leaves the window alone when the guard belongs to a newer execution", async () => {
+    const { releaseGuardAndPromote } = await import("@/modules/orchestration/guard.js");
+    const { getBufferCutoffQueue } = await import("@/lib/queues.js");
+    const { cutoffReleaseJobId } = await import("@/modules/orchestration/constants.js");
+    const c = await seedConversation({ owner: "ai" });
+    const older = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "done",
+    });
+    const newer = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    expect(await releaseGuardAndPromote(older.executionId, "done")).toBe(false);
+
+    expect(await activeExecutionOf(c.conversationId)).toBe(newer.executionId);
+    expect(
+      await getBufferCutoffQueue().getJob(cutoffReleaseJobId(windowId, older.executionId)),
+    ).toBeUndefined();
+  });
+
+  it("an autonomous /complete re-queues a message that arrived while the AI was busy", async () => {
+    const { getBufferCutoffQueue } = await import("@/lib/queues.js");
+    const { cutoffReleaseJobId } = await import("@/modules/orchestration/constants.js");
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${e.executionId}/complete`,
+      headers: { "x-execution-token": e.token },
+      payload: {
+        response_text: "Tenho às 14h.",
+        sentiment: "neutral",
+        strategy: "react",
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+      },
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(
+      await getBufferCutoffQueue().getJob(cutoffReleaseJobId(windowId, e.executionId)),
+    ).toBeDefined();
+  });
+});
+
+describe("/complete outcomes hand the conversation to the right owner", () => {
+  function post(executionId: string, token: string, body: Record<string, unknown>) {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${executionId}/complete`,
+      headers: { "x-execution-token": token },
+      payload: {
+        response_text: "",
+        sentiment: "neutral",
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+        ...body,
+      },
+    });
+  }
+
+  async function handoffAudit(
+    conversationId: string,
+  ): Promise<Array<{ action: string; actor_type: string; reason: string | null }>> {
+    const r = await pool.query<{ action: string; actor_type: string; reason: string | null }>(
+      `SELECT action, actor_type::text AS actor_type, after_json->>'reason' AS reason
+         FROM audit_events
+        WHERE entity_type = 'conversation' AND entity_id = $1
+        ORDER BY created_at`,
+      [conversationId],
+    );
+    return r.rows;
+  }
+
+  async function executionStatus(executionId: string): Promise<string> {
+    const r = await pool.query<{ status: string }>(`SELECT status FROM executions WHERE id = $1`, [
+      executionId,
+    ]);
+    return r.rows[0]!.status;
+  }
+
+  it("request-human with a reason → queue, reason audited, guard free", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+
+    const res = await post(e.executionId, e.token, {
+      strategy: "request-human",
+      handoff_reason: "Customer asked for a person about a refund.",
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body).status).toBe("done");
+    expect(await ownerOf(c.conversationId)).toEqual({
+      status: "waiting_human",
+      current_owner_type: "queue",
+    });
+    expect(await handoffAudit(c.conversationId)).toEqual([
+      {
+        action: "conversation.handoff_request_human",
+        actor_type: "ai",
+        reason: "Customer asked for a person about a refund.",
+      },
+    ]);
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+  });
+
+  it("request-human without a reason keeps the generic one", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+
+    await post(e.executionId, e.token, { strategy: "request-human" });
+
+    expect((await handoffAudit(c.conversationId))[0]?.reason).toBe("strategy_request_human");
+  });
+
+  it.each(["failed", "aborted_timeout", "aborted_cost"])(
+    "%s → execution error, conversation to the queue, guard free",
+    async (strategy) => {
+      const c = await seedConversation({ owner: "ai" });
+      const e = await seedGuardedExecution(c.conversationId, {
+        mode: "autonomous_supervised",
+        status: "processing",
+      });
+
+      const res = await post(e.executionId, e.token, { strategy });
+
+      expect(res.statusCode, res.body).toBe(200);
+      expect(JSON.parse(res.body).status).toBe("error");
+      expect(await executionStatus(e.executionId)).toBe("error");
+      expect(await ownerOf(c.conversationId)).toEqual({
+        status: "waiting_human",
+        current_owner_type: "queue",
+      });
+      expect(await handoffAudit(c.conversationId)).toEqual([
+        { action: "conversation.handoff_execution_failed", actor_type: "system", reason: strategy },
+      ]);
+      expect(await activeExecutionOf(c.conversationId)).toBeNull();
+    },
+  );
+
+  it.each(["autonomous_supervised", "manual_assisted"] as const)(
+    "an empty answer with no proposals in %s is a failure, never a silent 'done'",
+    async (mode) => {
+      const c = await seedConversation({ owner: "ai" });
+      const e = await seedGuardedExecution(c.conversationId, { mode, status: "processing" });
+
+      const res = await post(e.executionId, e.token, { strategy: "react", response_text: "   " });
+
+      expect(JSON.parse(res.body).status).toBe("error");
+      expect((await ownerOf(c.conversationId)).current_owner_type).toBe("queue");
+      expect((await handoffAudit(c.conversationId))[0]?.reason).toBe("empty_response");
+    },
+  );
+
+  it("an answer in manual_assisted waits for approval and stays with the AI", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "manual_assisted",
+      status: "processing",
+    });
+
+    const res = await post(e.executionId, e.token, {
+      strategy: "react",
+      response_text: "We open at 10am.",
+    });
+
+    expect(JSON.parse(res.body).status).toBe("waiting_approval");
+    expect(await ownerOf(c.conversationId)).toEqual({ status: "open", current_owner_type: "ai" });
+    expect(await activeExecutionOf(c.conversationId)).toBe(e.executionId);
+    expect(await handoffAudit(c.conversationId)).toEqual([]);
+  });
+
+  it("a handoff closes the window of a message that arrived meanwhile", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    await post(e.executionId, e.token, {
+      strategy: "request-human",
+      handoff_reason: "wants a person",
+    });
+
+    expect(await windowOf(windowId)).toEqual({
+      state: "closed",
+      latest_execution_status: "skipped_owner",
+    });
+  });
+});
+
+describe("staff: who owns the conversation", () => {
+  async function staffToken(
+    role: "bevox_admin" | "bevox_support" | "bevox_observer" = "bevox_support",
+  ): Promise<string> {
+    const { signStaffAccessToken } = await import("@/plugins/staff-auth.js");
+    return signStaffAccessToken({ staff_id: "staff-test-1", role });
+  }
+
+  function returnToAi(
+    conversationId: string,
+    token: string,
+    body: Record<string, unknown> = { reason: "customer is waiting for the bot" },
+  ) {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/staff/conversations/${conversationId}/return-to-ai`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: body,
+    });
+  }
+
+  it("returns a queued conversation to the AI, audits it, and the next cutoff can claim", async () => {
+    const { claimPipelineForCutoff } = await import("@/modules/orchestration/repository.js");
+    const c = await seedConversation({ owner: "queue" });
+
+    const res = await returnToAi(c.conversationId, await staffToken());
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ ok: true });
+    expect(await ownerOf(c.conversationId)).toEqual({ status: "open", current_owner_type: "ai" });
+
+    const audit = await pool.query<{ action: string; reason_text: string; staff: string }>(
+      `SELECT action, reason_text, after_json->>'actor_staff_id' AS staff
+         FROM audit_events WHERE entity_type = 'conversation' AND entity_id = $1`,
+      [c.conversationId],
+    );
+    expect(audit.rows).toEqual([
+      {
+        action: "conversation.returned_to_ai",
+        reason_text: "customer is waiting for the bot",
+        staff: "staff-test-1",
+      },
+    ]);
+
+    const claim = await claimPipelineForCutoff({
+      conversationId: c.conversationId,
+      leaseOwner: "cutoff-test",
+      leaseMs: 60_000,
+    });
+    expect(claim.claimed).toBe(true);
+  });
+
+  it("also returns a conversation a person had taken", async () => {
+    const c = await seedConversation({ owner: "user" });
+    const res = await returnToAi(c.conversationId, await staffToken("bevox_admin"));
+    expect(res.statusCode, res.body).toBe(200);
+    expect((await ownerOf(c.conversationId)).current_owner_type).toBe("ai");
+  });
+
+  it("409 when the AI already owns the conversation", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const res = await returnToAi(c.conversationId, await staffToken());
+    expect(res.statusCode).toBe(409);
+  });
+
+  it("404 for a conversation that does not exist", async () => {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const res = await returnToAi(uuidv7(), await staffToken());
+    expect(res.statusCode).toBe(404);
+  });
+
+  it("403 for an observer and 400 without a reason", async () => {
+    const c = await seedConversation({ owner: "queue" });
+    const asObserver = await returnToAi(c.conversationId, await staffToken("bevox_observer"));
+    expect(asObserver.statusCode).toBe(403);
+    const withoutReason = await returnToAi(c.conversationId, await staffToken(), {});
+    expect(withoutReason.statusCode).toBe(400);
+    expect((await ownerOf(c.conversationId)).current_owner_type).toBe("queue");
+  });
+
+  it("a staff replay hands the conversation back to the AI", async () => {
+    const c = await seedConversation({ owner: "queue" });
+    await seedMessages(c.conversationKey, 1);
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "error",
+    });
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/executions/${e.executionId}/replay`,
+      headers: { authorization: `Bearer ${await staffToken()}` },
+      payload: { reason: "transient LLM error" },
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(await ownerOf(c.conversationId)).toEqual({ status: "open", current_owner_type: "ai" });
+  });
+});
+
+describe("a pending approval is only approved while the AI owns the conversation", () => {
+  async function staffHeaders(): Promise<{ authorization: string }> {
+    const { signStaffAccessToken } = await import("@/plugins/staff-auth.js");
+    const token = await signStaffAccessToken({ staff_id: "staff-test-1", role: "bevox_support" });
+    return { authorization: `Bearer ${token}` };
+  }
+
+  /**
+   * An AI answer waiting for approval in a conversation that a staff member
+   * then takes over: the owner becomes 'user', the execution stays pending.
+   */
+  async function seedApprovalTakenOverByStaff(): Promise<{
+    conversationId: string;
+    executionId: string;
+  }> {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "manual_assisted",
+      status: "waiting_approval",
+    });
+    await pool.query(`UPDATE executions SET result_payload = $1::jsonb WHERE id = $2`, [
+      JSON.stringify({ response_text: "answer written by the AI", proposals: [] }),
+      e.executionId,
+    ]);
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/executions/${e.executionId}/override-human`,
+      headers: await staffHeaders(),
+      payload: { reason: "customer asked for a person" },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect((await ownerOf(c.conversationId)).current_owner_type).toBe("user");
+    expect(await statusOf(e.executionId)).toBe("waiting_approval");
+
+    return { conversationId: c.conversationId, executionId: e.executionId };
+  }
+
+  /** The decision of the organization's approver (Clerk test seam). */
+  async function decide(
+    executionId: string,
+    action: "approve" | "edit" | "reject",
+    payload?: Record<string, unknown>,
+  ) {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${orgId}/executions/${executionId}/${action}`,
+      headers: {
+        "x-test-clerk-organization": orgId,
+        "idempotency-key": `${action}-${uuidv7()}`,
+      },
+      payload,
+    });
+  }
+
+  async function statusOf(executionId: string): Promise<string> {
+    const r = await pool.query<{ status: string }>(`SELECT status FROM executions WHERE id = $1`, [
+      executionId,
+    ]);
+    return r.rows[0]!.status;
+  }
+
+  /** Audit actions written by the outbound delivery of this execution. */
+  async function deliveryAuditsOf(executionId: string): Promise<string[]> {
+    const r = await pool.query<{ action: string }>(
+      `SELECT action FROM audit_events WHERE entity_type = 'metaapi_send' AND entity_id = $1`,
+      [executionId],
+    );
+    return r.rows.map((row) => row.action);
+  }
+
+  /** Audit actions of the approval cycle (approved / edited / rejected). */
+  async function approvalAuditsOf(executionId: string): Promise<string[]> {
+    const r = await pool.query<{ action: string }>(
+      `SELECT action FROM audit_events
+        WHERE entity_type = 'execution' AND entity_id = $1 AND action LIKE 'execution.%'`,
+      [executionId],
+    );
+    return r.rows.map((row) => row.action);
+  }
+
+  it("approve is refused with 409 after staff took the conversation, and nothing is delivered", async () => {
+    const s = await seedApprovalTakenOverByStaff();
+
+    const res = await decide(s.executionId, "approve");
+
+    expect(res.statusCode, res.body).toBe(409);
+    expect(JSON.parse(res.body).error).toMatchObject({
+      code: "CONFLICT",
+      message: "Conversation is no longer owned by the AI",
+      details: { execution_id: s.executionId, conversation_id: s.conversationId },
+    });
+    expect(await statusOf(s.executionId)).toBe("waiting_approval");
+    expect(await deliveryAuditsOf(s.executionId)).toEqual([]);
+    expect(await approvalAuditsOf(s.executionId)).toEqual([]);
+    expect((await ownerOf(s.conversationId)).current_owner_type).toBe("user");
+  });
+
+  it("edit is refused with 409 after staff took the conversation", async () => {
+    const s = await seedApprovalTakenOverByStaff();
+
+    const res = await decide(s.executionId, "edit", { response_text: "answer edited by a person" });
+
+    expect(res.statusCode, res.body).toBe(409);
+    expect(JSON.parse(res.body).error).toMatchObject({
+      code: "CONFLICT",
+      details: { execution_id: s.executionId, conversation_id: s.conversationId },
+    });
+    expect(await statusOf(s.executionId)).toBe("waiting_approval");
+    expect(await deliveryAuditsOf(s.executionId)).toEqual([]);
+    expect(await approvalAuditsOf(s.executionId)).toEqual([]);
+  });
+
+  it("reject still works after staff took the conversation", async () => {
+    const s = await seedApprovalTakenOverByStaff();
+
+    const res = await decide(s.executionId, "reject", {
+      rejection_reason_code: "handled_by_staff",
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ id: s.executionId, status: "rejected" });
+    expect(await statusOf(s.executionId)).toBe("rejected");
+    expect(await approvalAuditsOf(s.executionId)).toEqual(["execution.rejected"]);
+    expect(await deliveryAuditsOf(s.executionId)).toEqual([]);
+    expect((await ownerOf(s.conversationId)).current_owner_type).toBe("user");
+  });
+
+  it("approve works again once the conversation is returned to the AI", async () => {
+    const s = await seedApprovalTakenOverByStaff();
+    const refused = await decide(s.executionId, "approve");
+    expect(refused.statusCode, refused.body).toBe(409);
+
+    const returned = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/conversations/${s.conversationId}/return-to-ai`,
+      headers: await staffHeaders(),
+      payload: { reason: "the person is done, the AI answers again" },
+    });
+    expect(returned.statusCode, returned.body).toBe(200);
+    expect((await ownerOf(s.conversationId)).current_owner_type).toBe("ai");
+
+    const res = await decide(s.executionId, "approve");
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ id: s.executionId, status: "done" });
+    expect(await statusOf(s.executionId)).toBe("done");
+    expect(await approvalAuditsOf(s.executionId)).toEqual(["execution.approved"]);
+    // The delivery step ran this time. The seeded conversation has no channel,
+    // so it is audited as skipped; the refused attempt above left no such row.
+    expect(await deliveryAuditsOf(s.executionId)).toEqual(["metaapi.send.skipped"]);
+  });
+
+  it("staff override-ai cancels the pending approval it replaces", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 1);
+    const pending = await seedGuardedExecution(c.conversationId, {
+      mode: "manual_assisted",
+      status: "waiting_approval",
+    });
+    await pool.query(`UPDATE executions SET result_payload = $1::jsonb WHERE id = $2`, [
+      JSON.stringify({ response_text: "answer written by the AI", proposals: [] }),
+      pending.executionId,
+    ]);
+
+    const overridden = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/executions/${pending.executionId}/override-ai`,
+      headers: await staffHeaders(),
+      payload: { reason: "the suggestion is wrong, have the AI try again" },
+    });
+
+    expect(overridden.statusCode, overridden.body).toBe(200);
+    const newExecutionId = (JSON.parse(overridden.body) as { new_execution_id: string })
+      .new_execution_id;
+    expect(newExecutionId).not.toBe(pending.executionId);
+    expect(await statusOf(pending.executionId)).toBe("cancelled");
+    // The guard now belongs to the new attempt, and the AI owns the conversation.
+    expect(await activeExecutionOf(c.conversationId)).toBe(newExecutionId);
+    expect((await ownerOf(c.conversationId)).current_owner_type).toBe("ai");
+
+    // The replaced reply can no longer be approved next to the new attempt.
+    const res = await decide(pending.executionId, "approve");
+
+    expect(res.statusCode, res.body).toBe(409);
+    expect(JSON.parse(res.body).error).toMatchObject({
+      code: "CONFLICT",
+      message: "Execution is not awaiting approval",
+    });
+    expect(await statusOf(pending.executionId)).toBe("cancelled");
+    expect(await deliveryAuditsOf(pending.executionId)).toEqual([]);
+    expect(await approvalAuditsOf(pending.executionId)).toEqual([]);
+  });
+});
+
+describe("dispatch history is bounded", () => {
+  it("sends the 50 most recent text messages, oldest first", async () => {
+    const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");
+    const { DISPATCH_HISTORY_LIMIT } = await import("@/modules/orchestration/constants.js");
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 120);
+
+    const messages = await buildDispatchMessages(c.conversationKey, c.conversationId);
+
+    expect(DISPATCH_HISTORY_LIMIT).toBe(50);
+    expect(messages).toHaveLength(50);
+    expect(messages[0]!.content).toBe("message 71");
+    expect(messages[49]!.content).toBe("message 120");
+    expect(messages.map((m) => m.content)).toEqual(
+      Array.from({ length: 50 }, (_, i) => `message ${71 + i}`),
+    );
+  });
+
+  it("sends everything when the conversation is shorter than the limit", async () => {
+    const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 3);
+
+    const messages = await buildDispatchMessages(c.conversationKey, c.conversationId);
+
+    expect(messages.map((m) => m.content)).toEqual(["message 1", "message 2", "message 3"]);
+  });
+
+  it("a conversation with 120 messages still dispatches (the harness caps messages at 100)", async () => {
+    const { handleCutoff } = await import("@/modules/orchestration/cutoff.js");
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 120);
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    await handleCutoff({
+      data: { buffer_window_id: windowId, conversation_id: c.conversationId },
+    } as never);
+
+    expect(await activeExecutionOf(c.conversationId)).not.toBeNull();
+  });
+});
+
+// The harness shows the model the whole conversation. A request for a person
+// that the team already handled must not look like a new one, so the dispatch
+// says when the conversation went to the team and when it came back.
+describe("dispatch history says who held the conversation", () => {
+  const HANDED = "The AI assistant handed the conversation to the human team.";
+  const RETURNED = "The human team returned the conversation to the AI assistant.";
+
+  /** A UUIDv7 whose timestamp is `atMs`: a message recorded at that instant. */
+  async function recordedAt(atMs: number): Promise<string> {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const hex = atMs.toString(16).padStart(12, "0");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${uuidv7().slice(14)}`;
+  }
+
+  async function seedMessageAt(
+    conversationKey: string,
+    content: string,
+    opts: { recordedAtMs: number; channelAtMs: number; direction?: "incoming" | "outgoing" },
+  ): Promise<void> {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    await pool.query(
+      `INSERT INTO message_records
+         (id, conversation_key, external_message_id, direction, content_text,
+          message_created_at)
+       VALUES ($1,$2,$3,$4,$5, to_timestamp($6::double precision / 1000))`,
+      [
+        await recordedAt(opts.recordedAtMs),
+        conversationKey,
+        `wamid.${uuidv7()}`,
+        opts.direction ?? "incoming",
+        content,
+        opts.channelAtMs,
+      ],
+    );
+  }
+
+  async function seedOwnerAudit(conversationId: string, action: string, atMs: number) {
+    await pool.query(
+      `INSERT INTO audit_events
+         (organization_id, entity_type, entity_id, action, actor_type, created_at)
+       VALUES ($1,'conversation',$2,$3,'system', to_timestamp($4::double precision / 1000))`,
+      [orgId, conversationId, action, atMs],
+    );
+  }
+
+  it("interleaves the handoff and the return with the messages, by when each was recorded", async () => {
+    const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");
+    const c = await seedConversation({ owner: "ai" });
+    const t0 = Math.floor((Date.now() - 60_000) / 1000) * 1000;
+
+    await seedMessageAt(c.conversationKey, "quero um atendente", {
+      recordedAtMs: t0 + 100,
+      channelAtMs: t0,
+    });
+    await seedOwnerAudit(c.conversationId, "conversation.handoff_request_human", t0 + 3_000);
+    await seedMessageAt(c.conversationKey, "alguém aí?", {
+      recordedAtMs: t0 + 9_100,
+      channelAtMs: t0 + 9_000,
+    });
+    await seedOwnerAudit(c.conversationId, "conversation.returned_to_ai", t0 + 15_200);
+    // The channel stamps whole seconds: by its clock this message is older
+    // than the return that came just before it.
+    await seedMessageAt(c.conversationKey, "vocês abrem aos sábados?", {
+      recordedAtMs: t0 + 15_600,
+      channelAtMs: t0 + 15_000,
+    });
+
+    const messages = await buildDispatchMessages(c.conversationKey, c.conversationId);
+
+    expect(messages.map((m) => ({ role: m.role, content: m.content }))).toEqual([
+      { role: "user", content: "quero um atendente" },
+      { role: "system", content: HANDED },
+      { role: "user", content: "alguém aí?" },
+      { role: "system", content: RETURNED },
+      { role: "user", content: "vocês abrem aos sábados?" },
+    ]);
+    expect(messages.filter((m) => m.role === "system").every((m) => !("message_id" in m))).toBe(
+      true,
+    );
+  });
+
+  it("leaves out the events of another conversation and the audit of anything else", async () => {
+    const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");
+    const c = await seedConversation({ owner: "ai" });
+    const other = await seedConversation({ owner: "ai" });
+    const t0 = Date.now() - 60_000;
+    await seedMessageAt(c.conversationKey, "oi", { recordedAtMs: t0, channelAtMs: t0 });
+    await seedOwnerAudit(other.conversationId, "conversation.returned_to_ai", t0 + 1_000);
+    await seedOwnerAudit(c.conversationId, "conversation.something_else", t0 + 1_000);
+
+    const messages = await buildDispatchMessages(c.conversationKey, c.conversationId);
+
+    expect(messages.map((m) => ({ role: m.role, content: m.content }))).toEqual([
+      { role: "user", content: "oi" },
+    ]);
+  });
+
+  it("reads the events the real handoff and the real return write", async () => {
+    const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");
+    const { signStaffAccessToken } = await import("@/plugins/staff-auth.js");
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    const now = () => Date.now();
+
+    await seedMessageAt(c.conversationKey, "quero um atendente", {
+      recordedAtMs: now(),
+      channelAtMs: now(),
+    });
+    const handoff = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${e.executionId}/complete`,
+      headers: { "x-execution-token": e.token },
+      payload: {
+        response_text: "",
+        sentiment: "neutral",
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+        strategy: "request-human",
+        handoff_reason: "Customer asked for a person.",
+      },
+    });
+    expect(handoff.statusCode, handoff.body).toBe(200);
+    const back = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/conversations/${c.conversationId}/return-to-ai`,
+      headers: {
+        authorization: `Bearer ${await signStaffAccessToken({ staff_id: "staff-test-1", role: "bevox_support" })}`,
+      },
+      payload: { reason: "handled by phone" },
+    });
+    expect(back.statusCode, back.body).toBe(200);
+    await seedMessageAt(c.conversationKey, "vocês abrem aos sábados?", {
+      recordedAtMs: now(),
+      channelAtMs: now(),
+    });
+
+    const messages = await buildDispatchMessages(c.conversationKey, c.conversationId);
+
+    expect(messages.map((m) => ({ role: m.role, content: m.content }))).toEqual([
+      { role: "user", content: "quero um atendente" },
+      { role: "system", content: HANDED },
+      { role: "system", content: RETURNED },
+      { role: "user", content: "vocês abrem aos sábados?" },
+    ]);
+  });
+});
+
+// An answer that exists but does not reach the customer is an execution
+// failure: a person has to take the conversation. Skips (no recipient, no
+// tenant, empty text) are not failures; the suites above cover them, since
+// their conversations have no channel recipient.
+describe("a delivery failure hands the conversation to the queue", () => {
+  // Gateway settings that cannot work: every send attempt fails before any
+  // request leaves the process.
+  const GATEWAY_ENV: Record<string, string> = {
+    META_API_BASE_URL: "http://test-meta-api.invalid",
+    META_API_APP_ID: "test-app",
+    META_API_KEY_ID: "test-key-id",
+    META_API_PRIVATE_KEY_PEM: "dummy-pem-not-used-in-test",
+  };
+  const previousEnv: Record<string, string | undefined> = {};
+
+  beforeAll(async () => {
+    for (const [name, value] of Object.entries(GATEWAY_ENV)) {
+      previousEnv[name] = process.env[name];
+      process.env[name] = value;
+    }
+    await pool.query(
+      `INSERT INTO organization_meta_api_tenant (organization_id, meta_api_tenant_id)
+       VALUES ($1, 'metaapi_tenant_delivery_failure_test')`,
+      [orgId],
+    );
+  });
+
+  afterAll(async () => {
+    await pool.query(`DELETE FROM organization_meta_api_tenant WHERE organization_id = $1`, [
+      orgId,
+    ]);
+    for (const [name, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  /** An AI-owned conversation whose answer has somewhere to go: a channel and a customer phone. */
+  async function seedDeliverableConversation(): Promise<{
+    conversationId: string;
+    conversationKey: string;
+  }> {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const c = await seedConversation({ owner: "ai" });
+    const channelConnectionId = uuidv7();
+    await pool.query(
+      `INSERT INTO channel_connections
+         (id, organization_id, provider, external_account_id, status)
+       VALUES ($1,$2,'wa',$3,'connected')`,
+      [channelConnectionId, orgId, `acc-${channelConnectionId}`],
+    );
+    await pool.query(`UPDATE conversations SET channel_connection_id = $1 WHERE id = $2`, [
+      channelConnectionId,
+      c.conversationId,
+    ]);
+    await pool.query(
+      `UPDATE customers SET primary_phone = '5500000000000'
+        WHERE id = (SELECT customer_id FROM conversations WHERE id = $1)`,
+      [c.conversationId],
+    );
+    return c;
+  }
+
+  // Takes about 7s: the delivery seam really retries (1s + 2s + 4s) before
+  // it gives up.
+  it("autonomous /complete whose delivery fails → execution error, conversation to the queue, guard free", async () => {
+    const c = await seedDeliverableConversation();
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    // A message that arrived while the AI was busy.
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${e.executionId}/complete`,
+      headers: { "x-execution-token": e.token },
+      payload: {
+        response_text: "We open at 10am.",
+        sentiment: "neutral",
+        strategy: "react",
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+      },
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body).status).toBe("error");
+
+    const execution = await pool.query<{
+      status: string;
+      delivery_status: string | null;
+      failure_reason: string | null;
+      escalated: string | null;
+    }>(
+      `SELECT status,
+              result_payload->'delivery'->>'status' AS delivery_status,
+              result_payload->>'failure_reason' AS failure_reason,
+              result_payload->>'escalated' AS escalated
+         FROM executions WHERE id = $1`,
+      [e.executionId],
+    );
+    // A real delivery failure, not a skip.
+    expect(execution.rows[0]).toMatchObject({
+      status: "error",
+      delivery_status: "failed_retryable_exhausted",
+    });
+
+    expect(await ownerOf(c.conversationId)).toEqual({
+      status: "waiting_human",
+      current_owner_type: "queue",
+    });
+    const audit = await pool.query<{ action: string; actor_type: string; reason: string | null }>(
+      `SELECT action, actor_type::text AS actor_type, after_json->>'reason' AS reason
+         FROM audit_events
+        WHERE entity_type = 'conversation' AND entity_id = $1`,
+      [c.conversationId],
+    );
+    expect(audit.rows).toEqual([
+      {
+        action: "conversation.handoff_execution_failed",
+        actor_type: "system",
+        reason: "delivery_failed",
+      },
+    ]);
+    expect(execution.rows[0]).toMatchObject({
+      failure_reason: "delivery_failed",
+      escalated: "execution_failed",
+    });
+
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+    // Handed off before the guard was released: the pending message is not
+    // dispatched to the AI.
+    expect(await windowOf(windowId)).toEqual({
+      state: "closed",
+      latest_execution_status: "skipped_owner",
+    });
   });
 });

@@ -14,7 +14,7 @@ import {
   resolveOrCreateCustomerChannel,
 } from "@/modules/channels/repository.js";
 
-import { CUTOFF_JOB_NAME } from "./constants.js";
+import { CUTOFF_JOB_NAME, cutoffJobId } from "./constants.js";
 import {
   getSenderSnapshot,
   openOrExtendBufferWindow,
@@ -101,7 +101,7 @@ export async function handleIngestionEvent(job: Job<IngestionEventJob>): Promise
     env().BUFFER_CUTOFF_SECONDS,
   );
 
-  const { bufferWindowId } = await openOrExtendBufferWindow({
+  const { bufferWindowId, messageCount } = await openOrExtendBufferWindow({
     conversationId: ctx.conversationId,
     conversationKey: data.conversation_key,
     organizationId: data.organization_id,
@@ -112,6 +112,8 @@ export async function handleIngestionEvent(job: Job<IngestionEventJob>): Promise
   await getBufferCutoffQueue().add(
     CUTOFF_JOB_NAME,
     { buffer_window_id: bufferWindowId, conversation_id: ctx.conversationId },
-    { delay: bufferSeconds * 1000, jobId: `cutoff:${bufferWindowId}` },
+    // One job per message, id without ":" (see cutoffJobId). The check is
+    // idempotent: a job for a window already closed is a no-op.
+    { delay: bufferSeconds * 1000, jobId: cutoffJobId(bufferWindowId, messageCount) },
   );
 }

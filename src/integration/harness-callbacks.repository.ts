@@ -40,7 +40,7 @@ export async function findExecutionIdByTokenHash(tokenHash: string): Promise<str
 
 /**
  * Status-agnostic token→execution_id lookup. Used ONLY by the dead_letter
- * signal (PATCH /status='dead_letter', dispatch-contract amendment 2026-06-03):
+ * signal (/status='dead_letter', dispatch-contract amendment 2026-06-03):
  * the authoritative dead_letter transition (ADR-019 Amendment 1) must resolve
  * terminal executions that `findExecutionIdByTokenHash` excludes.
  */
@@ -54,7 +54,7 @@ export async function findExecutionIdByTokenHashAnyStatus(
   return row?.id ?? null;
 }
 
-/** PATCH /status — map harness status to internal execution status. */
+/** /status (POST; PATCH alias) — map harness status to internal execution status. */
 export async function applyStatusTransition(
   id: string,
   status: "running" | "paused" | "cancelled",
@@ -75,7 +75,7 @@ export type DeadLetterOutcome =
   | "not_found";
 
 /**
- * PATCH /status='dead_letter' — authoritative, idempotent terminal transition
+ * /status='dead_letter' — authoritative, idempotent terminal transition
  * (ADR-019 Amendment 1, aceito 2026-06-03). Wins over `error` and any non-`done`
  * state; idempotent no-op over `dead_letter`/`cancelled`; NEVER overwrites a
  * successful `done` (records an anomaly AuditEvent instead). Emits
@@ -224,37 +224,73 @@ export async function findExecutionContext(
   );
 }
 
+export type QueueHandoffAction =
+  | "conversation.handoff_request_human"
+  | "conversation.handoff_execution_failed";
+
 /**
- * request-human: escala a conversa own-domain (precedente B2 timeout).
+ * Hands the conversation to the human queue and records why (own-domain;
+ * precedent: the B2 timeout handoff). From here on the cutoff does not
+ * dispatch the conversation: only one owned by the AI is dispatched.
  *
- * Performs TWO sequential writes with NO transaction (no tx helper exists in
- * the codebase — same pattern as handoffConversationOnTimeout): (1)
- * conversations → waiting_human/queue, (2) audit_events insert. Invoked from
+ * Two sequential writes with NO transaction (no tx helper exists in the
+ * codebase, same pattern as handoffConversationOnTimeout): (1) conversations
+ * → waiting_human/queue, (2) audit_events insert. Invoked from
  * resolveComplete BEFORE the route's finalizeCompletion, so the same non-tx
- * partial-failure window applies: if a later step (finalizeCompletion) fails,
- * the conversation may be escalated while the execution stays in 'completing'
- * — bounded by the Marco-1 lock; no external side effect since the seams are
- * no-ops. Follow-on: wrap the 2 writes in a transaction once a shared tx
- * helper exists (tracked, parity with handoffConversationOnTimeout's note).
+ * partial-failure window applies: if a later step fails, the conversation
+ * may be handed off while the execution stays in 'completing', bounded by
+ * the Marco-1 lock.
  */
-export async function escalateConversationRequestHuman(input: {
+interface QueueHandoffInput {
   organizationId: string;
   conversationId: string;
   executionId: string;
-}): Promise<void> {
-  const db = getDb();
-  await db.execute(
+  action: QueueHandoffAction;
+  reason: string;
+}
+
+async function insertQueueHandoffAudit(input: QueueHandoffInput): Promise<void> {
+  // The agent asked for a person; a failed run is the system's decision.
+  const actorType = input.action === "conversation.handoff_request_human" ? "ai" : "system";
+  await getDb().execute(
+    sql`INSERT INTO audit_events
+          (organization_id, entity_type, entity_id, action,
+           actor_type, actor_id, execution_id, after_json)
+        VALUES (${input.organizationId}, 'conversation', ${input.conversationId},
+                ${input.action}, ${actorType}, NULL, ${input.executionId},
+                ${JSON.stringify({ reason: input.reason })}::jsonb)`,
+  );
+}
+
+export async function handoffConversationToQueue(input: QueueHandoffInput): Promise<void> {
+  await getDb().execute(
     sql`UPDATE conversations
           SET status = 'waiting_human', current_owner_type = 'queue',
               current_owner_id = NULL, updated_at = now()
         WHERE id = ${input.conversationId}`,
   );
-  await db.execute(
-    sql`INSERT INTO audit_events
-          (organization_id, entity_type, entity_id, action,
-           actor_type, actor_id, execution_id, after_json)
-        VALUES (${input.organizationId}, 'conversation', ${input.conversationId},
-                'conversation.handoff_request_human', 'ai', NULL, ${input.executionId},
-                ${JSON.stringify({ reason: "strategy_request_human" })}::jsonb)`,
+  await insertQueueHandoffAudit(input);
+}
+
+/**
+ * Same handoff, but only while the AI still owns the conversation: the
+ * UPDATE is conditional and the audit event is written only when it took
+ * effect. Returns whether the conversation was handed off.
+ *
+ * For failure paths that may run after the conversation already left the AI:
+ * a dead letter that follows a failed /complete (the conversation is already
+ * in the queue, and must not be audited twice), or a failure that lands after
+ * a person took the conversation (it must stay with that person).
+ */
+export async function handoffAiConversationToQueue(input: QueueHandoffInput): Promise<boolean> {
+  const res = await getDb().execute(
+    sql`UPDATE conversations
+          SET status = 'waiting_human', current_owner_type = 'queue',
+              current_owner_id = NULL, updated_at = now()
+        WHERE id = ${input.conversationId} AND current_owner_type = 'ai'
+        RETURNING id`,
   );
+  if (res.rows.length === 0) return false;
+  await insertQueueHandoffAudit(input);
+  return true;
 }

@@ -21,3 +21,30 @@ export const CUTOFF_CLAIM_LEASE_MS = 60_000;
 export const EXPIRY_SCAN_JOB_NAME = "approval.expiry.scan";
 /** A cada 10 min — TTL é horas (env), varredura barata. */
 export const EXPIRY_SCAN_REPEAT_CRON = "*/10 * * * *";
+
+/**
+ * BullMQ job id of a buffer-window cutoff check. One id per inbound message
+ * (the window's message count), so a later message always schedules a real
+ * job: BullMQ ignores an add whose id still exists, and completed jobs are
+ * kept for 7 days (removeOnComplete), so a single id per window would make
+ * every message after the first check a no-op.
+ *
+ * No ":" in the id. BullMQ rejects a custom id that contains ":" unless it
+ * splits into exactly three parts ("Custom Id cannot contain :").
+ */
+export function cutoffJobId(bufferWindowId: string, messageCount: number): string {
+  return `cutoff-${bufferWindowId}-m${messageCount}`;
+}
+
+/** Job id of the cutoff re-check scheduled when an execution releases the guard. */
+export function cutoffReleaseJobId(bufferWindowId: string, executionId: string): string {
+  return `cutoff-${bufferWindowId}-r-${executionId}`;
+}
+
+/**
+ * How many of the most recent text messages of a conversation go into a
+ * dispatch. The harness rejects a payload with more than 100 messages
+ * (MAX_MESSAGES / `messages.maxItems` in the contract); 50 leaves room and
+ * keeps the prompt small.
+ */
+export const DISPATCH_HISTORY_LIMIT = 50;

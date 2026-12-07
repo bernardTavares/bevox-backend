@@ -10,6 +10,7 @@ export default [
       "coverage/**",
       "**/*.d.ts",
       "src/types/api.ts",
+      "src/types/harness-contract.ts",
     ],
   },
   {

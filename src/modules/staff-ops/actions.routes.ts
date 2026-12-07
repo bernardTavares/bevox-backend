@@ -1,5 +1,5 @@
 /**
- * 6 POST de ação manual (B4) — cross-org, requireStaff
+ * 7 POST de ação manual (B4) — cross-org, requireStaff
  * support|admin (observer NÃO). reason obrigatório (actionBodySchema).
  */
 import type { FastifyInstance, FastifyPluginAsync, FastifyRequest } from "fastify";
@@ -43,6 +43,11 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
     const { id } = idParam.parse(req.params);
     const { reason } = actionBodySchema.parse(req.body);
     return reply.send(await svc.deadLetterReplay(id, reason, actor(req)));
+  });
+  app.post(`${B}/conversations/:id/return-to-ai`, guard, async (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    const { reason } = actionBodySchema.parse(req.body);
+    return reply.send(await svc.returnToAi(id, reason, actor(req)));
   });
 };
 

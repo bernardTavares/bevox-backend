@@ -295,7 +295,14 @@ components:
       properties:
         status:
           type: string
-          enum: [running, paused, cancelled]
+          enum: [running, paused, cancelled, dead_letter]
+          description: |
+            `dead_letter` é a transição autoritativa de retry esgotado
+            (ADR-019 Amendment 1); o harness a acompanha de `action`,
+            `failedReason` e `attemptsMade`.
+        action: { type: string, enum: [retry_exhausted] }
+        failedReason: { type: string }
+        attemptsMade: { type: integer }
     ExecutionTracesCallback:
       type: object
       required: [traces]
@@ -326,6 +333,7 @@ components:
             - cancel-appointment
             - reschedule-appointment
             - create-charge
+            - create-refund
             - send-message
             - waitlist-add
         params:
@@ -345,7 +353,28 @@ components:
           enum: [positive, neutral, negative, frustrated, angry, confused]
         strategy:
           type: string
-          enum: [direct, react, plan-execute, rewoo, workflow, request-human, failed]
+          description: |
+            Os nove valores do contrato do harness
+            (`bevox-harness:openapi/agent-harness-v1.yaml`, `CompletePayload`).
+            Com resposta: direct, react, plan-execute, rewoo, workflow. Sem
+            resposta (`response_text` vazio): request-human, failed,
+            aborted_timeout, aborted_cost.
+          enum:
+            - direct
+            - react
+            - plan-execute
+            - rewoo
+            - workflow
+            - request-human
+            - failed
+            - aborted_timeout
+            - aborted_cost
+        handoff_reason:
+          type: string
+          maxLength: 500
+          description: |
+            Motivo do pedido de atendimento humano, como o agente informou.
+            Opcional. Presente apenas com `strategy: request-human`.
         usage:
           type: object
           required: [prompt_tokens, completion_tokens]
@@ -996,6 +1025,10 @@ paths:
     post:
       tags: [staff-ops]
       summary: Override AI — cancela ativo (se houver) e re-dispatcha
+      description: >-
+        A execução informada é cancelada quando está em dispatching, processing
+        ou waiting_approval. Uma resposta que aguardava aprovação deixa de poder
+        ser aprovada: a nova tentativa a substitui.
       security:
         - staffBearer: []
       parameters:
@@ -1035,6 +1068,36 @@ paths:
       responses:
         "200":
           description: Override Human aplicado (ledger + AuditEvent emitido)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffOpsActionResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/staff/conversations/{id}/return-to-ai:
+    post:
+      tags: [staff-ops]
+      summary: Return to AI — conversa volta para a IA (dono ai, status open)
+      description: |
+        Devolve à IA uma conversa que estava com uma pessoa ou na fila de
+        humano. Não despacha nada: a próxima mensagem do cliente é despachada
+        com o histórico. 409 quando a IA já é a dona.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StaffOpsActionBody"
+      responses:
+        "200":
+          description: Conversa devolvida à IA (ledger + AuditEvent emitido)
           content:
             application/json:
               schema:
@@ -1733,7 +1796,11 @@ paths:
         delivery) e transiciona para `done`. 409 se a execução não
         estiver em `waiting_approval` (reaprovar = conflict; idempotência
         de transição é guarded). 409 também em `slot_conflict` quando o
-        slot proposto pela IA já foi ocupado (ADR-011 §133).
+        slot proposto pela IA já foi ocupado (ADR-011 §133). 409 também
+        quando a conversa não pertence mais à IA (dono `user` ou `queue`,
+        por exemplo após um override-human do staff): nada é executado nem
+        entregue, e a execução continua `waiting_approval` — pode ser
+        rejeitada, ou aprovada depois que a conversa voltar para a IA.
       security:
         - clerkBearer: []
       parameters:
@@ -1819,13 +1886,21 @@ paths:
         "409": { $ref: "#/components/responses/Conflict" }
 
   /api/v1/executions/{id}/status:
-    patch:
+    post:
       tags: [harness]
       summary: Callback do harness — transição de status da execução
+      description: |
+        Método do contrato do harness (`openapi/agent-harness-v1.yaml` do
+        bevox-agent-harness declara `post`; o harness envia POST).
       security:
         - executionToken: []
       parameters:
         - $ref: "#/components/parameters/ResourceId"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Enviado pelo harness no sinal `dead_letter` (ADR-023).
+          schema: { type: string }
       requestBody:
         required: true
         content:
@@ -1841,6 +1916,46 @@ paths:
                 type: object
                 properties:
                   ok: { type: boolean }
+                  outcome:
+                    type: string
+                    description: Só no `dead_letter`.
+                    enum: [transitioned, noop_idempotent, noop_done_anomaly]
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [harness]
+      deprecated: true
+      summary: Alias de compatibilidade do POST /status
+      description: Mesmo handler do `POST`. Mantido para não quebrar clientes antigos.
+      security:
+        - executionToken: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Enviado pelo harness no sinal `dead_letter` (ADR-023).
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExecutionStatusCallback"
+      responses:
+        "200":
+          description: Transição aplicada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  outcome:
+                    type: string
+                    description: Só no `dead_letter`.
+                    enum: [transitioned, noop_idempotent, noop_done_anomaly]
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }

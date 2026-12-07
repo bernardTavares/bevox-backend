@@ -30,6 +30,9 @@ vi.mock("@/modules/executions/repository.js", () => ({
   transitionError: mocks.transitionError,
   transitionRejected: mocks.transitionRejected,
 }));
+vi.mock("@/modules/orchestration/guard.js", () => ({
+  releaseGuardAndPromote: vi.fn(async () => true),
+}));
 
 import { approve } from "@/modules/executions/service.js";
 import type * as executionsSeamsTypes from "@/modules/executions/seams.js";

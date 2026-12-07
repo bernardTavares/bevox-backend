@@ -5,8 +5,10 @@
  * retenção e disparando realtime/escala.
  */
 import {
-  escalateConversationRequestHuman,
   findExecutionContext,
+  handoffAiConversationToQueue,
+  handoffConversationToQueue,
+  type QueueHandoffAction,
 } from "@/integration/harness-callbacks.repository.js";
 import { publishRealtime } from "@/modules/realtime/publish.js";
 
@@ -35,14 +37,32 @@ export interface CompleteOutcome {
   finalStatus: "done" | "waiting_approval" | "error";
   suggestionType: SuggestionType | null;
   resultPayloadExtra: Record<string, unknown>;
+  /**
+   * Whether the route releases the conversation guard
+   * (conversation_pipeline_state.active_execution_id) after finalizing.
+   * True for every terminal outcome: an answer, a human handoff, a failure.
+   * False only for waiting_approval, where a person still decides. The
+   * guard is concurrency control; what keeps the AI quiet after a handoff is
+   * the conversation owner.
+   */
+  releaseConversationGuard: boolean;
 }
 
+/** Strategies the harness sends when a run produced nothing for the customer. */
+const FAILURE_STRATEGIES = new Set(["failed", "aborted_timeout", "aborted_cost"]);
+
 /**
- * Decide o desfecho ADR-007 §6. NÃO faz o UPDATE final (a rota chama
- * finalizeCompletion Marco-1 com finalStatus + result_payload montado).
- *  - request-human → escala conversa, finalStatus 'done', sem retenção.
- *  - autonomous_supervised & reply → seams (deferred/recorded), 'done'.
- *  - senão → 'waiting_approval' + publishRealtime('execution.updated').
+ * Decides the outcome of /complete (ADR-007 §6). Does NOT do the final
+ * UPDATE (the route calls finalizeCompletion with finalStatus and the
+ * result_payload).
+ *
+ *  - request-human                        → conversation to the queue, 'done'.
+ *  - failed | aborted_* | empty answer    → conversation to the queue, 'error'.
+ *    Nothing is delivered: a run with no answer never reaches the customer.
+ *  - autonomous_supervised & reply        → seams (proposals + delivery),
+ *    'done'. When the delivery fails: 'error' and conversation to the queue,
+ *    the same rule as a failed run.
+ *  - otherwise                            → 'waiting_approval' + realtime.
  */
 export async function resolveComplete(input: {
   organizationId: string;
@@ -51,33 +71,56 @@ export async function resolveComplete(input: {
   strategy: string;
   responseText: string;
   proposals: Proposal[];
+  handoffReason?: string;
 }): Promise<CompleteOutcome> {
-  const suggestionType = inferSuggestionType(input.strategy, input.proposals);
   const ctx = await findExecutionContext(input.executionId);
   const conversationId = ctx?.conversation_id ?? "";
 
-  if (suggestionType === null) {
-    if (conversationId) {
-      await escalateConversationRequestHuman({
-        organizationId: input.organizationId,
-        conversationId,
-        executionId: input.executionId,
-      });
-      return {
-        finalStatus: "done",
-        suggestionType: null,
-        resultPayloadExtra: { escalated: "request_human" },
-      };
-    }
-    // conversation_id é NOT NULL no schema (executions); este ramo é
-    // inalcançável na prática. Se alcançado, NÃO mentir no rastro: registrar
-    // que a escala foi pulada por ausência de conversa.
+  // conversation_id is NOT NULL in executions, so the "skipped" branch is
+  // unreachable in practice. When it is reached, the trail must not claim a
+  // handoff that did not happen.
+  const handoff = async (action: QueueHandoffAction, reason: string): Promise<boolean> => {
+    if (!conversationId) return false;
+    await handoffConversationToQueue({
+      organizationId: input.organizationId,
+      conversationId,
+      executionId: input.executionId,
+      action,
+      reason,
+    });
+    return true;
+  };
+
+  if (input.strategy === "request-human") {
+    const reason = input.handoffReason?.trim() || "strategy_request_human";
+    const handedOff = await handoff("conversation.handoff_request_human", reason);
     return {
       finalStatus: "done",
       suggestionType: null,
-      resultPayloadExtra: { escalated: "skipped_no_conversation" },
+      resultPayloadExtra: { escalated: handedOff ? "request_human" : "skipped_no_conversation" },
+      releaseConversationGuard: true,
     };
   }
+
+  const failureReason = FAILURE_STRATEGIES.has(input.strategy)
+    ? input.strategy
+    : input.responseText.trim().length === 0 && input.proposals.length === 0
+      ? "empty_response"
+      : null;
+  if (failureReason !== null) {
+    const handedOff = await handoff("conversation.handoff_execution_failed", failureReason);
+    return {
+      finalStatus: "error",
+      suggestionType: null,
+      resultPayloadExtra: {
+        escalated: handedOff ? "execution_failed" : "skipped_no_conversation",
+        failure_reason: failureReason,
+      },
+      releaseConversationGuard: true,
+    };
+  }
+
+  const suggestionType = inferSuggestionType(input.strategy, input.proposals) ?? "reply";
 
   if (input.executionMode === "autonomous_supervised" && suggestionType === "reply") {
     const proposalExecution = await executeProposals({
@@ -92,20 +135,49 @@ export async function resolveComplete(input: {
       responseText: input.responseText,
       executionId: input.executionId,
     });
-    // PRD §8.1: entrega falha (META rejeitou / retries exauridos) → execution
-    // transiciona para 'error', NÃO 'done'. Skips (texto vazio / recipient /
-    // tenant ausente) são no-op intencional e MANTÊM 'done' — auditados no
-    // próprio seam como `metaapi.send.skipped`. O delivery payload completo
-    // permanece em result_payload p/ forensic (error_code + attempt_count).
-    const finalStatus: "done" | "error" = isDeliveryFailure(delivery) ? "error" : "done";
+    // PRD §8.1: a failed delivery (META rejected / retries exhausted) makes
+    // the execution 'error', not 'done'. Skips (missing recipient / tenant)
+    // are an intentional no-op and keep 'done'; they are audited in the seam.
+    if (!isDeliveryFailure(delivery)) {
+      return {
+        finalStatus: "done",
+        suggestionType,
+        resultPayloadExtra: {
+          suggestion_type: suggestionType,
+          proposal_execution: proposalExecution,
+          delivery,
+        },
+        releaseConversationGuard: true,
+      };
+    }
+
+    // The answer exists but did not reach the customer: a person takes the
+    // conversation, as after a failed run. Done here, before the route
+    // releases the guard, so a pending open window is closed instead of
+    // dispatched. Only while the AI still owns the conversation: one that a
+    // person already took stays with that person.
+    let escalated = "skipped_no_conversation";
+    if (conversationId) {
+      const handedOff = await handoffAiConversationToQueue({
+        organizationId: input.organizationId,
+        conversationId,
+        executionId: input.executionId,
+        action: "conversation.handoff_execution_failed",
+        reason: "delivery_failed",
+      });
+      escalated = handedOff ? "execution_failed" : "skipped_owner";
+    }
     return {
-      finalStatus,
+      finalStatus: "error",
       suggestionType,
       resultPayloadExtra: {
         suggestion_type: suggestionType,
         proposal_execution: proposalExecution,
         delivery,
+        escalated,
+        failure_reason: "delivery_failed",
       },
+      releaseConversationGuard: true,
     };
   }
 
@@ -118,5 +190,6 @@ export async function resolveComplete(input: {
     finalStatus: "waiting_approval",
     suggestionType,
     resultPayloadExtra: { suggestion_type: suggestionType },
+    releaseConversationGuard: false,
   };
 }

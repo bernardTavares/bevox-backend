@@ -13,15 +13,20 @@
  * linha de audit execution.expired. Aceitável para V1: o audit de
  * auto-expiry é evento de baixo risco com actor system; consistente com o
  * precedente documentado do timeout handler (parity com a nota de
- * handoffConversationOnTimeout / escalateConversationRequestHuman).
+ * handoffConversationOnTimeout / handoffConversationToQueue).
  */
 import { env } from "@/config/env.js";
+import { releaseGuardAndPromote } from "@/modules/orchestration/guard.js";
+
 import { expireStaleApprovals, insertApprovalAudit } from "./repository.js";
 
 export async function handleExpiryScan(): Promise<void> {
   const ttl = env().AI_SUGGESTION_TTL_HOURS;
   const expired = await expireStaleApprovals(ttl);
   for (const e of expired) {
+    // Expired is terminal: free the conversation so its next message is
+    // dispatched. The owner does not change.
+    await releaseGuardAndPromote(e.id, "expired");
     await insertApprovalAudit({
       organizationId: e.organization_id,
       executionId: e.id,

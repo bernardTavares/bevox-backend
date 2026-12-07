@@ -960,7 +960,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Override AI — cancela ativo (se houver) e re-dispatcha */
+        /**
+         * Override AI — cancela ativo (se houver) e re-dispatcha
+         * @description A execução informada é cancelada quando está em dispatching, processing ou waiting_approval. Uma resposta que aguardava aprovação deixa de poder ser aprovada: a nova tentativa a substitui.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -1024,6 +1027,58 @@ export interface paths {
             };
             responses: {
                 /** @description Override Human aplicado (ledger + AuditEvent emitido) */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffOpsActionResult"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/conversations/{id}/return-to-ai": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Return to AI — conversa volta para a IA (dono ai, status open)
+         * @description Devolve à IA uma conversa que estava com uma pessoa ou na fila de
+         *     humano. Não despacha nada: a próxima mensagem do cliente é despachada
+         *     com o histórico. 409 quando a IA já é a dona.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffOpsActionBody"];
+                };
+            };
+            responses: {
+                /** @description Conversa devolvida à IA (ledger + AuditEvent emitido) */
                 200: {
                     headers: {
                         [name: string]: unknown;
@@ -2308,7 +2363,11 @@ export interface paths {
          *     delivery) e transiciona para `done`. 409 se a execução não
          *     estiver em `waiting_approval` (reaprovar = conflict; idempotência
          *     de transição é guarded). 409 também em `slot_conflict` quando o
-         *     slot proposto pela IA já foi ocupado (ADR-011 §133).
+         *     slot proposto pela IA já foi ocupado (ADR-011 §133). 409 também
+         *     quando a conversa não pertence mais à IA (dono `user` ou `queue`,
+         *     por exemplo após um override-human do staff): nada é executado nem
+         *     entregue, e a execução continua `waiting_approval` — pode ser
+         *     rejeitada, ou aprovada depois que a conversa voltar para a IA.
          */
         post: {
             parameters: {
@@ -2472,15 +2531,18 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /** Callback do harness — transição de status da execução */
-        patch: {
+        /**
+         * Callback do harness — transição de status da execução
+         * @description Método do contrato do harness (`openapi/agent-harness-v1.yaml` do
+         *     bevox-agent-harness declara `post`; o harness envia POST).
+         */
+        post: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    /** @description Enviado pelo harness no sinal `dead_letter` (ADR-023). */
+                    "Idempotency-Key"?: string;
+                };
                 path: {
                     id: components["parameters"]["ResourceId"];
                 };
@@ -2500,6 +2562,58 @@ export interface paths {
                     content: {
                         "application/json": {
                             ok?: boolean;
+                            /**
+                             * @description Só no `dead_letter`.
+                             * @enum {string}
+                             */
+                            outcome?: "transitioned" | "noop_idempotent" | "noop_done_anomaly";
+                        };
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Alias de compatibilidade do POST /status
+         * @deprecated
+         * @description Mesmo handler do `POST`. Mantido para não quebrar clientes antigos.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Enviado pelo harness no sinal `dead_letter` (ADR-023). */
+                    "Idempotency-Key"?: string;
+                };
+                path: {
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ExecutionStatusCallback"];
+                };
+            };
+            responses: {
+                /** @description Transição aplicada */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            ok?: boolean;
+                            /**
+                             * @description Só no `dead_letter`.
+                             * @enum {string}
+                             */
+                            outcome?: "transitioned" | "noop_idempotent" | "noop_done_anomaly";
                         };
                     };
                 };
@@ -4655,8 +4769,17 @@ export interface components {
         };
         ResourceList: components["schemas"]["GenericResource"][];
         ExecutionStatusCallback: {
+            /**
+             * @description `dead_letter` é a transição autoritativa de retry esgotado
+             *     (ADR-019 Amendment 1); o harness a acompanha de `action`,
+             *     `failedReason` e `attemptsMade`.
+             * @enum {string}
+             */
+            status: "running" | "paused" | "cancelled" | "dead_letter";
             /** @enum {string} */
-            status: "running" | "paused" | "cancelled";
+            action?: "retry_exhausted";
+            failedReason?: string;
+            attemptsMade?: number;
         };
         ExecutionTracesCallback: {
             traces: {
@@ -4669,7 +4792,7 @@ export interface components {
         };
         ExecutionProposal: {
             /** @enum {string} */
-            action: "create-appointment" | "cancel-appointment" | "reschedule-appointment" | "create-charge" | "send-message" | "waitlist-add";
+            action: "create-appointment" | "cancel-appointment" | "reschedule-appointment" | "create-charge" | "create-refund" | "send-message" | "waitlist-add";
             params: {
                 [key: string]: unknown;
             };
@@ -4679,8 +4802,20 @@ export interface components {
             response_text: string;
             /** @enum {string} */
             sentiment: "positive" | "neutral" | "negative" | "frustrated" | "angry" | "confused";
-            /** @enum {string} */
-            strategy: "direct" | "react" | "plan-execute" | "rewoo" | "workflow" | "request-human" | "failed";
+            /**
+             * @description Os nove valores do contrato do harness
+             *     (`bevox-harness:openapi/agent-harness-v1.yaml`, `CompletePayload`).
+             *     Com resposta: direct, react, plan-execute, rewoo, workflow. Sem
+             *     resposta (`response_text` vazio): request-human, failed,
+             *     aborted_timeout, aborted_cost.
+             * @enum {string}
+             */
+            strategy: "direct" | "react" | "plan-execute" | "rewoo" | "workflow" | "request-human" | "failed" | "aborted_timeout" | "aborted_cost";
+            /**
+             * @description Motivo do pedido de atendimento humano, como o agente informou.
+             *     Opcional. Presente apenas com `strategy: request-human`.
+             */
+            handoff_reason?: string;
             usage: {
                 prompt_tokens: number;
                 completion_tokens: number;

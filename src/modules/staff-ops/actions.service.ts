@@ -17,13 +17,17 @@
  * Follow-on: envolver em transação quando existir tx helper compartilhado
  * (paridade com a nota de handoffConversationOnTimeout).
  */
+import { releaseGuardAndPromote } from "@/modules/orchestration/guard.js";
 import { errors } from "@/shared/errors.js";
 import {
   clearPipelineLease,
+  findConversationForAction,
   findExecutionForAction,
   guardedSetStatus,
   redispatchExecution,
+  returnConversationToAi,
   setConversationWaitingHuman,
+  writeConversationActionAndAudit,
   writeManualActionAndAudit,
   type OpsExecutionRow,
 } from "./actions.repository.js";
@@ -90,26 +94,40 @@ export async function cancel(id: string, reason: string, actorStaffId: string) {
       execution_id: id,
       status: row.status,
     });
+  await releaseGuardAndPromote(id, "cancelled");
   await ledger(row, "cancel", reason, actorStaffId, { status: "cancelled" });
   return { ok: true };
 }
 
+// What an overridden execution may still have alive: work in flight, or a
+// reply waiting for approval.
+const REPLACED_BY_OVERRIDE_AI = ["dispatching", "processing", "waiting_approval"];
+
+// The new attempt replaces the overridden execution. A reply still waiting
+// for approval is cancelled with it, so it cannot be approved next to the
+// answer of the new attempt. The guard is not released here: the re-dispatch
+// points it at the new execution.
 export async function overrideAi(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
-  if (["dispatching", "processing"].includes(row.status)) {
-    await guardedSetStatus(id, ["dispatching", "processing"], "cancelled");
+  if (REPLACED_BY_OVERRIDE_AI.includes(row.status)) {
+    await guardedSetStatus(id, REPLACED_BY_OVERRIDE_AI, "cancelled");
   }
   const newId = await redispatchExecution(row);
   await ledger(row, "override_ai", reason, actorStaffId, { new_execution_id: newId });
   return { ok: true, new_execution_id: newId };
 }
 
+// Human handoff: the conversation owner ('user') is what keeps the AI quiet
+// from here on, so the guard is released like on any other terminal outcome.
+// A window left open by a message that arrived meanwhile is closed as
+// skipped_owner by releaseGuardAndPromote.
 export async function overrideHuman(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
   await setConversationWaitingHuman(row.conversation_id);
   if (["dispatching", "processing"].includes(row.status)) {
     await guardedSetStatus(id, ["dispatching", "processing"], "cancelled");
   }
+  await releaseGuardAndPromote(id, "cancelled");
   await ledger(row, "override_human", reason, actorStaffId, { conversation: "waiting_human" });
   return { ok: true };
 }
@@ -118,8 +136,39 @@ export async function unlock(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
   await clearPipelineLease(row.conversation_id);
   if (row.status === "processing") {
-    await guardedSetStatus(id, ["processing"], "error");
+    const won = await guardedSetStatus(id, ["processing"], "error");
+    if (won) await releaseGuardAndPromote(id, "error");
   }
   await ledger(row, "unlock", reason, actorStaffId, { lease: "cleared" });
+  return { ok: true };
+}
+
+/**
+ * Returns a conversation to the AI after a handoff. Does not dispatch: the
+ * customer's next message opens a window and is dispatched with the history,
+ * which includes what arrived while a person had the conversation.
+ */
+export async function returnToAi(conversationId: string, reason: string, actorStaffId: string) {
+  const conversation = await findConversationForAction(conversationId);
+  if (!conversation) throw errors.notFound("Conversation", conversationId);
+  if (conversation.current_owner_type === "ai") {
+    throw errors.conflict("Conversation is already owned by the AI", {
+      conversation_id: conversationId,
+    });
+  }
+  const won = await returnConversationToAi(conversationId);
+  if (!won) {
+    throw errors.conflict("Conversation is already owned by the AI", {
+      conversation_id: conversationId,
+    });
+  }
+  await writeConversationActionAndAudit({
+    organizationId: conversation.organization_id,
+    conversationId,
+    actionType: "return_to_ai",
+    auditAction: "conversation.returned_to_ai",
+    reason,
+    actorStaffId,
+  });
   return { ok: true };
 }

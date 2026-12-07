@@ -10,9 +10,16 @@ import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
 import { parseRoutingConfig } from "@/modules/channels/routing-config.schema.js";
-import { uuidv7 } from "@/shared/uuid.js";
+import { uuidv7, uuidv7Timestamp } from "@/shared/uuid.js";
 
-import { DEFAULT_SYSTEM_PROMPT } from "./constants.js";
+import { DEFAULT_SYSTEM_PROMPT, DISPATCH_HISTORY_LIMIT } from "./constants.js";
+import {
+  OWNER_EVENT_ACTIONS,
+  withOwnerEvents,
+  type DispatchHistoryMessage,
+  type OwnerEvent,
+  type RecordedMessage,
+} from "./dispatch-history.js";
 
 /** incoming → user; outgoing → assistant; anything else → user. */
 export function directionToRole(direction: string): "user" | "assistant" {
@@ -117,7 +124,7 @@ export async function openOrExtendBufferWindow(input: {
   organizationId: string;
   channelConnectionId: string | null;
   bufferSeconds: number;
-}): Promise<{ bufferWindowId: string; isNew: boolean }> {
+}): Promise<{ bufferWindowId: string; isNew: boolean; messageCount: number }> {
   const db = getDb();
   const open = await db.execute(
     sql`SELECT id FROM buffer_windows
@@ -126,13 +133,15 @@ export async function openOrExtendBufferWindow(input: {
   );
   const openRow = open.rows[0] as { id: string } | undefined;
   if (openRow) {
-    await db.execute(
+    const upd = await db.execute(
       sql`UPDATE buffer_windows
           SET message_count = message_count + 1,
               cutoff_at = now() + (${input.bufferSeconds} * interval '1 second')
-          WHERE id = ${openRow.id}`,
+          WHERE id = ${openRow.id}
+          RETURNING message_count`,
     );
-    return { bufferWindowId: openRow.id, isNew: false };
+    const messageCount = Number((upd.rows[0] as { message_count: number }).message_count);
+    return { bufferWindowId: openRow.id, isNew: false, messageCount };
   }
   const seqRow = await db.execute(
     sql`SELECT COALESCE(MAX(window_sequence), 0) + 1 AS next_seq
@@ -148,7 +157,7 @@ export async function openOrExtendBufferWindow(input: {
                 ${input.conversationId}, ${input.conversationKey}, ${nextSeq},
                 'open', now() + (${input.bufferSeconds} * interval '1 second'), 1)`,
   );
-  return { bufferWindowId: windowId, isNew: true };
+  return { bufferWindowId: windowId, isNew: true, messageCount: 1 };
 }
 
 export async function getPromotableWindow(
@@ -160,6 +169,19 @@ export async function getPromotableWindow(
   );
   const r = res.rows[0] as { conversation_id: string; conversation_key: string } | undefined;
   return r ? { conversationId: r.conversation_id, conversationKey: r.conversation_key } : null;
+}
+
+/**
+ * Who owns the conversation: 'ai', 'user' (a person) or 'queue' (waiting for
+ * a person). Null when the row does not exist. Only a conversation owned by
+ * the AI is dispatched; this is what keeps the AI quiet after a handoff.
+ */
+export async function getConversationOwner(conversationId: string): Promise<string | null> {
+  const res = await getDb().execute(
+    sql`SELECT current_owner_type FROM conversations WHERE id = ${conversationId} LIMIT 1`,
+  );
+  const row = res.rows[0] as { current_owner_type: string } | undefined;
+  return row?.current_owner_type ?? null;
 }
 
 /**
@@ -195,6 +217,14 @@ export async function claimPipelineForCutoff(input: {
           AND version = ${c.version}
           AND active_execution_id IS NULL
           AND (lease_expires_at IS NULL OR lease_expires_at < now())
+          -- Ownership gate, inside the same atomic statement as the claim: a
+          -- handoff that lands between the cutoff's owner read and this
+          -- UPDATE still wins.
+          AND NOT EXISTS (
+            SELECT 1 FROM conversations conv
+             WHERE conv.id = conversation_pipeline_state.conversation_id
+               AND conv.current_owner_type <> 'ai'
+          )
         RETURNING id`,
   );
   if (upd.rows.length === 0) {
@@ -234,6 +264,85 @@ export async function releasePipelineClaim(conversationId: string): Promise<void
             pipeline_status = 'error', updated_at = now()
         WHERE conversation_id = ${conversationId}`,
   );
+}
+
+export type TerminalExecutionOutcome =
+  | "done"
+  | "error"
+  | "cancelled"
+  | "dead_letter"
+  | "rejected"
+  | "expired";
+
+/**
+ * Releases the per-conversation single-execution guard when the execution
+ * holding it reaches a terminal outcome (done / error / cancelled /
+ * dead_letter / rejected / expired). claimPipelineForCutoff requires `active_execution_id IS
+ * NULL`, so without this the conversation stays locked after its first
+ * conclusion and no later cutoff ever dispatches.
+ *
+ * CAS on ownership: only clears when the guard still points to THIS
+ * execution (a staff replay/override may have repointed it to a newer one).
+ * Bumps `version` (optimistic lock), like releasePipelineClaim and
+ * handoffConversationOnTimeout. Returns true when the guard was released.
+ *
+ * Callers run this AFTER the execution's terminal write, as a separate
+ * statement (no tx helper in the codebase). If it fails, the conversation
+ * stays locked (the pre-fix behaviour); it never opens a double dispatch.
+ *
+ * NOT called for waiting_approval, which is not terminal. Every terminal
+ * outcome releases the guard, human handoffs included: what keeps the AI
+ * quiet after a handoff is the conversation owner (see getConversationOwner).
+ */
+export async function releaseConversationGuard(
+  executionId: string,
+  outcome: TerminalExecutionOutcome,
+): Promise<boolean> {
+  const res = await getDb().execute(
+    sql`UPDATE conversation_pipeline_state cps
+        SET active_execution_id = NULL,
+            version = (CAST(cps.version AS bigint) + 1)::text,
+            lease_owner = NULL, lease_expires_at = NULL,
+            pipeline_status = ${outcome}, updated_at = now()
+        FROM executions e
+        WHERE e.id = ${executionId}
+          AND cps.conversation_id = e.conversation_id
+          AND cps.active_execution_id = ${executionId}
+        RETURNING cps.id`,
+  );
+  return res.rows.length > 0;
+}
+
+/**
+ * The open buffer window of the conversation an execution belongs to, with
+ * the conversation's current owner. Null when no window is open. Used after
+ * a guard release to decide what to do with messages that arrived while the
+ * execution was running.
+ */
+export async function findOpenWindowOfExecution(executionId: string): Promise<{
+  bufferWindowId: string;
+  conversationId: string;
+  ownerType: string;
+} | null> {
+  const res = await getDb().execute(
+    sql`SELECT bw.id AS buffer_window_id, e.conversation_id, conv.current_owner_type
+          FROM executions e
+          JOIN conversations conv ON conv.id = e.conversation_id
+          JOIN buffer_windows bw
+            ON bw.conversation_id = e.conversation_id AND bw.state = 'open'
+         WHERE e.id = ${executionId}
+         ORDER BY bw.window_sequence DESC
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as
+    | { buffer_window_id: string; conversation_id: string; current_owner_type: string }
+    | undefined;
+  if (!row) return null;
+  return {
+    bufferWindowId: row.buffer_window_id,
+    conversationId: row.conversation_id,
+    ownerType: row.current_owner_type,
+  };
 }
 
 export async function closeBufferWindow(input: {
@@ -388,17 +497,36 @@ export class EmptyDispatchMessagesError extends Error {
   }
 }
 
+/**
+ * The conversation as the harness receives it: the most recent text messages
+ * and, between them, the changes of who held the conversation (handed to the
+ * human team, returned to the AI) as `system` messages.
+ */
 export async function buildDispatchMessages(
   conversationKey: string,
-): Promise<Array<{ role: "user" | "assistant"; content: string; message_id: string }>> {
+  conversationId: string,
+): Promise<DispatchHistoryMessage[]> {
+  // The most recent DISPATCH_HISTORY_LIMIT text messages, returned oldest
+  // first. The inner ORDER BY is the exact reverse of the outer one, so the
+  // LIMIT keeps the tail of the conversation.
   const res = await getDb().execute(
-    sql`SELECT external_message_id, direction, content_text
-        FROM message_records
-        WHERE conversation_key = ${conversationKey} AND content_text IS NOT NULL
-        ORDER BY message_created_at ASC NULLS LAST, external_message_id ASC`,
+    sql`SELECT id, external_message_id, direction, content_text
+          FROM (
+            SELECT id, external_message_id, direction, content_text, message_created_at
+              FROM message_records
+             WHERE conversation_key = ${conversationKey} AND content_text IS NOT NULL
+             ORDER BY message_created_at DESC NULLS FIRST, external_message_id DESC
+             LIMIT ${DISPATCH_HISTORY_LIMIT}
+          ) recent
+         ORDER BY message_created_at ASC NULLS LAST, external_message_id ASC`,
   );
-  const messages = (
+  // The channel stamps a customer message in whole seconds, so a message that
+  // arrives in the same second as an event would sort before it. Events are
+  // placed by when the backend recorded each message: the timestamp inside
+  // the row's UUIDv7.
+  const messages: RecordedMessage[] = (
     res.rows as unknown as Array<{
+      id: string;
       external_message_id: string;
       direction: string;
       content_text: string;
@@ -407,11 +535,35 @@ export async function buildDispatchMessages(
     role: directionToRole(m.direction),
     content: m.content_text,
     message_id: m.external_message_id,
+    recordedAtMs: uuidv7Timestamp(m.id),
   }));
   if (messages.length === 0) {
     throw new EmptyDispatchMessagesError(conversationKey);
   }
-  return messages;
+  return withOwnerEvents(messages, await findOwnerEvents(conversationId));
+}
+
+/**
+ * The most recent changes of who held the conversation, from the audit trail.
+ * The audit trail is where every handoff and every return is recorded with
+ * its time; there is no other table of conversation events.
+ */
+async function findOwnerEvents(conversationId: string): Promise<OwnerEvent[]> {
+  const res = await getDb().execute(
+    sql`SELECT action, floor(extract(epoch FROM created_at) * 1000)::float8 AS at_ms
+          FROM audit_events
+         WHERE entity_type = 'conversation' AND entity_id = ${conversationId}
+           AND action IN (${sql.join(
+             OWNER_EVENT_ACTIONS.map((action) => sql`${action}`),
+             sql`, `,
+           )})
+         ORDER BY created_at DESC
+         LIMIT ${DISPATCH_HISTORY_LIMIT}`,
+  );
+  return (res.rows as unknown as Array<{ action: string; at_ms: number }>).map((row) => ({
+    action: row.action,
+    atMs: Number(row.at_ms),
+  }));
 }
 
 export interface TimedOutExecution {

@@ -71,8 +71,8 @@ plugin `organization-scope` rejeita acesso fora do escopo do principal.
   e `POST .../executions/:id/approve | /edit | /reject`. Uma execução em
   `waiting_approval` só age após decisão humana; propostas de cobrança ou
   reembolso sempre exigem aprovação.
-- **Callbacks do harness:** `PATCH /api/v1/executions/:id/status`,
-  `POST .../traces`, `POST .../stream`, `POST .../complete`.
+- **Callbacks do harness:** `POST /api/v1/executions/:id/status` (PATCH
+  aceito como alias), `POST .../traces`, `POST .../stream`, `POST .../complete`.
 
 Lista formal completa (request/response) em `openapi/bevox-backend-v1.yaml`.
 

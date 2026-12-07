@@ -44,16 +44,28 @@ export async function listPendingApprovals(
   return res.rows as unknown as PendingExecutionRow[];
 }
 
+/** The execution plus who owns its conversation right now ('ai' | 'user' | 'queue'). */
+export interface ApprovableExecutionRow extends PendingExecutionRow {
+  current_owner_type: string;
+}
+
+/**
+ * Loads the execution together with the current owner of its conversation,
+ * in one query, so the approval decides on a single read. The JOIN always
+ * matches: executions.conversation_id is a NOT NULL FK to conversations.
+ */
 export async function findApprovable(
   orgId: string,
   id: string,
-): Promise<PendingExecutionRow | null> {
+): Promise<ApprovableExecutionRow | null> {
   const res = await getDb().execute(
-    sql`SELECT id, organization_id, conversation_id, status, result_payload
-          FROM executions
-         WHERE organization_id = ${orgId} AND id = ${id} LIMIT 1`,
+    sql`SELECT e.id, e.organization_id, e.conversation_id, e.status, e.result_payload,
+               c.current_owner_type
+          FROM executions e
+          JOIN conversations c ON c.id = e.conversation_id
+         WHERE e.organization_id = ${orgId} AND e.id = ${id} LIMIT 1`,
   );
-  return (res.rows[0] as PendingExecutionRow | undefined) ?? null;
+  return (res.rows[0] as ApprovableExecutionRow | undefined) ?? null;
 }
 
 export async function transitionApproved(

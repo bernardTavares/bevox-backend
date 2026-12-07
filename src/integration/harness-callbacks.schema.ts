@@ -49,11 +49,11 @@ export const CompleteCallbackSchema = z
   .object({
     response_text: z.string(),
     sentiment: z.enum(["positive", "neutral", "negative", "frustrated", "angry", "confused"]),
-    // PRD §10.4 + ADR-006 (5 reasoning engines: direct, react, plan-execute,
-    // rewoo, reflexion) + workflow declarativo (SDR cadence) + request-human
-    // (STOP/handoff). `workflow` adicionado em 2026-06-02 (auditoria CRÍT #4):
-    // o harness emite-o quando um agente declara workflow (caminho vivo SDR no
-    // piloto). `failed` é o sentinel de error boundary.
+    // The nine values of `CompletePayload.strategy` in the harness contract
+    // (openapi/vendor/agent-harness-v1.yaml): the reasoning engines, the
+    // declarative workflow, the human handoff and the three ways a run ends
+    // with nothing for the customer. test/unit/harness-contract-types.test.ts
+    // keeps this list equal to the contract at compile time.
     strategy: z.enum([
       "direct",
       "react",
@@ -62,7 +62,11 @@ export const CompleteCallbackSchema = z
       "workflow",
       "request-human",
       "failed",
+      "aborted_timeout",
+      "aborted_cost",
     ]),
+    // Reason the agent gave for a human handoff. Only with `request-human`.
+    handoff_reason: z.string().max(500).optional(),
     usage: z.object({
       prompt_tokens: z.number().int().nonnegative(),
       completion_tokens: z.number().int().nonnegative(),

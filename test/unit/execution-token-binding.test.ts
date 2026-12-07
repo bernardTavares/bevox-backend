@@ -15,11 +15,19 @@ vi.mock("@/integration/harness-callbacks.repository.js", () => ({
     execution_mode: "manual_assisted",
     status: "running",
   })),
+  findExecutionContext: vi.fn(async () => ({
+    conversation_id: "00000000-0000-7000-8000-0000000000cc",
+    channel_connection_id: null,
+  })),
   finalizeCompletion: vi.fn(),
+  handoffAiConversationToQueue: vi.fn(async () => true),
   insertExecutionAudit: vi.fn(),
   insertExecutionTraces: vi.fn(async () => 1),
   lockForCompletion: vi.fn(),
   markExecutionDeadLetter: vi.fn(async () => "marked"),
+}));
+vi.mock("@/modules/orchestration/guard.js", () => ({
+  releaseGuardAndPromote: vi.fn(async () => true),
 }));
 vi.mock("@/modules/realtime/publish.js", () => ({ publishRealtime: vi.fn(async () => undefined) }));
 vi.mock("@/lib/redis.js", () => ({
@@ -33,9 +41,12 @@ import executionToken, {
 } from "@/plugins/execution-token.js";
 import { harnessCallbackRoutes } from "@/integration/harness-callbacks.routes.js";
 import * as repo from "@/integration/harness-callbacks.repository.js";
+import * as orchestrationGuard from "@/modules/orchestration/guard.js";
 
 const EXEC_A = "00000000-0000-7000-8000-00000000000a";
 const EXEC_B = "00000000-0000-7000-8000-00000000000b";
+const ORG_ID = "00000000-0000-7000-8000-0000000000aa";
+const CONVERSATION_ID = "00000000-0000-7000-8000-0000000000cc";
 const TOKEN_A = "a".repeat(64);
 
 let app: FastifyInstance;
@@ -123,5 +134,88 @@ describe("execution token is bound to its own execution", () => {
     });
     expect(res.statusCode).toBe(200);
     expect(repo.applyStatusTransition).toHaveBeenCalledWith(EXEC_A, "cancelled");
+    expect(orchestrationGuard.releaseGuardAndPromote).toHaveBeenCalledWith(EXEC_A, "cancelled");
+  });
+});
+
+// On its own execution, what a dead letter does to the conversation depends
+// on the outcome of the transition: only a real transition hands it to the
+// human queue, and it does so before the guard is released (the release
+// settles a pending buffer window by looking at the conversation owner).
+describe("POST /status dead_letter on its own execution", () => {
+  function postDeadLetter() {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${EXEC_A}/status`,
+      headers,
+      payload: { status: "dead_letter" },
+    });
+  }
+
+  it("a real transition hands the conversation to the queue, then releases the guard", async () => {
+    vi.mocked(repo.markExecutionDeadLetter).mockResolvedValueOnce("transitioned");
+
+    const res = await postDeadLetter();
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ ok: true, outcome: "transitioned" });
+    expect(repo.handoffAiConversationToQueue).toHaveBeenCalledTimes(1);
+    expect(repo.handoffAiConversationToQueue).toHaveBeenCalledWith({
+      organizationId: ORG_ID,
+      conversationId: CONVERSATION_ID,
+      executionId: EXEC_A,
+      action: "conversation.handoff_execution_failed",
+      reason: "dead_letter",
+    });
+    expect(orchestrationGuard.releaseGuardAndPromote).toHaveBeenCalledWith(EXEC_A, "dead_letter");
+    const handoffOrder = vi.mocked(repo.handoffAiConversationToQueue).mock.invocationCallOrder[0]!;
+    const releaseOrder = vi.mocked(orchestrationGuard.releaseGuardAndPromote).mock
+      .invocationCallOrder[0]!;
+    expect(handoffOrder).toBeLessThan(releaseOrder);
+  });
+
+  it("still releases the guard when the conversation cannot be resolved", async () => {
+    vi.mocked(repo.markExecutionDeadLetter).mockResolvedValueOnce("transitioned");
+    vi.mocked(repo.findExecutionContext).mockResolvedValueOnce(null);
+
+    const res = await postDeadLetter();
+
+    expect(res.statusCode).toBe(200);
+    expect(repo.handoffAiConversationToQueue).not.toHaveBeenCalled();
+    expect(orchestrationGuard.releaseGuardAndPromote).toHaveBeenCalledWith(EXEC_A, "dead_letter");
+  });
+
+  it("still releases the guard when the handoff itself fails", async () => {
+    vi.mocked(repo.markExecutionDeadLetter).mockResolvedValueOnce("transitioned");
+    vi.mocked(repo.handoffAiConversationToQueue).mockRejectedValueOnce(new Error("db unavailable"));
+
+    const res = await postDeadLetter();
+
+    expect(res.statusCode).toBe(200);
+    expect(orchestrationGuard.releaseGuardAndPromote).toHaveBeenCalledWith(EXEC_A, "dead_letter");
+  });
+
+  it.each(["noop_idempotent", "noop_done_anomaly"] as const)(
+    "%s → 200, no handoff, guard untouched",
+    async (outcome) => {
+      vi.mocked(repo.markExecutionDeadLetter).mockResolvedValueOnce(outcome);
+
+      const res = await postDeadLetter();
+
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ ok: true, outcome });
+      expect(repo.handoffAiConversationToQueue).not.toHaveBeenCalled();
+      expect(orchestrationGuard.releaseGuardAndPromote).not.toHaveBeenCalled();
+    },
+  );
+
+  it("not_found → 404, no handoff, guard untouched", async () => {
+    vi.mocked(repo.markExecutionDeadLetter).mockResolvedValueOnce("not_found");
+
+    const res = await postDeadLetter();
+
+    expect(res.statusCode).toBe(404);
+    expect(repo.handoffAiConversationToQueue).not.toHaveBeenCalled();
+    expect(orchestrationGuard.releaseGuardAndPromote).not.toHaveBeenCalled();
   });
 });

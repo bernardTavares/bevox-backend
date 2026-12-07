@@ -5,4 +5,6 @@ pnpm-lock.yaml
 .taskmaster/
 db/migrations/
 src/types/api.ts
+src/types/harness-contract.ts
 *.md
+openapi/vendor/

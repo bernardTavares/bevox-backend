@@ -4,12 +4,14 @@
  * Responsibilities:
  *   1. Mint an execution token (64 hex), persist SHA-256(token) in
  *      `executions.execution_token_hash`.
- *   2. Create the `executions` row (status pending → dispatching).
- *   3. Build the wire `DispatchPayload`; the tenant field is
- *      `organization_id` carrying the org UUID directly (the harness is
- *      organization_id-native per ADR-019 — no translation).
- *   4. Validate the outgoing payload against `DispatchPayloadSchema`.
- *   5. Enqueue to `EXECUTION_DISPATCH_QUEUE` with jobId = execution_id
+ *   2. Build the wire `DispatchPayload` and validate it against
+ *      `DispatchPayloadSchema` BEFORE any write (a rejected payload leaves
+ *      no orphan row); the tenant field is `organization_id` carrying the
+ *      org UUID directly (the harness is organization_id-native per
+ *      ADR-019 — no translation).
+ *   3. Create the `executions` row (status pending → dispatching) and add
+ *      the DB-clock `deadline_ms` to the payload.
+ *   4. Enqueue to `EXECUTION_DISPATCH_QUEUE` with jobId = execution_id
  *      (idempotent enqueue; UUIDv7 from src/shared/uuid.ts).
  *
  * Runtime SQL via getDb() (no static @db import — preserves the flat-dist
@@ -66,10 +68,31 @@ export async function dispatchExecution(input: DispatchInput): Promise<DispatchR
 
   const db = getDb();
 
-  // 1+2. Create the executions row (pending) then mark dispatching.
-  //       RETURNING dispatched_at so the absolute wall-clock deadline is
-  //       derived from the DB clock (the same clock the timeout-scan compares
-  //       against), avoiding app-vs-DB skew.
+  // 2. Validate the wire payload BEFORE persisting anything. A payload the
+  //    contract rejects must not leave an executions row behind: a 'pending'
+  //    row is never swept by the timeout scan, and callers (cutoff, staff
+  //    replay) treat a throw from here as "no execution exists". The harness
+  //    is organization_id-native (ADR-019): the org UUID is set directly, no
+  //    translation. `deadline_ms` (optional in the schema) is attached after
+  //    the INSERT because it derives from the DB clock.
+  const wirePayload = DispatchPayloadSchema.parse({
+    execution_id: executionId,
+    execution_token: token,
+    callback_base_url: cfg.HARNESS_CALLBACK_BASE_URL,
+    organization_id: input.organizationId,
+    execution_mode: input.executionMode,
+    conversation: input.conversation,
+    messages: input.messages,
+    context: input.context,
+    agent_config: input.agentConfig,
+    skills: input.skills ?? [],
+    original_execution_id: input.originalExecutionId,
+  });
+
+  // 3. Create the executions row (pending) then mark dispatching.
+  //    RETURNING dispatched_at so the absolute wall-clock deadline is
+  //    derived from the DB clock (the same clock the timeout-scan compares
+  //    against), avoiding app-vs-DB skew.
   const insRes = await db.execute(
     sql`INSERT INTO executions
           (id, organization_id, conversation_id, execution_mode, status,
@@ -84,26 +107,13 @@ export async function dispatchExecution(input: DispatchInput): Promise<DispatchR
   const dispatchedAt = (insRes.rows[0] as { dispatched_at: Date | string }).dispatched_at;
   const deadlineMs = new Date(dispatchedAt).getTime() + PROCESSING_TIMEOUT_MS;
 
-  // 3. Build the wire payload. The harness is organization_id-native
-  //    (ADR-019): the org UUID is set directly, no translation.
-  //    deadline_ms (absolute epoch ms) + original_execution_id are the
-  //    dispatch-contract amendment fields (PRD §10.4, aceito 2026-06-03).
-  const payload: DispatchPayload = DispatchPayloadSchema.parse({
-    execution_id: executionId,
-    execution_token: token,
-    callback_base_url: cfg.HARNESS_CALLBACK_BASE_URL,
-    organization_id: input.organizationId,
-    execution_mode: input.executionMode,
-    conversation: input.conversation,
-    messages: input.messages,
-    context: input.context,
-    agent_config: input.agentConfig,
-    skills: input.skills ?? [],
-    deadline_ms: deadlineMs,
-    original_execution_id: input.originalExecutionId,
-  });
+  //    Complete the (already validated) wire payload. deadline_ms (absolute
+  //    epoch ms) + original_execution_id are the dispatch-contract
+  //    amendment fields (PRD §10.4, aceito 2026-06-03). deadline_ms is a
+  //    positive integer by construction (DB timestamptz + constant).
+  const payload: DispatchPayload = { ...wirePayload, deadline_ms: deadlineMs };
 
-  // 5. Enqueue (jobId = execution_id → idempotent enqueue).
+  // 4. Enqueue (jobId = execution_id → idempotent enqueue).
   await getExecutionDispatchQueue().add(EXECUTION_DISPATCH_QUEUE, payload, {
     jobId: executionId,
   });

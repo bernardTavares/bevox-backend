@@ -3,7 +3,10 @@
  * reject → rejected. Idempotente: a transição só dispara de
  * waiting_approval (reaplicar = 409 conflict).
  */
+import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
+import { releaseGuardAndPromote } from "@/modules/orchestration/guard.js";
 import { errors } from "@/shared/errors.js";
+import { logger } from "@/shared/logger.js";
 import { deliverToChannel, executeProposals, isDeliveryFailure, type Proposal } from "./seams.js";
 import {
   findApprovable,
@@ -34,6 +37,17 @@ async function runApproval(
   if (!row) throw errors.notFound("Execution", id);
   if (row.status !== "waiting_approval") {
     throw errors.conflict("Execution is not awaiting approval", { execution_id: id });
+  }
+  // The AI's answer only goes into a conversation the AI still owns. Once a
+  // person or the queue has it, approve/edit are refused before any proposal
+  // runs or anything is delivered; reject stays available. A row without the
+  // owner counts as AI-owned: the column is NOT NULL, so a real row always
+  // has it and only a test double of findApprovable can leave it out.
+  if ((row.current_owner_type ?? "ai") !== "ai") {
+    throw errors.conflict("Conversation is no longer owned by the AI", {
+      execution_id: id,
+      conversation_id: row.conversation_id,
+    });
   }
   const payload = (row.result_payload ?? {}) as Record<string, unknown>;
   const responseText =
@@ -89,6 +103,25 @@ async function runApproval(
     if (!wonError) {
       throw errors.conflict("Execution is not awaiting approval", { execution_id: id });
     }
+    // The answer did not reach the customer: a person takes the conversation,
+    // as after a failed run. Before the guard is released, so a pending open
+    // window is closed (skipped_owner) instead of dispatched. Only while the
+    // AI still owns the conversation: one that a person already took stays
+    // with that person.
+    // A handoff that fails must not keep the guard held: the execution is
+    // already 'error' and no later call would release it.
+    try {
+      await handoffAiConversationToQueue({
+        organizationId: orgId,
+        conversationId: row.conversation_id,
+        executionId: id,
+        action: "conversation.handoff_execution_failed",
+        reason: "delivery_failed",
+      });
+    } catch (err) {
+      logger().error({ err, execution_id: id }, "delivery failure: conversation handoff failed");
+    }
+    await releaseGuardAndPromote(id, "error");
     await insertApprovalAudit({
       organizationId: orgId,
       executionId: id,
@@ -106,6 +139,7 @@ async function runApproval(
 
   const won = await transitionApproved(orgId, id, nextPayload);
   if (!won) throw errors.conflict("Execution is not awaiting approval", { execution_id: id });
+  await releaseGuardAndPromote(id, "done");
 
   await insertApprovalAudit({
     organizationId: orgId,
@@ -142,6 +176,9 @@ export async function reject(
   }
   const won = await transitionRejected(orgId, id);
   if (!won) throw errors.conflict("Execution is not awaiting approval", { execution_id: id });
+  // Rejected is terminal: free the conversation. Its owner does not change,
+  // so the AI answers the customer's next message.
+  await releaseGuardAndPromote(id, "rejected");
   await insertApprovalAudit({
     organizationId: orgId,
     executionId: id,
