@@ -14,15 +14,11 @@
  */
 import { sql } from "drizzle-orm";
 
-import { env } from "@/config/env.js";
 import { getDb } from "@/db/client.js";
 import { dispatchExecution } from "@/integration/harness-dispatcher.js";
 import { resolveExecutionMode } from "@/modules/autonomy/resolver.js";
-import {
-  buildDispatchMessages,
-  getOrCreateAgentConfig,
-  getOrgContext,
-} from "@/modules/orchestration/repository.js";
+import { getAgentDispatchConfig } from "@/modules/orchestration/agent-profiles.js";
+import { buildDispatchMessages, getOrgContext } from "@/modules/orchestration/repository.js";
 import { publishRealtime } from "@/modules/realtime/publish.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
@@ -196,7 +192,7 @@ export async function redispatchExecution(row: OpsExecutionRow): Promise<string>
     organizationId: row.organization_id,
     channelConnectionId: row.channel_connection_id,
   });
-  const agent = await getOrCreateAgentConfig(row.organization_id);
+  const agentConfig = await getAgentDispatchConfig(row.organization_id);
   const messages = await buildDispatchMessages(row.conversation_key ?? "", row.conversation_id);
   const orgCtx = await getOrgContext(row.organization_id);
   const result = await dispatchExecution({
@@ -208,10 +204,7 @@ export async function redispatchExecution(row: OpsExecutionRow): Promise<string>
     },
     messages,
     context: { timezone: orgCtx.timezone, locale: orgCtx.locale },
-    agentConfig: {
-      default_model: agent.default_model ?? env().DEFAULT_LLM_MODEL,
-      system_prompt: agent.system_prompt,
-    },
+    agentConfig,
     skills: [],
     // Dispatch-contract amendment (PRD §10.4 / ADR-019 Amendment 1, aceito
     // 2026-06-03): carry the lineage ROOT so the harness idempotency-key dedups

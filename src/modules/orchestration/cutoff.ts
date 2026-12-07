@@ -10,10 +10,10 @@
 
 import type { Job } from "bullmq";
 
-import { env } from "@/config/env.js";
 import { dispatchExecution } from "@/integration/harness-dispatcher.js";
 import { resolveExecutionMode } from "@/modules/autonomy/resolver.js";
 
+import { getAgentDispatchConfig } from "./agent-profiles.js";
 import { CUTOFF_CLAIM_LEASE_MS } from "./constants.js";
 import {
   buildDispatchMessages,
@@ -21,7 +21,6 @@ import {
   closeBufferWindow,
   fillPipelineActiveExecution,
   getConversationOwner,
-  getOrCreateAgentConfig,
   getOrgContext,
   getPromotableWindow,
   releasePipelineClaim,
@@ -66,7 +65,7 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
       organizationId: claim.organizationId,
       channelConnectionId: claim.channelConnectionId,
     });
-    const agent = await getOrCreateAgentConfig(claim.organizationId);
+    const agentConfig = await getAgentDispatchConfig(claim.organizationId);
     const messages = await buildDispatchMessages(win.conversationKey, conversation_id);
     const orgCtx = await getOrgContext(claim.organizationId);
 
@@ -84,10 +83,7 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
       },
       messages,
       context: { timezone: orgCtx.timezone, locale: orgCtx.locale },
-      agentConfig: {
-        default_model: agent.default_model ?? env().DEFAULT_LLM_MODEL,
-        system_prompt: agent.system_prompt,
-      },
+      agentConfig,
       skills: [],
     });
     dispatched = { execution_id: result.execution_id };

@@ -2106,3 +2106,53 @@ describe("agent profiles of an organization", () => {
     await clearAgentProfiles(orgId);
   });
 });
+
+describe("agent profiles travel in the dispatch", () => {
+  const PROFILES = {
+    agents: {
+      attendant: {
+        system_prompt: "You are the assistant.",
+        tools: ["search-faq", "request-human"],
+        knowledge: { mode: "auto", intents: ["question"], on_no_match: "handoff" },
+      },
+    },
+    routing: { default: "attendant", complaint: "human" },
+  };
+
+  /** Runs a cutoff for a fresh conversation and returns the agent_config that was queued. */
+  async function dispatchedAgentConfig(): Promise<Record<string, unknown>> {
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 1);
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+    const { handleCutoff } = await import("@/modules/orchestration/cutoff.js");
+    await handleCutoff({
+      data: { buffer_window_id: windowId, conversation_id: c.conversationId },
+    } as never);
+    const executionId = await activeExecutionOf(c.conversationId);
+    expect(executionId).not.toBeNull();
+    const { getExecutionDispatchQueue } = await import("@/lib/queues.js");
+    const job = await getExecutionDispatchQueue().getJob(executionId as string);
+    return (job?.data as { agent_config: Record<string, unknown> }).agent_config;
+  }
+
+  afterAll(async () => {
+    const { clearAgentProfiles } = await import("@/modules/orchestration/agent-profiles.js");
+    await clearAgentProfiles(orgId);
+  });
+
+  it("an organization without profiles is dispatched with prompt and model only", async () => {
+    const agentConfig = await dispatchedAgentConfig();
+    expect(Object.keys(agentConfig).sort()).toEqual(["default_model", "system_prompt"]);
+  });
+
+  it("an organization with profiles is dispatched with them", async () => {
+    const { applyAgentProfiles } = await import("@/modules/orchestration/agent-profiles.js");
+    await applyAgentProfiles(orgId, PROFILES);
+
+    const agentConfig = await dispatchedAgentConfig();
+
+    expect(agentConfig["agents"]).toEqual(PROFILES.agents);
+    expect(agentConfig["routing"]).toEqual(PROFILES.routing);
+    expect(typeof agentConfig["system_prompt"]).toBe("string");
+  });
+});
