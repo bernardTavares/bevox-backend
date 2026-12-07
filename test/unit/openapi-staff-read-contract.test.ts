@@ -3,7 +3,7 @@
  *
  *  - every staff route declared in the code is in the contract;
  *  - every staff read answers with a declared format, never a free object;
- *  - compile time: the zod wire formats and the contract name the same fields.
+ *  - compile time: the zod wire formats and the contract describe the same types.
  *
  * Text and regex only: the repository has no YAML parser dependency.
  */
@@ -19,8 +19,10 @@ import type {
   StaffDashboardOverviewSchema,
   StaffExecutionDetailSchema,
   StaffExecutionSummarySchema,
+  StaffIntentsSchema,
   StaffManualActionSchema,
   StaffMessageSchema,
+  StaffOrganizationHealthListSchema,
   StaffOrganizationHealthSchema,
   StaffTraceSchema,
   StaffWindowDetailSchema,
@@ -150,29 +152,31 @@ describe("openapi contract — staff routes", () => {
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 type Expect<T extends true> = T;
+/** Resolves intersections (`allOf` in the contract), so two spellings of one shape compare equal. */
+type Flat<T> = T extends readonly (infer U)[]
+  ? Flat<U>[]
+  : T extends object
+    ? { [K in keyof T]: Flat<T[K]> }
+    : T;
+type Same<A, B> = Equal<Flat<A>, Flat<B>>;
 type Api = components["schemas"];
 
-type Execution = z.infer<typeof StaffExecutionSummarySchema>;
-type Overview = z.infer<typeof StaffDashboardOverviewSchema>;
-
+// Whole formats: a field added, removed, renamed, retyped or made nullable on
+// one side only breaks the build.
 export type StaffReadAssertions = [
-  Expect<Equal<keyof Api["StaffExecutionSummary"], keyof Execution>>,
-  Expect<Equal<Api["StaffExecutionSummary"]["status"], Execution["status"]>>,
-  Expect<Equal<Api["StaffExecutionSummary"]["execution_mode"], Execution["execution_mode"]>>,
+  Expect<Same<Api["StaffExecutionSummary"], z.infer<typeof StaffExecutionSummarySchema>>>,
+  Expect<Same<Api["StaffManualAction"], z.infer<typeof StaffManualActionSchema>>>,
+  Expect<Same<Api["StaffExecutionDetail"], z.infer<typeof StaffExecutionDetailSchema>>>,
+  Expect<Same<Api["StaffWindowSummary"], z.infer<typeof StaffWindowSummarySchema>>>,
+  Expect<Same<Api["StaffMessage"], z.infer<typeof StaffMessageSchema>>>,
+  Expect<Same<Api["StaffWindowDetail"], z.infer<typeof StaffWindowDetailSchema>>>,
+  Expect<Same<Api["StaffTrace"], z.infer<typeof StaffTraceSchema>>>,
+  Expect<Same<Api["StaffIntents"], z.infer<typeof StaffIntentsSchema>>>,
+  Expect<Same<Api["StaffDashboardOverview"], z.infer<typeof StaffDashboardOverviewSchema>>>,
+  Expect<Same<Api["StaffOrganizationHealth"], z.infer<typeof StaffOrganizationHealthSchema>>>,
   Expect<
-    Equal<keyof Api["StaffExecutionDetail"], keyof z.infer<typeof StaffExecutionDetailSchema>>
+    Same<Api["StaffOrganizationHealthList"], z.infer<typeof StaffOrganizationHealthListSchema>>
   >,
-  Expect<Equal<keyof Api["StaffManualAction"], keyof z.infer<typeof StaffManualActionSchema>>>,
-  Expect<Equal<keyof Api["StaffWindowSummary"], keyof z.infer<typeof StaffWindowSummarySchema>>>,
-  Expect<Equal<keyof Api["StaffWindowDetail"], keyof z.infer<typeof StaffWindowDetailSchema>>>,
-  Expect<Equal<keyof Api["StaffMessage"], keyof z.infer<typeof StaffMessageSchema>>>,
-  Expect<Equal<keyof Api["StaffTrace"], keyof z.infer<typeof StaffTraceSchema>>>,
-  Expect<Equal<keyof Api["StaffDashboardOverview"], keyof Overview>>,
-  Expect<Equal<Api["StaffDashboardOverview"]["window"], Overview["window"]>>,
-  Expect<
-    Equal<keyof Api["StaffOrganizationHealth"], keyof z.infer<typeof StaffOrganizationHealthSchema>>
-  >,
-  Expect<Equal<keyof Api["StaffAuditEvent"], keyof z.infer<typeof StaffAuditEventSchema>>>,
-  Expect<Equal<keyof Api["StaffMe"], keyof StaffMe>>,
-  Expect<Equal<Api["StaffMe"]["role"], StaffMe["role"]>>,
+  Expect<Same<Api["StaffAuditEvent"], z.infer<typeof StaffAuditEventSchema>>>,
+  Expect<Same<Api["StaffMe"], StaffMe>>,
 ];
