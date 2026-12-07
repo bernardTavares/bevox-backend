@@ -44,7 +44,7 @@
     "@opentelemetry/exporter-trace-otlp-http": "^0.223.2",
     "@opentelemetry/resources": "^2.12.1",
     "@opentelemetry/sdk-node": "^0.223.2",
-    "@opentelemetry/semantic-conventions": "^1.41.1",
+    "@opentelemetry/semantic-conventions": "^1.45.0",
     "@sentry/node": "^10.78.0",
     "bcrypt": "^6.0.0",
     "bullmq": "^5.76.9",
