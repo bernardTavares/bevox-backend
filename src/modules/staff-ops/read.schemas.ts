@@ -254,3 +254,76 @@ export type StaffAuditEvent = z.infer<typeof StaffAuditEventSchema>;
 export function toAuditEvent(row: Row): StaffAuditEvent {
   return build(StaffAuditEventSchema, { ...row, created_at: toIso(row["created_at"]) });
 }
+
+// ----- Dashboard and organization health -----
+
+export interface WindowBuckets {
+  from: Date;
+  to: Date;
+  stepSeconds: number;
+  starts: Date[];
+}
+
+/**
+ * The buckets of a dashboard window, aligned to the clock in UTC. The window
+ * starts at its first bucket, so the totals and the series cover the same
+ * period.
+ */
+export function windowBuckets(window: DashboardWindow, now: Date = new Date()): WindowBuckets {
+  const stepSeconds = window === "24h" ? 3600 : 86400;
+  const bucketCount = window === "24h" ? 24 : 7;
+  const stepMs = stepSeconds * 1000;
+  const last = Math.floor(now.getTime() / stepMs) * stepMs;
+  const starts = Array.from(
+    { length: bucketCount },
+    (_, i) => new Date(last - (bucketCount - 1 - i) * stepMs),
+  );
+  return { from: starts[0]!, to: now, stepSeconds, starts };
+}
+
+export const StaffDashboardOverviewSchema = z.object({
+  window: z.enum(DASHBOARD_WINDOWS),
+  from: isoDateTime,
+  to: isoDateTime,
+  // Buffer windows by state, as they are now.
+  windows: z.record(z.string(), count),
+  open_windows: count,
+  // Executions by status, inside the window.
+  executions: z.record(z.string(), count),
+  total_executions: count,
+  error_rate: z.number(),
+  // Executions in dead_letter, as they are now.
+  dead_letters: count,
+  series: z.array(z.object({ bucket_start: isoDateTime, total: count, errors: count })),
+});
+export type StaffDashboardOverview = z.infer<typeof StaffDashboardOverviewSchema>;
+
+export function toDashboardOverview(value: unknown): StaffDashboardOverview {
+  return build(StaffDashboardOverviewSchema, value);
+}
+
+export const StaffOrganizationHealthSchema = z.object({
+  organization_id: id,
+  organization_name: z.string(),
+  // Inside the window:
+  total_count: count,
+  error_count: count,
+  dead_letter_count: count,
+  // As they are now:
+  in_flight_count: count,
+  open_windows: count,
+  last_completed_at: isoDateTime.nullable(),
+});
+export type StaffOrganizationHealth = z.infer<typeof StaffOrganizationHealthSchema>;
+
+export const StaffOrganizationHealthListSchema = z.object({
+  window: z.enum(DASHBOARD_WINDOWS),
+  from: isoDateTime,
+  to: isoDateTime,
+  data: z.array(StaffOrganizationHealthSchema),
+});
+export type StaffOrganizationHealthList = z.infer<typeof StaffOrganizationHealthListSchema>;
+
+export function toOrganizationHealthList(value: unknown): StaffOrganizationHealthList {
+  return build(StaffOrganizationHealthListSchema, value);
+}

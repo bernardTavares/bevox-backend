@@ -9,12 +9,17 @@ import { getDb } from "@/db/client.js";
 
 import {
   toAuditEvent,
+  toDashboardOverview,
   toExecutionDetail,
   toExecutionSummary,
   toIntents,
+  toIso,
+  toOrganizationHealthList,
   toTrace,
   toWindowDetail,
   toWindowSummary,
+  windowBuckets,
+  type DashboardWindow,
   type StaffAuditEvent,
 } from "./read.schemas.js";
 
@@ -68,15 +73,29 @@ function totalOf(rows: unknown[]): number {
   return Number((rows[0] as { total: string }).total);
 }
 
-export async function dashboardOverview(orgId: string | undefined) {
+export async function dashboardOverview(orgId: string | undefined, window: DashboardWindow) {
   const db = getDb();
-  const ow = orgId ? sql`WHERE organization_id = ${orgId}` : sql``;
-  const [win, exe, dl] = await Promise.all([
-    db.execute(sql`SELECT state, COUNT(*)::int AS count FROM buffer_windows ${ow} GROUP BY state`),
-    db.execute(sql`SELECT status, COUNT(*)::int AS count FROM executions ${ow} GROUP BY status`),
+  const buckets = windowBuckets(window);
+  const from = buckets.from.toISOString();
+  const orgAnd = orgId ? sql`AND organization_id = ${orgId}` : sql``;
+  const [win, exe, dl, series] = await Promise.all([
     db.execute(
-      sql`SELECT COUNT(*)::int AS count FROM executions ${orgId ? sql`WHERE organization_id = ${orgId} AND` : sql`WHERE`} status = 'dead_letter'`,
+      sql`SELECT state, COUNT(*)::int AS count FROM buffer_windows WHERE true ${orgAnd} GROUP BY state`,
     ),
+    db.execute(sql`
+      SELECT status, COUNT(*)::int AS count FROM executions
+      WHERE COALESCE(dispatched_at, created_at) >= ${from}::timestamptz ${orgAnd}
+      GROUP BY status`),
+    db.execute(
+      sql`SELECT COUNT(*)::int AS count FROM executions WHERE status = 'dead_letter' ${orgAnd}`,
+    ),
+    db.execute(sql`
+      SELECT floor(extract(epoch FROM COALESCE(dispatched_at, created_at)) / ${buckets.stepSeconds})::bigint AS bucket,
+             COUNT(*)::int AS total,
+             COUNT(*) FILTER (WHERE status IN ('error','dead_letter'))::int AS errors
+      FROM executions
+      WHERE COALESCE(dispatched_at, created_at) >= ${from}::timestamptz ${orgAnd}
+      GROUP BY 1`),
   ]);
   const windows = Object.fromEntries(
     (win.rows as Array<{ state: string | null; count: number }>).map((r) => [
@@ -90,14 +109,33 @@ export async function dashboardOverview(orgId: string | undefined) {
       r.count,
     ]),
   );
-  const total = (exe.rows as Array<{ count: number }>).reduce((s, r) => s + r.count, 0);
-  const errorCount = Number(executions["error"] ?? 0) + Number(executions["dead_letter"] ?? 0);
-  return {
+  const total = Object.values(executions).reduce((sum, n) => sum + n, 0);
+  const errorCount = (executions["error"] ?? 0) + (executions["dead_letter"] ?? 0);
+  const byBucket = new Map(
+    (series.rows as Array<{ bucket: string; total: number; errors: number }>).map((r) => [
+      Number(r.bucket),
+      r,
+    ]),
+  );
+  return toDashboardOverview({
+    window,
+    from,
+    to: buckets.to.toISOString(),
     windows,
+    open_windows: windows["open"] ?? 0,
     executions,
-    dead_letters: Number((dl.rows[0] as { count: number } | undefined)?.count ?? 0),
+    total_executions: total,
     error_rate: total > 0 ? errorCount / total : 0,
-  };
+    dead_letters: Number((dl.rows[0] as { count: number } | undefined)?.count ?? 0),
+    series: buckets.starts.map((start) => {
+      const row = byBucket.get(start.getTime() / 1000 / buckets.stepSeconds);
+      return {
+        bucket_start: start.toISOString(),
+        total: row?.total ?? 0,
+        errors: row?.errors ?? 0,
+      };
+    }),
+  });
 }
 
 export async function listExecutions(
@@ -242,16 +280,36 @@ export async function getIntents(orgId: string | undefined, executionId: string)
   return toIntents(intents, row.last_intent ?? null);
 }
 
-export async function organizationHealth(orgId: string | undefined) {
-  const where = orgId ? sql`WHERE organization_id = ${orgId}` : sql``;
+export async function organizationHealth(orgId: string | undefined, window: DashboardWindow) {
+  const buckets = windowBuckets(window);
+  const from = buckets.from.toISOString();
   const r = await getDb().execute(sql`
-    SELECT organization_id,
-           COUNT(*) FILTER (WHERE status = 'error')::int AS error_count,
-           COUNT(*) FILTER (WHERE status = 'dead_letter')::int AS dead_letter_count,
-           COUNT(*) FILTER (WHERE status IN ('dispatching','processing'))::int AS in_flight_count,
-           MAX(completed_at) AS last_completed_at
-    FROM executions ${where} GROUP BY organization_id`);
-  return { data: r.rows };
+    SELECT o.id AS organization_id, o.name AS organization_name,
+           COUNT(e.id)::int AS total_count,
+           COUNT(e.id) FILTER (WHERE e.status = 'error')::int AS error_count,
+           COUNT(e.id) FILTER (WHERE e.status = 'dead_letter')::int AS dead_letter_count,
+           (SELECT COUNT(*)::int FROM executions x
+             WHERE x.organization_id = o.id AND x.status IN ('dispatching','processing')) AS in_flight_count,
+           (SELECT COUNT(*)::int FROM buffer_windows w
+             WHERE w.organization_id = o.id AND w.state = 'open') AS open_windows,
+           (SELECT MAX(x.completed_at) FROM executions x
+             WHERE x.organization_id = o.id) AS last_completed_at
+    FROM organizations o
+    LEFT JOIN executions e
+           ON e.organization_id = o.id
+          AND COALESCE(e.dispatched_at, e.created_at) >= ${from}::timestamptz
+    ${orgId ? sql`WHERE o.id = ${orgId}` : sql``}
+    GROUP BY o.id, o.name
+    ORDER BY o.name ASC, o.id ASC`);
+  return toOrganizationHealthList({
+    window,
+    from,
+    to: buckets.to.toISOString(),
+    data: (r.rows as Row[]).map((row) => ({
+      ...row,
+      last_completed_at: toIso(row["last_completed_at"]),
+    })),
+  });
 }
 
 export interface AuditFilters {

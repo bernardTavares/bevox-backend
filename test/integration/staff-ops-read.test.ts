@@ -504,3 +504,74 @@ describe("staff reads: audit events", () => {
     expect((await get("/api/v1/staff/audit-events?actor_type=robot")).statusCode).toBe(400);
   });
 });
+
+describe("staff reads: dashboard and organization health", () => {
+  interface Overview {
+    window: string;
+    from: string;
+    to: string;
+    windows: Record<string, number>;
+    open_windows: number;
+    executions: Record<string, number>;
+    total_executions: number;
+    error_rate: number;
+    dead_letters: number;
+    series: Array<{ bucket_start: string; total: number; errors: number }>;
+  }
+
+  it("counts the last 24 hours by default and returns one point per hour", async () => {
+    const res = await get("/api/v1/staff/dashboard/overview");
+    expect(res.statusCode, res.body).toBe(200);
+    const o = res.json() as Overview;
+    expect(o.window).toBe("24h");
+    // The execution of 10 days ago is outside the window.
+    expect(o.total_executions).toBe(5);
+    expect(o.executions).toEqual({ done: 2, error: 1, dead_letter: 1, processing: 1 });
+    expect(o.error_rate).toBeCloseTo(0.4, 5);
+    expect(o.dead_letters).toBe(1);
+    expect(o.windows).toEqual({ closed: 2, open: 1 });
+    expect(o.open_windows).toBe(1);
+    expect(o.series).toHaveLength(24);
+    expect(o.series.reduce((sum, p) => sum + p.total, 0)).toBe(5);
+    expect(o.series.reduce((sum, p) => sum + p.errors, 0)).toBe(2);
+    expect(o.series[0]!.bucket_start).toBe(o.from);
+  });
+
+  it("accepts 7 days, one organization, and rejects another window", async () => {
+    const week = (await get("/api/v1/staff/dashboard/overview?window=7d")).json() as Overview;
+    expect(week.series).toHaveLength(7);
+    expect(week.total_executions).toBe(5);
+
+    const onlyB = (
+      await get(`/api/v1/staff/dashboard/overview?organization_id=${ids.orgB}`)
+    ).json() as Overview;
+    expect(onlyB.total_executions).toBe(1);
+    expect(onlyB.error_rate).toBe(0);
+    expect(onlyB.open_windows).toBe(0);
+
+    expect((await get("/api/v1/staff/dashboard/overview?window=1y")).statusCode).toBe(400);
+  });
+
+  it("reports the health of every organization, with its name", async () => {
+    const res = await get("/api/v1/staff/organization-health");
+    expect(res.statusCode, res.body).toBe(200);
+    const body = res.json() as { window: string; data: Array<Record<string, unknown>> };
+    expect(body.window).toBe("24h");
+    expect(body.data.map((h) => h["organization_name"])).toEqual(["Org Alpha", "Org Beta"]);
+    const alpha = body.data[0]!;
+    expect(alpha["total_count"]).toBe(4);
+    expect(alpha["error_count"]).toBe(1);
+    expect(alpha["dead_letter_count"]).toBe(1);
+    expect(alpha["in_flight_count"]).toBe(1);
+    expect(alpha["open_windows"]).toBe(1);
+    expect(typeof alpha["last_completed_at"]).toBe("string");
+    const beta = body.data[1]!;
+    expect(beta["total_count"]).toBe(1);
+    expect(beta["error_count"]).toBe(0);
+
+    const onlyB = (
+      await get(`/api/v1/staff/organization-health?organization_id=${ids.orgB}`)
+    ).json() as { data: unknown[] };
+    expect(onlyB.data).toHaveLength(1);
+  });
+});

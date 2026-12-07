@@ -12,6 +12,7 @@ import {
   listQuerySchema,
   paginated,
   paginationSchema,
+  windowQuerySchema,
 } from "./schemas.js";
 import * as repo from "./read.repository.js";
 
@@ -20,8 +21,8 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   const B = "/api/v1/staff";
 
   app.get(`${B}/dashboard/overview`, guard, async (req, reply) => {
-    const q = listQuerySchema.parse(req.query);
-    return reply.send(await repo.dashboardOverview(q.organization_id));
+    const q = windowQuerySchema.parse(req.query);
+    return reply.send(await repo.dashboardOverview(q.organization_id, q.window));
   });
 
   app.get(`${B}/executions`, guard, async (req, reply) => {
@@ -90,8 +91,8 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   });
 
   app.get(`${B}/organization-health`, guard, async (req, reply) => {
-    const q = listQuerySchema.parse(req.query);
-    return reply.send(await repo.organizationHealth(q.organization_id));
+    const q = windowQuerySchema.parse(req.query);
+    return reply.send(await repo.organizationHealth(q.organization_id, q.window));
   });
 
   app.get(`${B}/audit-events`, guard, async (req, reply) => {

@@ -12,6 +12,7 @@ import {
   toIso,
   toTrace,
   toWindowDetail,
+  windowBuckets,
 } from "@/modules/staff-ops/read.schemas.js";
 
 const ORG = "0193e45a-c5e4-7000-b000-000000000a01";
@@ -173,5 +174,27 @@ describe("staff read wire format", () => {
     });
     expect(audit.created_at).toBe("2026-12-07T11:00:00.000Z");
     expect(audit.organization_name).toBe("Org Alpha");
+  });
+});
+
+describe("dashboard window buckets", () => {
+  const now = new Date("2026-12-07T15:42:10.000Z");
+
+  it("splits 24h into 24 hourly buckets that end at the current hour", () => {
+    const w = windowBuckets("24h", now);
+    expect(w.stepSeconds).toBe(3600);
+    expect(w.starts).toHaveLength(24);
+    expect(w.starts[0]!.toISOString()).toBe("2026-12-06T16:00:00.000Z");
+    expect(w.starts[23]!.toISOString()).toBe("2026-12-07T15:00:00.000Z");
+    expect(w.from).toEqual(w.starts[0]);
+    expect(w.to).toEqual(now);
+  });
+
+  it("splits 7d into 7 daily buckets in UTC that end today", () => {
+    const w = windowBuckets("7d", now);
+    expect(w.stepSeconds).toBe(86400);
+    expect(w.starts).toHaveLength(7);
+    expect(w.starts[0]!.toISOString()).toBe("2026-12-01T00:00:00.000Z");
+    expect(w.starts[6]!.toISOString()).toBe("2026-12-07T00:00:00.000Z");
   });
 });
