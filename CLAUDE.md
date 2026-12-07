@@ -197,10 +197,10 @@ Config rastreada do harness do Claude Code neste repo. Bootstrapped em
   backend-specific (`backend-route-reviewer`,
   `backend-schema-migration-engineer`, `harness-callback-auditor`,
   `backend-staff-rbac-reviewer`).
-- **`.claude/rules/`** — 7 rules path-bound: `backend-tenancy`,
+- **`.claude/rules/`** — 8 rules path-bound: `backend-tenancy`,
   `backend-routes`, `backend-db`, `backend-workers`, `backend-tests`,
-  `backend-harness-contract`, `backend-stack`. Cada uma cita ADRs canon
-  aplicáveis.
+  `backend-harness-contract`, `backend-stack`, `public-repo-secrets`.
+  Cada uma cita ADRs canon aplicáveis.
 - **`.claude/skills/`** — 2 skills locais: `bevox-knowledge-contribute`
   (clone do harness; propõe PRD/ADR em canon via worktree
   `bevox-knowledge`) e `backend-module-status` (lê

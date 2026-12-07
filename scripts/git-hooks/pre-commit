@@ -1,0 +1,23 @@
+#!/bin/sh
+# Opt-in pre-commit secret scan for this public repository.
+#
+# Enable once per clone (nothing is installed, no dependency is added):
+#   git config core.hooksPath scripts/git-hooks
+#
+# It scans only the staged changes and never prints a matched value
+# (--redact). CI runs the same scanner over the full history on every push
+# and pull request (.github/workflows/secrets.yml), so this hook is a faster
+# local copy of that check, not a replacement for it.
+# Rules and the allowlist procedure: .claude/rules/public-repo-secrets.md
+
+set -eu
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks is not installed, local secret scan skipped (CI enforces it on every push and pull request)." >&2
+  exit 0
+fi
+
+# Run from the top of the working tree so .gitleaksignore is picked up.
+cd "$(git rev-parse --show-toplevel)"
+
+exec gitleaks git --pre-commit --staged --redact --no-banner --verbose
