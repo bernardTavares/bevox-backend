@@ -22,9 +22,11 @@ import {
 
 import {
   deleteRefreshToken,
+  deleteRefreshTokenByHash,
   endImpersonation,
   findActiveImpersonation,
   findActiveStaffByEmail,
+  findActiveStaffById,
   findValidRefreshToken,
   getStaffAuthSecretsById,
   insertAuditEvent,
@@ -33,6 +35,7 @@ import {
   organizationExists,
   touchLastLogin,
 } from "./repository.js";
+import type { StaffMe } from "./schemas.js";
 
 export interface SessionTokens {
   access_token: string;
@@ -99,6 +102,33 @@ export async function refreshStaffSession(input: { refreshToken: string }): Prom
   // Rotação: invalida o antigo ANTES de emitir o novo.
   await deleteRefreshToken(row.id);
   return issueSession({ staffId: row.staff_id, role: row.role });
+}
+
+/**
+ * POST /api/v1/staff/sessions/logout. Holding the refresh token is what
+ * authorizes revoking it; an access token already issued stays valid until
+ * it expires.
+ */
+export async function logoutStaffSession(input: { refreshToken: string }): Promise<void> {
+  await deleteRefreshTokenByHash(hashStaffRefreshToken(input.refreshToken));
+}
+
+/** GET /api/v1/staff/me. */
+export async function getStaffProfile(input: {
+  staffId: string;
+  impersonationId?: string;
+}): Promise<StaffMe> {
+  const row = await findActiveStaffById(input.staffId);
+  if (!row) {
+    throw errors.unauthenticated("Staff account is not active");
+  }
+  return {
+    staff_id: row.id,
+    email: row.email,
+    full_name: row.full_name,
+    role: row.role,
+    impersonation_id: input.impersonationId ?? null,
+  };
 }
 
 /** POST /api/v1/staff/impersonation/:organization_id/start */

@@ -139,6 +139,29 @@ export async function deleteRefreshToken(id: string): Promise<void> {
   await getDb().execute(sql`DELETE FROM staff_refresh_tokens WHERE id = ${id}`);
 }
 
+/** Logout: the hash is all the caller has. Deleting nothing is not an error. */
+export async function deleteRefreshTokenByHash(tokenSha256: string): Promise<void> {
+  await getDb().execute(sql`DELETE FROM staff_refresh_tokens WHERE token_sha256 = ${tokenSha256}`);
+}
+
+export interface StaffProfileRow {
+  id: string;
+  email: string;
+  full_name: string;
+  role: "bevox_admin" | "bevox_support" | "bevox_observer";
+}
+
+/** Read straight from the database, so a deactivated account is refused at once. */
+export async function findActiveStaffById(staffId: string): Promise<StaffProfileRow | null> {
+  const res = await getDb().execute(
+    sql`SELECT id, email, full_name, role
+          FROM staff_accounts
+         WHERE id = ${staffId} AND active = true
+         LIMIT 1`,
+  );
+  return (res.rows[0] as StaffProfileRow | undefined) ?? null;
+}
+
 export async function organizationExists(orgId: string): Promise<boolean> {
   const res = await getDb().execute(sql`SELECT 1 FROM organizations WHERE id = ${orgId} LIMIT 1`);
   return res.rows.length > 0;

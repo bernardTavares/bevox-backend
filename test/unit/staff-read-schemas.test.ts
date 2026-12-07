@@ -1,0 +1,200 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { describe, expect, it } from "vitest";
+
+import {
+  EXECUTION_STATUSES,
+  toAuditEvent,
+  toExecutionDetail,
+  toExecutionSummary,
+  toIso,
+  toTrace,
+  toWindowDetail,
+  windowBuckets,
+} from "@/modules/staff-ops/read.schemas.js";
+
+const ORG = "0193e45a-c5e4-7000-b000-000000000a01";
+const EXEC = "0193e45a-c5e4-7000-b000-000000000e01";
+const CONV = "0193e45a-c5e4-7000-b000-000000000c01";
+
+const executionRow = {
+  id: EXEC,
+  organization_id: ORG,
+  organization_name: "Org Alpha",
+  conversation_id: CONV,
+  conversation_key: "channel:wa:acc:1",
+  buffer_window_id: null,
+  execution_mode: "autonomous_supervised",
+  status: "done",
+  processing_timeout_ms: 120000,
+  original_execution_id: null,
+  dispatched_at: new Date("2026-12-07T10:00:00.000Z"),
+  timeout_at: null,
+  completed_at: new Date("2026-12-07T10:00:02.500Z"),
+  created_at: new Date("2026-12-07T09:59:59.000Z"),
+  updated_at: new Date("2026-12-07T10:00:02.500Z"),
+  // Columns the contract does not declare:
+  execution_token_hash: "must-not-leave",
+  processing_endpoint_url: "http://internal.example",
+  result_payload: { intents: [{ name: "question" }] },
+};
+
+describe("staff read wire format", () => {
+  it("drops columns the contract does not declare", () => {
+    const out = toExecutionSummary(executionRow);
+    expect(out).not.toHaveProperty("execution_token_hash");
+    expect(out).not.toHaveProperty("processing_endpoint_url");
+    expect(out).not.toHaveProperty("result_payload");
+    expect(out.organization_name).toBe("Org Alpha");
+  });
+
+  it("writes timestamps as ISO 8601 in UTC and computes the duration", () => {
+    const out = toExecutionSummary(executionRow);
+    expect(out.dispatched_at).toBe("2026-12-07T10:00:00.000Z");
+    expect(out.completed_at).toBe("2026-12-07T10:00:02.500Z");
+    expect(out.timeout_at).toBeNull();
+    expect(out.duration_ms).toBe(2500);
+    expect(toExecutionSummary({ ...executionRow, completed_at: null }).duration_ms).toBeNull();
+  });
+
+  it("converts a timestamp given as text and rejects what is not a date", () => {
+    expect(toIso("2026-12-07T07:00:00-03:00")).toBe("2026-12-07T10:00:00.000Z");
+    expect(toIso(null)).toBeNull();
+    expect(toIso("not a date")).toBeNull();
+  });
+
+  it("fails as an internal error, not as invalid input, on an unexpected row", () => {
+    let thrown: unknown;
+    try {
+      toExecutionSummary({ ...executionRow, status: "not-a-status" });
+    } catch (err) {
+      thrown = err;
+    }
+    expect((thrown as { code?: string }).code).toBe("INTERNAL");
+  });
+
+  it("lists exactly the statuses the executions table accepts", () => {
+    const schemaPath = resolve(
+      fileURLToPath(new URL(".", import.meta.url)),
+      "../../db/schema/executions.ts",
+    );
+    const source = readFileSync(schemaPath, "utf8");
+    const check = /table\.status\} IN \(([^)]*)\)/.exec(source);
+    expect(check, "status check constraint not found").not.toBeNull();
+    const inDatabase = [...check![1]!.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]!);
+    expect([...EXECUTION_STATUSES].sort()).toEqual(inDatabase.sort());
+  });
+
+  it("builds the execution detail with payload, attempts and manual actions", () => {
+    const out = toExecutionDetail(executionRow, [
+      {
+        id: "0193e45a-c5e4-7000-b000-000000000f01",
+        action_type: "replay",
+        reason: "endpoint is back",
+        actor_staff_id: "0193e45a-c5e4-7000-b000-00000000a001",
+        buffer_window_id: null,
+        request_payload_json: null,
+        result_snapshot_json: { new_execution_id: EXEC },
+        created_at: new Date("2026-12-07T11:00:00.000Z"),
+        organization_id: ORG,
+      },
+    ]);
+    expect(out.result_payload).toEqual({ intents: [{ name: "question" }] });
+    expect(out.attempts).toEqual([]);
+    expect(out.manual_actions).toHaveLength(1);
+    expect(out.manual_actions[0]).not.toHaveProperty("organization_id");
+    expect(out.manual_actions[0]!.created_at).toBe("2026-12-07T11:00:00.000Z");
+  });
+
+  it("builds the window detail with its messages", () => {
+    const out = toWindowDetail(
+      {
+        id: "0193e45a-c5e4-7000-b000-0000000000b1",
+        organization_id: ORG,
+        organization_name: "Org Alpha",
+        channel_connection_id: null,
+        conversation_id: CONV,
+        conversation_key: "channel:wa:acc:1",
+        window_sequence: 3,
+        state: "closed",
+        opened_at: new Date("2026-12-07T10:00:00.000Z"),
+        cutoff_at: new Date("2026-12-07T10:00:08.000Z"),
+        closed_at: new Date("2026-12-07T10:00:08.100Z"),
+        message_count: 1,
+        latest_execution_id: EXEC,
+        latest_execution_status: "done",
+      },
+      [
+        {
+          id: "0193e45a-c5e4-7000-b000-0000000000d1",
+          external_message_id: "wamid.1",
+          direction: "incoming",
+          content_text: "hello",
+          message_created_at: new Date("2026-12-07T10:00:00.000Z"),
+          has_media: false,
+          sender_snapshot_json: { phone: "must-not-leave" },
+        },
+      ],
+    );
+    expect(out.opened_at).toBe("2026-12-07T10:00:00.000Z");
+    expect(out.messages).toHaveLength(1);
+    expect(out.messages[0]).not.toHaveProperty("sender_snapshot_json");
+  });
+
+  it("builds a trace and an audit event", () => {
+    const trace = toTrace({
+      id: "0193e45a-c5e4-7000-b000-000000000071",
+      step_type: "tool_call",
+      step_name: "search-faq",
+      input_json: { query: "hours" },
+      output_json: null,
+      duration_ms: 88,
+      created_at: new Date("2026-12-07T10:00:01.000Z"),
+      is_critical: false,
+    });
+    expect(trace).not.toHaveProperty("is_critical");
+    expect(trace.duration_ms).toBe(88);
+
+    const audit = toAuditEvent({
+      id: "0193e45a-c5e4-7000-b000-0000000000a9",
+      organization_id: ORG,
+      organization_name: "Org Alpha",
+      entity_type: "execution",
+      entity_id: EXEC,
+      action: "replay",
+      actor_type: "user",
+      actor_id: null,
+      reason_text: "endpoint is back",
+      before_json: null,
+      after_json: { actor_staff_id: "x" },
+      execution_id: EXEC,
+      created_at: new Date("2026-12-07T11:00:00.000Z"),
+    });
+    expect(audit.created_at).toBe("2026-12-07T11:00:00.000Z");
+    expect(audit.organization_name).toBe("Org Alpha");
+  });
+});
+
+describe("dashboard window buckets", () => {
+  const now = new Date("2026-12-07T15:42:10.000Z");
+
+  it("splits 24h into 24 hourly buckets that end at the current hour", () => {
+    const w = windowBuckets("24h", now);
+    expect(w.stepSeconds).toBe(3600);
+    expect(w.starts).toHaveLength(24);
+    expect(w.starts[0]!.toISOString()).toBe("2026-12-06T16:00:00.000Z");
+    expect(w.starts[23]!.toISOString()).toBe("2026-12-07T15:00:00.000Z");
+    expect(w.from).toEqual(w.starts[0]);
+    expect(w.to).toEqual(now);
+  });
+
+  it("splits 7d into 7 daily buckets in UTC that end today", () => {
+    const w = windowBuckets("7d", now);
+    expect(w.stepSeconds).toBe(86400);
+    expect(w.starts).toHaveLength(7);
+    expect(w.starts[0]!.toISOString()).toBe("2026-12-01T00:00:00.000Z");
+    expect(w.starts[6]!.toISOString()).toBe("2026-12-07T00:00:00.000Z");
+  });
+});

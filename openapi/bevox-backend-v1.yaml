@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.11.0
+  version: 1.12.0
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -31,9 +31,11 @@ tags:
     description: Sessões e impersonation de staff Bevox (ADR-013)
   - name: staff-ops
     description: |
-      Ops cross-org (painel staff) (Módulo 17, B4) — reads (qualquer role staff),
-      SSE realtime e 6 ações manuais (bevox_admin|bevox_support; observer
-      NÃO). Reconciliação own-domain do orchestration-service (ADR-019).
+      Cross-org operations for the staff panel (Module 17, B4). Reads (any
+      staff role), each answering a declared format (components `Staff*`);
+      the audit export is bevox_admin only. Realtime SSE and 7 manual
+      actions (bevox_admin|bevox_support; not observer). Own-domain
+      reconciliation of the orchestration service (ADR-019).
   - name: webhooks
     description: Webhooks de provedores externos
   - name: organizations
@@ -217,6 +219,396 @@ components:
     ImpersonationResult:
       type: object
       additionalProperties: true
+    StaffLogout:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+          minLength: 1
+          maxLength: 200
+    StaffMe:
+      type: object
+      required: [staff_id, email, full_name, role, impersonation_id]
+      properties:
+        staff_id: { type: string, format: uuid }
+        email: { type: string }
+        full_name: { type: string }
+        role:
+          type: string
+          enum: [bevox_admin, bevox_support, bevox_observer]
+        impersonation_id: { type: [string, "null"], format: uuid }
+    StaffPagination:
+      type: object
+      required: [page, per_page, total, total_pages]
+      properties:
+        page: { type: integer, minimum: 1 }
+        per_page: { type: integer, minimum: 1, maximum: 100 }
+        total: { type: integer, minimum: 0 }
+        total_pages: { type: integer, minimum: 1 }
+    StaffExecutionSummary:
+      type: object
+      description: An execution as staff reads it. Carries neither the token hash nor the processing endpoint.
+      required:
+        - id
+        - organization_id
+        - organization_name
+        - conversation_id
+        - conversation_key
+        - buffer_window_id
+        - execution_mode
+        - status
+        - processing_timeout_ms
+        - original_execution_id
+        - dispatched_at
+        - timeout_at
+        - completed_at
+        - created_at
+        - updated_at
+        - duration_ms
+      properties:
+        id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        organization_name: { type: string }
+        conversation_id: { type: string, format: uuid }
+        conversation_key: { type: [string, "null"] }
+        buffer_window_id: { type: [string, "null"], format: uuid }
+        execution_mode:
+          type: string
+          enum: [manual_assisted, copilot, autonomous_supervised]
+        status:
+          type: string
+          enum:
+            - pending
+            - dispatching
+            - processing
+            - waiting_input
+            - completing
+            - waiting_approval
+            - done
+            - error
+            - timeout
+            - cancelled
+            - dead_letter
+            - rejected
+            - expired
+        processing_timeout_ms: { type: integer }
+        original_execution_id: { type: [string, "null"], format: uuid }
+        dispatched_at: { type: [string, "null"], format: date-time }
+        timeout_at: { type: [string, "null"], format: date-time }
+        completed_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        duration_ms:
+          type: [integer, "null"]
+          description: From dispatch to completion; null while either time is missing.
+    StaffManualAction:
+      type: object
+      required:
+        - id
+        - action_type
+        - reason
+        - actor_staff_id
+        - buffer_window_id
+        - request_payload_json
+        - result_snapshot_json
+        - created_at
+      properties:
+        id: { type: string, format: uuid }
+        action_type: { type: string }
+        reason: { type: string }
+        actor_staff_id: { type: string }
+        buffer_window_id: { type: [string, "null"], format: uuid }
+        request_payload_json: {}
+        result_snapshot_json: {}
+        created_at: { type: string, format: date-time }
+    StaffExecutionDetail:
+      allOf:
+        - $ref: "#/components/schemas/StaffExecutionSummary"
+        - type: object
+          required: [result_payload, attempts, manual_actions]
+          properties:
+            result_payload: {}
+            attempts:
+              type: array
+              description: Empty until the backend records attempts.
+              items:
+                type: object
+                additionalProperties: true
+            manual_actions:
+              type: array
+              items:
+                $ref: "#/components/schemas/StaffManualAction"
+    StaffExecutionEnvelope:
+      type: object
+      required: [execution]
+      properties:
+        execution:
+          $ref: "#/components/schemas/StaffExecutionDetail"
+    StaffExecutionPage:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/StaffExecutionSummary"
+        pagination:
+          $ref: "#/components/schemas/StaffPagination"
+    StaffExecutionList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/StaffExecutionSummary"
+    StaffWindowSummary:
+      type: object
+      required:
+        - id
+        - organization_id
+        - organization_name
+        - channel_connection_id
+        - conversation_id
+        - conversation_key
+        - window_sequence
+        - state
+        - opened_at
+        - cutoff_at
+        - closed_at
+        - message_count
+        - latest_execution_id
+        - latest_execution_status
+      properties:
+        id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        organization_name: { type: string }
+        channel_connection_id: { type: [string, "null"], format: uuid }
+        conversation_id: { type: [string, "null"], format: uuid }
+        conversation_key: { type: string }
+        window_sequence: { type: integer }
+        state: { type: string }
+        opened_at: { type: string, format: date-time }
+        cutoff_at: { type: [string, "null"], format: date-time }
+        closed_at: { type: [string, "null"], format: date-time }
+        message_count: { type: integer, minimum: 0 }
+        latest_execution_id: { type: [string, "null"], format: uuid }
+        latest_execution_status:
+          type: [string, "null"]
+          description: |
+            With a linked execution, its current status. Without one, the
+            outcome stored on the window (for example `skipped_owner`).
+    StaffMessage:
+      type: object
+      required: [id, external_message_id, direction, content_text, message_created_at, has_media]
+      properties:
+        id: { type: string, format: uuid }
+        external_message_id: { type: string }
+        direction: { type: string }
+        content_text: { type: [string, "null"] }
+        message_created_at: { type: [string, "null"], format: date-time }
+        has_media: { type: boolean }
+    StaffWindowDetail:
+      allOf:
+        - $ref: "#/components/schemas/StaffWindowSummary"
+        - type: object
+          required: [messages]
+          properties:
+            messages:
+              type: array
+              description: The messages of the conversation, oldest first; at most the 500 most recent.
+              items:
+                $ref: "#/components/schemas/StaffMessage"
+    StaffWindowEnvelope:
+      type: object
+      required: [window]
+      properties:
+        window:
+          $ref: "#/components/schemas/StaffWindowDetail"
+    StaffWindowPage:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/StaffWindowSummary"
+        pagination:
+          $ref: "#/components/schemas/StaffPagination"
+    StaffTrace:
+      type: object
+      required: [id, step_type, step_name, input_json, output_json, duration_ms, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        step_type: { type: string }
+        step_name: { type: string }
+        input_json: {}
+        output_json: {}
+        duration_ms: { type: [integer, "null"] }
+        created_at: { type: string, format: date-time }
+    StaffTraceList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/StaffTrace"
+    StaffIntents:
+      type: object
+      required: [data, last_intent]
+      properties:
+        data:
+          type: array
+          items: {}
+        last_intent: { type: [string, "null"] }
+    StaffDashboardOverview:
+      type: object
+      required:
+        - window
+        - from
+        - to
+        - windows
+        - open_windows
+        - executions
+        - total_executions
+        - error_rate
+        - dead_letters
+        - series
+      properties:
+        window:
+          type: string
+          enum: [24h, 7d]
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        windows:
+          type: object
+          description: Buffer windows by state, as they are now (not limited to the window).
+          additionalProperties: { type: integer, minimum: 0 }
+        open_windows:
+          type: integer
+          minimum: 0
+          description: Buffer windows open now (not limited to the window).
+        executions:
+          type: object
+          description: Executions by status, inside the window.
+          additionalProperties: { type: integer, minimum: 0 }
+        total_executions:
+          type: integer
+          minimum: 0
+          description: Executions inside the window.
+        error_rate:
+          type: number
+          description: (error + dead_letter) / total, inside the window; 0 when the window has no execution.
+        dead_letters:
+          type: integer
+          minimum: 0
+          description: Executions in dead_letter now (not limited to the window).
+        series:
+          type: array
+          description: One point per hour (24h) or per UTC day (7d), inside the window.
+          items:
+            type: object
+            required: [bucket_start, total, errors]
+            properties:
+              bucket_start: { type: string, format: date-time }
+              total: { type: integer, minimum: 0 }
+              errors: { type: integer, minimum: 0 }
+    StaffOrganizationHealth:
+      type: object
+      required:
+        - organization_id
+        - organization_name
+        - total_count
+        - error_count
+        - dead_letter_count
+        - in_flight_count
+        - open_windows
+        - last_completed_at
+      properties:
+        organization_id: { type: string, format: uuid }
+        organization_name: { type: string }
+        total_count: { type: integer, minimum: 0, description: Executions inside the window. }
+        error_count: { type: integer, minimum: 0, description: Executions in error, inside the window. }
+        dead_letter_count:
+          type: integer
+          minimum: 0
+          description: Executions in dead_letter, inside the window.
+        in_flight_count:
+          type: integer
+          minimum: 0
+          description: Executions dispatching or processing now (not limited to the window).
+        open_windows:
+          type: integer
+          minimum: 0
+          description: Buffer windows open now (not limited to the window).
+        last_completed_at:
+          type: [string, "null"]
+          format: date-time
+          description: Last completion of any execution of the organization (not limited to the window).
+    StaffOrganizationHealthList:
+      type: object
+      required: [window, from, to, data]
+      properties:
+        window:
+          type: string
+          enum: [24h, 7d]
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/StaffOrganizationHealth"
+    StaffAuditEvent:
+      type: object
+      required:
+        - id
+        - organization_id
+        - organization_name
+        - entity_type
+        - entity_id
+        - action
+        - actor_type
+        - actor_id
+        - reason_text
+        - before_json
+        - after_json
+        - execution_id
+        - created_at
+      properties:
+        id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        organization_name: { type: string }
+        entity_type: { type: string }
+        entity_id: { type: [string, "null"], format: uuid }
+        action: { type: string }
+        actor_type: { type: string }
+        actor_id: { type: [string, "null"], format: uuid }
+        reason_text: { type: [string, "null"] }
+        before_json: {}
+        after_json: {}
+        execution_id: { type: [string, "null"], format: uuid }
+        created_at: { type: string, format: date-time }
+    StaffAuditEventPage:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/StaffAuditEvent"
+        pagination:
+          $ref: "#/components/schemas/StaffPagination"
+    StaffAuditExport:
+      type: object
+      required: [data, count]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/StaffAuditEvent"
+        count: { type: integer, minimum: 0 }
     MetaApiEventEnvelope:
       type: object
       required: [event_id, event_type, occurred_at, data]
@@ -590,6 +982,39 @@ paths:
                 $ref: "#/components/schemas/StaffTokens"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/staff/sessions/logout:
+    post:
+      tags: [staff]
+      summary: End a staff session (revokes the refresh token)
+      description: |
+        Whoever holds the refresh token can revoke it. The answer is the same
+        for an unknown or already revoked token. An access token already
+        issued stays valid until it expires.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StaffLogout"
+      responses:
+        "204":
+          description: Session ended
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /api/v1/staff/me:
+    get:
+      tags: [staff]
+      summary: The staff account behind the token
+      security:
+        - staffBearer: []
+      responses:
+        "200":
+          description: Staff account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffMe"
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /api/v1/staff/impersonation/{organization_id}/start:
     post:
       tags: [staff]
@@ -646,14 +1071,23 @@ paths:
           description: Filtro opcional por organization_id (cross-org se ausente).
           schema:
             type: string
+            format: uuid
+        - name: window
+          in: query
+          required: false
+          description: Period of the totals and of the series.
+          schema:
+            type: string
+            enum: [24h, 7d]
+            default: 24h
       responses:
         "200":
           description: Agregados do dashboard ops
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/StaffDashboardOverview"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
   /api/v1/staff/executions:
@@ -668,11 +1102,33 @@ paths:
           required: false
           schema:
             type: string
+            format: uuid
         - name: status
           in: query
           required: false
           schema:
             type: string
+            maxLength: 40
+        - name: conversation_key
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 300
+        - name: date_from
+          in: query
+          required: false
+          description: Dispatch time (creation time when not dispatched) at or after this instant.
+          schema:
+            type: string
+            format: date-time
+        - name: date_to
+          in: query
+          required: false
+          description: Dispatch time (creation time when not dispatched) at or before this instant.
+          schema:
+            type: string
+            format: date-time
         - name: page
           in: query
           required: false
@@ -692,8 +1148,8 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/StaffExecutionPage"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
   /api/v1/staff/executions/{id}:
@@ -704,14 +1160,21 @@ paths:
         - staffBearer: []
       parameters:
         - $ref: "#/components/parameters/ResourceId"
+        - name: organization_id
+          in: query
+          required: false
+          description: Optional scope; the read finds nothing outside this organization.
+          schema:
+            type: string
+            format: uuid
       responses:
         "200":
           description: Execução
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/StaffExecutionEnvelope"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -723,14 +1186,21 @@ paths:
         - staffBearer: []
       parameters:
         - $ref: "#/components/parameters/ResourceId"
+        - name: organization_id
+          in: query
+          required: false
+          description: Optional scope; the read finds nothing outside this organization.
+          schema:
+            type: string
+            format: uuid
       responses:
         "200":
           description: Traces da execução
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/StaffTraceList"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
   /api/v1/staff/executions/{id}/reasoning:
@@ -741,14 +1211,21 @@ paths:
         - staffBearer: []
       parameters:
         - $ref: "#/components/parameters/ResourceId"
+        - name: organization_id
+          in: query
+          required: false
+          description: Optional scope; the read finds nothing outside this organization.
+          schema:
+            type: string
+            format: uuid
       responses:
         "200":
           description: Reasoning da execução
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/StaffTraceList"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -760,14 +1237,21 @@ paths:
         - staffBearer: []
       parameters:
         - $ref: "#/components/parameters/ResourceId"
+        - name: organization_id
+          in: query
+          required: false
+          description: Optional scope; the read finds nothing outside this organization.
+          schema:
+            type: string
+            format: uuid
       responses:
         "200":
           description: Intents da execução
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/StaffIntents"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -779,14 +1263,21 @@ paths:
         - staffBearer: []
       parameters:
         - $ref: "#/components/parameters/ResourceId"
+        - name: organization_id
+          in: query
+          required: false
+          description: Optional scope; the read finds nothing outside this organization.
+          schema:
+            type: string
+            format: uuid
       responses:
         "200":
           description: Execuções da conversa
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/StaffExecutionList"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
   /api/v1/staff/windows:
@@ -801,6 +1292,34 @@ paths:
           required: false
           schema:
             type: string
+            format: uuid
+        - name: status
+          in: query
+          required: false
+          description: The state of the window (for example `open`).
+          schema:
+            type: string
+            maxLength: 40
+        - name: conversation_key
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 300
+        - name: date_from
+          in: query
+          required: false
+          description: Window created at or after this instant.
+          schema:
+            type: string
+            format: date-time
+        - name: date_to
+          in: query
+          required: false
+          description: Window created at or before this instant.
+          schema:
+            type: string
+            format: date-time
         - name: page
           in: query
           required: false
@@ -820,8 +1339,8 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/StaffWindowPage"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
   /api/v1/staff/windows/{id}:
@@ -832,14 +1351,21 @@ paths:
         - staffBearer: []
       parameters:
         - $ref: "#/components/parameters/ResourceId"
+        - name: organization_id
+          in: query
+          required: false
+          description: Optional scope; the read finds nothing outside this organization.
+          schema:
+            type: string
+            format: uuid
       responses:
         "200":
           description: Window
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/StaffWindowEnvelope"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -855,6 +1381,13 @@ paths:
           required: false
           schema:
             type: string
+            format: uuid
+        - name: conversation_key
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 300
         - name: page
           in: query
           required: false
@@ -874,8 +1407,8 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/StaffExecutionPage"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
   /api/v1/staff/organization-health:
@@ -890,14 +1423,23 @@ paths:
           required: false
           schema:
             type: string
+            format: uuid
+        - name: window
+          in: query
+          required: false
+          description: Period of the counts marked as inside the window.
+          schema:
+            type: string
+            enum: [24h, 7d]
+            default: 24h
       responses:
         "200":
           description: Indicadores de saúde por organization
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/StaffOrganizationHealthList"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
   /api/v1/staff/audit-events:
@@ -912,21 +1454,51 @@ paths:
           required: false
           schema:
             type: string
+            format: uuid
         - name: entity_type
           in: query
           required: false
           schema:
             type: string
+            maxLength: 80
         - name: entity_id
           in: query
           required: false
           schema:
             type: string
+            format: uuid
         - name: actor_id
           in: query
           required: false
           schema:
             type: string
+            format: uuid
+        - name: actor_type
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [user, ai, system, webhook]
+        - name: action
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 120
+        - name: date_from
+          in: query
+          required: false
+          description: Event created at or after this instant.
+          schema:
+            type: string
+            format: date-time
+        - name: date_to
+          in: query
+          required: false
+          description: Event created at or before this instant.
+          schema:
+            type: string
+            format: date-time
         - name: page
           in: query
           required: false
@@ -946,8 +1518,99 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/StaffAuditEventPage"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/staff/audit-events/export:
+    get:
+      tags: [staff-ops]
+      summary: Export the audit trail of one organization (bevox_admin)
+      description: |
+        The same filters as the list, without paging, up to 10,000 rows. When
+        more rows match, the answer is 400 `INVALID_INPUT` with
+        `details.max_rows` and no partial export is sent: narrow the filters.
+        The file comes as an attachment (`Content-Disposition`). CSV has one
+        header line with the columns `created_at`, `organization_id`,
+        `organization_name`, `entity_type`, `entity_id`, `action`,
+        `actor_type`, `actor_id`, `reason_text`, `execution_id`,
+        `before_json`, `after_json`; JSON values are serialized in their
+        cell. Each export writes an `audit.exported` audit event in the
+        exported organization, with `actor_id` null and the staff id in
+        `after_json.actor_staff_id`. A CSV cell that starts with `=`, `+`,
+        `-`, `@`, a tab or a carriage return is prefixed with `'` so that a
+        spreadsheet does not run it as a formula.
+      security:
+        - staffBearer: []
+      parameters:
+        - name: organization_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [csv, json]
+            default: csv
+        - name: entity_type
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 80
+        - name: entity_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: actor_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: actor_type
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [user, ai, system, webhook]
+        - name: action
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 120
+        - name: date_from
+          in: query
+          required: false
+          description: Event created at or after this instant.
+          schema:
+            type: string
+            format: date-time
+        - name: date_to
+          in: query
+          required: false
+          description: Event created at or before this instant.
+          schema:
+            type: string
+            format: date-time
+      responses:
+        "200":
+          description: The audit trail, as an attachment
+          content:
+            text/csv:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffAuditExport"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
   /api/v1/staff/realtime/events:

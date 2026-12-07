@@ -205,6 +205,87 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/staff/sessions/logout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * End a staff session (revokes the refresh token)
+         * @description Whoever holds the refresh token can revoke it. The answer is the same
+         *     for an unknown or already revoked token. An access token already
+         *     issued stays valid until it expires.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffLogout"];
+                };
+            };
+            responses: {
+                /** @description Session ended */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                400: components["responses"]["BadRequest"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The staff account behind the token */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Staff account */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffMe"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/staff/impersonation/{organization_id}/start": {
         parameters: {
             query?: never;
@@ -306,6 +387,8 @@ export interface paths {
                 query?: {
                     /** @description Filtro opcional por organization_id (cross-org se ausente). */
                     organization_id?: string;
+                    /** @description Period of the totals and of the series. */
+                    window?: "24h" | "7d";
                 };
                 header?: never;
                 path?: never;
@@ -319,11 +402,10 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": {
-                            [key: string]: unknown;
-                        };
+                        "application/json": components["schemas"]["StaffDashboardOverview"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
             };
@@ -349,6 +431,11 @@ export interface paths {
                 query?: {
                     organization_id?: string;
                     status?: string;
+                    conversation_key?: string;
+                    /** @description Dispatch time (creation time when not dispatched) at or after this instant. */
+                    date_from?: string;
+                    /** @description Dispatch time (creation time when not dispatched) at or before this instant. */
+                    date_to?: string;
                     page?: number;
                     per_page?: number;
                 };
@@ -364,11 +451,10 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": {
-                            [key: string]: unknown;
-                        };
+                        "application/json": components["schemas"]["StaffExecutionPage"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
             };
@@ -391,7 +477,10 @@ export interface paths {
         /** Detalhe de execução */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Optional scope; the read finds nothing outside this organization. */
+                    organization_id?: string;
+                };
                 header?: never;
                 path: {
                     id: components["parameters"]["ResourceId"];
@@ -406,11 +495,10 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": {
-                            [key: string]: unknown;
-                        };
+                        "application/json": components["schemas"]["StaffExecutionEnvelope"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
@@ -434,7 +522,10 @@ export interface paths {
         /** Traces de execução */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Optional scope; the read finds nothing outside this organization. */
+                    organization_id?: string;
+                };
                 header?: never;
                 path: {
                     id: components["parameters"]["ResourceId"];
@@ -449,11 +540,10 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": {
-                            [key: string]: unknown;
-                        };
+                        "application/json": components["schemas"]["StaffTraceList"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
             };
@@ -476,7 +566,10 @@ export interface paths {
         /** Reasoning da execução */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Optional scope; the read finds nothing outside this organization. */
+                    organization_id?: string;
+                };
                 header?: never;
                 path: {
                     id: components["parameters"]["ResourceId"];
@@ -491,11 +584,10 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": {
-                            [key: string]: unknown;
-                        };
+                        "application/json": components["schemas"]["StaffTraceList"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
@@ -519,7 +611,10 @@ export interface paths {
         /** Intents da execução */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Optional scope; the read finds nothing outside this organization. */
+                    organization_id?: string;
+                };
                 header?: never;
                 path: {
                     id: components["parameters"]["ResourceId"];
@@ -534,11 +629,10 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": {
-                            [key: string]: unknown;
-                        };
+                        "application/json": components["schemas"]["StaffIntents"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
@@ -562,7 +656,10 @@ export interface paths {
         /** Execuções de uma conversa */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Optional scope; the read finds nothing outside this organization. */
+                    organization_id?: string;
+                };
                 header?: never;
                 path: {
                     id: components["parameters"]["ResourceId"];
@@ -577,11 +674,10 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": {
-                            [key: string]: unknown;
-                        };
+                        "application/json": components["schemas"]["StaffExecutionList"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
             };
@@ -606,6 +702,13 @@ export interface paths {
             parameters: {
                 query?: {
                     organization_id?: string;
+                    /** @description The state of the window (for example `open`). */
+                    status?: string;
+                    conversation_key?: string;
+                    /** @description Window created at or after this instant. */
+                    date_from?: string;
+                    /** @description Window created at or before this instant. */
+                    date_to?: string;
                     page?: number;
                     per_page?: number;
                 };
@@ -621,11 +724,10 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": {
-                            [key: string]: unknown;
-                        };
+                        "application/json": components["schemas"]["StaffWindowPage"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
             };
@@ -648,7 +750,10 @@ export interface paths {
         /** Detalhe de buffer window */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Optional scope; the read finds nothing outside this organization. */
+                    organization_id?: string;
+                };
                 header?: never;
                 path: {
                     id: components["parameters"]["ResourceId"];
@@ -663,11 +768,10 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": {
-                            [key: string]: unknown;
-                        };
+                        "application/json": components["schemas"]["StaffWindowEnvelope"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
@@ -693,6 +797,7 @@ export interface paths {
             parameters: {
                 query?: {
                     organization_id?: string;
+                    conversation_key?: string;
                     page?: number;
                     per_page?: number;
                 };
@@ -708,11 +813,10 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": {
-                            [key: string]: unknown;
-                        };
+                        "application/json": components["schemas"]["StaffExecutionPage"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
             };
@@ -737,6 +841,8 @@ export interface paths {
             parameters: {
                 query?: {
                     organization_id?: string;
+                    /** @description Period of the counts marked as inside the window. */
+                    window?: "24h" | "7d";
                 };
                 header?: never;
                 path?: never;
@@ -750,11 +856,10 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": {
-                            [key: string]: unknown;
-                        };
+                        "application/json": components["schemas"]["StaffOrganizationHealthList"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
             };
@@ -782,6 +887,12 @@ export interface paths {
                     entity_type?: string;
                     entity_id?: string;
                     actor_id?: string;
+                    actor_type?: "user" | "ai" | "system" | "webhook";
+                    action?: string;
+                    /** @description Event created at or after this instant. */
+                    date_from?: string;
+                    /** @description Event created at or before this instant. */
+                    date_to?: string;
                     page?: number;
                     per_page?: number;
                 };
@@ -797,11 +908,77 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": {
-                            [key: string]: unknown;
-                        };
+                        "application/json": components["schemas"]["StaffAuditEventPage"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/audit-events/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export the audit trail of one organization (bevox_admin)
+         * @description The same filters as the list, without paging, up to 10,000 rows. When
+         *     more rows match, the answer is 400 `INVALID_INPUT` with
+         *     `details.max_rows` and no partial export is sent: narrow the filters.
+         *     The file comes as an attachment (`Content-Disposition`). CSV has one
+         *     header line with the columns `created_at`, `organization_id`,
+         *     `organization_name`, `entity_type`, `entity_id`, `action`,
+         *     `actor_type`, `actor_id`, `reason_text`, `execution_id`,
+         *     `before_json`, `after_json`; JSON values are serialized in their
+         *     cell. Each export writes an `audit.exported` audit event in the
+         *     exported organization, with `actor_id` null and the staff id in
+         *     `after_json.actor_staff_id`. A CSV cell that starts with `=`, `+`,
+         *     `-`, `@`, a tab or a carriage return is prefixed with `'` so that a
+         *     spreadsheet does not run it as a formula.
+         */
+        get: {
+            parameters: {
+                query: {
+                    organization_id: string;
+                    format?: "csv" | "json";
+                    entity_type?: string;
+                    entity_id?: string;
+                    actor_id?: string;
+                    actor_type?: "user" | "ai" | "system" | "webhook";
+                    action?: string;
+                    /** @description Event created at or after this instant. */
+                    date_from?: string;
+                    /** @description Event created at or before this instant. */
+                    date_to?: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The audit trail, as an attachment */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "text/csv": string;
+                        "application/json": components["schemas"]["StaffAuditExport"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
             };
@@ -4724,6 +4901,244 @@ export interface components {
         };
         ImpersonationResult: {
             [key: string]: unknown;
+        };
+        StaffLogout: {
+            refresh_token: string;
+        };
+        StaffMe: {
+            /** Format: uuid */
+            staff_id: string;
+            email: string;
+            full_name: string;
+            /** @enum {string} */
+            role: "bevox_admin" | "bevox_support" | "bevox_observer";
+            /** Format: uuid */
+            impersonation_id: string | null;
+        };
+        StaffPagination: {
+            page: number;
+            per_page: number;
+            total: number;
+            total_pages: number;
+        };
+        /** @description An execution as staff reads it. Carries neither the token hash nor the processing endpoint. */
+        StaffExecutionSummary: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            organization_id: string;
+            organization_name: string;
+            /** Format: uuid */
+            conversation_id: string;
+            conversation_key: string | null;
+            /** Format: uuid */
+            buffer_window_id: string | null;
+            /** @enum {string} */
+            execution_mode: "manual_assisted" | "copilot" | "autonomous_supervised";
+            /** @enum {string} */
+            status: "pending" | "dispatching" | "processing" | "waiting_input" | "completing" | "waiting_approval" | "done" | "error" | "timeout" | "cancelled" | "dead_letter" | "rejected" | "expired";
+            processing_timeout_ms: number;
+            /** Format: uuid */
+            original_execution_id: string | null;
+            /** Format: date-time */
+            dispatched_at: string | null;
+            /** Format: date-time */
+            timeout_at: string | null;
+            /** Format: date-time */
+            completed_at: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** @description From dispatch to completion; null while either time is missing. */
+            duration_ms: number | null;
+        };
+        StaffManualAction: {
+            /** Format: uuid */
+            id: string;
+            action_type: string;
+            reason: string;
+            actor_staff_id: string;
+            /** Format: uuid */
+            buffer_window_id: string | null;
+            request_payload_json: unknown;
+            result_snapshot_json: unknown;
+            /** Format: date-time */
+            created_at: string;
+        };
+        StaffExecutionDetail: components["schemas"]["StaffExecutionSummary"] & {
+            result_payload: unknown;
+            /** @description Empty until the backend records attempts. */
+            attempts: {
+                [key: string]: unknown;
+            }[];
+            manual_actions: components["schemas"]["StaffManualAction"][];
+        };
+        StaffExecutionEnvelope: {
+            execution: components["schemas"]["StaffExecutionDetail"];
+        };
+        StaffExecutionPage: {
+            data: components["schemas"]["StaffExecutionSummary"][];
+            pagination: components["schemas"]["StaffPagination"];
+        };
+        StaffExecutionList: {
+            data: components["schemas"]["StaffExecutionSummary"][];
+        };
+        StaffWindowSummary: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            organization_id: string;
+            organization_name: string;
+            /** Format: uuid */
+            channel_connection_id: string | null;
+            /** Format: uuid */
+            conversation_id: string | null;
+            conversation_key: string;
+            window_sequence: number;
+            state: string;
+            /** Format: date-time */
+            opened_at: string;
+            /** Format: date-time */
+            cutoff_at: string | null;
+            /** Format: date-time */
+            closed_at: string | null;
+            message_count: number;
+            /** Format: uuid */
+            latest_execution_id: string | null;
+            /**
+             * @description With a linked execution, its current status. Without one, the
+             *     outcome stored on the window (for example `skipped_owner`).
+             */
+            latest_execution_status: string | null;
+        };
+        StaffMessage: {
+            /** Format: uuid */
+            id: string;
+            external_message_id: string;
+            direction: string;
+            content_text: string | null;
+            /** Format: date-time */
+            message_created_at: string | null;
+            has_media: boolean;
+        };
+        StaffWindowDetail: components["schemas"]["StaffWindowSummary"] & {
+            /** @description The messages of the conversation, oldest first; at most the 500 most recent. */
+            messages: components["schemas"]["StaffMessage"][];
+        };
+        StaffWindowEnvelope: {
+            window: components["schemas"]["StaffWindowDetail"];
+        };
+        StaffWindowPage: {
+            data: components["schemas"]["StaffWindowSummary"][];
+            pagination: components["schemas"]["StaffPagination"];
+        };
+        StaffTrace: {
+            /** Format: uuid */
+            id: string;
+            step_type: string;
+            step_name: string;
+            input_json: unknown;
+            output_json: unknown;
+            duration_ms: number | null;
+            /** Format: date-time */
+            created_at: string;
+        };
+        StaffTraceList: {
+            data: components["schemas"]["StaffTrace"][];
+        };
+        StaffIntents: {
+            data: unknown[];
+            last_intent: string | null;
+        };
+        StaffDashboardOverview: {
+            /** @enum {string} */
+            window: "24h" | "7d";
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            /** @description Buffer windows by state, as they are now (not limited to the window). */
+            windows: {
+                [key: string]: number;
+            };
+            /** @description Buffer windows open now (not limited to the window). */
+            open_windows: number;
+            /** @description Executions by status, inside the window. */
+            executions: {
+                [key: string]: number;
+            };
+            /** @description Executions inside the window. */
+            total_executions: number;
+            /** @description (error + dead_letter) / total, inside the window; 0 when the window has no execution. */
+            error_rate: number;
+            /** @description Executions in dead_letter now (not limited to the window). */
+            dead_letters: number;
+            /** @description One point per hour (24h) or per UTC day (7d), inside the window. */
+            series: {
+                /** Format: date-time */
+                bucket_start: string;
+                total: number;
+                errors: number;
+            }[];
+        };
+        StaffOrganizationHealth: {
+            /** Format: uuid */
+            organization_id: string;
+            organization_name: string;
+            /** @description Executions inside the window. */
+            total_count: number;
+            /** @description Executions in error */
+            error_count: number;
+            /** @description Executions in dead_letter, inside the window. */
+            dead_letter_count: number;
+            /** @description Executions dispatching or processing now (not limited to the window). */
+            in_flight_count: number;
+            /** @description Buffer windows open now (not limited to the window). */
+            open_windows: number;
+            /**
+             * Format: date-time
+             * @description Last completion of any execution of the organization (not limited to the window).
+             */
+            last_completed_at: string | null;
+        };
+        StaffOrganizationHealthList: {
+            /** @enum {string} */
+            window: "24h" | "7d";
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            data: components["schemas"]["StaffOrganizationHealth"][];
+        };
+        StaffAuditEvent: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            organization_id: string;
+            organization_name: string;
+            entity_type: string;
+            /** Format: uuid */
+            entity_id: string | null;
+            action: string;
+            actor_type: string;
+            /** Format: uuid */
+            actor_id: string | null;
+            reason_text: string | null;
+            before_json: unknown;
+            after_json: unknown;
+            /** Format: uuid */
+            execution_id: string | null;
+            /** Format: date-time */
+            created_at: string;
+        };
+        StaffAuditEventPage: {
+            data: components["schemas"]["StaffAuditEvent"][];
+            pagination: components["schemas"]["StaffPagination"];
+        };
+        StaffAuditExport: {
+            data: components["schemas"]["StaffAuditEvent"][];
+            count: number;
         };
         MetaApiEventEnvelope: {
             /**

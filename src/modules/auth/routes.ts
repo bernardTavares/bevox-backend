@@ -3,6 +3,8 @@
  *
  *  - POST /api/v1/staff/sessions                       (login)
  *  - POST /api/v1/staff/sessions/refresh               (rotação)
+ *  - POST /api/v1/staff/sessions/logout                (revokes a refresh token)
+ *  - GET  /api/v1/staff/me                             (profile of the token's account)
  *  - POST /api/v1/staff/impersonation/:organization_id/start
  *  - POST /api/v1/staff/impersonation/:organization_id/end
  *  - POST /api/v1/webhooks/clerk                       (svix-verified)
@@ -29,12 +31,15 @@ import {
   impersonationStartBodySchema,
   organizationIdParamSchema,
   staffLoginBodySchema,
+  staffLogoutBodySchema,
   staffRefreshBodySchema,
 } from "./schemas.js";
 import {
   auditImpersonatedAction,
   endImpersonationSession,
+  getStaffProfile,
   loginStaff,
+  logoutStaffSession,
   refreshStaffSession,
   startImpersonation,
 } from "./service.js";
@@ -98,6 +103,23 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
     const body = staffRefreshBodySchema.parse(req.body);
     const tokens = await refreshStaffSession({ refreshToken: body.refresh_token });
     return reply.status(200).send(tokens);
+  });
+
+  // ----- POST /api/v1/staff/sessions/logout -----
+  app.post("/api/v1/staff/sessions/logout", async (req, reply) => {
+    const body = staffLogoutBodySchema.parse(req.body);
+    await logoutStaffSession({ refreshToken: body.refresh_token });
+    return reply.status(204).send();
+  });
+
+  // ----- GET /api/v1/staff/me -----
+  app.get("/api/v1/staff/me", { preHandler: [app.requireStaff()] }, async (req, reply) => {
+    const staff = req.staff!;
+    const profile = await getStaffProfile({
+      staffId: staff.staff_id,
+      impersonationId: staff.impersonation_id,
+    });
+    return reply.status(200).send(profile);
   });
 
   // ----- POST /api/v1/staff/impersonation/:organization_id/start -----

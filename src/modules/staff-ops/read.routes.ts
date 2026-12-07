@@ -1,17 +1,22 @@
 /**
  * Reads ops Módulo 17 (B4) — cross-org, requireStaff (qualquer role:
  * observer+support+admin).
+ *
+ * The audit export is the only read restricted to bevox_admin.
  */
 import type { FastifyInstance, FastifyPluginAsync } from "fastify";
 
 import { errors } from "@/shared/errors.js";
 import { STAFF_ROLES } from "@/plugins/staff-auth.js";
+import { AUDIT_EXPORT_MAX_ROWS, auditEventsToCsv } from "./audit-export.js";
 import {
+  auditExportQuerySchema,
   auditQuerySchema,
   idParam,
   listQuerySchema,
   paginated,
   paginationSchema,
+  windowQuerySchema,
 } from "./schemas.js";
 import * as repo from "./read.repository.js";
 
@@ -20,8 +25,8 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   const B = "/api/v1/staff";
 
   app.get(`${B}/dashboard/overview`, guard, async (req, reply) => {
-    const q = listQuerySchema.parse(req.query);
-    return reply.send(await repo.dashboardOverview(q.organization_id));
+    const q = windowQuerySchema.parse(req.query);
+    return reply.send(await repo.dashboardOverview(q.organization_id, q.window));
   });
 
   app.get(`${B}/executions`, guard, async (req, reply) => {
@@ -90,8 +95,8 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   });
 
   app.get(`${B}/organization-health`, guard, async (req, reply) => {
-    const q = listQuerySchema.parse(req.query);
-    return reply.send(await repo.organizationHealth(q.organization_id));
+    const q = windowQuerySchema.parse(req.query);
+    return reply.send(await repo.organizationHealth(q.organization_id, q.window));
   });
 
   app.get(`${B}/audit-events`, guard, async (req, reply) => {
@@ -99,6 +104,39 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
     const { page, perPage } = paginationSchema.parse(req.query);
     const { data, total } = await repo.listAuditEvents(q, page, perPage);
     return reply.send(paginated(data, page, perPage, total));
+  });
+
+  // Bulk extraction of an audit trail: admin only, one organization at a time.
+  const adminOnly = { preHandler: [app.requireStaff({ roles: ["bevox_admin"] })] };
+
+  app.get(`${B}/audit-events/export`, adminOnly, async (req, reply) => {
+    const { format, ...filters } = auditExportQuerySchema.parse(req.query);
+    const events = await repo.exportAuditEvents(filters, AUDIT_EXPORT_MAX_ROWS + 1);
+    if (events.length > AUDIT_EXPORT_MAX_ROWS) {
+      throw errors.invalidInput("Too many audit events for one export; narrow the filters", {
+        max_rows: AUDIT_EXPORT_MAX_ROWS,
+      });
+    }
+    await repo.recordAuditExport({
+      organizationId: filters.organization_id,
+      staffId: req.staff!.staff_id,
+      format,
+      filters,
+      rowCount: events.length,
+    });
+    const day = new Date().toISOString().slice(0, 10);
+    void reply
+      .header(
+        "Content-Disposition",
+        `attachment; filename="audit-events-${filters.organization_id}-${day}.${format}"`,
+      )
+      .header("Cache-Control", "no-store");
+    if (format === "json") {
+      return reply
+        .type("application/json; charset=utf-8")
+        .send({ data: events, count: events.length });
+    }
+    return reply.type("text/csv; charset=utf-8").send(auditEventsToCsv(events));
   });
 };
 

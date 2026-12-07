@@ -1,0 +1,182 @@
+/**
+ * Contract test of the staff routes against openapi/bevox-backend-v1.yaml.
+ *
+ *  - every staff route declared in the code is in the contract;
+ *  - every staff read answers with a declared format, never a free object;
+ *  - compile time: the zod wire formats and the contract describe the same types.
+ *
+ * Text and regex only: the repository has no YAML parser dependency.
+ */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { describe, expect, it } from "vitest";
+import type { z } from "zod";
+
+import type {
+  StaffAuditEventSchema,
+  StaffDashboardOverviewSchema,
+  StaffExecutionDetailSchema,
+  StaffExecutionSummarySchema,
+  StaffIntentsSchema,
+  StaffManualActionSchema,
+  StaffMessageSchema,
+  StaffOrganizationHealthListSchema,
+  StaffOrganizationHealthSchema,
+  StaffTraceSchema,
+  StaffWindowDetailSchema,
+  StaffWindowSummarySchema,
+} from "@/modules/staff-ops/read.schemas.js";
+import type { StaffMe } from "@/modules/auth/schemas.js";
+import type { components } from "@/types/api.js";
+
+const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
+const yaml = readFileSync(resolve(root, "openapi/bevox-backend-v1.yaml"), "utf8");
+const yamlLines = yaml.split("\n");
+
+const ROUTE_FILES = [
+  "src/modules/staff-ops/read.routes.ts",
+  "src/modules/staff-ops/actions.routes.ts",
+  "src/modules/staff-ops/realtime.routes.ts",
+  "src/modules/auth/routes.ts",
+];
+const STAFF_PREFIX = "/api/v1/staff";
+
+/** Reads that do not answer JSON in a declared format: the event stream and the file export. */
+const NOT_A_JSON_READ = new Set([
+  `${STAFF_PREFIX}/realtime/events`,
+  `${STAFF_PREFIX}/audit-events/export`,
+]);
+
+function staffRoutesInCode(): Array<{ method: string; path: string }> {
+  const found: Array<{ method: string; path: string }> = [];
+  for (const file of ROUTE_FILES) {
+    const source = readFileSync(resolve(root, file), "utf8");
+    for (const match of source.matchAll(/app\.(get|post|put|patch|delete)\(\s*[`"]([^`"]+)[`"]/g)) {
+      const path = match[2]!.replace("${B}", STAFF_PREFIX).replace(/:([a-z_]+)/g, "{$1}");
+      if (path.startsWith(`${STAFF_PREFIX}/`)) found.push({ method: match[1]!, path });
+    }
+  }
+  return found;
+}
+
+/** The text of one path item: from its line to the next path or top-level key. */
+function pathBlock(path: string): string | null {
+  const start = yamlLines.findIndex((line) => line === `  ${path}:`);
+  if (start === -1) return null;
+  let end = yamlLines.length;
+  for (let i = start + 1; i < yamlLines.length; i++) {
+    if (/^ {2}\/\S/.test(yamlLines[i]!) || /^\S/.test(yamlLines[i]!)) {
+      end = i;
+      break;
+    }
+  }
+  return yamlLines.slice(start, end).join("\n");
+}
+
+describe("openapi contract — staff routes", () => {
+  const routes = staffRoutesInCode();
+
+  it("finds the staff routes in the code", () => {
+    // 13 reads, 7 actions, 1 event stream, 6 in the auth module.
+    expect(routes.length).toBeGreaterThanOrEqual(27);
+  });
+
+  it("declares every staff route of the code, with its method", () => {
+    const missing = routes
+      .filter(({ method, path }) => {
+        const block = pathBlock(path);
+        return block === null || !new RegExp(`^ {4}${method}:`, "m").test(block);
+      })
+      .map(({ method, path }) => `${method.toUpperCase()} ${path}`);
+    expect(missing).toEqual([]);
+  });
+
+  it("answers every staff read with a declared format", () => {
+    const loose = routes
+      .filter(({ method, path }) => method === "get" && !NOT_A_JSON_READ.has(path))
+      .filter(({ path }) => {
+        const block = pathBlock(path) ?? "";
+        return (
+          !block.includes('$ref: "#/components/schemas/Staff') ||
+          block.includes("additionalProperties: true")
+        );
+      })
+      .map(({ path }) => path);
+    expect(loose).toEqual([]);
+  });
+
+  it("declares the staff read formats as components", () => {
+    for (const name of [
+      "StaffPagination",
+      "StaffExecutionSummary",
+      "StaffExecutionDetail",
+      "StaffExecutionPage",
+      "StaffExecutionList",
+      "StaffExecutionEnvelope",
+      "StaffManualAction",
+      "StaffWindowSummary",
+      "StaffWindowDetail",
+      "StaffWindowPage",
+      "StaffWindowEnvelope",
+      "StaffMessage",
+      "StaffTrace",
+      "StaffTraceList",
+      "StaffIntents",
+      "StaffDashboardOverview",
+      "StaffOrganizationHealth",
+      "StaffOrganizationHealthList",
+      "StaffAuditEvent",
+      "StaffAuditEventPage",
+      "StaffAuditExport",
+      "StaffMe",
+      "StaffLogout",
+    ]) {
+      expect(yaml, name).toMatch(new RegExp(`^ {4}${name}:\\s*$`, "m"));
+    }
+  });
+
+  it("keeps src/types/api.ts generated from the current contract", () => {
+    const types = readFileSync(resolve(root, "src/types/api.ts"), "utf8");
+    expect(types).toContain('"/api/v1/staff/me"');
+    expect(types).toContain('"/api/v1/staff/sessions/logout"');
+    expect(types).toContain('"/api/v1/staff/audit-events/export"');
+    expect(types).toContain("StaffExecutionSummary");
+    expect(types).toContain("StaffDashboardOverview");
+  });
+});
+
+// ----- Compile time: `pnpm typecheck` fails when a format drifts. -----
+
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+type Expect<T extends true> = T;
+/** Resolves intersections (`allOf` in the contract), so two spellings of one shape compare equal. */
+type Flat<T> = T extends readonly (infer U)[]
+  ? Flat<U>[]
+  : T extends object
+    ? { [K in keyof T]: Flat<T[K]> }
+    : T;
+type Same<A, B> = Equal<Flat<A>, Flat<B>>;
+type Api = components["schemas"];
+
+// Whole formats: a field added, removed, renamed, retyped or made nullable on
+// one side only breaks the build.
+export type StaffReadAssertions = [
+  Expect<Same<Api["StaffExecutionSummary"], z.infer<typeof StaffExecutionSummarySchema>>>,
+  Expect<Same<Api["StaffManualAction"], z.infer<typeof StaffManualActionSchema>>>,
+  Expect<Same<Api["StaffExecutionDetail"], z.infer<typeof StaffExecutionDetailSchema>>>,
+  Expect<Same<Api["StaffWindowSummary"], z.infer<typeof StaffWindowSummarySchema>>>,
+  Expect<Same<Api["StaffMessage"], z.infer<typeof StaffMessageSchema>>>,
+  Expect<Same<Api["StaffWindowDetail"], z.infer<typeof StaffWindowDetailSchema>>>,
+  Expect<Same<Api["StaffTrace"], z.infer<typeof StaffTraceSchema>>>,
+  Expect<Same<Api["StaffIntents"], z.infer<typeof StaffIntentsSchema>>>,
+  Expect<Same<Api["StaffDashboardOverview"], z.infer<typeof StaffDashboardOverviewSchema>>>,
+  Expect<Same<Api["StaffOrganizationHealth"], z.infer<typeof StaffOrganizationHealthSchema>>>,
+  Expect<
+    Same<Api["StaffOrganizationHealthList"], z.infer<typeof StaffOrganizationHealthListSchema>>
+  >,
+  Expect<Same<Api["StaffAuditEvent"], z.infer<typeof StaffAuditEventSchema>>>,
+  Expect<Same<Api["StaffMe"], StaffMe>>,
+];
