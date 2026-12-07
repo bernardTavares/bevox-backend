@@ -27,6 +27,7 @@ import { getDb } from "@/db/client.js";
 import { EXECUTION_DISPATCH_QUEUE, getExecutionDispatchQueue } from "@/lib/queues.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
+import type { AgentConfigWire } from "./agent-profiles.schema.js";
 import { DispatchPayloadSchema, type DispatchPayload } from "./harness-dispatch.schema.js";
 
 const PROCESSING_TIMEOUT_MS = 120_000;
@@ -37,7 +38,7 @@ export interface DispatchInput {
   conversation: { id: string; channel_account_id: string };
   messages: Array<{ role: "user" | "assistant" | "system"; content: string; message_id?: string }>;
   context: { timezone: string; locale: string };
-  agentConfig: { default_model: string; system_prompt: string };
+  agentConfig: AgentConfigWire;
   skills?: string[];
   // Dispatch-contract amendment (PRD §10.4, aceito 2026-06-03): replay-only.
   // The ROOT of the replay lineage. When set, it is persisted on the new
