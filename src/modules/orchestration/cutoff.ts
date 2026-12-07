@@ -10,10 +10,11 @@
 
 import type { Job } from "bullmq";
 
+import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
 import { dispatchExecution } from "@/integration/harness-dispatcher.js";
 import { resolveExecutionMode } from "@/modules/autonomy/resolver.js";
 
-import { getAgentDispatchConfig } from "./agent-profiles.js";
+import { AgentProfilesError, getAgentDispatchConfig } from "./agent-profiles.js";
 import { CUTOFF_CLAIM_LEASE_MS } from "./constants.js";
 import {
   buildDispatchMessages,
@@ -133,6 +134,18 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
       executionId: null,
       status: "error",
     });
+    // Stored agent profiles the contract does not accept fail every dispatch
+    // of the organization the same way. A person takes the conversation
+    // instead of the customer waiting for a reply that cannot come.
+    if (err instanceof AgentProfilesError) {
+      await handoffAiConversationToQueue({
+        organizationId: claim.organizationId,
+        conversationId: conversation_id,
+        executionId: null,
+        action: "conversation.handoff_dispatch_failed",
+        reason: "invalid_agent_profiles",
+      });
+    }
     throw err;
   }
 }

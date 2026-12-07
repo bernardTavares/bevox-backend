@@ -33,6 +33,7 @@ describe("ownerEventText", () => {
   it("has one sentence for each change of who holds the conversation", () => {
     expect(ownerEventText("conversation.handoff_request_human")).toBe(HANDED);
     expect(ownerEventText("conversation.handoff_execution_failed")).toBe(FAILED);
+    expect(ownerEventText("conversation.handoff_dispatch_failed")).toBe(FAILED);
     expect(ownerEventText("conversation.handoff_timeout")).toBe(FAILED);
     expect(ownerEventText("conversation.returned_to_ai")).toBe(RETURNED);
   });
@@ -42,8 +43,9 @@ describe("ownerEventText", () => {
     expect(ownerEventText("staff.replay")).toBeNull();
   });
 
-  it("lists the audit actions to read, which are the four above", () => {
+  it("lists the audit actions to read, which are the five above", () => {
     expect([...OWNER_EVENT_ACTIONS].sort()).toEqual([
+      "conversation.handoff_dispatch_failed",
       "conversation.handoff_execution_failed",
       "conversation.handoff_request_human",
       "conversation.handoff_timeout",

@@ -226,7 +226,9 @@ export async function findExecutionContext(
 
 export type QueueHandoffAction =
   | "conversation.handoff_request_human"
-  | "conversation.handoff_execution_failed";
+  | "conversation.handoff_execution_failed"
+  // The conversation could not be dispatched at all: no execution exists.
+  | "conversation.handoff_dispatch_failed";
 
 /**
  * Hands the conversation to the human queue and records why (own-domain;
@@ -244,7 +246,8 @@ export type QueueHandoffAction =
 interface QueueHandoffInput {
   organizationId: string;
   conversationId: string;
-  executionId: string;
+  /** null when the handoff happens before an execution exists. */
+  executionId: string | null;
   action: QueueHandoffAction;
   reason: string;
 }

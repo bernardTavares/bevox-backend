@@ -2155,4 +2155,46 @@ describe("agent profiles travel in the dispatch", () => {
     expect(agentConfig["routing"]).toEqual(PROFILES.routing);
     expect(typeof agentConfig["system_prompt"]).toBe("string");
   });
+
+  it("hands the conversation to the queue when the stored profiles are not valid", async () => {
+    const { clearAgentProfiles } = await import("@/modules/orchestration/agent-profiles.js");
+    await clearAgentProfiles(orgId);
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    await pool.query(
+      `INSERT INTO agent_profiles (id, organization_id, name, system_prompt, tools_json)
+       VALUES ($1, $2, 'orphan', 'You are an orphan.', '[]'::jsonb)`,
+      [uuidv7(), orgId],
+    );
+
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 1);
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+    const { handleCutoff } = await import("@/modules/orchestration/cutoff.js");
+
+    await expect(
+      handleCutoff({
+        data: { buffer_window_id: windowId, conversation_id: c.conversationId },
+      } as never),
+    ).rejects.toThrow(/Invalid agent profiles/);
+
+    expect(await ownerOf(c.conversationId)).toEqual({
+      status: "waiting_human",
+      current_owner_type: "queue",
+    });
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+    expect(await windowOf(windowId)).toEqual({ state: "closed", latest_execution_status: "error" });
+    const { rows } = await pool.query(
+      `SELECT action, after_json FROM audit_events
+        WHERE entity_type = 'conversation' AND entity_id = $1`,
+      [c.conversationId],
+    );
+    expect(rows).toEqual([
+      {
+        action: "conversation.handoff_dispatch_failed",
+        after_json: { reason: "invalid_agent_profiles" },
+      },
+    ]);
+
+    await clearAgentProfiles(orgId);
+  });
 });
