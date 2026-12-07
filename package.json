@@ -27,6 +27,7 @@
     "migrate:down": "tsx scripts/migrate.ts down",
     "check-env": "tsx scripts/check-env.ts",
     "bootstrap:meta-api-tenants": "tsx scripts/bootstrap-meta-api-tenants.ts",
+    "agent-profiles:apply": "tsx scripts/apply-agent-profiles.ts",
     "seed": "tsx scripts/seed.ts",
     "openapi:types": "openapi-typescript openapi/bevox-backend-v1.yaml -o src/types/api.ts",
     "openapi:check": "openapi-typescript openapi/bevox-backend-v1.yaml --output -",
