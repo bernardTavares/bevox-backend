@@ -1,0 +1,256 @@
+/**
+ * Wire format of the staff read routes (Module 17).
+ *
+ * Every read is built by one of the `to*` functions below, which end in a
+ * parse. Zod drops the keys a schema does not declare, so a column added to
+ * a table never reaches a client by accident, and a value of the wrong type
+ * fails here instead of in the client.
+ *
+ * The same shapes are declared in openapi/bevox-backend-v1.yaml
+ * (components.schemas.Staff*). test/unit/openapi-staff-read-contract.test.ts
+ * keeps the two in step.
+ */
+import { z } from "zod";
+
+import { errors } from "@/shared/errors.js";
+
+type Row = Record<string, unknown>;
+
+export const EXECUTION_MODES = ["manual_assisted", "copilot", "autonomous_supervised"] as const;
+
+/** The values of the `executions_status_check` constraint (db/schema/executions.ts). */
+export const EXECUTION_STATUSES = [
+  "pending",
+  "dispatching",
+  "processing",
+  "waiting_input",
+  "completing",
+  "waiting_approval",
+  "done",
+  "error",
+  "timeout",
+  "cancelled",
+  "dead_letter",
+  "rejected",
+  "expired",
+] as const;
+
+export const DASHBOARD_WINDOWS = ["24h", "7d"] as const;
+export type DashboardWindow = (typeof DASHBOARD_WINDOWS)[number];
+
+// Identifiers are uuid columns: the database guarantees the format.
+const id = z.string();
+// ISO 8601 in UTC, produced by toIso().
+const isoDateTime = z.string();
+const count = z.number().int().nonnegative();
+
+/** A timestamptz column arrives as a Date; the wire carries ISO 8601 in UTC. */
+export function toIso(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  const date = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/**
+ * A row that does not fit the declared format is a server fault. A bare
+ * `parse` would raise a ZodError, which the error handler reports to the
+ * client as invalid input.
+ */
+function build<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
+  const result = schema.safeParse(value);
+  if (!result.success) {
+    throw errors.internal("staff read: unexpected row shape", result.error);
+  }
+  return result.data;
+}
+
+function durationMs(dispatchedAt: unknown, completedAt: unknown): number | null {
+  const start = toIso(dispatchedAt);
+  const end = toIso(completedAt);
+  if (start === null || end === null) return null;
+  return Math.max(0, new Date(end).getTime() - new Date(start).getTime());
+}
+
+// ----- Executions -----
+
+export const StaffExecutionSummarySchema = z.object({
+  id,
+  organization_id: id,
+  organization_name: z.string(),
+  conversation_id: id,
+  conversation_key: z.string().nullable(),
+  buffer_window_id: id.nullable(),
+  execution_mode: z.enum(EXECUTION_MODES),
+  status: z.enum(EXECUTION_STATUSES),
+  processing_timeout_ms: z.number().int(),
+  original_execution_id: id.nullable(),
+  dispatched_at: isoDateTime.nullable(),
+  timeout_at: isoDateTime.nullable(),
+  completed_at: isoDateTime.nullable(),
+  created_at: isoDateTime,
+  updated_at: isoDateTime,
+  duration_ms: z.number().int().nullable(),
+});
+export type StaffExecutionSummary = z.infer<typeof StaffExecutionSummarySchema>;
+
+export const StaffManualActionSchema = z.object({
+  id,
+  action_type: z.string(),
+  reason: z.string(),
+  actor_staff_id: z.string(),
+  buffer_window_id: id.nullable(),
+  request_payload_json: z.unknown(),
+  result_snapshot_json: z.unknown(),
+  created_at: isoDateTime,
+});
+export type StaffManualAction = z.infer<typeof StaffManualActionSchema>;
+
+export const StaffExecutionDetailSchema = StaffExecutionSummarySchema.extend({
+  result_payload: z.unknown(),
+  // Empty until the backend records attempts.
+  attempts: z.array(z.record(z.string(), z.unknown())),
+  manual_actions: z.array(StaffManualActionSchema),
+});
+export type StaffExecutionDetail = z.infer<typeof StaffExecutionDetailSchema>;
+
+function executionFields(row: Row): Row {
+  return {
+    ...row,
+    dispatched_at: toIso(row["dispatched_at"]),
+    timeout_at: toIso(row["timeout_at"]),
+    completed_at: toIso(row["completed_at"]),
+    created_at: toIso(row["created_at"]),
+    updated_at: toIso(row["updated_at"]),
+    duration_ms: durationMs(row["dispatched_at"], row["completed_at"]),
+  };
+}
+
+export function toExecutionSummary(row: Row): StaffExecutionSummary {
+  return build(StaffExecutionSummarySchema, executionFields(row));
+}
+
+export function toManualAction(row: Row): StaffManualAction {
+  return build(StaffManualActionSchema, { ...row, created_at: toIso(row["created_at"]) });
+}
+
+export function toExecutionDetail(row: Row, manualActions: Row[]): StaffExecutionDetail {
+  return build(StaffExecutionDetailSchema, {
+    ...executionFields(row),
+    result_payload: row["result_payload"] ?? null,
+    attempts: [],
+    manual_actions: manualActions.map(toManualAction),
+  });
+}
+
+// ----- Buffer windows -----
+
+export const StaffWindowSummarySchema = z.object({
+  id,
+  organization_id: id,
+  organization_name: z.string(),
+  channel_connection_id: id.nullable(),
+  conversation_id: id.nullable(),
+  conversation_key: z.string(),
+  window_sequence: z.number().int(),
+  state: z.string(),
+  opened_at: isoDateTime,
+  cutoff_at: isoDateTime.nullable(),
+  closed_at: isoDateTime.nullable(),
+  message_count: count,
+  latest_execution_id: id.nullable(),
+  latest_execution_status: z.string().nullable(),
+});
+export type StaffWindowSummary = z.infer<typeof StaffWindowSummarySchema>;
+
+export const StaffMessageSchema = z.object({
+  id,
+  external_message_id: z.string(),
+  direction: z.string(),
+  content_text: z.string().nullable(),
+  message_created_at: isoDateTime.nullable(),
+  has_media: z.boolean(),
+});
+export type StaffMessage = z.infer<typeof StaffMessageSchema>;
+
+export const StaffWindowDetailSchema = StaffWindowSummarySchema.extend({
+  messages: z.array(StaffMessageSchema),
+});
+export type StaffWindowDetail = z.infer<typeof StaffWindowDetailSchema>;
+
+function windowFields(row: Row): Row {
+  return {
+    ...row,
+    opened_at: toIso(row["opened_at"]),
+    cutoff_at: toIso(row["cutoff_at"]),
+    closed_at: toIso(row["closed_at"]),
+  };
+}
+
+export function toWindowSummary(row: Row): StaffWindowSummary {
+  return build(StaffWindowSummarySchema, windowFields(row));
+}
+
+export function toMessage(row: Row): StaffMessage {
+  return build(StaffMessageSchema, {
+    ...row,
+    message_created_at: toIso(row["message_created_at"]),
+    has_media: row["has_media"] === true,
+  });
+}
+
+export function toWindowDetail(row: Row, messages: Row[]): StaffWindowDetail {
+  return build(StaffWindowDetailSchema, {
+    ...windowFields(row),
+    messages: messages.map(toMessage),
+  });
+}
+
+// ----- Traces and intents -----
+
+export const StaffTraceSchema = z.object({
+  id,
+  step_type: z.string(),
+  step_name: z.string(),
+  input_json: z.unknown(),
+  output_json: z.unknown(),
+  duration_ms: z.number().int().nullable(),
+  created_at: isoDateTime,
+});
+export type StaffTrace = z.infer<typeof StaffTraceSchema>;
+
+export function toTrace(row: Row): StaffTrace {
+  return build(StaffTraceSchema, { ...row, created_at: toIso(row["created_at"]) });
+}
+
+export const StaffIntentsSchema = z.object({
+  data: z.array(z.unknown()),
+  last_intent: z.string().nullable(),
+});
+export type StaffIntents = z.infer<typeof StaffIntentsSchema>;
+
+export function toIntents(data: unknown[], lastIntent: string | null): StaffIntents {
+  return build(StaffIntentsSchema, { data, last_intent: lastIntent });
+}
+
+// ----- Audit -----
+
+export const StaffAuditEventSchema = z.object({
+  id,
+  organization_id: id,
+  organization_name: z.string(),
+  entity_type: z.string(),
+  entity_id: id.nullable(),
+  action: z.string(),
+  actor_type: z.string(),
+  actor_id: id.nullable(),
+  reason_text: z.string().nullable(),
+  before_json: z.unknown(),
+  after_json: z.unknown(),
+  execution_id: id.nullable(),
+  created_at: isoDateTime,
+});
+export type StaffAuditEvent = z.infer<typeof StaffAuditEventSchema>;
+
+export function toAuditEvent(row: Row): StaffAuditEvent {
+  return build(StaffAuditEventSchema, { ...row, created_at: toIso(row["created_at"]) });
+}
