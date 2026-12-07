@@ -183,6 +183,10 @@ beforeAll(async () => {
 }, 120_000);
 
 afterAll(async () => {
+  // The app pool treats a lost connection as fatal. Close it before the
+  // container stops, or its idle connections end the run with an error.
+  const { closeDb } = await import("@/db/client.js");
+  await closeDb();
   await pool?.end();
   await pgContainer?.stop();
   await redisContainer?.stop();
@@ -245,9 +249,10 @@ describe("createAppointment — fail-fast errors", () => {
 describe("createAppointment — booking_notice (slot too soon)", () => {
   it("retorna slot_conflict quando start_at < now() + booking_notice_minutes", async () => {
     const { orgId, calendarId, serviceId } = await newWorld();
-    // 24h de antecedência mínima — tomorrow 10:00 = 0–24h no futuro,
-    // dependendo da hora atual; com 1440min de antecedência, slot < limite.
-    await setBookingNotice(serviceId, 1440);
+    // Tomorrow (UTC date) at 10:00 in Sao Paulo is 13h to 37h away, depending
+    // on the time of day the test runs. A 48h notice covers the whole range;
+    // with 24h the test only passed after 13:00 UTC.
+    await setBookingNotice(serviceId, 2880);
     const r = await createAppointment({
       organizationId: orgId,
       calendarId,
