@@ -505,8 +505,108 @@ export interface components {
              * @example Você é um assistente de agendamento especializado em clínicas de saúde.
              */
             system_prompt?: string;
+            /**
+             * @description Perfis de agente da organização (contrato 1.1.0). A chave é o nome do
+             *     perfil: `^[a-z][a-z0-9-]{0,39}$`; `human` e `request-human` são
+             *     reservados. Opcional: sem `agents`, a execução usa o agente embutido e
+             *     o roteamento global. Enviado sempre junto com `routing`.
+             */
+            agents?: {
+                [key: string]: components["schemas"]["AgentProfile"];
+            };
+            routing?: components["schemas"]["AgentRouting"];
         } & {
             [key: string]: unknown;
+        };
+        /**
+         * @description Vocabulário fechado de intenções que o classificador devolve.
+         * @enum {string}
+         */
+        Intent: "scheduling" | "scheduling_confirmation" | "scheduling_cancellation" | "scheduling_reschedule" | "question" | "complaint" | "unknown";
+        /**
+         * @description Um agente de superfície definido por dados da organização: prompt,
+         *     modelo, motor de raciocínio, ferramentas permitidas e a regra de
+         *     consulta à base de conhecimento.
+         */
+        AgentProfile: {
+            /**
+             * @description Regras de comportamento do perfil. Para o agente de superfície,
+             *     substitui `agent_config.system_prompt`.
+             */
+            system_prompt: string;
+            /**
+             * @description Modelo do perfil, na mesma forma de `default_model`. Ausente, vale o
+             *     `default_model` da organização.
+             */
+            model?: string;
+            reasoning?: {
+                /**
+                 * @default react
+                 * @enum {string}
+                 */
+                default: "react" | "direct" | "plan-execute" | "rewoo";
+                escalation?: {
+                    /**
+                     * @description Ausente, o agente não troca de motor.
+                     * @enum {string}
+                     */
+                    escalate_to?: "plan-execute" | "rewoo";
+                    /** @description Só vale com `escalate_to`. Padrão 5. */
+                    step_threshold?: number;
+                    /** @description Só vale com `escalate_to`. Padrão 2. */
+                    parallel_threshold?: number;
+                    /**
+                     * @description `reflexion` tenta de novo um passo que falhou; `abort` não tenta.
+                     * @default reflexion
+                     * @enum {string}
+                     */
+                    on_failure: "reflexion" | "abort";
+                };
+            };
+            /**
+             * @description Ferramentas que o modelo pode chamar. As demais são negadas e não são
+             *     descritas ao modelo. Um nome que o harness não tem registrado encerra
+             *     a execução como falha.
+             */
+            tools: string[];
+            /** @description Consulta à base de conhecimento antes do primeiro passo. */
+            knowledge?: {
+                /**
+                 * @description `tool`: o modelo decide se busca. `auto`: o harness busca antes do
+                 *     primeiro passo, nas intenções de `intents`.
+                 * @default tool
+                 * @enum {string}
+                 */
+                mode: "tool" | "auto";
+                /** @description Ausente, vale para toda intenção roteada ao perfil. */
+                intents?: components["schemas"]["Intent"][];
+                top_k?: number;
+                min_score?: number;
+                /**
+                 * @description Teto dos trechos que entram no prompt.
+                 * @default 1000
+                 */
+                max_tokens: number;
+                /**
+                 * @description Sem trecho relevante ou com a busca indisponível: `answer` roda o
+                 *     agente sem trechos; `handoff` passa a conversa para uma pessoa
+                 *     (`strategy: request-human`, `handoff_reason` `no_knowledge_match`
+                 *     ou `knowledge_unavailable`).
+                 * @default answer
+                 * @enum {string}
+                 */
+                on_no_match: "answer" | "handoff";
+            };
+        };
+        /**
+         * @description Destino de cada intenção: o nome de um perfil de `agents` ou `human`.
+         *     `default` vale para as intenções não listadas. As outras chaves são
+         *     valores de `Intent`.
+         */
+        AgentRouting: {
+            default: string;
+        } & {
+            [key: string]: string;
         };
         /**
          * @description Item do histórico da conversa, em ordem cronológica. O harness mostra a

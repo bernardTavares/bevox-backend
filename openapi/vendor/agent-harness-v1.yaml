@@ -2,7 +2,7 @@ openapi: 3.1.0
 
 info:
   title: Bevox Agent Harness — API de Integração
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Documentação das interfaces de integração do Agent Harness da Bevox.
 
@@ -1203,7 +1203,158 @@ components:
           type: string
           description: Instrução de sistema injetada no início do input do surface agent.
           example: "Você é um assistente de agendamento especializado em clínicas de saúde."
+        agents:
+          type: object
+          minProperties: 1
+          maxProperties: 8
+          description: |
+            Perfis de agente da organização (contrato 1.1.0). A chave é o nome do
+            perfil: `^[a-z][a-z0-9-]{0,39}$`; `human` e `request-human` são
+            reservados. Opcional: sem `agents`, a execução usa o agente embutido e
+            o roteamento global. Enviado sempre junto com `routing`.
+          additionalProperties:
+            $ref: '#/components/schemas/AgentProfile'
+        routing:
+          $ref: '#/components/schemas/AgentRouting'
       additionalProperties: true
+
+    # ------------------------------------------------------------------
+    # Agent profiles (1.1.0)
+    # ------------------------------------------------------------------
+
+    Intent:
+      type: string
+      description: Vocabulário fechado de intenções que o classificador devolve.
+      enum:
+        - scheduling
+        - scheduling_confirmation
+        - scheduling_cancellation
+        - scheduling_reschedule
+        - question
+        - complaint
+        - unknown
+
+    AgentProfile:
+      type: object
+      additionalProperties: false
+      required:
+        - system_prompt
+        - tools
+      description: |
+        Um agente de superfície definido por dados da organização: prompt,
+        modelo, motor de raciocínio, ferramentas permitidas e a regra de
+        consulta à base de conhecimento.
+      properties:
+        system_prompt:
+          type: string
+          minLength: 1
+          maxLength: 20000
+          description: |
+            Regras de comportamento do perfil. Para o agente de superfície,
+            substitui `agent_config.system_prompt`.
+        model:
+          type: string
+          maxLength: 64
+          description: |
+            Modelo do perfil, na mesma forma de `default_model`. Ausente, vale o
+            `default_model` da organização.
+        reasoning:
+          type: object
+          additionalProperties: false
+          properties:
+            default:
+              type: string
+              enum: [react, direct, plan-execute, rewoo]
+              default: react
+            escalation:
+              type: object
+              additionalProperties: false
+              properties:
+                escalate_to:
+                  type: string
+                  enum: [plan-execute, rewoo]
+                  description: Ausente, o agente não troca de motor.
+                step_threshold:
+                  type: integer
+                  minimum: 1
+                  description: Só vale com `escalate_to`. Padrão 5.
+                parallel_threshold:
+                  type: integer
+                  minimum: 2
+                  description: Só vale com `escalate_to`. Padrão 2.
+                on_failure:
+                  type: string
+                  enum: [reflexion, abort]
+                  default: reflexion
+                  description: |
+                    `reflexion` tenta de novo um passo que falhou; `abort` não tenta.
+        tools:
+          type: array
+          maxItems: 50
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+          description: |
+            Ferramentas que o modelo pode chamar. As demais são negadas e não são
+            descritas ao modelo. Um nome que o harness não tem registrado encerra
+            a execução como falha.
+        knowledge:
+          type: object
+          additionalProperties: false
+          description: Consulta à base de conhecimento antes do primeiro passo.
+          properties:
+            mode:
+              type: string
+              enum: [tool, auto]
+              default: tool
+              description: |
+                `tool`: o modelo decide se busca. `auto`: o harness busca antes do
+                primeiro passo, nas intenções de `intents`.
+            intents:
+              type: array
+              minItems: 1
+              items:
+                $ref: '#/components/schemas/Intent'
+              description: Ausente, vale para toda intenção roteada ao perfil.
+            top_k:
+              type: integer
+              minimum: 1
+              maximum: 20
+            min_score:
+              type: number
+              minimum: 0
+              maximum: 1
+            max_tokens:
+              type: integer
+              minimum: 100
+              maximum: 4000
+              default: 1000
+              description: Teto dos trechos que entram no prompt.
+            on_no_match:
+              type: string
+              enum: [answer, handoff]
+              default: answer
+              description: |
+                Sem trecho relevante ou com a busca indisponível: `answer` roda o
+                agente sem trechos; `handoff` passa a conversa para uma pessoa
+                (`strategy: request-human`, `handoff_reason` `no_knowledge_match`
+                ou `knowledge_unavailable`).
+
+    AgentRouting:
+      type: object
+      required:
+        - default
+      description: |
+        Destino de cada intenção: o nome de um perfil de `agents` ou `human`.
+        `default` vale para as intenções não listadas. As outras chaves são
+        valores de `Intent`.
+      properties:
+        default:
+          type: string
+      additionalProperties:
+        type: string
 
     # ------------------------------------------------------------------
     # Conversation Message
