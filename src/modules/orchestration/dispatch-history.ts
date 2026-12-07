@@ -35,6 +35,7 @@ const RETURNED_TO_AI = "The human team returned the conversation to the AI assis
 const OWNER_EVENT_TEXT: Record<string, string> = {
   "conversation.handoff_request_human": HANDED_TO_TEAM,
   "conversation.handoff_execution_failed": COULD_NOT_ANSWER,
+  "conversation.handoff_dispatch_failed": COULD_NOT_ANSWER,
   "conversation.handoff_timeout": COULD_NOT_ANSWER,
   "conversation.returned_to_ai": RETURNED_TO_AI,
 };

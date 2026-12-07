@@ -230,3 +230,51 @@ describe("DispatchPayloadSchema — dispatch-contract amendment 2026-06-03", () 
     ).toBe(false);
   });
 });
+
+describe("DispatchPayloadSchema — agent profiles (harness contract 1.1.0)", () => {
+  const PROFILES = {
+    agents: {
+      attendant: {
+        system_prompt: "You are the assistant.",
+        tools: ["search-faq", "request-human"],
+        knowledge: { mode: "auto", intents: ["question"], on_no_match: "handoff" },
+      },
+    },
+    routing: { default: "attendant", complaint: "human" },
+  };
+
+  function withAgentConfig(extra: Record<string, unknown>) {
+    const base = baseValidPayload();
+    return { ...base, agent_config: { ...base.agent_config, ...extra } };
+  }
+
+  it("accepts a dispatch with no profiles, and adds none", () => {
+    const parsed = DispatchPayloadSchema.parse(baseValidPayload());
+    expect(Object.keys(parsed.agent_config).sort()).toEqual(["default_model", "system_prompt"]);
+  });
+
+  it("accepts valid profiles and keeps them on the wire", () => {
+    const parsed = DispatchPayloadSchema.parse(withAgentConfig(PROFILES));
+    expect(parsed.agent_config.agents).toEqual(PROFILES.agents);
+    expect(parsed.agent_config.routing).toEqual(PROFILES.routing);
+  });
+
+  it("refuses agents without routing, and routing without agents", () => {
+    expect(
+      DispatchPayloadSchema.safeParse(withAgentConfig({ agents: PROFILES.agents })).success,
+    ).toBe(false);
+    expect(
+      DispatchPayloadSchema.safeParse(withAgentConfig({ routing: PROFILES.routing })).success,
+    ).toBe(false);
+  });
+
+  it("refuses a routing table that points to a profile that is not in the set", () => {
+    const result = DispatchPayloadSchema.safeParse(
+      withAgentConfig({ ...PROFILES, routing: { default: "seller" } }),
+    );
+    expect(result.success).toBe(false);
+    expect(JSON.stringify(result.error?.issues)).toContain(
+      'destination must be \\"human\\" or the name of a profile in agents',
+    );
+  });
+});

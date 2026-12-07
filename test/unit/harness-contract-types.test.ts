@@ -14,6 +14,11 @@ import { describe, expect, it } from "vitest";
 import type { z } from "zod";
 
 import {
+  type AgentProfileSchema,
+  type INTENTS,
+  checkAgentProfiles,
+} from "@/integration/agent-profiles.schema.js";
+import {
   CompleteCallbackSchema,
   type ProposalSchema,
 } from "@/integration/harness-callbacks.schema.js";
@@ -131,5 +136,69 @@ describe("harness contract: /complete", () => {
       usage,
     });
     expect(parsed.success).toBe(false);
+  });
+});
+
+// --- Agent profiles (harness contract 1.1.0) --------------------------------
+
+type ContractProfile = components["schemas"]["AgentProfile"];
+type ContractReasoning = NonNullable<ContractProfile["reasoning"]>;
+type ContractEscalation = NonNullable<ContractReasoning["escalation"]>;
+type ContractKnowledge = NonNullable<ContractProfile["knowledge"]>;
+type BackendProfile = z.infer<typeof AgentProfileSchema>;
+type BackendReasoning = NonNullable<BackendProfile["reasoning"]>;
+type BackendEscalation = NonNullable<BackendReasoning["escalation"]>;
+type BackendKnowledge = NonNullable<BackendProfile["knowledge"]>;
+
+export type AgentProfileAssertions = [
+  // One intent vocabulary on both sides.
+  Expect<Equal<components["schemas"]["Intent"], (typeof INTENTS)[number]>>,
+  Expect<Equal<ContractProfile["system_prompt"], BackendProfile["system_prompt"]>>,
+  Expect<Equal<ContractProfile["tools"], BackendProfile["tools"]>>,
+  Expect<
+    Equal<NonNullable<ContractReasoning["default"]>, NonNullable<BackendReasoning["default"]>>
+  >,
+  Expect<
+    Equal<
+      NonNullable<ContractEscalation["escalate_to"]>,
+      NonNullable<BackendEscalation["escalate_to"]>
+    >
+  >,
+  Expect<
+    Equal<
+      NonNullable<ContractEscalation["on_failure"]>,
+      NonNullable<BackendEscalation["on_failure"]>
+    >
+  >,
+  Expect<Equal<NonNullable<ContractKnowledge["mode"]>, NonNullable<BackendKnowledge["mode"]>>>,
+  Expect<
+    Equal<
+      NonNullable<ContractKnowledge["on_no_match"]>,
+      NonNullable<BackendKnowledge["on_no_match"]>
+    >
+  >,
+  Expect<
+    Equal<NonNullable<ContractKnowledge["intents"]>, NonNullable<BackendKnowledge["intents"]>>
+  >,
+];
+
+describe("agent profiles typed by the harness contract", () => {
+  it("a profile set written with the contract's types passes the backend's check", () => {
+    const profile: ContractProfile = {
+      system_prompt: "You are the assistant.",
+      tools: ["search-faq", "request-human"],
+      reasoning: { default: "react" },
+      knowledge: {
+        mode: "auto",
+        intents: ["question"],
+        max_tokens: 1000,
+        on_no_match: "handoff",
+      },
+    };
+    const routing: components["schemas"]["AgentRouting"] = {
+      default: "attendant",
+      complaint: "human",
+    };
+    expect(checkAgentProfiles({ agents: { attendant: profile }, routing }).issues).toEqual([]);
   });
 });

@@ -12,6 +12,8 @@
 
 import { z } from "zod";
 
+import { checkAgentProfiles } from "./agent-profiles.schema.js";
+
 const Uuid = z.string().uuid();
 
 export const ExecutionModeSchema = z.enum(["manual_assisted", "copilot", "autonomous_supervised"]);
@@ -56,10 +58,23 @@ export const DispatchPayloadSchema = z.object({
     timezone: z.string().min(1),
     locale: z.string().min(1),
   }),
-  agent_config: z.object({
-    default_model: z.string().min(1),
-    system_prompt: z.string(),
-  }),
+  agent_config: z
+    .object({
+      default_model: z.string().min(1),
+      system_prompt: z.string(),
+      // Harness contract 1.1.0: the organization's agent profiles and the
+      // destination of each intent. Optional, and always together. Without
+      // them the harness runs its built-in agent.
+      agents: z.record(z.string(), z.unknown()).optional(),
+      routing: z.record(z.string(), z.unknown()).optional(),
+    })
+    .superRefine((cfg, ctx) => {
+      if (cfg.agents === undefined && cfg.routing === undefined) return;
+      const { issues } = checkAgentProfiles({ agents: cfg.agents, routing: cfg.routing });
+      for (const issue of issues) {
+        ctx.addIssue({ code: "custom", message: issue.message, path: issue.path });
+      }
+    }),
   skills: z.array(z.string()).default([]),
   // Dispatch-contract amendment (PRD §10.4, aceito 2026-06-03). Absolute
   // wall-clock deadline in epoch ms = dispatched_at(DB) + processing_timeout_ms.

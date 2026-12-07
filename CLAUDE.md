@@ -217,3 +217,42 @@ Config rastreada do harness do Claude Code neste repo. Bootstrapped em
 
 Operador local pode copiar `.claude/settings.local.json.example` →
 `.claude/settings.local.json` (gitignored) para ajustar model/env.
+
+## 11. Perfis de agente por organização
+
+O comportamento do agente é dado da organização (contrato do harness
+1.1.0). Cada organização pode ter perfis em `agent_profiles` e o
+roteamento entre eles em `agent_configs.routing_json` (migration
+`0021_agent_profiles.sql`). Todo despacho monta `agent_config` por
+`getAgentDispatchConfig` (`src/modules/orchestration/agent-profiles.ts`):
+prompt e modelo, mais `agents` e `routing` quando a organização tem
+perfis. Sem perfis, o despacho é o de sempre e o harness usa o agente
+embutido.
+
+- Esquema e validação: `src/integration/agent-profiles.schema.ts`
+  (`checkAgentProfiles`), espelho do contrato vendorizado.
+- Modelo do perfil: a backend confere só o comprimento de `model` (1 a
+  64 caracteres). A política de id de modelo (caracteres permitidos e
+  prefixo de provedor) é do harness; um modelo que o harness recusa torna
+  o despacho não processável do lado do harness.
+- Gravar: `pnpm agent-profiles:apply --org <uuid> --file <arquivo.json>`
+  (`--dry-run` valida e mostra o que mudaria, sem gravar; `--clear`
+  apaga). O conjunto é validado antes de gravar e substitui o conjunto
+  inteiro da organização numa transação: perfil que não está no arquivo é
+  removido. O script mostra o que está guardado mesmo quando o conjunto
+  guardado não é válido (`inspectAgentProfiles`), e `--clear` ou um
+  arquivo válido o conserta.
+- Saída do script: 0 sucesso; 1 arquivo inválido ou falha; 2 erro de uso
+  (`--org` ausente ou fora do formato UUID, nem `--file` nem `--clear` ou
+  os dois, arquivo que não abre ou não é JSON). Com `pnpm -s`
+  (silencioso), o pnpm devolve 1 nos dois casos de erro; quem precisa
+  distinguir 1 de 2 roda sem `-s`.
+- Um conjunto guardado inválido não é despachado. No despacho automático
+  (`src/modules/orchestration/cutoff.ts`), a conversa vai para a fila
+  humana com a ação de auditoria `conversation.handoff_dispatch_failed`.
+  O re-despacho do staff (`redispatchExecution`, em
+  `src/modules/staff-ops/actions.repository.ts`) lê o mesmo conjunto; se
+  ele for inválido, a ação do staff falha com o erro
+  (`AgentProfilesError`) em vez de despachar.
+- Ordem de implantação: o harness com o contrato 1.1.0 sobe antes de
+  qualquer organização ganhar perfis. Um harness antigo ignora os campos.

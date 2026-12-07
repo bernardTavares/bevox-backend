@@ -29,5 +29,6 @@ export * from "./staff.js";
 export * from "./staff_manual_actions.js";
 export * from "./autonomy.js";
 export * from "./agent_configs.js";
+export * from "./agent_profiles.js";
 export * from "./channel-subscriptions.js";
 export * from "./organization-meta-api-tenant.js";

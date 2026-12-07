@@ -10,10 +10,11 @@
 
 import type { Job } from "bullmq";
 
-import { env } from "@/config/env.js";
+import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
 import { dispatchExecution } from "@/integration/harness-dispatcher.js";
 import { resolveExecutionMode } from "@/modules/autonomy/resolver.js";
 
+import { AgentProfilesError, getAgentDispatchConfig } from "./agent-profiles.js";
 import { CUTOFF_CLAIM_LEASE_MS } from "./constants.js";
 import {
   buildDispatchMessages,
@@ -21,7 +22,6 @@ import {
   closeBufferWindow,
   fillPipelineActiveExecution,
   getConversationOwner,
-  getOrCreateAgentConfig,
   getOrgContext,
   getPromotableWindow,
   releasePipelineClaim,
@@ -66,7 +66,7 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
       organizationId: claim.organizationId,
       channelConnectionId: claim.channelConnectionId,
     });
-    const agent = await getOrCreateAgentConfig(claim.organizationId);
+    const agentConfig = await getAgentDispatchConfig(claim.organizationId);
     const messages = await buildDispatchMessages(win.conversationKey, conversation_id);
     const orgCtx = await getOrgContext(claim.organizationId);
 
@@ -84,10 +84,7 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
       },
       messages,
       context: { timezone: orgCtx.timezone, locale: orgCtx.locale },
-      agentConfig: {
-        default_model: agent.default_model ?? env().DEFAULT_LLM_MODEL,
-        system_prompt: agent.system_prompt,
-      },
+      agentConfig,
       skills: [],
     });
     dispatched = { execution_id: result.execution_id };
@@ -137,6 +134,18 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
       executionId: null,
       status: "error",
     });
+    // Stored agent profiles the contract does not accept fail every dispatch
+    // of the organization the same way. A person takes the conversation
+    // instead of the customer waiting for a reply that cannot come.
+    if (err instanceof AgentProfilesError) {
+      await handoffAiConversationToQueue({
+        organizationId: claim.organizationId,
+        conversationId: conversation_id,
+        executionId: null,
+        action: "conversation.handoff_dispatch_failed",
+        reason: "invalid_agent_profiles",
+      });
+    }
     throw err;
   }
 }

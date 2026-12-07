@@ -2009,3 +2009,245 @@ describe("a delivery failure hands the conversation to the queue", () => {
     });
   });
 });
+
+describe("agent profiles of an organization", () => {
+  const PROFILES = {
+    agents: {
+      attendant: {
+        system_prompt: "You are the assistant.",
+        tools: ["search-faq", "request-human"],
+        knowledge: { mode: "auto", intents: ["question"], on_no_match: "handoff" },
+      },
+      booker: {
+        system_prompt: "You book appointments.",
+        model: "openai/gpt-4o",
+        reasoning: { default: "react", escalation: { on_failure: "abort" } },
+        tools: ["create-appointment"],
+      },
+    },
+    routing: { default: "attendant", scheduling: "booker", complaint: "human" },
+  };
+
+  async function profilesModule() {
+    return import("@/modules/orchestration/agent-profiles.js");
+  }
+
+  afterAll(async () => {
+    const { clearAgentProfiles } = await profilesModule();
+    await clearAgentProfiles(orgId);
+  });
+
+  it("an organization with no profiles has none, and its dispatch config is prompt and model", async () => {
+    const { readAgentProfiles, getAgentDispatchConfig } = await profilesModule();
+    expect(await readAgentProfiles(orgId)).toBeNull();
+    const config = await getAgentDispatchConfig(orgId);
+    expect(Object.keys(config).sort()).toEqual(["default_model", "system_prompt"]);
+  });
+
+  it("stores a valid set and reads it back as it was written", async () => {
+    const { applyAgentProfiles, readAgentProfiles } = await profilesModule();
+    await applyAgentProfiles(orgId, PROFILES);
+    expect(await readAgentProfiles(orgId)).toEqual(PROFILES);
+  });
+
+  it("puts the stored set in the dispatch config", async () => {
+    const { getAgentDispatchConfig } = await profilesModule();
+    const config = await getAgentDispatchConfig(orgId);
+    expect(config.agents).toEqual(PROFILES.agents);
+    expect(config.routing).toEqual(PROFILES.routing);
+    expect(typeof config.default_model).toBe("string");
+  });
+
+  it("applying again replaces the whole set", async () => {
+    const { applyAgentProfiles, readAgentProfiles } = await profilesModule();
+    const next = {
+      agents: { attendant: { system_prompt: "Shorter.", tools: [] } },
+      routing: { default: "attendant" },
+    };
+    await applyAgentProfiles(orgId, next);
+    expect(await readAgentProfiles(orgId)).toEqual(next);
+    const { rows } = await pool.query(
+      `SELECT name FROM agent_profiles WHERE organization_id = $1`,
+      [orgId],
+    );
+    expect(rows).toEqual([{ name: "attendant" }]);
+  });
+
+  it("refuses an invalid set and leaves what was stored untouched", async () => {
+    const { applyAgentProfiles, readAgentProfiles, AgentProfilesError } = await profilesModule();
+    const before = await readAgentProfiles(orgId);
+    await expect(
+      applyAgentProfiles(orgId, { agents: PROFILES.agents, routing: { default: "seller" } }),
+    ).rejects.toBeInstanceOf(AgentProfilesError);
+    expect(await readAgentProfiles(orgId)).toEqual(before);
+  });
+
+  it("clearing removes the profiles and the routing", async () => {
+    const { clearAgentProfiles, readAgentProfiles } = await profilesModule();
+    await clearAgentProfiles(orgId);
+    expect(await readAgentProfiles(orgId)).toBeNull();
+    const { rows } = await pool.query(
+      `SELECT routing_json FROM agent_configs WHERE organization_id = $1`,
+      [orgId],
+    );
+    expect(rows[0]?.routing_json ?? null).toBeNull();
+  });
+
+  it("refuses to read a stored set that is not valid", async () => {
+    const { readAgentProfiles, clearAgentProfiles, AgentProfilesError } = await profilesModule();
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    // A profile row with no routing: the state the script never writes.
+    await pool.query(
+      `INSERT INTO agent_profiles (id, organization_id, name, system_prompt, tools_json)
+       VALUES ($1, $2, 'orphan', 'You are an orphan.', '[]'::jsonb)`,
+      [uuidv7(), orgId],
+    );
+    await expect(readAgentProfiles(orgId)).rejects.toBeInstanceOf(AgentProfilesError);
+    await clearAgentProfiles(orgId);
+  });
+
+  /** A profile row with no routing: the state the script never writes. */
+  async function storeOrphanProfile() {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    await pool.query(
+      `INSERT INTO agent_profiles (id, organization_id, name, system_prompt, tools_json)
+       VALUES ($1, $2, 'orphan', 'You are an orphan.', '[]'::jsonb)`,
+      [uuidv7(), orgId],
+    );
+  }
+
+  it("inspecting an organization with nothing stored reports none", async () => {
+    const { clearAgentProfiles, inspectAgentProfiles } = await profilesModule();
+    await clearAgentProfiles(orgId);
+    expect(await inspectAgentProfiles(orgId)).toEqual({ state: "none" });
+  });
+
+  it("inspecting a stored valid set reports it", async () => {
+    const { applyAgentProfiles, clearAgentProfiles, inspectAgentProfiles } = await profilesModule();
+    await applyAgentProfiles(orgId, PROFILES);
+    expect(await inspectAgentProfiles(orgId)).toEqual({ state: "valid", profiles: PROFILES });
+    await clearAgentProfiles(orgId);
+  });
+
+  it("inspecting a stored set that is not valid reports its issues instead of throwing", async () => {
+    const { clearAgentProfiles, inspectAgentProfiles } = await profilesModule();
+    await storeOrphanProfile();
+    const stored = await inspectAgentProfiles(orgId);
+    expect(stored.state).toBe("invalid");
+    const issues = stored.state === "invalid" ? stored.issues : [];
+    expect(issues.length).toBeGreaterThan(0);
+    expect(issues.join("\n")).toMatch(/routing/);
+    await clearAgentProfiles(orgId);
+  });
+
+  it("clearing repairs a stored set that is not valid", async () => {
+    const { clearAgentProfiles, inspectAgentProfiles } = await profilesModule();
+    await storeOrphanProfile();
+    expect((await inspectAgentProfiles(orgId)).state).toBe("invalid");
+    await clearAgentProfiles(orgId);
+    expect(await inspectAgentProfiles(orgId)).toEqual({ state: "none" });
+  });
+
+  it("applying a valid set repairs a stored set that is not valid", async () => {
+    const { applyAgentProfiles, clearAgentProfiles, inspectAgentProfiles, readAgentProfiles } =
+      await profilesModule();
+    await storeOrphanProfile();
+    expect((await inspectAgentProfiles(orgId)).state).toBe("invalid");
+    await applyAgentProfiles(orgId, PROFILES);
+    expect(await inspectAgentProfiles(orgId)).toEqual({ state: "valid", profiles: PROFILES });
+    expect(await readAgentProfiles(orgId)).toEqual(PROFILES);
+    await clearAgentProfiles(orgId);
+  });
+});
+
+describe("agent profiles travel in the dispatch", () => {
+  const PROFILES = {
+    agents: {
+      attendant: {
+        system_prompt: "You are the assistant.",
+        tools: ["search-faq", "request-human"],
+        knowledge: { mode: "auto", intents: ["question"], on_no_match: "handoff" },
+      },
+    },
+    routing: { default: "attendant", complaint: "human" },
+  };
+
+  /** Runs a cutoff for a fresh conversation and returns the agent_config that was queued. */
+  async function dispatchedAgentConfig(): Promise<Record<string, unknown>> {
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 1);
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+    const { handleCutoff } = await import("@/modules/orchestration/cutoff.js");
+    await handleCutoff({
+      data: { buffer_window_id: windowId, conversation_id: c.conversationId },
+    } as never);
+    const executionId = await activeExecutionOf(c.conversationId);
+    expect(executionId).not.toBeNull();
+    const { getExecutionDispatchQueue } = await import("@/lib/queues.js");
+    const job = await getExecutionDispatchQueue().getJob(executionId as string);
+    return (job?.data as { agent_config: Record<string, unknown> }).agent_config;
+  }
+
+  afterAll(async () => {
+    const { clearAgentProfiles } = await import("@/modules/orchestration/agent-profiles.js");
+    await clearAgentProfiles(orgId);
+  });
+
+  it("an organization without profiles is dispatched with prompt and model only", async () => {
+    const agentConfig = await dispatchedAgentConfig();
+    expect(Object.keys(agentConfig).sort()).toEqual(["default_model", "system_prompt"]);
+  });
+
+  it("an organization with profiles is dispatched with them", async () => {
+    const { applyAgentProfiles } = await import("@/modules/orchestration/agent-profiles.js");
+    await applyAgentProfiles(orgId, PROFILES);
+
+    const agentConfig = await dispatchedAgentConfig();
+
+    expect(agentConfig["agents"]).toEqual(PROFILES.agents);
+    expect(agentConfig["routing"]).toEqual(PROFILES.routing);
+    expect(typeof agentConfig["system_prompt"]).toBe("string");
+  });
+
+  it("hands the conversation to the queue when the stored profiles are not valid", async () => {
+    const { clearAgentProfiles } = await import("@/modules/orchestration/agent-profiles.js");
+    await clearAgentProfiles(orgId);
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    await pool.query(
+      `INSERT INTO agent_profiles (id, organization_id, name, system_prompt, tools_json)
+       VALUES ($1, $2, 'orphan', 'You are an orphan.', '[]'::jsonb)`,
+      [uuidv7(), orgId],
+    );
+
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 1);
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+    const { handleCutoff } = await import("@/modules/orchestration/cutoff.js");
+
+    await expect(
+      handleCutoff({
+        data: { buffer_window_id: windowId, conversation_id: c.conversationId },
+      } as never),
+    ).rejects.toThrow(/Invalid agent profiles/);
+
+    expect(await ownerOf(c.conversationId)).toEqual({
+      status: "waiting_human",
+      current_owner_type: "queue",
+    });
+    expect(await activeExecutionOf(c.conversationId)).toBeNull();
+    expect(await windowOf(windowId)).toEqual({ state: "closed", latest_execution_status: "error" });
+    const { rows } = await pool.query(
+      `SELECT action, after_json FROM audit_events
+        WHERE entity_type = 'conversation' AND entity_id = $1`,
+      [c.conversationId],
+    );
+    expect(rows).toEqual([
+      {
+        action: "conversation.handoff_dispatch_failed",
+        after_json: { reason: "invalid_agent_profiles" },
+      },
+    ]);
+
+    await clearAgentProfiles(orgId);
+  });
+});

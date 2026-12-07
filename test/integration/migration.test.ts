@@ -41,6 +41,8 @@ const EXPECTED_TABLES = [
   "staff_accounts",
   "staff_impersonations",
   "staff_refresh_tokens",
+  "agent_configs",
+  "agent_profiles",
   // `ai_suggestions` was dropped by migration 0005 (audit A21). Removed.
 ];
 
@@ -83,6 +85,22 @@ describe("foundation migration (PRD §11.2, ADR-021)", () => {
     for (const t of EXPECTED_TABLES) {
       expect(names, `tabela ausente: ${t}`).toContain(t);
     }
+  });
+
+  it("agent_profiles is unique per organization and name, and agent_configs holds the routing", async () => {
+    const { rows: index } = await pool.query(
+      `SELECT indexdef FROM pg_indexes
+        WHERE tablename = 'agent_profiles'
+          AND indexname = 'agent_profiles_organization_id_name_uniq'`,
+    );
+    expect(index).toHaveLength(1);
+    expect(index[0].indexdef).toContain("UNIQUE");
+
+    const { rows: column } = await pool.query(
+      `SELECT data_type FROM information_schema.columns
+        WHERE table_name = 'agent_configs' AND column_name = 'routing_json'`,
+    );
+    expect(column).toEqual([{ data_type: "jsonb" }]);
   });
 
   it("has the pg_uuidv7 extension installed", async () => {

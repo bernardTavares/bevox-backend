@@ -9,7 +9,7 @@
  * skills NÃO vivem aqui (harness owns o SkillRegistry, ADR-018 §5.6).
  */
 
-import { pgTable, text, uuid } from "drizzle-orm/pg-core";
+import { jsonb, pgTable, text, uuid } from "drizzle-orm/pg-core";
 
 import { organizations } from "./tenancy.js";
 import { createdAt, updatedAt } from "./_shared.js";
@@ -20,6 +20,9 @@ export const agentConfigs = pgTable("agent_configs", {
     .references(() => organizations.id, { onDelete: "cascade" }),
   systemPrompt: text("system_prompt").notNull(),
   defaultModel: text("default_model"),
+  // Destination of each intent among the organization's agent profiles
+  // (harness contract 1.1.0, `AgentRouting`). NULL when it has no profiles.
+  routingJson: jsonb("routing_json"),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 });
