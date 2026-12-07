@@ -575,3 +575,76 @@ describe("staff reads: dashboard and organization health", () => {
     expect(onlyB.data).toHaveLength(1);
   });
 });
+
+describe("staff reads: audit export", () => {
+  const exportUrl = (query: string) => `/api/v1/staff/audit-events/export?${query}`;
+
+  it("exports the audit of one organization as csv, for an admin", async () => {
+    const res = await get(exportUrl(`organization_id=${ids.orgA}`));
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.headers["content-type"]).toContain("text/csv");
+    expect(res.headers["content-disposition"]).toMatch(
+      new RegExp(`^attachment; filename="audit-events-${ids.orgA}-\\d{4}-\\d{2}-\\d{2}\\.csv"$`),
+    );
+    const lines = res.body.split("\r\n");
+    expect(lines[0]).toBe(
+      "created_at,organization_id,organization_name,entity_type,entity_id,action,actor_type,actor_id,reason_text,execution_id,before_json,after_json",
+    );
+    expect(lines).toHaveLength(4); // header, two events, the empty tail
+    expect(res.body).toContain(`"'=SUM(1)"`);
+    expect(res.body).not.toContain("Org Beta");
+  });
+
+  it("records each export in the audit trail of that organization", async () => {
+    const before = await pool.query(
+      `SELECT COUNT(*)::int AS n FROM audit_events WHERE action = 'audit.exported'`,
+    );
+    const res = await get(exportUrl(`organization_id=${ids.orgB}&format=json`));
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.headers["content-type"]).toContain("application/json");
+    const body = res.json() as { count: number; data: Array<Record<string, unknown>> };
+    expect(body.count).toBe(1);
+    expect(body.data[0]!["action"]).toBe("cancel");
+
+    const after = await pool.query(
+      `SELECT organization_id, actor_type, after_json FROM audit_events
+        WHERE action = 'audit.exported' ORDER BY created_at DESC LIMIT 1`,
+    );
+    const total = await pool.query(
+      `SELECT COUNT(*)::int AS n FROM audit_events WHERE action = 'audit.exported'`,
+    );
+    expect(total.rows[0].n).toBe(before.rows[0].n + 1);
+    expect(after.rows[0].organization_id).toBe(ids.orgB);
+    expect(after.rows[0].after_json).toMatchObject({ format: "json", row_count: 1 });
+  });
+
+  it("is refused to support and observer, and needs the organization", async () => {
+    const query = `organization_id=${ids.orgA}`;
+    expect((await get(exportUrl(query), "support")).statusCode).toBe(403);
+    expect((await get(exportUrl(query), "observer")).statusCode).toBe(403);
+    expect((await get(exportUrl("format=csv"))).statusCode).toBe(400);
+    expect((await get(exportUrl(`${query}&format=xml`))).statusCode).toBe(400);
+  });
+
+  it("asks for narrower filters above the row limit", async () => {
+    await pool.query(
+      `INSERT INTO audit_events (id, organization_id, entity_type, action, actor_type)
+       SELECT uuid_generate_v7(), $1, 'bulk', 'bulk.test', 'system'
+         FROM generate_series(1, 10001)`,
+      [ids.orgB],
+    );
+    try {
+      const tooMany = await get(exportUrl(`organization_id=${ids.orgB}`));
+      expect(tooMany.statusCode).toBe(400);
+      const error = (tooMany.json() as { error: { code: string; details?: { max_rows?: number } } })
+        .error;
+      expect(error.code).toBe("INVALID_INPUT");
+      expect(error.details?.max_rows).toBe(10000);
+
+      const narrowed = await get(exportUrl(`organization_id=${ids.orgB}&action=cancel`));
+      expect(narrowed.statusCode).toBe(200);
+    } finally {
+      await pool.query(`DELETE FROM audit_events WHERE action = 'bulk.test'`);
+    }
+  });
+});

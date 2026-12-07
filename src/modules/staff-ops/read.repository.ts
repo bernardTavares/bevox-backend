@@ -359,3 +359,27 @@ export async function exportAuditEvents(
     ORDER BY ae.created_at DESC, ae.id DESC LIMIT ${limit}`);
   return (r.rows as Row[]).map(toAuditEvent);
 }
+
+/**
+ * The export of an audit trail is itself an audited action. Same shape as the
+ * staff actions: actor_id stays NULL and the staff id goes in after_json.
+ * The exported content is never stored, only the filters and the row count.
+ */
+export async function recordAuditExport(input: {
+  organizationId: string;
+  staffId: string;
+  format: string;
+  filters: AuditFilters;
+  rowCount: number;
+}): Promise<void> {
+  await getDb().execute(sql`
+    INSERT INTO audit_events
+      (organization_id, entity_type, entity_id, action, actor_type, actor_id, after_json)
+    VALUES (${input.organizationId}, 'audit_export', NULL, 'audit.exported', 'user', NULL,
+            ${JSON.stringify({
+              actor_staff_id: input.staffId,
+              format: input.format,
+              filters: input.filters,
+              row_count: input.rowCount,
+            })}::jsonb)`);
+}
