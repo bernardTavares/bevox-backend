@@ -26,6 +26,20 @@ export const staffRefreshBodySchema = z.object({
 });
 export type StaffRefreshBody = z.infer<typeof staffRefreshBodySchema>;
 
+export const staffLogoutBodySchema = z.object({
+  refresh_token: z.string().min(1).max(200),
+});
+export type StaffLogoutBody = z.infer<typeof staffLogoutBodySchema>;
+
+/** GET /api/v1/staff/me. */
+export interface StaffMe {
+  staff_id: string;
+  email: string;
+  full_name: string;
+  role: "bevox_admin" | "bevox_support" | "bevox_observer";
+  impersonation_id: string | null;
+}
+
 // ----- Impersonation -----
 
 export const impersonationCategorySchema = z.enum(["support", "audit", "incident"]);

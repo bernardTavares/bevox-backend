@@ -316,3 +316,94 @@ describe("staff impersonation audit", () => {
     expect(reuse.statusCode).toBe(401);
   });
 });
+
+describe("staff profile and logout", () => {
+  it("GET /api/v1/staff/me returns the account behind the token", async () => {
+    const { access } = await login(SUPPORT_EMAIL);
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/staff/me",
+      headers: { authorization: `Bearer ${access}` },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    const me = res.json() as Record<string, unknown>;
+    expect(Object.keys(me).sort()).toEqual([
+      "email",
+      "full_name",
+      "impersonation_id",
+      "role",
+      "staff_id",
+    ]);
+    expect(me["email"]).toBe(SUPPORT_EMAIL);
+    expect(me["role"]).toBe("bevox_support");
+    expect(me["impersonation_id"]).toBeNull();
+    expect(res.body).not.toContain("password");
+
+    const anonymous = await app.inject({ method: "GET", url: "/api/v1/staff/me" });
+    expect(anonymous.statusCode).toBe(401);
+  });
+
+  it("GET /api/v1/staff/me refuses an account that was deactivated", async () => {
+    const { hashStaffPassword } = await import("@/plugins/staff-auth.js");
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const email = "leaving@bevox.test";
+    await pool.query(
+      `INSERT INTO staff_accounts (id, email, full_name, password_hash, role, mfa_secret, active)
+       VALUES ($1,$2,'Leaving',$3,'bevox_observer','',true)`,
+      [uuidv7(), email, await hashStaffPassword(PASSWORD)],
+    );
+    const { access } = await login(email);
+    await pool.query(`UPDATE staff_accounts SET active = false WHERE email = $1`, [email]);
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/staff/me",
+      headers: { authorization: `Bearer ${access}` },
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it("POST /api/v1/staff/sessions/logout revokes the refresh token", async () => {
+    const first = await login(ADMIN_EMAIL);
+    const second = await login(ADMIN_EMAIL);
+
+    const out = await app.inject({
+      method: "POST",
+      url: "/api/v1/staff/sessions/logout",
+      payload: { refresh_token: first.refresh },
+    });
+    expect(out.statusCode, out.body).toBe(204);
+
+    const reuse = await app.inject({
+      method: "POST",
+      url: "/api/v1/staff/sessions/refresh",
+      payload: { refresh_token: first.refresh },
+    });
+    expect(reuse.statusCode).toBe(401);
+
+    // Another session of the same account is not touched.
+    const other = await app.inject({
+      method: "POST",
+      url: "/api/v1/staff/sessions/refresh",
+      payload: { refresh_token: second.refresh },
+    });
+    expect(other.statusCode, other.body).toBe(200);
+  });
+
+  it("logout answers the same for a token that is unknown or already revoked", async () => {
+    const { refresh } = await login(OBSERVER_EMAIL);
+    for (const token of [refresh, refresh, "never-issued"]) {
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/v1/staff/sessions/logout",
+        payload: { refresh_token: token },
+      });
+      expect(res.statusCode).toBe(204);
+    }
+    const missing = await app.inject({
+      method: "POST",
+      url: "/api/v1/staff/sessions/logout",
+      payload: {},
+    });
+    expect(missing.statusCode).toBe(400);
+  });
+});
