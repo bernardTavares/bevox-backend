@@ -239,7 +239,9 @@ embutido.
   (`--dry-run` valida e mostra o que mudaria, sem gravar; `--clear`
   apaga). O conjunto é validado antes de gravar e substitui o conjunto
   inteiro da organização numa transação: perfil que não está no arquivo é
-  removido.
+  removido. O script mostra o que está guardado mesmo quando o conjunto
+  guardado não é válido (`inspectAgentProfiles`), e `--clear` ou um
+  arquivo válido o conserta.
 - Saída do script: 0 sucesso; 1 arquivo inválido ou falha; 2 erro de uso
   (`--org` ausente ou fora do formato UUID, nem `--file` nem `--clear` ou
   os dois, arquivo que não abre ou não é JSON). Com `pnpm -s`

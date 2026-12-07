@@ -2105,6 +2105,59 @@ describe("agent profiles of an organization", () => {
     await expect(readAgentProfiles(orgId)).rejects.toBeInstanceOf(AgentProfilesError);
     await clearAgentProfiles(orgId);
   });
+
+  /** A profile row with no routing: the state the script never writes. */
+  async function storeOrphanProfile() {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    await pool.query(
+      `INSERT INTO agent_profiles (id, organization_id, name, system_prompt, tools_json)
+       VALUES ($1, $2, 'orphan', 'You are an orphan.', '[]'::jsonb)`,
+      [uuidv7(), orgId],
+    );
+  }
+
+  it("inspecting an organization with nothing stored reports none", async () => {
+    const { clearAgentProfiles, inspectAgentProfiles } = await profilesModule();
+    await clearAgentProfiles(orgId);
+    expect(await inspectAgentProfiles(orgId)).toEqual({ state: "none" });
+  });
+
+  it("inspecting a stored valid set reports it", async () => {
+    const { applyAgentProfiles, clearAgentProfiles, inspectAgentProfiles } = await profilesModule();
+    await applyAgentProfiles(orgId, PROFILES);
+    expect(await inspectAgentProfiles(orgId)).toEqual({ state: "valid", profiles: PROFILES });
+    await clearAgentProfiles(orgId);
+  });
+
+  it("inspecting a stored set that is not valid reports its issues instead of throwing", async () => {
+    const { clearAgentProfiles, inspectAgentProfiles } = await profilesModule();
+    await storeOrphanProfile();
+    const stored = await inspectAgentProfiles(orgId);
+    expect(stored.state).toBe("invalid");
+    const issues = stored.state === "invalid" ? stored.issues : [];
+    expect(issues.length).toBeGreaterThan(0);
+    expect(issues.join("\n")).toMatch(/routing/);
+    await clearAgentProfiles(orgId);
+  });
+
+  it("clearing repairs a stored set that is not valid", async () => {
+    const { clearAgentProfiles, inspectAgentProfiles } = await profilesModule();
+    await storeOrphanProfile();
+    expect((await inspectAgentProfiles(orgId)).state).toBe("invalid");
+    await clearAgentProfiles(orgId);
+    expect(await inspectAgentProfiles(orgId)).toEqual({ state: "none" });
+  });
+
+  it("applying a valid set repairs a stored set that is not valid", async () => {
+    const { applyAgentProfiles, clearAgentProfiles, inspectAgentProfiles, readAgentProfiles } =
+      await profilesModule();
+    await storeOrphanProfile();
+    expect((await inspectAgentProfiles(orgId)).state).toBe("invalid");
+    await applyAgentProfiles(orgId, PROFILES);
+    expect(await inspectAgentProfiles(orgId)).toEqual({ state: "valid", profiles: PROFILES });
+    expect(await readAgentProfiles(orgId)).toEqual(PROFILES);
+    await clearAgentProfiles(orgId);
+  });
 });
 
 describe("agent profiles travel in the dispatch", () => {

@@ -79,6 +79,26 @@ export async function readAgentProfiles(organizationId: string): Promise<AgentPr
   return checked({ agents, routing: routing ?? undefined });
 }
 
+/** What is stored for the organization, for an operator to look at. */
+export type StoredAgentProfiles =
+  | { state: "none" }
+  | { state: "valid"; profiles: AgentProfiles }
+  | { state: "invalid"; issues: string[] };
+
+/**
+ * What is stored for the organization, without throwing when the set is not
+ * valid: an operator must see it to repair it. Dispatch uses readAgentProfiles.
+ */
+export async function inspectAgentProfiles(organizationId: string): Promise<StoredAgentProfiles> {
+  try {
+    const profiles = await readAgentProfiles(organizationId);
+    return profiles ? { state: "valid", profiles } : { state: "none" };
+  } catch (err) {
+    if (err instanceof AgentProfilesError) return { state: "invalid", issues: err.issues };
+    throw err;
+  }
+}
+
 /** The agent configuration an execution of this organization is dispatched with. */
 export async function getAgentDispatchConfig(organizationId: string): Promise<AgentConfigWire> {
   const base = await getOrCreateAgentConfig(organizationId);

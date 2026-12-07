@@ -26,7 +26,8 @@ import {
 import {
   applyAgentProfiles,
   clearAgentProfiles,
-  readAgentProfiles,
+  inspectAgentProfiles,
+  type StoredAgentProfiles,
 } from "@/modules/orchestration/agent-profiles.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -39,6 +40,14 @@ function summarize(set: AgentProfiles | null): string {
   );
   const routing = Object.entries(set.routing).map(([intent, to]) => `  ${intent} -> ${to}`);
   return [...profiles, ...routing].join("\n");
+}
+
+function summarizeStored(stored: StoredAgentProfiles): string {
+  if (stored.state === "none") return summarize(null);
+  if (stored.state === "valid") return summarize(stored.profiles);
+  return ["  the stored set is not valid:", ...stored.issues.map((issue) => `    ${issue}`)].join(
+    "\n",
+  );
 }
 
 async function main(): Promise<number> {
@@ -60,8 +69,10 @@ async function main(): Promise<number> {
     return 2;
   }
 
-  const current = await readAgentProfiles(values.org);
-  console.log(`[agent-profiles] organization ${values.org}, stored now:\n${summarize(current)}`);
+  const current = await inspectAgentProfiles(values.org);
+  console.log(
+    `[agent-profiles] organization ${values.org}, stored now:\n${summarizeStored(current)}`,
+  );
 
   if (values.clear) {
     if (values["dry-run"]) {
