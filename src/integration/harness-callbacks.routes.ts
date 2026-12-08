@@ -27,6 +27,7 @@ import {
   resolveExecutionTokenAnyStatus,
 } from "@/plugins/execution-token.js";
 import { errors, isAppError } from "@/shared/errors.js";
+import { sqlStateOf } from "@/shared/sqlstate.js";
 
 import {
   CompleteCallbackSchema,
@@ -51,17 +52,6 @@ import { judgeTraceBatch } from "./harness-traces.js";
 const idParamSchema = z.object({
   id: z.string().uuid(),
 });
-
-/** The SQLSTATE of a database error, looked up along its causes. */
-function sqlStateOf(err: unknown): string | undefined {
-  let current: unknown = err;
-  for (let depth = 0; depth < 5 && typeof current === "object" && current !== null; depth++) {
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return undefined;
-}
 
 /**
  * A dead letter is a failed execution, so it follows the rule of a failed

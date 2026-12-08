@@ -3173,6 +3173,19 @@ describe("execution attempts: each run of an execution and how it ended", () => 
     ]);
   });
 
+  it("a running that arrives after a later attempt opened does not open its own", async () => {
+    const e = await seedRunning({ attempt: 1 });
+    await postStatus(e.executionId, e.token, { status: "running", attempt: 3 });
+    // Attempt 2 was never reported in time: its `running` is late news.
+    const late = await postStatus(e.executionId, e.token, { status: "running", attempt: 2 });
+    expect(late.statusCode, late.body).toBe(200);
+
+    expect(await historyOf(e.executionId)).toEqual([
+      [1, "retried", null, true],
+      [3, "running", null, false],
+    ]);
+  });
+
   it("paused leaves the attempt open", async () => {
     const e = await seedRunning();
     expect((await postStatus(e.executionId, e.token, { status: "paused" })).statusCode).toBe(200);

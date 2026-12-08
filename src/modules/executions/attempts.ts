@@ -12,8 +12,8 @@
  *
  * Both are best effort: recording an attempt never breaks the flow it
  * describes. They never reject; a failure is logged at error level with the
- * execution id and the operation only (a database error carries the query
- * parameters, which may hold the harness's failure reason).
+ * execution id, the operation and the SQLSTATE only (a database error
+ * carries the query parameters, which may hold the harness's failure reason).
  *
  * Concurrency: each operation is one transaction that first locks the
  * execution row(s) (`FOR NO KEY UPDATE`), so two operations on the same
@@ -27,6 +27,7 @@ import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
 import { logger } from "@/shared/logger.js";
+import { sqlStateOf } from "@/shared/sqlstate.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 /** How an attempt ends. `retried` is not here: only opening a newer one sets it. */
@@ -45,7 +46,9 @@ interface RecordedAttempt {
  *  - Without a number: nothing while an attempt is open (the harness may
  *    send `running` twice in one attempt); otherwise the highest recorded
  *    number plus 1.
- *  - With a number: nothing when that attempt is already recorded.
+ *  - With a number: nothing when that attempt, or a later one, is already
+ *    recorded (a `running` that arrives late must not open an attempt next
+ *    to its successor).
  */
 export function attemptToOpen(
   existing: RecordedAttempt[],
@@ -55,7 +58,7 @@ export function attemptToOpen(
     if (existing.some((a) => a.outcome === "running")) return null;
     return existing.reduce((max, a) => Math.max(max, a.attempt_number), 0) + 1;
   }
-  return existing.some((a) => a.attempt_number === requested) ? null : requested;
+  return existing.some((a) => a.attempt_number >= requested) ? null : requested;
 }
 
 /**
@@ -126,9 +129,9 @@ export async function openAttempt(executionId: string, attempt?: number): Promis
                     now(), 'running')`,
       );
     });
-  } catch {
+  } catch (err) {
     logger().error(
-      { execution_id: executionId, operation: "open" },
+      { execution_id: executionId, operation: "open", sqlstate: sqlStateOf(err) },
       "attempts: recording the attempt failed",
     );
   }
@@ -196,9 +199,9 @@ export async function closeAttempts(
             ON CONFLICT (execution_id, attempt_number) DO NOTHING`,
       );
     });
-  } catch {
+  } catch (err) {
     logger().error(
-      { execution_ids: executionIds, operation: "close" },
+      { execution_ids: executionIds, operation: "close", sqlstate: sqlStateOf(err) },
       "attempts: closing the attempt failed",
     );
   }

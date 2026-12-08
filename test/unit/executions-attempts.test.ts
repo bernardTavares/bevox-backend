@@ -69,6 +69,21 @@ describe("attemptToOpen", () => {
   it("with a number: that number when it is new", () => {
     expect(attemptToOpen([{ attempt_number: 1, outcome: "running" }], 2)).toBe(2);
   });
+
+  it("with a number: nothing when a later attempt is already recorded", () => {
+    // A `running` of attempt 2 that arrives after attempt 3 opened is late
+    // news: opening 2 now would leave two attempts open.
+    expect(attemptToOpen([{ attempt_number: 3, outcome: "running" }], 2)).toBeNull();
+    expect(
+      attemptToOpen(
+        [
+          { attempt_number: 1, outcome: "retried" },
+          { attempt_number: 3, outcome: "failed" },
+        ],
+        2,
+      ),
+    ).toBeNull();
+  });
 });
 
 describe("shortenErrorSummary", () => {
@@ -140,6 +155,22 @@ describe("the operations never reject", () => {
     const [fields] = mocks.error.mock.calls[0]! as [Record<string, unknown>];
     expect(fields).toEqual({ execution_ids: [EXEC], operation: "close" });
     expect(JSON.stringify(mocks.error.mock.calls)).not.toContain("must not be logged");
+  });
+
+  it("a database failure is logged with its SQLSTATE, so the log says why", async () => {
+    const database = Object.assign(new Error("duplicate key"), { code: "23505" });
+    mocks.transaction.mockRejectedValueOnce(
+      new Error("Failed query: INSERT ... params: some private text", { cause: database }),
+    );
+
+    await expect(openAttempt(EXEC, 1)).resolves.toBeUndefined();
+
+    expect(mocks.error.mock.calls[0]![0]).toEqual({
+      execution_id: EXEC,
+      operation: "open",
+      sqlstate: "23505",
+    });
+    expect(JSON.stringify(mocks.error.mock.calls)).not.toContain("private");
   });
 
   it("a batch close that fails logs every execution id once", async () => {
