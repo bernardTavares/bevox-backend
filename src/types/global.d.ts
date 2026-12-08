@@ -56,8 +56,13 @@ declare module "fastify" {
     requireStaff: (opts?: {
       roles?: Array<"bevox_admin" | "bevox_support" | "bevox_observer">;
     }) => preHandlerHookHandler;
-    /** X-Execution-Token validation preHandler (harness callbacks). */
-    requireExecutionToken: () => preHandlerHookHandler;
+    /**
+     * X-Execution-Token validation preHandler (harness callbacks). `resolve`
+     * defaults to the live-execution resolution; /traces passes its own.
+     */
+    requireExecutionToken: (
+      resolve?: (token: string) => Promise<{ execution_id: string }>,
+    ) => preHandlerHookHandler;
     /** Organization tenancy guard preHandler (403 on scope mismatch). */
     requireOrganizationScope: () => preHandlerHookHandler;
     /** Idempotency preHandler for POST/PATCH mutation routes (ADR-015). */

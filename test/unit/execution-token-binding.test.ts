@@ -36,8 +36,11 @@ vi.mock("@/lib/redis.js", () => ({
 
 import errorHandlerPlugin from "@/plugins/error-handler.js";
 import executionToken, {
+  hashExecutionToken,
+  resolveExecutionTokenForTraces,
   setExecutionTokenLookup,
   setExecutionTokenLookupAnyStatus,
+  setExecutionTokenLookupForTraces,
 } from "@/plugins/execution-token.js";
 import { harnessCallbackRoutes } from "@/integration/harness-callbacks.routes.js";
 import * as repo from "@/integration/harness-callbacks.repository.js";
@@ -55,6 +58,7 @@ beforeEach(async () => {
   vi.clearAllMocks();
   setExecutionTokenLookup(async () => EXEC_A);
   setExecutionTokenLookupAnyStatus(async () => EXEC_A);
+  setExecutionTokenLookupForTraces(async () => EXEC_A);
   app = fastify();
   await app.register(errorHandlerPlugin);
   await app.register(executionToken);
@@ -218,5 +222,115 @@ describe("POST /status dead_letter on its own execution", () => {
     expect(res.statusCode).toBe(404);
     expect(repo.handoffAiConversationToQueue).not.toHaveBeenCalled();
     expect(orchestrationGuard.releaseGuardAndPromote).not.toHaveBeenCalled();
+  });
+});
+
+// /traces resolves the token with its own lookup: the one that also finds an
+// execution that ended a short time ago (harness contract 1.2.0). The other
+// callbacks keep the default lookup, which never finds an ended execution.
+describe("/traces has its own token lookup", () => {
+  /** An ended execution: only the /traces lookup still finds it. */
+  function endedExecution(): void {
+    setExecutionTokenLookup(async () => null);
+    setExecutionTokenLookupAnyStatus(async () => null);
+    setExecutionTokenLookupForTraces(async () => EXEC_A);
+  }
+
+  it("POST /traces is accepted through the /traces lookup → 200", async () => {
+    endedExecution();
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${EXEC_A}/traces`,
+      headers,
+      payload: { traces: [] },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(repo.storeTraceBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("POST /traces does not use the default lookup → 401 when the /traces lookup finds nothing", async () => {
+    setExecutionTokenLookup(async () => EXEC_A);
+    setExecutionTokenLookupForTraces(async () => null);
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${EXEC_A}/traces`,
+      headers,
+      payload: { traces: [] },
+    });
+    expect(res.statusCode).toBe(401);
+    expect(repo.storeTraceBatch).not.toHaveBeenCalled();
+  });
+
+  it("POST /traces with the token of an ended execution on another execution → 403", async () => {
+    endedExecution();
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${EXEC_B}/traces`,
+      headers,
+      payload: { traces: [] },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(repo.storeTraceBatch).not.toHaveBeenCalled();
+  });
+
+  it("POST /status running does not use the /traces lookup → 401", async () => {
+    endedExecution();
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${EXEC_A}/status`,
+      headers,
+      payload: { status: "running" },
+    });
+    expect(res.statusCode).toBe(401);
+    expect(repo.applyStatusTransition).not.toHaveBeenCalled();
+  });
+
+  it("POST /stream does not use the /traces lookup → 401", async () => {
+    endedExecution();
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${EXEC_A}/stream`,
+      headers,
+      payload: { index: 0, chunk: "x" },
+    });
+    expect(res.statusCode).toBe(401);
+    expect(repo.findExecution).not.toHaveBeenCalled();
+  });
+
+  it("POST /complete does not use the /traces lookup → 401", async () => {
+    endedExecution();
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${EXEC_A}/complete`,
+      headers,
+      payload: {},
+    });
+    expect(res.statusCode).toBe(401);
+    expect(repo.lockForCompletion).not.toHaveBeenCalled();
+  });
+
+  it("resolveExecutionTokenForTraces looks up the hash of the token", async () => {
+    const lookup = vi.fn(async () => EXEC_A);
+    setExecutionTokenLookupForTraces(lookup);
+    await expect(resolveExecutionTokenForTraces(TOKEN_A)).resolves.toEqual({
+      execution_id: EXEC_A,
+    });
+    expect(lookup).toHaveBeenCalledWith(hashExecutionToken(TOKEN_A));
+  });
+
+  it("resolveExecutionTokenForTraces refuses a malformed token without a lookup", async () => {
+    const lookup = vi.fn(async () => EXEC_A);
+    setExecutionTokenLookupForTraces(lookup);
+    await expect(resolveExecutionTokenForTraces("not-a-token")).rejects.toMatchObject({
+      httpStatus: 401,
+    });
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("resolveExecutionTokenForTraces refuses a token its lookup does not find", async () => {
+    setExecutionTokenLookupForTraces(async () => null);
+    await expect(resolveExecutionTokenForTraces(TOKEN_A)).rejects.toMatchObject({
+      httpStatus: 401,
+    });
   });
 });

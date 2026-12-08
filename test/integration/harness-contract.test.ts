@@ -3040,6 +3040,301 @@ describe("harness → backend /traces (contract 1.2.0)", () => {
   });
 });
 
+// The harness sends /complete first and its last trace batch right after it
+// (contract 1.2.0): /traces still takes the token of an ended execution for a
+// short grace time, measured from COALESCE(completed_at, updated_at). The
+// other callbacks keep refusing it.
+describe("harness → backend /traces after the execution ends", () => {
+  let graceMinutes: number;
+
+  beforeAll(async () => {
+    const traces = await import("@/integration/harness-traces.js");
+    graceMinutes = traces.TRACE_GRACE_AFTER_END_MINUTES;
+  });
+
+  /**
+   * An execution already in `status`. `completedMinutesAgo` null leaves
+   * completed_at NULL (dead letter, cancel and staff transitions write only
+   * updated_at).
+   */
+  async function makeEnded(opts: {
+    status: string;
+    completedMinutesAgo: number | null;
+    updatedMinutesAgo: number;
+  }): Promise<{ id: string; token: string }> {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const id = uuidv7();
+    const token = randomBytes(32).toString("hex");
+    await pool.query(
+      `INSERT INTO executions
+         (id, organization_id, conversation_id, execution_mode, status,
+          execution_token_hash, processing_endpoint_url, processing_timeout_ms,
+          completed_at, updated_at)
+       VALUES ($1,$2,$3,'autonomous_supervised',$4,$5,'http://harness.local',120000,
+               now() - $6::float8 * interval '1 minute',
+               now() - $7::float8 * interval '1 minute')`,
+      [
+        id,
+        orgId,
+        convId,
+        opts.status,
+        sha256(token),
+        opts.completedMinutesAgo,
+        opts.updatedMinutesAgo,
+      ],
+    );
+    return { id, token };
+  }
+
+  async function makeLive(): Promise<{ id: string; token: string }> {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const id = uuidv7();
+    const token = randomBytes(32).toString("hex");
+    await pool.query(
+      `INSERT INTO executions
+         (id, organization_id, conversation_id, execution_mode, status,
+          execution_token_hash, processing_endpoint_url, processing_timeout_ms)
+       VALUES ($1,$2,$3,'autonomous_supervised','processing',$4,'http://harness.local',120000)`,
+      [id, orgId, convId, sha256(token)],
+    );
+    return { id, token };
+  }
+
+  /** Done `minutesAgo` minutes ago, through /complete (completed_at set). */
+  function doneAgo(minutesAgo: number) {
+    return makeEnded({
+      status: "done",
+      completedMinutesAgo: minutesAgo,
+      updatedMinutesAgo: minutesAgo,
+    });
+  }
+
+  function postTraces(id: string, token: string, traces: unknown) {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/traces`,
+      headers: { "x-execution-token": token },
+      payload: { traces },
+    });
+  }
+
+  function step(n: number, extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      step: n,
+      type: "observation",
+      content: `step ${n}`,
+      timestamp: "2026-04-05T10:30:00.000Z",
+      ...extra,
+    };
+  }
+
+  async function rowCountOf(executionId: string): Promise<number> {
+    const r = await pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM execution_traces WHERE execution_id = $1`,
+      [executionId],
+    );
+    return r.rows[0]!.n;
+  }
+
+  async function executionRowOf(executionId: string): Promise<{
+    status: string;
+    updated_at: Date;
+    completed_at: Date | null;
+    rejected_trace_count: number;
+  }> {
+    const r = await pool.query<{
+      status: string;
+      updated_at: Date;
+      completed_at: Date | null;
+      rejected_trace_count: number;
+    }>(
+      `SELECT status, updated_at, completed_at, rejected_trace_count
+         FROM executions WHERE id = $1`,
+      [executionId],
+    );
+    return r.rows[0]!;
+  }
+
+  const completeBody = {
+    response_text: "Agendado.",
+    sentiment: "neutral",
+    strategy: "direct",
+    usage: { prompt_tokens: 0, completion_tokens: 0 },
+  };
+
+  it("an execution done 1 minute ago: the batch is accepted and stored", async () => {
+    const { id, token } = await doneAgo(1);
+    const res = await postTraces(id, token, [step(0), step(1)]);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ accepted: 2, rejected: 0 });
+    expect(await rowCountOf(id)).toBe(2);
+  });
+
+  it("an execution done 11 minutes ago: 401 and nothing is stored", async () => {
+    const { id, token } = await doneAgo(graceMinutes + 1);
+    const res = await postTraces(id, token, [step(0)]);
+    expect(res.statusCode).toBe(401);
+    expect(await rowCountOf(id)).toBe(0);
+  });
+
+  it("the last batch right after /complete is accepted", async () => {
+    const { id, token } = await makeLive();
+    const done = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/complete`,
+      headers: { "x-execution-token": token },
+      payload: { ...completeBody, organization_id: orgId },
+    });
+    expect(done.statusCode, done.body).toBe(200);
+    expect((await executionRowOf(id)).status).toBe("done");
+
+    const res = await postTraces(id, token, [step(0)]);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ accepted: 1, rejected: 0 });
+  });
+
+  it("the last batch right after a dead letter is accepted", async () => {
+    const { id, token } = await makeLive();
+    const dead = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/status`,
+      headers: { "x-execution-token": token },
+      payload: { status: "dead_letter" },
+    });
+    expect(dead.statusCode, dead.body).toBe(200);
+    expect((await executionRowOf(id)).status).toBe("dead_letter");
+
+    const res = await postTraces(id, token, [step(0)]);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ accepted: 1, rejected: 0 });
+  });
+
+  it.each(["done", "error", "cancelled", "dead_letter"])(
+    "%s with completed_at NULL is measured from updated_at: accepted inside, 401 outside",
+    async (status) => {
+      const inside = await makeEnded({ status, completedMinutesAgo: null, updatedMinutesAgo: 1 });
+      const accepted = await postTraces(inside.id, inside.token, [step(0)]);
+      expect(accepted.statusCode, accepted.body).toBe(200);
+      expect(accepted.json()).toEqual({ accepted: 1, rejected: 0 });
+
+      const outside = await makeEnded({
+        status,
+        completedMinutesAgo: null,
+        updatedMinutesAgo: graceMinutes + 1,
+      });
+      const refused = await postTraces(outside.id, outside.token, [step(0)]);
+      expect(refused.statusCode).toBe(401);
+      expect(await rowCountOf(outside.id)).toBe(0);
+    },
+  );
+
+  it("completed_at, when set, is the end even if updated_at is more recent", async () => {
+    const { id, token } = await makeEnded({
+      status: "error",
+      completedMinutesAgo: graceMinutes + 1,
+      updatedMinutesAgo: 1,
+    });
+    const res = await postTraces(id, token, [step(0)]);
+    expect(res.statusCode).toBe(401);
+  });
+
+  it("/status running still refuses the token of an ended execution (401)", async () => {
+    const { id, token } = await doneAgo(1);
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/status`,
+      headers: { "x-execution-token": token },
+      payload: { status: "running" },
+    });
+    expect(res.statusCode).toBe(401);
+    expect((await executionRowOf(id)).status).toBe("done");
+  });
+
+  it("/stream still refuses the token of an ended execution (401)", async () => {
+    const { id, token } = await doneAgo(1);
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/stream`,
+      headers: { "x-execution-token": token },
+      payload: { index: 0, chunk: "late chunk" },
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it("/complete still refuses the token of an ended execution (401)", async () => {
+    const { id, token } = await doneAgo(1);
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/complete`,
+      headers: { "x-execution-token": token },
+      payload: { ...completeBody, organization_id: orgId },
+    });
+    expect(res.statusCode).toBe(401);
+    expect((await executionRowOf(id)).status).toBe("done");
+  });
+
+  it("the token of an ended execution on another execution's /traces is 403", async () => {
+    const ended = await doneAgo(1);
+    const other = await makeLive();
+    const res = await postTraces(other.id, ended.token, [step(0)]);
+    expect(res.statusCode).toBe(403);
+    expect(await rowCountOf(other.id)).toBe(0);
+    expect(await rowCountOf(ended.id)).toBe(0);
+  });
+
+  it("the caps hold after the end: 500 per execution, 16 KB per entry, 100 per batch", async () => {
+    const { id, token } = await doneAgo(1);
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const ids = Array.from({ length: 498 }, () => uuidv7());
+    await pool.query(
+      `INSERT INTO execution_traces
+         (id, execution_id, organization_id, step_type, step_name, step_index,
+          attempt_number, content, step_at)
+       SELECT t.id, $2, $3, 'thought', 'thought', t.n - 1, 1, 'seeded step', now()
+         FROM unnest($1::uuid[]) WITH ORDINALITY AS t(id, n)`,
+      [ids, id, orgId],
+    );
+    const res = await postTraces(id, token, [
+      step(1000),
+      step(1001, { input: { summary: "x".repeat(17_000) } }),
+      step(1002),
+      step(1003),
+    ]);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ accepted: 2, rejected: 2 });
+    expect(await rowCountOf(id)).toBe(500);
+
+    const tooMany = await postTraces(
+      id,
+      token,
+      Array.from({ length: 101 }, (_, n) => step(2000 + n)),
+    );
+    expect(tooMany.statusCode).toBe(400);
+    expect(await rowCountOf(id)).toBe(500);
+  });
+
+  it("storing a batch does not move the end the grace time is measured from", async () => {
+    // completed_at NULL: the end is updated_at, the column a write could bump.
+    const { id, token } = await makeEnded({
+      status: "dead_letter",
+      completedMinutesAgo: null,
+      updatedMinutesAgo: graceMinutes - 1,
+    });
+    const before = await executionRowOf(id);
+
+    // A valid entry and a refused one, so the refused counter is updated too.
+    const first = await postTraces(id, token, [step(0), { step: 1 }]);
+    expect(first.json()).toEqual({ accepted: 1, rejected: 1 });
+    const second = await postTraces(id, token, [step(2), { step: 3 }]);
+    expect(second.json()).toEqual({ accepted: 1, rejected: 1 });
+
+    const after = await executionRowOf(id);
+    expect(after.rejected_trace_count).toBe(2);
+    expect(after.updated_at).toEqual(before.updated_at);
+    expect(after.completed_at).toBeNull();
+  });
+});
+
 // Attempts of an execution (harness contract 1.2.0 `attempt` on `running`).
 // An attempt opens on `running` and is closed by the outcome that ends it;
 // a harness that never sends `running` (1.1.0) still ends with attempt 1.

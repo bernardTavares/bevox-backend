@@ -25,6 +25,7 @@ import {
   assertTokenBoundToRoute,
   resolveExecutionToken,
   resolveExecutionTokenAnyStatus,
+  resolveExecutionTokenForTraces,
 } from "@/plugins/execution-token.js";
 import { errors, isAppError } from "@/shared/errors.js";
 import { sqlStateOf } from "@/shared/sqlstate.js";
@@ -89,7 +90,8 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   // 404. Both methods share one handler.
   //
   // Dead-letter-aware auth (dispatch-contract amendment 2026-06-03, Option 2):
-  // the 3 other callbacks keep the default terminal-excluding token resolution;
+  // the other statuses, /stream and /complete keep the default
+  // terminal-excluding token resolution (/traces has its own, see below);
   // only `status='dead_letter'` resolves regardless of status, because the
   // authoritative dead_letter transition (ADR-019 Amendment 1) must act on
   // terminal executions (e.g. `error`).
@@ -145,9 +147,13 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   // or more than 100 items). Each entry is then judged on its own: the valid
   // ones are stored, the others refused and counted (see harness-traces.ts).
   // Nothing of an entry is logged: only the execution id and counts.
+  //
+  // The token also resolves for TRACE_GRACE_AFTER_END_MINUTES after the
+  // execution ended (contract 1.2.0): the harness sends /complete first and its
+  // last batch right after. Only this route; still bound to its execution.
   app.post(
     "/api/v1/executions/:id/traces",
-    { preHandler: [app.requireExecutionToken()] },
+    { preHandler: [app.requireExecutionToken(resolveExecutionTokenForTraces)] },
     async (req, reply) => {
       const { id } = idParamSchema.parse(req.params);
       const body = TracesCallbackSchema.parse(req.body);

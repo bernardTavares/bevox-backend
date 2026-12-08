@@ -15,7 +15,12 @@ import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 import type { TracesCallbackAnswer } from "./harness-callbacks.schema.js";
-import { type JudgedTraceBatch, selectTracesToStore, traceKey } from "./harness-traces.js";
+import {
+  type JudgedTraceBatch,
+  selectTracesToStore,
+  TRACE_GRACE_AFTER_END_MINUTES,
+  traceKey,
+} from "./harness-traces.js";
 
 export interface ExecutionRow {
   id: string;
@@ -38,6 +43,31 @@ export async function findExecutionIdByTokenHash(tokenHash: string): Promise<str
     sql`SELECT id FROM executions
          WHERE execution_token_hash = ${tokenHash}
            AND status NOT IN ('done','error','cancelled','dead_letter')
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as { id: string } | undefined;
+  return row?.id ?? null;
+}
+
+/**
+ * Token→execution_id lookup for /traces ONLY (harness contract 1.2.0): a live
+ * execution as in `findExecutionIdByTokenHash`, and also one that ended
+ * (done, error, cancelled, dead_letter) at most
+ * `TRACE_GRACE_AFTER_END_MINUTES` ago, so the harness can send its last steps
+ * after /complete. The end is `COALESCE(completed_at, updated_at)`: /complete
+ * and the approval path write completed_at; a dead letter, a cancel and the
+ * staff transitions write only updated_at. Storing traces writes neither, so
+ * the window does not move.
+ */
+export async function findExecutionIdByTokenHashForTraces(
+  tokenHash: string,
+): Promise<string | null> {
+  const res = await getDb().execute(
+    sql`SELECT id FROM executions
+         WHERE execution_token_hash = ${tokenHash}
+           AND (status NOT IN ('done','error','cancelled','dead_letter')
+                OR COALESCE(completed_at, updated_at)
+                   >= now() - make_interval(mins => ${TRACE_GRACE_AFTER_END_MINUTES}::int))
          LIMIT 1`,
   );
   const row = res.rows[0] as { id: string } | undefined;
@@ -226,7 +256,10 @@ function jsonOrNull(value: unknown): string | null {
  *     `ON CONFLICT DO NOTHING` on the partial unique index is a second guard
  *     against duplicates, and `accepted` counts the rows it really wrote;
  *  4. adds what was refused to `executions.rejected_trace_count` in a single
- *     statement.
+ *     statement. It does not touch `updated_at`: after the execution ended,
+ *     that column can be the end the /traces token window is measured from
+ *     (`findExecutionIdByTokenHashForTraces`), and writing it would extend
+ *     the window with every batch.
  *
  * A database error rolls the whole batch back and is thrown: the caller
  * answers 5xx, and the harness may resend, since a resend does not duplicate.

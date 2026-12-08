@@ -10,6 +10,9 @@
  *    of an entry already stored, is ignored: not stored again, not refused.
  *  - An execution keeps at most 500 trace rows; the new entries past that are
  *    refused.
+ *  - The execution token opens /traces while the execution runs and for
+ *    `TRACE_GRACE_AFTER_END_MINUTES` after it ends; the rules above are the
+ *    same in that time.
  */
 
 import { type TraceEntry, TraceEntrySchema } from "./harness-callbacks.schema.js";
@@ -19,6 +22,13 @@ export const MAX_TRACE_ENTRY_BYTES = 16_384;
 
 /** Most trace rows one execution keeps. */
 export const MAX_TRACES_PER_EXECUTION = 500;
+
+/**
+ * How long after an execution ends its token still opens /traces (harness
+ * contract 1.2.0), so the harness can send its last steps after /complete.
+ * The end is `COALESCE(completed_at, updated_at)`.
+ */
+export const TRACE_GRACE_AFTER_END_MINUTES = 10;
 
 /** Deepest nesting of `input` or `output` that is stored. */
 const MAX_JSON_DEPTH = 64;
