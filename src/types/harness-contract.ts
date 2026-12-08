@@ -23,6 +23,13 @@ export interface paths {
          *     - `thought` — cadeia de raciocínio do ReAct antes de uma ação
          *     - `action` — chamada de ferramenta disparada
          *     - `observation` — resumo do resultado do passo (via `observation.summary`)
+         *
+         *     A partir do contrato 1.2.0 um trace pode descrever qualquer passo da
+         *     execução (classificação, busca na base, chamada ao modelo, chamada de
+         *     ferramenta, desfecho) e trazer tentativa, duração, modelo, tokens,
+         *     custo e resumos de entrada e saída. Todos esses campos são opcionais:
+         *     um trace 1.1.0, só com os quatro campos obrigatórios, continua válido.
+         *     Ver `TraceEntry`.
          */
         post: operations["sendTrace"];
         delete?: never;
@@ -70,7 +77,8 @@ export interface paths {
          *
          *     - `running` — sinalizado uma vez no início do `try` e, no caminho de
          *       RAG assíncrono, novamente antes de retomar o loop. Best-effort (uma
-         *       falha do backend não derruba a execução).
+         *       falha do backend não derruba a execução). Pode levar `attempt`, o
+         *       número da tentativa (contrato 1.2.0, opcional).
          *     - `dead_letter` — sinal AUTORITATIVO de dead-letter escrito pelo
          *       listener `worker.on("failed")` do BullMQ quando o job esgota todas as
          *       tentativas (`attempts:7`). Acompanha um objeto `meta` com
@@ -632,10 +640,15 @@ export interface components {
              */
             content: string;
         };
-        /** @description Registro de um passo intermediário do processo de raciocínio do agente. */
+        /**
+         * @description Registro de um passo da execução do agente. Os quatro campos
+         *     obrigatórios são os do contrato 1.1.0; os demais (1.2.0) são opcionais
+         *     e descrevem o passo com mais detalhe. Um trace só com os obrigatórios
+         *     continua válido.
+         */
         TraceEntry: {
             /**
-             * @description Índice do passo de raciocínio (base 0).
+             * @description Ordem do passo dentro da tentativa (base 0).
              * @example 0
              */
             step: number;
@@ -644,12 +657,18 @@ export interface components {
              *     - `thought` — cadeia de raciocínio interna do agente (ReAct)
              *     - `action` — chamada de ferramenta disparada
              *     - `observation` — resumo do resultado após execução da ferramenta
+             *     - `classification` — análise da mensagem (intenção, sentimento) (1.2.0)
+             *     - `retrieval` — busca na base de conhecimento (1.2.0)
+             *     - `llm` — uma chamada ao modelo (1.2.0)
+             *     - `tool_call` — uma chamada de ferramenta com o seu resultado (1.2.0)
+             *     - `outcome` — desfecho da tentativa (1.2.0)
              * @example observation
              * @enum {string}
              */
-            type: "thought" | "action" | "observation";
+            type: "thought" | "action" | "observation" | "classification" | "retrieval" | "llm" | "tool_call" | "outcome";
             /**
-             * @description Conteúdo textual do trace (resumo do `observation.summary` ou texto de raciocínio).
+             * @description Resumo legível do passo (texto de raciocínio, resumo do
+             *     `observation.summary`, desfecho), até 2.000 caracteres.
              * @example Encontrei 3 horários disponíveis para amanhã: 9h, 14h e 16h.
              */
             content: string;
@@ -659,6 +678,71 @@ export interface components {
              * @example 2026-04-05T10:30:00.000Z
              */
             timestamp: string;
+            /**
+             * @description Nome do passo: o papel da chamada ao modelo, o nome da ferramenta
+             *     ou o nome do agente de pipeline. Opcional (1.2.0).
+             * @example read-calendar
+             */
+            name?: string;
+            /**
+             * @description Número da tentativa a que o passo pertence (base 1). Opcional
+             *     (1.2.0); ausente equivale a 1.
+             * @example 1
+             */
+            attempt?: number;
+            /**
+             * @description Duração do passo em milissegundos. Opcional (1.2.0).
+             * @example 840
+             */
+            duration_ms?: number;
+            /**
+             * @description Identificador do modelo, só em passos que chamam o modelo.
+             *     Opcional (1.2.0).
+             * @example openai/gpt-4o-mini
+             */
+            model?: string;
+            /**
+             * @description Tokens consumidos pelo passo, com os mesmos nomes do `usage` de
+             *     `CompletePayload`. Opcional (1.2.0); cada contagem também é opcional.
+             */
+            usage?: {
+                /**
+                 * @description Tokens de entrada do passo.
+                 * @example 1200
+                 */
+                prompt_tokens?: number;
+                /**
+                 * @description Tokens de saída do passo.
+                 * @example 85
+                 */
+                completion_tokens?: number;
+            };
+            /**
+             * @description Custo estimado do passo em centavos de dólar, inteiro. Opcional (1.2.0).
+             * @example 1
+             */
+            cost_usd_cents?: number;
+            /**
+             * @description Resumo da entrada do passo, em qualquer JSON. O harness o envia já
+             *     mascarado e cortado; nunca o prompt completo. Opcional (1.2.0).
+             * @example {
+             *       "data": "2026-04-06"
+             *     }
+             */
+            input?: unknown;
+            /**
+             * @description Resumo da saída do passo, em qualquer JSON, mascarado e cortado
+             *     como `input`. Opcional (1.2.0).
+             * @example {
+             *       "horarios_livres": 3
+             *     }
+             */
+            output?: unknown;
+            /**
+             * @description Verdadeiro quando o passo terminou em erro. Opcional (1.2.0).
+             * @example false
+             */
+            is_error?: boolean;
         };
         /** @description Fragmento de resposta enviado em tempo real durante a geração da resposta final. */
         StreamChunk: {
@@ -1452,6 +1536,13 @@ export interface operations {
                      * @example 7
                      */
                     attemptsMade?: number;
+                    /**
+                     * @description Número da tentativa que está começando (base 1), enviado
+                     *     com `running` (contrato 1.2.0). Opcional: um harness 1.1.0
+                     *     não o envia, e o backend numera a tentativa sozinho.
+                     * @example 1
+                     */
+                    attempt?: number;
                 };
             };
         };

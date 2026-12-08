@@ -49,6 +49,8 @@ const idParamSchema = z.object({
   id: z.string().uuid(),
 });
 
+const LooseTraceEntriesSchema = z.array(z.object({}).passthrough());
+
 /**
  * A dead letter is a failed execution, so it follows the rule of a failed
  * /complete: the conversation goes to the human queue and an audit event
@@ -142,13 +144,12 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
     async (req, reply) => {
       const { id } = idParamSchema.parse(req.params);
       const body = TracesCallbackSchema.parse(req.body);
+      // Every item must still be an object, as before the list stopped
+      // checking its items; validation per entry comes with TraceEntrySchema.
+      const entries = LooseTraceEntriesSchema.parse(body.traces);
       const exec = await findExecution(id);
       if (!exec) throw errors.notFound("Execution", id);
-      const n = await insertExecutionTraces(
-        id,
-        exec.organization_id,
-        body.traces as Array<Record<string, unknown>>,
-      );
+      const n = await insertExecutionTraces(id, exec.organization_id, entries);
       await publishRealtime(exec.organization_id, "execution.traces", {
         execution_id: id,
         count: n,
