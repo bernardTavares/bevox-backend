@@ -8,7 +8,7 @@
  *
  * Nota id: staff_manual_actions.id é uuid PRIMARY KEY NOT NULL SEM default
  * de DB (migration 0006_majestic_the_phantom.sql) — raw `sql` execute NÃO
- * dispara o $defaultFn do Drizzle (precedente E+B3 insertExecutionTraces).
+ * dispara o $defaultFn do Drizzle (mesmo caso de storeTraceBatch).
  * Logo geramos o id app-side com uuidv7(). audit_events.id mantém default
  * de DB (precedente insertApprovalAudit omite id).
  */

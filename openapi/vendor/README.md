@@ -13,4 +13,6 @@ repository; then refresh the copy and the generated types:
 
 `src/types/harness-contract.ts` is generated from this file.
 `test/unit/harness-contract-types.test.ts` fails the typecheck when the Zod
-schemas in `src/integration/harness-callbacks.schema.ts` drift from it.
+schemas in `src/integration/harness-callbacks.schema.ts` drift from it. It
+covers the `/complete` body, the agent profiles (contract 1.1.0), and the
+trace entry, the `/traces` answer and the `/status` body (contract 1.2.0).
