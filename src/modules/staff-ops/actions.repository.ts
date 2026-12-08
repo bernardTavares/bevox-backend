@@ -211,6 +211,8 @@ export async function redispatchExecution(row: OpsExecutionRow): Promise<string>
     // external mutations against the original execution. Chain `?? row.id` so a
     // replay-of-a-replay still points at the root, not the immediate parent.
     originalExecutionId: row.original_execution_id ?? row.id,
+    // A replay answers the same window as the execution it replays.
+    bufferWindowId: row.buffer_window_id ?? undefined,
   });
   await repointPipeline(row.conversation_id, result.execution_id);
   // A staff re-dispatch is an explicit decision to have the AI act on this

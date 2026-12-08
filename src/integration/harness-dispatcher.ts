@@ -45,6 +45,10 @@ export interface DispatchInput {
   // executions row and sent on the wire so the harness can dedup external
   // mutations against the original execution.
   originalExecutionId?: string;
+  // The buffer window this execution answers. Set by the cutoff that
+  // dispatches a window, and inherited by a staff replay from the execution
+  // it replays. Stored only; it is not part of the wire payload.
+  bufferWindowId?: string;
 }
 
 export interface DispatchResult {
@@ -96,10 +100,11 @@ export async function dispatchExecution(input: DispatchInput): Promise<DispatchR
   //    against), avoiding app-vs-DB skew.
   const insRes = await db.execute(
     sql`INSERT INTO executions
-          (id, organization_id, conversation_id, execution_mode, status,
+          (id, organization_id, conversation_id, buffer_window_id, execution_mode, status,
            execution_token_hash, processing_endpoint_url, processing_timeout_ms,
            dispatched_at, original_execution_id)
         VALUES (${executionId}, ${input.organizationId}, ${input.conversation.id},
+                ${input.bufferWindowId ?? null},
                 ${input.executionMode}, 'pending', ${tokenHash},
                 ${cfg.HARNESS_CALLBACK_BASE_URL}, ${PROCESSING_TIMEOUT_MS}, now(),
                 ${input.originalExecutionId ?? null})

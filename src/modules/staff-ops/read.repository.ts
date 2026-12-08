@@ -30,14 +30,28 @@ const MAX_WINDOW_MESSAGES = 500;
 
 const EXECUTION_COLUMNS = sql`
   e.id, e.organization_id, o.name AS organization_name, e.conversation_id,
-  bw.conversation_key, e.buffer_window_id, e.execution_mode, e.status,
+  COALESCE(bw.conversation_key, ps.conversation_key) AS conversation_key,
+  e.buffer_window_id, e.execution_mode, e.status,
   e.processing_timeout_ms, e.original_execution_id, e.dispatched_at,
   e.timeout_at, e.completed_at, e.created_at, e.updated_at`;
 
 const EXECUTION_FROM = sql`
   FROM executions e
   JOIN organizations o ON o.id = e.organization_id
-  LEFT JOIN buffer_windows bw ON bw.id = e.buffer_window_id`;
+  LEFT JOIN buffer_windows bw ON bw.id = e.buffer_window_id
+  LEFT JOIN conversation_pipeline_state ps ON ps.conversation_id = e.conversation_id`;
+
+// By conversation, not by window: an execution without a window still belongs
+// to a conversation that has a key. conversation_pipeline_state holds at most
+// one row per conversation, so the join above never repeats an execution.
+function executionConversationKeyIs(key: string): SQL {
+  return sql`e.conversation_id IN (
+    SELECT s.conversation_id FROM conversation_pipeline_state s
+     WHERE s.conversation_key = ${key}
+    UNION
+    SELECT w.conversation_id FROM buffer_windows w
+     WHERE w.conversation_key = ${key})`;
+}
 
 // With a linked execution, the status is the live one of that execution.
 // Without one, it is the outcome stored on the window (e.g. skipped_owner).
@@ -149,7 +163,7 @@ export async function listExecutions(
   const conds: SQL[] = [];
   if (orgId) conds.push(sql`e.organization_id = ${orgId}`);
   if (f.status) conds.push(sql`e.status = ${f.status}`);
-  if (f.conversation_key) conds.push(sql`bw.conversation_key = ${f.conversation_key}`);
+  if (f.conversation_key) conds.push(executionConversationKeyIs(f.conversation_key));
   if (f.date_from) conds.push(sql`COALESCE(e.dispatched_at, e.created_at) >= ${f.date_from}`);
   if (f.date_to) conds.push(sql`COALESCE(e.dispatched_at, e.created_at) <= ${f.date_to}`);
   const where = whereOf(conds);
@@ -226,7 +240,7 @@ export async function listDeadLetters(
   const offset = (page - 1) * perPage;
   const conds: SQL[] = [sql`e.status = 'dead_letter'`];
   if (orgId) conds.push(sql`e.organization_id = ${orgId}`);
-  if (f.conversation_key) conds.push(sql`bw.conversation_key = ${f.conversation_key}`);
+  if (f.conversation_key) conds.push(executionConversationKeyIs(f.conversation_key));
   const where = whereOf(conds);
   const totalR = await db.execute(sql`SELECT COUNT(*)::text AS total ${EXECUTION_FROM} ${where}`);
   // The dead-letter transition writes updated_at, not completed_at.
