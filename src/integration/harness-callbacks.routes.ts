@@ -25,13 +25,14 @@ import {
   resolveExecutionToken,
   resolveExecutionTokenAnyStatus,
 } from "@/plugins/execution-token.js";
-import { errors } from "@/shared/errors.js";
+import { errors, isAppError } from "@/shared/errors.js";
 
 import {
   CompleteCallbackSchema,
   StatusCallbackSchema,
   StreamCallbackSchema,
   TracesCallbackSchema,
+  type TracesCallbackAnswer,
 } from "./harness-callbacks.schema.js";
 import {
   applyStatusTransition,
@@ -40,16 +41,26 @@ import {
   finalizeCompletion,
   handoffAiConversationToQueue,
   insertExecutionAudit,
-  insertExecutionTraces,
   lockForCompletion,
   markExecutionDeadLetter,
+  storeTraceBatch,
 } from "./harness-callbacks.repository.js";
+import { judgeTraceBatch } from "./harness-traces.js";
 
 const idParamSchema = z.object({
   id: z.string().uuid(),
 });
 
-const LooseTraceEntriesSchema = z.array(z.object({}).passthrough());
+/** The SQLSTATE of a database error, looked up along its causes. */
+function sqlStateOf(err: unknown): string | undefined {
+  let current: unknown = err;
+  for (let depth = 0; depth < 5 && typeof current === "object" && current !== null; depth++) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
 
 /**
  * A dead letter is a failed execution, so it follows the rule of a failed
@@ -137,24 +148,55 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
     },
   });
 
-  // POST /api/v1/executions/:id/traces
+  // POST /api/v1/executions/:id/traces (contract 1.2.0)
+  //
+  // Only a body that is wrong as a whole is refused (400: `traces` not a list,
+  // or more than 100 items). Each entry is then judged on its own: the valid
+  // ones are stored, the others refused and counted (see harness-traces.ts).
+  // Nothing of an entry is logged: only the execution id and counts.
   app.post(
     "/api/v1/executions/:id/traces",
     { preHandler: [app.requireExecutionToken()] },
     async (req, reply) => {
       const { id } = idParamSchema.parse(req.params);
       const body = TracesCallbackSchema.parse(req.body);
-      // Every item must still be an object, as before the list stopped
-      // checking its items; validation per entry comes with TraceEntrySchema.
-      const entries = LooseTraceEntriesSchema.parse(body.traces);
       const exec = await findExecution(id);
       if (!exec) throw errors.notFound("Execution", id);
-      const n = await insertExecutionTraces(id, exec.organization_id, entries);
-      await publishRealtime(exec.organization_id, "execution.traces", {
-        execution_id: id,
-        count: n,
-      });
-      return reply.status(200).send({ accepted: n });
+      const judged = judgeTraceBatch(body.traces);
+
+      let answer: TracesCallbackAnswer;
+      try {
+        answer = await storeTraceBatch(id, exec.organization_id, judged);
+      } catch (err) {
+        if (isAppError(err)) throw err;
+        // A database error carries the query parameters, which hold the
+        // entries: log only its SQLSTATE and answer a plain 500.
+        req.log.error(
+          { execution_id: id, sqlstate: sqlStateOf(err) },
+          "traces: storing the batch failed",
+        );
+        throw errors.internal("Storing the trace batch failed");
+      }
+
+      if (answer.rejected > 0) {
+        req.log.warn({ execution_id: id, ...answer }, "traces: entries refused");
+      }
+      if (answer.accepted > 0) {
+        // The batch is committed: a publish that fails must not turn it into
+        // an error (a resend would store nothing and publish nothing).
+        try {
+          await publishRealtime(exec.organization_id, "execution.traces", {
+            execution_id: id,
+            count: answer.accepted,
+          });
+        } catch (err) {
+          req.log.warn(
+            { err, execution_id: id, count: answer.accepted },
+            "traces: realtime publish failed",
+          );
+        }
+      }
+      return reply.status(200).send(answer);
     },
   );
 

@@ -25,6 +25,7 @@ import {
   StatusCallbackSchema,
   TraceEntrySchema,
   TracesCallbackSchema,
+  type TracesCallbackAnswer,
 } from "@/integration/harness-callbacks.schema.js";
 import type { components as BackendApi } from "@/types/api.js";
 import type { components, operations } from "@/types/harness-contract.js";
@@ -211,6 +212,8 @@ describe("agent profiles typed by the harness contract", () => {
 
 type ContractTrace = components["schemas"]["TraceEntry"];
 type ContractTracesBody = operations["sendTrace"]["requestBody"]["content"]["application/json"];
+type ContractTracesAnswer =
+  operations["sendTrace"]["responses"][200]["content"]["application/json"];
 type ContractStatusBody = operations["updateStatus"]["requestBody"]["content"]["application/json"];
 // `attempt` has a default, so what the harness may send is the input type.
 type BackendTraceIn = z.input<typeof TraceEntrySchema>;
@@ -227,6 +230,10 @@ export type TraceContractAssertions = [
   Expect<Equal<BackendTrace["attempt"], number>>,
   // Every body the harness may send passes the list check.
   Expect<ContractTracesBody extends BackendTracesBody ? true : false>,
+  // The route answers both fields of the contract's 200 (optional there only
+  // because a backend before 1.2.0 answers `accepted` alone), and nothing else.
+  Expect<Equal<Required<ContractTracesAnswer>, TracesCallbackAnswer>>,
+  Expect<TracesCallbackAnswer extends ContractTracesAnswer ? true : false>,
 ];
 
 export type StatusContractAssertions = [

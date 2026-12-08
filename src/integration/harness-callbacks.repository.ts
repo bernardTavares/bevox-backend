@@ -10,7 +10,11 @@ import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
 import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
+import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
+
+import type { TracesCallbackAnswer } from "./harness-callbacks.schema.js";
+import { type JudgedTraceBatch, selectTracesToStore, traceKey } from "./harness-traces.js";
 
 export interface ExecutionRow {
   id: string;
@@ -180,47 +184,92 @@ export async function insertExecutionAudit(input: {
   );
 }
 
+/** A JSON value for a jsonb column: SQL NULL when there is none. */
+function jsonOrNull(value: unknown): string | null {
+  return value === undefined || value === null ? null : JSON.stringify(value);
+}
+
 /**
- * /traces — persiste entradas em execution_traces (PRD §10.4).
+ * /traces (contract 1.2.0) — stores the judged entries of one batch, in one
+ * transaction:
  *
- * Adaptado ao schema real (db/schema/execution_traces.ts): a tabela exige
- * (a) `id` UUIDv7 explícito — o pattern do codebase para INSERT via
- * `getDb().execute(sql\`…\`)` gera o id app-side com `uuidv7()` (o
- * `$defaultFn` do Drizzle NÃO dispara em SQL cru; mesmo pattern de
- * `handoffConversationOnTimeout`/`insertExecutionAudit`); e (b)
- * `organization_id` NOT NULL FK — recebido do route (exec.organization_id).
+ *  1. locks the execution row (`FOR UPDATE`), so two batches of the same
+ *     execution run one after the other and cannot both pass the cap;
+ *  2. reads what the execution already holds (row count, and the
+ *     (attempt, step) of the rows written by this callback);
+ *  3. inserts the new entries that fit under the cap, in one statement;
+ *     `ON CONFLICT DO NOTHING` on the partial unique index is a second guard
+ *     against duplicates, and `accepted` counts the rows it really wrote;
+ *  4. adds what was refused to `executions.rejected_trace_count` in a single
+ *     statement.
  *
- * Os inserts são um loop sequencial SEM transação (no batch-insert/tx helper
- * exists in the codebase — same accepted house pattern as
- * handoffConversationOnTimeout). Partial-failure window: numa falha no meio
- * do loop a rota responde 500 e o harness pode reenviar o batch inteiro →
- * linhas de trace duplicadas (ids uuidv7 distintos; sem idempotency key).
- * Aceitável porque `execution_traces` é dado de observability/debug — não
- * correctness/money-bearing. O `JSON.stringify(... ?? null)` grava um JSON
- * `'null'::jsonb` (NÃO SQL NULL) quando input/output ausente; a segurança da
- * serialização depende do body ser JSON-origin (do callback já validado).
+ * A database error rolls the whole batch back and is thrown: the caller
+ * answers 5xx, and the harness may resend, since a resend does not duplicate.
  */
-export async function insertExecutionTraces(
+export async function storeTraceBatch(
   executionId: string,
   organizationId: string,
-  entries: Array<Record<string, unknown>>,
-): Promise<number> {
-  if (entries.length === 0) return 0;
-  const db = getDb();
-  for (const e of entries) {
-    await db.execute(
-      sql`INSERT INTO execution_traces
-            (id, execution_id, organization_id, step_type, step_name,
-             input_json, output_json, duration_ms)
-          VALUES (${uuidv7()}, ${executionId}, ${organizationId},
-                  ${String(e["step_type"] ?? e["type"] ?? "unknown")},
-                  ${String(e["step_name"] ?? e["name"] ?? "unknown")},
-                  ${JSON.stringify(e["input_json"] ?? e["input"] ?? null)}::jsonb,
-                  ${JSON.stringify(e["output_json"] ?? e["output"] ?? null)}::jsonb,
-                  ${Number.isFinite(Number(e["duration_ms"])) ? Number(e["duration_ms"]) : 0})`,
+  judged: JudgedTraceBatch,
+): Promise<TracesCallbackAnswer> {
+  return getDb().transaction(async (tx) => {
+    const locked = await tx.execute(
+      sql`SELECT id FROM executions WHERE id = ${executionId} FOR UPDATE`,
     );
-  }
-  return entries.length;
+    if (locked.rows.length === 0) throw errors.notFound("Execution", executionId);
+
+    const existing = await tx.execute(
+      sql`SELECT attempt_number, step_index, step_at IS NOT NULL AS keyed
+            FROM execution_traces WHERE execution_id = ${executionId}`,
+    );
+    const rows = existing.rows as Array<{
+      attempt_number: number;
+      step_index: number;
+      keyed: boolean;
+    }>;
+    const keys = new Set(
+      rows.filter((r) => r.keyed).map((r) => traceKey(r.attempt_number, r.step_index)),
+    );
+    const { toStore, overCap } = selectTracesToStore(judged.entries, {
+      count: rows.length,
+      keys,
+    });
+
+    let accepted = 0;
+    if (toStore.length > 0) {
+      const values = toStore.map(
+        (e) =>
+          sql`(${uuidv7()}, ${executionId}, ${organizationId}, ${e.type}, ${e.name ?? e.type},
+               ${e.step}, ${e.attempt}, ${e.content}, ${e.model ?? null},
+               ${e.usage?.prompt_tokens ?? null}, ${e.usage?.completion_tokens ?? null},
+               ${e.cost_usd_cents ?? null}, ${e.is_error ?? false}, ${e.duration_ms ?? null},
+               ${e.timestamp}::timestamptz, ${jsonOrNull(e.input)}::jsonb,
+               ${jsonOrNull(e.output)}::jsonb)`,
+      );
+      const inserted = await tx.execute(
+        sql`INSERT INTO execution_traces
+              (id, execution_id, organization_id, step_type, step_name,
+               step_index, attempt_number, content, model,
+               prompt_tokens, completion_tokens,
+               cost_usd_cents, is_error, duration_ms,
+               step_at, input_json,
+               output_json)
+            VALUES ${sql.join(values, sql`, `)}
+            ON CONFLICT (execution_id, attempt_number, step_index)
+              WHERE step_at IS NOT NULL DO NOTHING
+            RETURNING id`,
+      );
+      accepted = inserted.rows.length;
+    }
+
+    const rejected = judged.refused + overCap;
+    if (rejected > 0) {
+      await tx.execute(
+        sql`UPDATE executions SET rejected_trace_count = rejected_trace_count + ${rejected}
+             WHERE id = ${executionId}`,
+      );
+    }
+    return { accepted, rejected };
+  });
 }
 
 /** conversation_id + channel_connection_id da execução (para os seams). */

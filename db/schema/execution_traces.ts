@@ -3,7 +3,17 @@
  * organization_id UUID (ADR-021); UUIDv7 PK (ADR-001).
  */
 
-import { boolean, index, integer, jsonb, pgTable, text } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import {
+  boolean,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
 
 import { executions } from "./executions.js";
 import { organizations } from "./tenancy.js";
@@ -28,6 +38,20 @@ export const executionTraces = pgTable(
     inputJson: jsonb("input_json"),
     outputJson: jsonb("output_json"),
     durationMs: integer("duration_ms"),
+    // Harness contract 1.2.0 (`TraceEntry`): the step's order within its
+    // attempt, the attempt number, the step summary and, for model steps,
+    // the model, token usage and cost in whole US cents.
+    stepIndex: integer("step_index").notNull().default(0),
+    attemptNumber: integer("attempt_number").notNull().default(1),
+    content: text("content"),
+    model: text("model"),
+    promptTokens: integer("prompt_tokens"),
+    completionTokens: integer("completion_tokens"),
+    costUsdCents: integer("cost_usd_cents"),
+    isError: boolean("is_error").notNull().default(false),
+    // When the step happened (the entry's `timestamp`). Every row written by
+    // the /traces callback has it; rows from before 1.2.0 do not.
+    stepAt: timestamp("step_at", { withTimezone: true, mode: "date" }),
     createdAt: createdAt(),
   },
   (table) => ({
@@ -37,6 +61,13 @@ export const executionTraces = pgTable(
       table.isCritical,
       table.createdAt,
     ),
+    // One row per execution, attempt and step, so a resent batch does not
+    // duplicate. Partial: rows from before 1.2.0 have no step_at and all
+    // carry step 0 of attempt 1, so they stay outside the index and the
+    // migration cannot fail on what a database already holds.
+    stepUniq: uniqueIndex("execution_traces_step_uniq")
+      .on(table.executionId, table.attemptNumber, table.stepIndex)
+      .where(sql`step_at IS NOT NULL`),
   }),
 );
 

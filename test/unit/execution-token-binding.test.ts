@@ -22,7 +22,7 @@ vi.mock("@/integration/harness-callbacks.repository.js", () => ({
   finalizeCompletion: vi.fn(),
   handoffAiConversationToQueue: vi.fn(async () => true),
   insertExecutionAudit: vi.fn(),
-  insertExecutionTraces: vi.fn(async () => 1),
+  storeTraceBatch: vi.fn(async () => ({ accepted: 1, rejected: 0 })),
   lockForCompletion: vi.fn(),
   markExecutionDeadLetter: vi.fn(async () => "marked"),
 }));
@@ -99,7 +99,7 @@ describe("execution token is bound to its own execution", () => {
       payload: { traces: [] },
     });
     expect(res.statusCode).toBe(403);
-    expect(repo.insertExecutionTraces).not.toHaveBeenCalled();
+    expect(repo.storeTraceBatch).not.toHaveBeenCalled();
   });
 
   it("POST /stream on another execution → 403", async () => {

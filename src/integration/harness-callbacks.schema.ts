@@ -82,6 +82,14 @@ export const TracesCallbackSchema = z.object({
   traces: z.array(z.unknown()).max(MAX_TRACES_PER_CALLBACK),
 });
 
+/**
+ * The `/traces` answer (contract 1.2.0): `accepted` is how many entries of
+ * this batch were stored by this call, `rejected` how many were refused (out
+ * of format, too large, or past the cap of rows per execution). An entry that
+ * was already stored is in neither.
+ */
+export type TracesCallbackAnswer = { accepted: number; rejected: number };
+
 export const StreamCallbackSchema = z.object({
   chunk: z.string().max(4096),
   index: z.number().int().nonnegative(),

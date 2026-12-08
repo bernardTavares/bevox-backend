@@ -2647,3 +2647,395 @@ describe("realtime: execution.updated on every status change", () => {
     expect(await eventsOf(e.executionId)).toHaveLength(2);
   });
 });
+
+// /traces (harness contract 1.2.0). Each entry of a batch is judged on its
+// own; the valid ones are stored once per (execution, attempt, step), up to
+// 500 rows per execution; what is refused is counted on the execution and in
+// the answer. One `execution.traces` event per batch that stored something.
+describe("harness → backend /traces (contract 1.2.0)", () => {
+  interface TraceRow {
+    step_type: string;
+    step_name: string;
+    step_index: number;
+    attempt_number: number;
+    content: string | null;
+    model: string | null;
+    prompt_tokens: number | null;
+    completion_tokens: number | null;
+    cost_usd_cents: number | null;
+    is_error: boolean;
+    duration_ms: number | null;
+    step_at: Date | null;
+    input_json: unknown;
+    output_json: unknown;
+    input_is_sql_null: boolean;
+    output_is_sql_null: boolean;
+  }
+
+  let subscriber: Redis;
+  const received: Array<{ type: string; data: Record<string, unknown> }> = [];
+  const flushed = new Set<string>();
+
+  beforeAll(async () => {
+    const ioredis = await import("ioredis");
+    const { realtimeChannel } = await import("@/modules/realtime/publish.js");
+    subscriber = new ioredis.Redis(process.env.REDIS_URL!);
+    subscriber.on("message", (_channel: string, message: string) => {
+      const event = JSON.parse(message) as { type: string; data: Record<string, unknown> };
+      if (event.type === "test.flush") flushed.add(String(event.data["marker"]));
+      else received.push(event);
+    });
+    await subscriber.subscribe(realtimeChannel(orgId));
+  });
+
+  afterAll(async () => {
+    await subscriber?.quit();
+  });
+
+  /** Waits until every event the backend published so far has arrived. */
+  async function flush(): Promise<void> {
+    const { getRedis } = await import("@/lib/redis.js");
+    const { realtimeChannel } = await import("@/modules/realtime/publish.js");
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const marker = uuidv7();
+    await getRedis().publish(
+      realtimeChannel(orgId),
+      JSON.stringify({ type: "test.flush", data: { marker } }),
+    );
+    const deadline = Date.now() + 5_000;
+    while (!flushed.has(marker)) {
+      if (Date.now() > deadline) throw new Error("realtime flush marker never arrived");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  async function traceEventsOf(executionId: string): Promise<Array<Record<string, unknown>>> {
+    await flush();
+    return received
+      .filter((e) => e.type === "execution.traces" && e.data["execution_id"] === executionId)
+      .map((e) => e.data);
+  }
+
+  async function makeExecution(): Promise<{ id: string; token: string }> {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const id = uuidv7();
+    const token = randomBytes(32).toString("hex");
+    await pool.query(
+      `INSERT INTO executions
+         (id, organization_id, conversation_id, execution_mode, status,
+          execution_token_hash, processing_endpoint_url, processing_timeout_ms)
+       VALUES ($1,$2,$3,'autonomous_supervised','processing',$4,'http://harness.local',120000)`,
+      [id, orgId, convId, sha256(token)],
+    );
+    return { id, token };
+  }
+
+  function postTraces(id: string, token: string, traces: unknown) {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/traces`,
+      headers: { "x-execution-token": token },
+      payload: { traces },
+    });
+  }
+
+  function step(n: number, extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      step: n,
+      type: "observation",
+      content: `step ${n}`,
+      timestamp: "2026-04-05T10:30:00.000Z",
+      ...extra,
+    };
+  }
+
+  async function rowsOf(executionId: string): Promise<TraceRow[]> {
+    const r = await pool.query<TraceRow>(
+      `SELECT step_type, step_name, step_index, attempt_number, content, model,
+              prompt_tokens, completion_tokens, cost_usd_cents, is_error,
+              duration_ms, step_at, input_json, output_json,
+              input_json IS NULL AS input_is_sql_null,
+              output_json IS NULL AS output_is_sql_null
+         FROM execution_traces
+        WHERE execution_id = $1
+        ORDER BY attempt_number, step_index`,
+      [executionId],
+    );
+    return r.rows;
+  }
+
+  async function rowCountOf(executionId: string): Promise<number> {
+    const r = await pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM execution_traces WHERE execution_id = $1`,
+      [executionId],
+    );
+    return r.rows[0]!.n;
+  }
+
+  async function rejectedCountOf(executionId: string): Promise<number> {
+    const r = await pool.query<{ rejected_trace_count: number }>(
+      `SELECT rejected_trace_count FROM executions WHERE id = $1`,
+      [executionId],
+    );
+    return r.rows[0]!.rejected_trace_count;
+  }
+
+  /** Stores `count` steps (attempt 1, steps 0..count-1) straight in the table. */
+  async function seedStoredSteps(executionId: string, count: number): Promise<void> {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const ids = Array.from({ length: count }, () => uuidv7());
+    await pool.query(
+      `INSERT INTO execution_traces
+         (id, execution_id, organization_id, step_type, step_name, step_index,
+          attempt_number, content, step_at)
+       SELECT t.id, $2, $3, 'thought', 'thought', t.n - 1, 1, 'seeded step', now()
+         FROM unnest($1::uuid[]) WITH ORDINALITY AS t(id, n)`,
+      [ids, executionId, orgId],
+    );
+  }
+
+  const fullStep = {
+    step: 2,
+    type: "llm",
+    content: "The model asked for the calendar tool.",
+    timestamp: "2026-04-05T10:30:01.250Z",
+    name: "reason",
+    attempt: 2,
+    duration_ms: 840,
+    model: "example/model-small",
+    usage: { prompt_tokens: 1200, completion_tokens: 85 },
+    cost_usd_cents: 3,
+    input: { messages: 4 },
+    output: { tool: "read-calendar" },
+    is_error: true,
+  };
+
+  it("a mixed batch: the valid entries are stored, the malformed and the oversized refused", async () => {
+    const { id, token } = await makeExecution();
+    const res = await postTraces(id, token, [
+      fullStep,
+      { step: 3, type: "daydream", content: "x", timestamp: "2026-04-05T10:30:02Z" },
+      step(4, { input: { summary: "x".repeat(17_000) } }),
+      step(0),
+    ]);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ accepted: 2, rejected: 2 });
+
+    const rows = await rowsOf(id);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toEqual({
+      step_type: "observation",
+      step_name: "observation",
+      step_index: 0,
+      attempt_number: 1,
+      content: "step 0",
+      model: null,
+      prompt_tokens: null,
+      completion_tokens: null,
+      cost_usd_cents: null,
+      is_error: false,
+      duration_ms: null,
+      step_at: new Date("2026-04-05T10:30:00.000Z"),
+      input_json: null,
+      output_json: null,
+      input_is_sql_null: true,
+      output_is_sql_null: true,
+    });
+    expect(rows[1]).toEqual({
+      step_type: "llm",
+      step_name: "reason",
+      step_index: 2,
+      attempt_number: 2,
+      content: "The model asked for the calendar tool.",
+      model: "example/model-small",
+      prompt_tokens: 1200,
+      completion_tokens: 85,
+      cost_usd_cents: 3,
+      is_error: true,
+      duration_ms: 840,
+      step_at: new Date("2026-04-05T10:30:01.250Z"),
+      input_json: { messages: 4 },
+      output_json: { tool: "read-calendar" },
+      input_is_sql_null: false,
+      output_is_sql_null: false,
+    });
+    expect(await rejectedCountOf(id)).toBe(2);
+  });
+
+  it("an entry the database could not hold is refused alone; the batch is stored", async () => {
+    const { id, token } = await makeExecution();
+    const res = await postTraces(id, token, [
+      step(0, { content: "nul \u0000 inside" }),
+      step(2_147_483_648),
+      step(1, { timestamp: "0000-01-01T00:00:00Z" }),
+      step(2, { input: { q: "lone \ud800 surrogate" } }),
+      step(3),
+    ]);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ accepted: 1, rejected: 4 });
+    expect((await rowsOf(id)).map((r) => r.step_index)).toEqual([3]);
+  });
+
+  it("a 1.1.0 entry (only step, type, content, timestamp) is stored as attempt 1", async () => {
+    const { id, token } = await makeExecution();
+    const res = await postTraces(id, token, [
+      {
+        step: 0,
+        type: "thought",
+        content: "Looking up the hours.",
+        timestamp: "2026-04-05T10:30:00Z",
+      },
+    ]);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ accepted: 1, rejected: 0 });
+    const rows = await rowsOf(id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      step_type: "thought",
+      step_name: "thought",
+      step_index: 0,
+      attempt_number: 1,
+      content: "Looking up the hours.",
+    });
+  });
+
+  it("the cap at the boundary: 498 stored and 5 new → 2 stored, 3 refused; a stored step is still ignored", async () => {
+    const { id, token } = await makeExecution();
+    await seedStoredSteps(id, 498);
+    const res = await postTraces(
+      id,
+      token,
+      [1000, 1001, 1002, 1003, 1004].map((n) => step(n)),
+    );
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ accepted: 2, rejected: 3 });
+    expect(await rowCountOf(id)).toBe(500);
+    expect((await rowsOf(id)).filter((r) => r.step_index >= 1000).map((r) => r.step_index)).toEqual(
+      [1000, 1001],
+    );
+    expect(await rejectedCountOf(id)).toBe(3);
+
+    // At the cap, an entry already stored neither counts as refused nor is stored again.
+    const again = await postTraces(id, token, [step(0), step(1001)]);
+    expect(again.json()).toEqual({ accepted: 0, rejected: 0 });
+    expect(await rowCountOf(id)).toBe(500);
+    expect(await rejectedCountOf(id)).toBe(3);
+  });
+
+  it("two batches at the same moment cannot pass the cap", async () => {
+    const { id, token } = await makeExecution();
+    await seedStoredSteps(id, 498);
+    const [a, b] = await Promise.all([
+      postTraces(
+        id,
+        token,
+        [2000, 2001, 2002].map((n) => step(n)),
+      ),
+      postTraces(
+        id,
+        token,
+        [3000, 3001, 3002].map((n) => step(n)),
+      ),
+    ]);
+    expect(a.statusCode, a.body).toBe(200);
+    expect(b.statusCode, b.body).toBe(200);
+    const answers = [a.json(), b.json()] as Array<{ accepted: number; rejected: number }>;
+    expect(answers.reduce((s, x) => s + x.accepted, 0)).toBe(2);
+    expect(answers.reduce((s, x) => s + x.rejected, 0)).toBe(4);
+    expect(await rowCountOf(id)).toBe(500);
+    expect(await rejectedCountOf(id)).toBe(4);
+  });
+
+  it("a resent batch does not duplicate and is not counted as refused", async () => {
+    const { id, token } = await makeExecution();
+    const batch = [step(0), step(1, { attempt: 1 }), step(0, { attempt: 2 })];
+    const first = await postTraces(id, token, batch);
+    expect(first.json()).toEqual({ accepted: 3, rejected: 0 });
+    const resent = await postTraces(id, token, batch);
+    expect(resent.statusCode, resent.body).toBe(200);
+    expect(resent.json()).toEqual({ accepted: 0, rejected: 0 });
+    expect(await rowCountOf(id)).toBe(3);
+    expect(await rejectedCountOf(id)).toBe(0);
+  });
+
+  it("a step repeated inside one batch is stored once (the first), not refused", async () => {
+    const { id, token } = await makeExecution();
+    const res = await postTraces(id, token, [
+      step(0, { content: "first" }),
+      step(0, { content: "second" }),
+      step(1),
+    ]);
+    expect(res.json()).toEqual({ accepted: 2, rejected: 0 });
+    const rows = await rowsOf(id);
+    expect(rows.map((r) => [r.step_index, r.content])).toEqual([
+      [0, "first"],
+      [1, "step 1"],
+    ]);
+  });
+
+  it("the refused entries add up on the execution, batch after batch", async () => {
+    const { id, token } = await makeExecution();
+    await postTraces(id, token, [step(0), { step: 1 }, { nonsense: true }]);
+    expect(await rejectedCountOf(id)).toBe(2);
+    await postTraces(id, token, [step(2), step(3, { attempt: 0 })]);
+    expect(await rejectedCountOf(id)).toBe(3);
+    // A batch with nothing refused leaves the counter as it is.
+    await postTraces(id, token, [step(4)]);
+    expect(await rejectedCountOf(id)).toBe(3);
+  });
+
+  it("execution.traces carries the count stored, and does not go out when nothing is stored", async () => {
+    const { id, token } = await makeExecution();
+    const res = await postTraces(id, token, [step(0), step(1), { step: 2 }]);
+    expect(res.json()).toEqual({ accepted: 2, rejected: 1 });
+    expect(await traceEventsOf(id)).toEqual([{ execution_id: id, count: 2 }]);
+
+    // Only refused entries, then a resend of what is stored: no event.
+    const refused = await postTraces(id, token, [{ step: 3 }]);
+    expect(refused.json()).toEqual({ accepted: 0, rejected: 1 });
+    const resent = await postTraces(id, token, [step(0), step(1)]);
+    expect(resent.json()).toEqual({ accepted: 0, rejected: 0 });
+    expect(await traceEventsOf(id)).toHaveLength(1);
+  });
+
+  it("a body that is wrong as a whole is refused with 400 and nothing is stored", async () => {
+    const { id, token } = await makeExecution();
+    const tooMany = await postTraces(
+      id,
+      token,
+      Array.from({ length: 101 }, (_, n) => step(n)),
+    );
+    expect(tooMany.statusCode).toBe(400);
+    const notAList = await postTraces(id, token, step(0));
+    expect(notAList.statusCode).toBe(400);
+    expect(await rowCountOf(id)).toBe(0);
+    expect(await rejectedCountOf(id)).toBe(0);
+    expect(await traceEventsOf(id)).toEqual([]);
+  });
+
+  it("a database failure is a 500 and the batch is not half stored; the resend then stores it", async () => {
+    const { id, token } = await makeExecution();
+    // The counter update (the last statement of the batch) fails for this
+    // execution only, after its rows were inserted.
+    await pool.query(
+      `ALTER TABLE executions ADD CONSTRAINT test_traces_counter_fails
+         CHECK (id <> '${id}'::uuid OR rejected_trace_count = 0) NOT VALID`,
+    );
+    const batch = [step(0), { step: 1 }];
+    try {
+      const failed = await postTraces(id, token, batch);
+      expect(failed.statusCode).toBe(500);
+      expect(failed.json()).toMatchObject({ error: { code: "INTERNAL" } });
+      expect(failed.body).not.toContain("step 0");
+      expect(await rowCountOf(id)).toBe(0);
+      expect(await traceEventsOf(id)).toEqual([]);
+    } finally {
+      await pool.query(`ALTER TABLE executions DROP CONSTRAINT test_traces_counter_fails`);
+    }
+
+    const resent = await postTraces(id, token, batch);
+    expect(resent.json()).toEqual({ accepted: 1, rejected: 1 });
+    expect(await rowCountOf(id)).toBe(1);
+    expect(await rejectedCountOf(id)).toBe(1);
+  });
+});
