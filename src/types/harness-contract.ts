@@ -15,11 +15,11 @@ export interface paths {
         put?: never;
         /**
          * Enviar traces de raciocínio
-         * @description Envia um ou mais registros de trace referentes a passos intermediários
-         *     da execução. Chamado após cada `step()` do reasoning engine quando um
-         *     `TraceCallback` está registrado.
+         * @description Envia um lote de registros de trace, um por passo da execução. O
+         *     harness junta os passos e os envia em segundo plano: o envio nunca
+         *     atrasa a resposta ao cliente.
          *
-         *     Tipos de trace produzidos pelo harness:
+         *     Tipos de trace do contrato 1.1.0:
          *     - `thought` — cadeia de raciocínio do ReAct antes de uma ação
          *     - `action` — chamada de ferramenta disparada
          *     - `observation` — resumo do resultado do passo (via `observation.summary`)
@@ -42,6 +42,11 @@ export interface paths {
          *       novo e não conta como recusado.
          *     - A resposta diz quantos foram guardados e quantos recusados. Um
          *       recusado não é erro do callback: reenviar não o faz ser aceito.
+         *     - O token da execução continua valendo para este callback por até 10
+         *       minutos depois do fim da execução (`done`, `error`, `cancelled` ou
+         *       `dead_letter`), para o harness enviar os últimos passos sem segurar
+         *       o `/complete`. Passado esse prazo a resposta é 401. Os outros
+         *       callbacks não mudam.
          */
         post: operations["sendTrace"];
         delete?: never;
