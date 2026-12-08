@@ -2,7 +2,7 @@
  * Reads ops cross-org (B4 — Módulo 17). Tenant = organization_id
  * (bevox-backend/ADR-019 — supersedes hub ADR-025); dados ausentes lidos
  * honestamente (traces p/ reasoning; result_payload p/ intents;
- * agregado computado p/ organization-health; attempts:[]).
+ * agregado computado p/ organization-health).
  */
 import { sql, type SQL } from "drizzle-orm";
 import { getDb } from "@/db/client.js";
@@ -41,6 +41,52 @@ const EXECUTION_FROM = sql`
   LEFT JOIN buffer_windows bw ON bw.id = e.buffer_window_id
   LEFT JOIN conversation_pipeline_state ps ON ps.conversation_id = e.conversation_id`;
 
+// The columns of EXECUTION_COLUMNS, read back from the page subquery `p`.
+const PAGE_COLUMNS = sql`
+  p.id, p.organization_id, p.organization_name, p.conversation_id, p.conversation_key,
+  p.buffer_window_id, p.execution_mode, p.status, p.processing_timeout_ms,
+  p.original_execution_id, p.dispatched_at, p.timeout_at, p.completed_at, p.created_at,
+  p.updated_at`;
+
+/*
+ * The totals of each execution: attempts, tokens and cost. Numbers only, so a
+ * list never carries the content of a step or an attempt.
+ *
+ * Joined after the page is cut (see withTotals), so the aggregates run for
+ * the rows of the page only, each one on an index by execution_id
+ * (execution_attempts_number_uniq, idx_execution_traces_execution_id). An
+ * aggregate without GROUP BY always yields one row: zero when there is
+ * nothing.
+ *
+ * The sums are bigint in Postgres, which node-postgres hands back as a
+ * string; float8 comes back as a number, exact for every integer below 2^53.
+ * The worst case, 500 traces (the cap per execution) of 2^31 - 1 prompt and
+ * 2^31 - 1 completion tokens, stays below 2^41. Prompt and completion are
+ * summed apart: adding them per row would overflow int4.
+ */
+const TOTAL_COLUMNS = sql`ac.attempt_count, tt.total_tokens, tt.total_cost_usd_cents`;
+const TOTALS_JOIN = sql`
+  LEFT JOIN LATERAL (
+    SELECT COUNT(*)::int AS attempt_count
+      FROM execution_attempts a WHERE a.execution_id = p.id) ac ON true
+  LEFT JOIN LATERAL (
+    SELECT (COALESCE(SUM(t.prompt_tokens), 0)
+            + COALESCE(SUM(t.completion_tokens), 0))::float8 AS total_tokens,
+           COALESCE(SUM(t.cost_usd_cents), 0)::float8 AS total_cost_usd_cents
+      FROM execution_traces t WHERE t.execution_id = p.id) tt ON true`;
+
+/**
+ * `page` selects EXECUTION_COLUMNS (plus `extra`, read back as `p.<name>`)
+ * and cuts the page; the totals are joined to its rows and the page is
+ * ordered again by `order`, written on `p`.
+ */
+function withTotals(page: SQL, order: SQL | null, extra: SQL = sql``): SQL {
+  return sql`
+    SELECT ${PAGE_COLUMNS}${extra}, ${TOTAL_COLUMNS}
+    FROM (${page}) p ${TOTALS_JOIN}
+    ${order ? sql`ORDER BY ${order}` : sql``}`;
+}
+
 // By conversation, not by window: an execution without a window still belongs
 // to a conversation that has a key. conversation_pipeline_state holds at most
 // one row per conversation, so the join above never repeats an execution.
@@ -68,7 +114,18 @@ const WINDOW_FROM = sql`
   LEFT JOIN executions e ON e.id = bw.latest_execution_id`;
 
 const TRACE_COLUMNS = sql`
-  t.id, t.step_type, t.step_name, t.input_json, t.output_json, t.duration_ms, t.created_at`;
+  t.id, t.step_type, t.step_name, t.input_json, t.output_json, t.duration_ms, t.created_at,
+  t.step_index AS step, t.attempt_number AS attempt, t.content, t.model, t.prompt_tokens,
+  t.completion_tokens, t.cost_usd_cents, t.is_error, t.step_at`;
+
+// Duration in whole milliseconds, null while the attempt is open (GREATEST
+// would turn a null into 0). float8: EXTRACT answers numeric, which
+// node-postgres hands back as a string.
+const ATTEMPT_COLUMNS = sql`
+  a.attempt_number, a.started_at, a.ended_at, a.outcome, a.error_summary,
+  CASE WHEN a.ended_at IS NULL THEN NULL
+       ELSE GREATEST(0, floor(EXTRACT(EPOCH FROM (a.ended_at - a.started_at)) * 1000))::float8
+  END AS duration_ms`;
 
 const AUDIT_COLUMNS = sql`
   ae.id, ae.organization_id, o.name AS organization_name, ae.entity_type, ae.entity_id,
@@ -168,25 +225,40 @@ export async function listExecutions(
   if (f.date_to) conds.push(sql`COALESCE(e.dispatched_at, e.created_at) <= ${f.date_to}`);
   const where = whereOf(conds);
   const totalR = await db.execute(sql`SELECT COUNT(*)::text AS total ${EXECUTION_FROM} ${where}`);
-  const dataR = await db.execute(sql`
-    SELECT ${EXECUTION_COLUMNS} ${EXECUTION_FROM} ${where}
-    ORDER BY COALESCE(e.dispatched_at, e.created_at) DESC NULLS LAST, e.id DESC
-    LIMIT ${perPage} OFFSET ${offset}`);
+  const dataR = await db.execute(
+    withTotals(
+      sql`SELECT ${EXECUTION_COLUMNS} ${EXECUTION_FROM} ${where}
+          ORDER BY COALESCE(e.dispatched_at, e.created_at) DESC NULLS LAST, e.id DESC
+          LIMIT ${perPage} OFFSET ${offset}`,
+      sql`COALESCE(p.dispatched_at, p.created_at) DESC NULLS LAST, p.id DESC`,
+    ),
+  );
   return { data: (dataR.rows as Row[]).map(toExecutionSummary), total: totalOf(totalR.rows) };
 }
 
 export async function getExecution(orgId: string | undefined, id: string) {
   const db = getDb();
-  const r = await db.execute(sql`
-    SELECT ${EXECUTION_COLUMNS}, e.result_payload ${EXECUTION_FROM}
-    WHERE e.id = ${id} ${orgId ? sql`AND e.organization_id = ${orgId}` : sql``} LIMIT 1`);
+  const r = await db.execute(
+    withTotals(
+      sql`SELECT ${EXECUTION_COLUMNS}, e.result_payload, e.rejected_trace_count ${EXECUTION_FROM}
+          WHERE e.id = ${id} ${orgId ? sql`AND e.organization_id = ${orgId}` : sql``} LIMIT 1`,
+      null,
+      sql`, p.result_payload, p.rejected_trace_count`,
+    ),
+  );
   const row = r.rows[0] as Row | undefined;
   if (!row) return null;
-  const ma = await db.execute(sql`
-    SELECT id, action_type, reason, actor_staff_id, buffer_window_id,
-           request_payload_json, result_snapshot_json, created_at
-    FROM staff_manual_actions WHERE execution_id = ${id} ORDER BY created_at ASC`);
-  return toExecutionDetail(row, ma.rows as Row[]);
+  // The execution is in scope: what hangs from it is read by its id.
+  const [ma, at] = await Promise.all([
+    db.execute(sql`
+      SELECT id, action_type, reason, actor_staff_id, buffer_window_id,
+             request_payload_json, result_snapshot_json, created_at
+      FROM staff_manual_actions WHERE execution_id = ${id} ORDER BY created_at ASC`),
+    db.execute(sql`
+      SELECT ${ATTEMPT_COLUMNS} FROM execution_attempts a
+      WHERE a.execution_id = ${id} ORDER BY a.attempt_number ASC`),
+  ]);
+  return toExecutionDetail(row, ma.rows as Row[], at.rows as Row[]);
 }
 
 export async function listWindows(
@@ -244,9 +316,13 @@ export async function listDeadLetters(
   const where = whereOf(conds);
   const totalR = await db.execute(sql`SELECT COUNT(*)::text AS total ${EXECUTION_FROM} ${where}`);
   // The dead-letter transition writes updated_at, not completed_at.
-  const dataR = await db.execute(sql`
-    SELECT ${EXECUTION_COLUMNS} ${EXECUTION_FROM} ${where}
-    ORDER BY e.updated_at DESC, e.id DESC LIMIT ${perPage} OFFSET ${offset}`);
+  const dataR = await db.execute(
+    withTotals(
+      sql`SELECT ${EXECUTION_COLUMNS} ${EXECUTION_FROM} ${where}
+          ORDER BY e.updated_at DESC, e.id DESC LIMIT ${perPage} OFFSET ${offset}`,
+      sql`p.updated_at DESC, p.id DESC`,
+    ),
+  );
   return { data: (dataR.rows as Row[]).map(toExecutionSummary), total: totalOf(totalR.rows) };
 }
 
@@ -254,11 +330,15 @@ export async function listConversationExecutions(
   orgId: string | undefined,
   conversationId: string,
 ) {
-  const r = await getDb().execute(sql`
-    SELECT ${EXECUTION_COLUMNS} ${EXECUTION_FROM}
-    WHERE e.conversation_id = ${conversationId}
-      ${orgId ? sql`AND e.organization_id = ${orgId}` : sql``}
-    ORDER BY COALESCE(e.dispatched_at, e.created_at) DESC, e.id DESC LIMIT 50`);
+  const r = await getDb().execute(
+    withTotals(
+      sql`SELECT ${EXECUTION_COLUMNS} ${EXECUTION_FROM}
+          WHERE e.conversation_id = ${conversationId}
+            ${orgId ? sql`AND e.organization_id = ${orgId}` : sql``}
+          ORDER BY COALESCE(e.dispatched_at, e.created_at) DESC, e.id DESC LIMIT 50`,
+      sql`COALESCE(p.dispatched_at, p.created_at) DESC, p.id DESC`,
+    ),
+  );
   return { data: (r.rows as Row[]).map(toExecutionSummary) };
 }
 
@@ -268,7 +348,7 @@ export async function getTraces(orgId: string | undefined, executionId: string) 
     FROM execution_traces t INNER JOIN executions e ON e.id = t.execution_id
     WHERE t.execution_id = ${executionId}
       ${orgId ? sql`AND e.organization_id = ${orgId}` : sql``}
-    ORDER BY t.created_at ASC, t.id ASC`);
+    ORDER BY t.attempt_number ASC, t.step_index ASC, t.created_at ASC, t.id ASC`);
   return { data: (r.rows as Row[]).map(toTrace) };
 }
 

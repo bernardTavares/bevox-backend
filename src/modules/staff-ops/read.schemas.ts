@@ -35,6 +35,21 @@ export const EXECUTION_STATUSES = [
   "expired",
 ] as const;
 
+/**
+ * How an attempt of an execution stands (table `execution_attempts`, written
+ * by src/modules/executions/attempts.ts): `running` while it is open, then
+ * the outcome that ended it.
+ */
+export const ATTEMPT_OUTCOMES = [
+  "running",
+  "completed",
+  "failed",
+  "retried",
+  "dead_letter",
+  "cancelled",
+  "timeout",
+] as const;
+
 export const DASHBOARD_WINDOWS = ["24h", "7d"] as const;
 export type DashboardWindow = (typeof DASHBOARD_WINDOWS)[number];
 
@@ -90,6 +105,11 @@ export const StaffExecutionSummarySchema = z.object({
   created_at: isoDateTime,
   updated_at: isoDateTime,
   duration_ms: z.number().int().nullable(),
+  // Numbers only: a list never carries the content of a step or an attempt.
+  attempt_count: count,
+  // Prompt plus completion tokens over the traces of the execution.
+  total_tokens: count,
+  total_cost_usd_cents: count,
 });
 export type StaffExecutionSummary = z.infer<typeof StaffExecutionSummarySchema>;
 
@@ -105,11 +125,25 @@ export const StaffManualActionSchema = z.object({
 });
 export type StaffManualAction = z.infer<typeof StaffManualActionSchema>;
 
+export const StaffExecutionAttemptSchema = z.object({
+  attempt_number: z.number().int().positive(),
+  started_at: isoDateTime,
+  ended_at: isoDateTime.nullable(),
+  outcome: z.enum(ATTEMPT_OUTCOMES),
+  // A short code or the harness's failure reason, at most 500 characters.
+  error_summary: z.string().nullable(),
+  // ended_at - started_at, computed by the query; null while the attempt is open.
+  duration_ms: z.number().int().nonnegative().nullable(),
+});
+export type StaffExecutionAttempt = z.infer<typeof StaffExecutionAttemptSchema>;
+
 export const StaffExecutionDetailSchema = StaffExecutionSummarySchema.extend({
   result_payload: z.unknown(),
-  // Empty until the backend records attempts.
-  attempts: z.array(z.record(z.string(), z.unknown())),
+  // First attempt to last.
+  attempts: z.array(StaffExecutionAttemptSchema),
   manual_actions: z.array(StaffManualActionSchema),
+  // Trace entries the backend refused for this execution.
+  traces_rejected: count,
 });
 export type StaffExecutionDetail = z.infer<typeof StaffExecutionDetailSchema>;
 
@@ -133,12 +167,25 @@ export function toManualAction(row: Row): StaffManualAction {
   return build(StaffManualActionSchema, { ...row, created_at: toIso(row["created_at"]) });
 }
 
-export function toExecutionDetail(row: Row, manualActions: Row[]): StaffExecutionDetail {
+export function toExecutionAttempt(row: Row): StaffExecutionAttempt {
+  return build(StaffExecutionAttemptSchema, {
+    ...row,
+    started_at: toIso(row["started_at"]),
+    ended_at: toIso(row["ended_at"]),
+  });
+}
+
+export function toExecutionDetail(
+  row: Row,
+  manualActions: Row[],
+  attempts: Row[],
+): StaffExecutionDetail {
   return build(StaffExecutionDetailSchema, {
     ...executionFields(row),
     result_payload: row["result_payload"] ?? null,
-    attempts: [],
+    attempts: attempts.map(toExecutionAttempt),
     manual_actions: manualActions.map(toManualAction),
+    traces_rejected: row["rejected_trace_count"],
   });
 }
 
@@ -215,11 +262,26 @@ export const StaffTraceSchema = z.object({
   output_json: z.unknown(),
   duration_ms: z.number().int().nullable(),
   created_at: isoDateTime,
+  // Harness contract 1.2.0. A row written before it is step 0 of attempt 1,
+  // with no content, no usage and no step time.
+  step: z.number().int().nonnegative(),
+  attempt: z.number().int().positive(),
+  content: z.string().nullable(),
+  model: z.string().nullable(),
+  prompt_tokens: z.number().int().nullable(),
+  completion_tokens: z.number().int().nullable(),
+  cost_usd_cents: z.number().int().nullable(),
+  is_error: z.boolean(),
+  step_at: isoDateTime.nullable(),
 });
 export type StaffTrace = z.infer<typeof StaffTraceSchema>;
 
 export function toTrace(row: Row): StaffTrace {
-  return build(StaffTraceSchema, { ...row, created_at: toIso(row["created_at"]) });
+  return build(StaffTraceSchema, {
+    ...row,
+    created_at: toIso(row["created_at"]),
+    step_at: toIso(row["step_at"]),
+  });
 }
 
 export const StaffIntentsSchema = z.object({

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.12.0
+  version: 1.13.0
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -266,6 +266,9 @@ components:
         - created_at
         - updated_at
         - duration_ms
+        - attempt_count
+        - total_tokens
+        - total_cost_usd_cents
       properties:
         id: { type: string, format: uuid }
         organization_id: { type: string, format: uuid }
@@ -302,6 +305,21 @@ components:
         duration_ms:
           type: [integer, "null"]
           description: From dispatch to completion; null while either time is missing.
+        attempt_count:
+          type: integer
+          minimum: 0
+          description: Attempts recorded for the execution; 0 when none.
+        total_tokens:
+          type: integer
+          minimum: 0
+          description: |
+            Prompt plus completion tokens over the traces of the execution; 0
+            when there is no trace. An exact integer (at most 500 traces per
+            execution keep it far below 2^53).
+        total_cost_usd_cents:
+          type: integer
+          minimum: 0
+          description: Cost over the traces of the execution, in whole US cents; 0 when there is no trace.
     StaffManualAction:
       type: object
       required:
@@ -322,23 +340,48 @@ components:
         request_payload_json: {}
         result_snapshot_json: {}
         created_at: { type: string, format: date-time }
+    StaffExecutionAttempt:
+      type: object
+      description: One run of an execution by the harness. Attempts are numbered from 1.
+      required: [attempt_number, started_at, ended_at, outcome, error_summary, duration_ms]
+      properties:
+        attempt_number: { type: integer, minimum: 1 }
+        started_at: { type: string, format: date-time }
+        ended_at: { type: [string, "null"], format: date-time }
+        outcome:
+          type: string
+          description: "`running` while the attempt is open, then how it ended."
+          enum: [running, completed, failed, retried, dead_letter, cancelled, timeout]
+        error_summary:
+          type: [string, "null"]
+          description: A short code or the harness's failure reason, at most 500 characters.
+        duration_ms:
+          type: [integer, "null"]
+          minimum: 0
+          description: From start to end; null while the attempt is open.
     StaffExecutionDetail:
       allOf:
         - $ref: "#/components/schemas/StaffExecutionSummary"
         - type: object
-          required: [result_payload, attempts, manual_actions]
+          required: [result_payload, attempts, manual_actions, traces_rejected]
           properties:
             result_payload: {}
             attempts:
               type: array
-              description: Empty until the backend records attempts.
+              description: The attempts of the execution, first to last.
               items:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/StaffExecutionAttempt"
             manual_actions:
               type: array
               items:
                 $ref: "#/components/schemas/StaffManualAction"
+            traces_rejected:
+              type: integer
+              minimum: 0
+              description: |
+                Trace entries the backend refused for this execution (invalid,
+                too large, or past the cap of 500). When above 0, the traces
+                read is missing steps.
     StaffExecutionEnvelope:
       type: object
       required: [execution]
@@ -438,7 +481,27 @@ components:
           $ref: "#/components/schemas/StaffPagination"
     StaffTrace:
       type: object
-      required: [id, step_type, step_name, input_json, output_json, duration_ms, created_at]
+      description: |
+        One step of an execution. A step recorded before harness contract
+        1.2.0 is step 0 of attempt 1, with no content, no usage and a null
+        `step_at`.
+      required:
+        - id
+        - step_type
+        - step_name
+        - input_json
+        - output_json
+        - duration_ms
+        - created_at
+        - step
+        - attempt
+        - content
+        - model
+        - prompt_tokens
+        - completion_tokens
+        - cost_usd_cents
+        - is_error
+        - step_at
       properties:
         id: { type: string, format: uuid }
         step_type: { type: string }
@@ -447,12 +510,39 @@ components:
         output_json: {}
         duration_ms: { type: [integer, "null"] }
         created_at: { type: string, format: date-time }
+        step:
+          type: integer
+          minimum: 0
+          description: The order of the step within its attempt.
+        attempt:
+          type: integer
+          minimum: 1
+          description: The attempt the step belongs to.
+        content:
+          type: [string, "null"]
+          description: Summary of the step, at most 2,000 characters.
+        model:
+          type: [string, "null"]
+          description: The model of a model step.
+        prompt_tokens: { type: [integer, "null"] }
+        completion_tokens: { type: [integer, "null"] }
+        cost_usd_cents:
+          type: [integer, "null"]
+          description: Cost of the step in whole US cents.
+        is_error: { type: boolean }
+        step_at:
+          type: [string, "null"]
+          format: date-time
+          description: When the step happened; null for a step recorded before contract 1.2.0.
     StaffTraceList:
       type: object
       required: [data]
       properties:
         data:
           type: array
+          description: |
+            Ordered by attempt, then step, then creation time; at most 500
+            steps per execution.
           items:
             $ref: "#/components/schemas/StaffTrace"
     StaffIntents:

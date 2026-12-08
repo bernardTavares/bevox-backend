@@ -4952,6 +4952,16 @@ export interface components {
             updated_at: string;
             /** @description From dispatch to completion; null while either time is missing. */
             duration_ms: number | null;
+            /** @description Attempts recorded for the execution; 0 when none. */
+            attempt_count: number;
+            /**
+             * @description Prompt plus completion tokens over the traces of the execution; 0
+             *     when there is no trace. An exact integer (at most 500 traces per
+             *     execution keep it far below 2^53).
+             */
+            total_tokens: number;
+            /** @description Cost over the traces of the execution, in whole US cents; 0 when there is no trace. */
+            total_cost_usd_cents: number;
         };
         StaffManualAction: {
             /** Format: uuid */
@@ -4966,13 +4976,34 @@ export interface components {
             /** Format: date-time */
             created_at: string;
         };
+        /** @description One run of an execution by the harness. Attempts are numbered from 1. */
+        StaffExecutionAttempt: {
+            attempt_number: number;
+            /** Format: date-time */
+            started_at: string;
+            /** Format: date-time */
+            ended_at: string | null;
+            /**
+             * @description `running` while the attempt is open, then how it ended.
+             * @enum {string}
+             */
+            outcome: "running" | "completed" | "failed" | "retried" | "dead_letter" | "cancelled" | "timeout";
+            /** @description A short code or the harness's failure reason, at most 500 characters. */
+            error_summary: string | null;
+            /** @description From start to end; null while the attempt is open. */
+            duration_ms: number | null;
+        };
         StaffExecutionDetail: components["schemas"]["StaffExecutionSummary"] & {
             result_payload: unknown;
-            /** @description Empty until the backend records attempts. */
-            attempts: {
-                [key: string]: unknown;
-            }[];
+            /** @description The attempts of the execution, first to last. */
+            attempts: components["schemas"]["StaffExecutionAttempt"][];
             manual_actions: components["schemas"]["StaffManualAction"][];
+            /**
+             * @description Trace entries the backend refused for this execution (invalid,
+             *     too large, or past the cap of 500). When above 0, the traces
+             *     read is missing steps.
+             */
+            traces_rejected: number;
         };
         StaffExecutionEnvelope: {
             execution: components["schemas"]["StaffExecutionDetail"];
@@ -5033,6 +5064,11 @@ export interface components {
             data: components["schemas"]["StaffWindowSummary"][];
             pagination: components["schemas"]["StaffPagination"];
         };
+        /**
+         * @description One step of an execution. A step recorded before harness contract
+         *     1.2.0 is step 0 of attempt 1, with no content, no usage and a null
+         *     `step_at`.
+         */
         StaffTrace: {
             /** Format: uuid */
             id: string;
@@ -5043,8 +5079,30 @@ export interface components {
             duration_ms: number | null;
             /** Format: date-time */
             created_at: string;
+            /** @description The order of the step within its attempt. */
+            step: number;
+            /** @description The attempt the step belongs to. */
+            attempt: number;
+            /** @description Summary of the step, at most 2,000 characters. */
+            content: string | null;
+            /** @description The model of a model step. */
+            model: string | null;
+            prompt_tokens: number | null;
+            completion_tokens: number | null;
+            /** @description Cost of the step in whole US cents. */
+            cost_usd_cents: number | null;
+            is_error: boolean;
+            /**
+             * Format: date-time
+             * @description When the step happened; null for a step recorded before contract 1.2.0.
+             */
+            step_at: string | null;
         };
         StaffTraceList: {
+            /**
+             * @description Ordered by attempt, then step, then creation time; at most 500
+             *     steps per execution.
+             */
             data: components["schemas"]["StaffTrace"][];
         };
         StaffIntents: {
