@@ -2,7 +2,7 @@
  * Algoritmo /complete ADR-007 §6, operando sobre a EXECUÇÃO (ADR-019 —
  * sem entidade AISuggestion). O bloco Marco-1 (lock/finalize/audit) é
  * PRESERVADO na rota; este serviço roda DEPOIS, decidindo entrega vs
- * retenção e disparando realtime/escala.
+ * retenção e disparando a escala (o evento realtime sai do finalize).
  */
 import {
   findExecutionContext,
@@ -10,7 +10,6 @@ import {
   handoffConversationToQueue,
   type QueueHandoffAction,
 } from "@/integration/harness-callbacks.repository.js";
-import { publishRealtime } from "@/modules/realtime/publish.js";
 
 import { deliverToChannel, executeProposals, isDeliveryFailure, type Proposal } from "./seams.js";
 
@@ -62,7 +61,7 @@ const FAILURE_STRATEGIES = new Set(["failed", "aborted_timeout", "aborted_cost"]
  *  - autonomous_supervised & reply        → seams (proposals + delivery),
  *    'done'. When the delivery fails: 'error' and conversation to the queue,
  *    the same rule as a failed run.
- *  - otherwise                            → 'waiting_approval' + realtime.
+ *  - otherwise                            → 'waiting_approval'.
  */
 export async function resolveComplete(input: {
   organizationId: string;
@@ -181,11 +180,8 @@ export async function resolveComplete(input: {
     };
   }
 
-  await publishRealtime(input.organizationId, "execution.updated", {
-    execution_id: input.executionId,
-    status: "waiting_approval",
-    suggestion_type: suggestionType,
-  });
+  // The execution.updated event of waiting_approval is published by
+  // finalizeCompletion, once the status is written.
   return {
     finalStatus: "waiting_approval",
     suggestionType,

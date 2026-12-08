@@ -9,6 +9,7 @@
 import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
+import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 export interface ExecutionRow {
@@ -63,9 +64,12 @@ export async function applyStatusTransition(
     status === "running" ? "processing" : status === "paused" ? "waiting_input" : "cancelled";
   const res = await getDb().execute(
     sql`UPDATE executions SET status = ${internal}, updated_at = now()
-         WHERE id = ${id} RETURNING id`,
+         WHERE id = ${id} RETURNING id, organization_id`,
   );
-  return res.rows.length > 0;
+  const updated = res.rows[0] as { id: string; organization_id: string } | undefined;
+  if (!updated) return false;
+  void publishExecutionUpdated(updated.organization_id, id, internal);
+  return true;
 }
 
 export type DeadLetterOutcome =
@@ -92,6 +96,7 @@ export async function markExecutionDeadLetter(id: string): Promise<DeadLetterOut
   );
   const updated = upd.rows[0] as { id: string; organization_id: string } | undefined;
   if (updated) {
+    void publishExecutionUpdated(updated.organization_id, id, "dead_letter");
     await insertExecutionAudit({
       organizationId: updated.organization_id,
       executionId: id,
@@ -130,22 +135,33 @@ export async function lockForCompletion(id: string): Promise<ExecutionRow | null
            AND status IN ('processing','dispatching','waiting_input')
          RETURNING id, organization_id, execution_mode, status`,
   );
-  return (res.rows[0] as ExecutionRow | undefined) ?? null;
+  const locked = (res.rows[0] as ExecutionRow | undefined) ?? null;
+  if (locked) void publishExecutionUpdated(locked.organization_id, id, "completing");
+  return locked;
 }
 
+/**
+ * Writes the outcome of /complete. Runs only after lockForCompletion won, so
+ * the row is this caller's. `eventExtra` is added to the execution.updated
+ * event (the waiting_approval event carries its suggestion_type).
+ */
 export async function finalizeCompletion(
   id: string,
   finalStatus: "done" | "waiting_approval" | "error",
   resultPayload: unknown,
+  eventExtra: Record<string, unknown> = {},
 ): Promise<void> {
-  await getDb().execute(
+  const res = await getDb().execute(
     sql`UPDATE executions
            SET status = ${finalStatus},
                result_payload = ${JSON.stringify(resultPayload)}::jsonb,
                completed_at = now(),
                updated_at = now()
-         WHERE id = ${id}`,
+         WHERE id = ${id}
+         RETURNING organization_id`,
   );
+  const updated = res.rows[0] as { organization_id: string } | undefined;
+  if (updated) void publishExecutionUpdated(updated.organization_id, id, finalStatus, eventExtra);
 }
 
 export async function insertExecutionAudit(input: {

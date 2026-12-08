@@ -25,6 +25,7 @@ import { sql } from "drizzle-orm";
 import { env } from "@/config/env.js";
 import { getDb } from "@/db/client.js";
 import { EXECUTION_DISPATCH_QUEUE, getExecutionDispatchQueue } from "@/lib/queues.js";
+import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 import type { AgentConfigWire } from "./agent-profiles.schema.js";
@@ -124,10 +125,16 @@ export async function dispatchExecution(input: DispatchInput): Promise<DispatchR
     jobId: executionId,
   });
 
-  await db.execute(
+  const dispatching = await db.execute(
     sql`UPDATE executions SET status = 'dispatching', updated_at = now()
-         WHERE id = ${executionId} AND status = 'pending'`,
+         WHERE id = ${executionId} AND status = 'pending'
+         RETURNING id`,
   );
+  // 'pending' lasts only for the enqueue above and is not announced; the
+  // first event of an execution is 'dispatching'.
+  if (dispatching.rows.length > 0) {
+    void publishExecutionUpdated(input.organizationId, executionId, "dispatching");
+  }
 
   return { execution_id: executionId, payload };
 }

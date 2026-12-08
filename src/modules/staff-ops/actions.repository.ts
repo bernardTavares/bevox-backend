@@ -19,7 +19,7 @@ import { dispatchExecution } from "@/integration/harness-dispatcher.js";
 import { resolveExecutionMode } from "@/modules/autonomy/resolver.js";
 import { getAgentDispatchConfig } from "@/modules/orchestration/agent-profiles.js";
 import { buildDispatchMessages, getOrgContext } from "@/modules/orchestration/repository.js";
-import { publishRealtime } from "@/modules/realtime/publish.js";
+import { publishExecutionUpdated, publishRealtime } from "@/modules/realtime/publish.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 export interface OpsExecutionRow {
@@ -47,6 +47,11 @@ export async function findExecutionForAction(id: string): Promise<OpsExecutionRo
   return (r.rows[0] as OpsExecutionRow | undefined) ?? null;
 }
 
+/**
+ * Guarded status change of a staff action. Publishes execution.updated with
+ * the new status when it changed the row; the ledger event that follows
+ * (writeManualActionAndAudit) names the action and carries no status.
+ */
 export async function guardedSetStatus(
   id: string,
   fromStatuses: string[],
@@ -58,8 +63,11 @@ export async function guardedSetStatus(
       fromStatuses.map((s) => sql`${s}`),
       sql`, `,
     )})
-    RETURNING id`);
-  return r.rows.length > 0;
+    RETURNING id, organization_id`);
+  const updated = r.rows[0] as { id: string; organization_id: string } | undefined;
+  if (!updated) return false;
+  void publishExecutionUpdated(updated.organization_id, id, toStatus);
+  return true;
 }
 
 export async function setConversationWaitingHuman(conversationId: string): Promise<void> {

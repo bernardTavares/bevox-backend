@@ -236,7 +236,14 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         ...(body.handoff_reason ? { handoff_reason: body.handoff_reason } : {}),
         ...outcome.resultPayloadExtra,
       };
-      await finalizeCompletion(id, outcome.finalStatus, resultPayload);
+      await finalizeCompletion(
+        id,
+        outcome.finalStatus,
+        resultPayload,
+        outcome.finalStatus === "waiting_approval"
+          ? { suggestion_type: outcome.suggestionType }
+          : {},
+      );
       // Terminal outcome → hand the conversation back to the pipeline so the
       // next cutoff can dispatch (see CompleteOutcome.releaseConversationGuard).
       if (outcome.releaseConversationGuard && outcome.finalStatus !== "waiting_approval") {
