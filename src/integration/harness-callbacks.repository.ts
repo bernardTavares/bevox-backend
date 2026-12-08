@@ -9,6 +9,7 @@
 import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
+import { closeAttempt, openAttempt } from "@/modules/executions/attempts.js";
 import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
 import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
@@ -59,10 +60,16 @@ export async function findExecutionIdByTokenHashAnyStatus(
   return row?.id ?? null;
 }
 
-/** /status (POST; PATCH alias) — map harness status to internal execution status. */
+/**
+ * /status (POST; PATCH alias) — map harness status to internal execution
+ * status. `running` opens an attempt (`attempt` is its number, contract
+ * 1.2.0; absent from a 1.1.0 harness), `cancelled` closes it, `paused` leaves
+ * it open.
+ */
 export async function applyStatusTransition(
   id: string,
   status: "running" | "paused" | "cancelled",
+  attempt?: number,
 ): Promise<boolean> {
   const internal =
     status === "running" ? "processing" : status === "paused" ? "waiting_input" : "cancelled";
@@ -73,6 +80,8 @@ export async function applyStatusTransition(
   const updated = res.rows[0] as { id: string; organization_id: string } | undefined;
   if (!updated) return false;
   void publishExecutionUpdated(updated.organization_id, id, internal);
+  if (status === "running") await openAttempt(id, attempt);
+  else if (status === "cancelled") await closeAttempt(id, "cancelled");
   return true;
 }
 
@@ -90,8 +99,15 @@ export type DeadLetterOutcome =
  * `action='retry_exhausted'` on a real transition. Order-independent vs a prior
  * `/complete('failed')`: the conclusion guard already 409s a late `/complete`
  * once the row is `dead_letter`.
+ *
+ * A real transition closes the open attempt as `dead_letter`, with the
+ * harness's `failedReason` (cut to 500 characters) when it sent one. A no-op
+ * leaves the attempts as they are.
  */
-export async function markExecutionDeadLetter(id: string): Promise<DeadLetterOutcome> {
+export async function markExecutionDeadLetter(
+  id: string,
+  failedReason?: string,
+): Promise<DeadLetterOutcome> {
   const db = getDb();
   const upd = await db.execute(
     sql`UPDATE executions SET status = 'dead_letter', updated_at = now()
@@ -101,6 +117,7 @@ export async function markExecutionDeadLetter(id: string): Promise<DeadLetterOut
   const updated = upd.rows[0] as { id: string; organization_id: string } | undefined;
   if (updated) {
     void publishExecutionUpdated(updated.organization_id, id, "dead_letter");
+    await closeAttempt(id, "dead_letter", failedReason ?? null);
     await insertExecutionAudit({
       organizationId: updated.organization_id,
       executionId: id,
@@ -148,12 +165,17 @@ export async function lockForCompletion(id: string): Promise<ExecutionRow | null
  * Writes the outcome of /complete. Runs only after lockForCompletion won, so
  * the row is this caller's. `eventExtra` is added to the execution.updated
  * event (the waiting_approval event carries its suggestion_type).
+ *
+ * Closes the attempt: `completed` for done and waiting_approval (the run
+ * ended when the answer started waiting), `failed` for error, with
+ * `errorSummary`, a short code saying where it failed (never the answer).
  */
 export async function finalizeCompletion(
   id: string,
   finalStatus: "done" | "waiting_approval" | "error",
   resultPayload: unknown,
   eventExtra: Record<string, unknown> = {},
+  errorSummary: string | null = null,
 ): Promise<void> {
   const res = await getDb().execute(
     sql`UPDATE executions
@@ -165,7 +187,10 @@ export async function finalizeCompletion(
          RETURNING organization_id`,
   );
   const updated = res.rows[0] as { organization_id: string } | undefined;
-  if (updated) void publishExecutionUpdated(updated.organization_id, id, finalStatus, eventExtra);
+  if (!updated) return;
+  void publishExecutionUpdated(updated.organization_id, id, finalStatus, eventExtra);
+  if (finalStatus === "error") await closeAttempt(id, "failed", errorSummary);
+  else await closeAttempt(id, "completed");
 }
 
 export async function insertExecutionAudit(input: {

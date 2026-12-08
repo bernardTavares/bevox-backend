@@ -3039,3 +3039,351 @@ describe("harness → backend /traces (contract 1.2.0)", () => {
     expect(await rejectedCountOf(id)).toBe(1);
   });
 });
+
+// Attempts of an execution (harness contract 1.2.0 `attempt` on `running`).
+// An attempt opens on `running` and is closed by the outcome that ends it;
+// a harness that never sends `running` (1.1.0) still ends with attempt 1.
+describe("execution attempts: each run of an execution and how it ended", () => {
+  interface AttemptRow {
+    attempt_number: number;
+    outcome: string;
+    error_summary: string | null;
+    started_at: Date;
+    ended_at: Date | null;
+  }
+
+  async function attemptsOf(executionId: string): Promise<AttemptRow[]> {
+    const r = await pool.query<AttemptRow>(
+      `SELECT attempt_number, outcome, error_summary, started_at, ended_at
+         FROM execution_attempts WHERE execution_id = $1 ORDER BY attempt_number`,
+      [executionId],
+    );
+    return r.rows;
+  }
+
+  /** Number, outcome and summary of each attempt, and whether it ended. */
+  async function historyOf(
+    executionId: string,
+  ): Promise<Array<[number, string, string | null, boolean]>> {
+    return (await attemptsOf(executionId)).map((a) => [
+      a.attempt_number,
+      a.outcome,
+      a.error_summary,
+      a.ended_at !== null,
+    ]);
+  }
+
+  async function statusOf(executionId: string): Promise<string> {
+    const r = await pool.query<{ status: string }>(`SELECT status FROM executions WHERE id = $1`, [
+      executionId,
+    ]);
+    return r.rows[0]!.status;
+  }
+
+  function postStatus(id: string, token: string, payload: Record<string, unknown>) {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/status`,
+      headers: { "x-execution-token": token },
+      payload,
+    });
+  }
+
+  function complete(id: string, token: string, strategy = "direct") {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/complete`,
+      headers: { "x-execution-token": token },
+      payload: {
+        response_text: "We open at 10am.",
+        sentiment: "neutral",
+        strategy,
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+      },
+    });
+  }
+
+  async function staffAction(executionId: string, action: string) {
+    const { signStaffAccessToken } = await import("@/plugins/staff-auth.js");
+    const token = await signStaffAccessToken({ staff_id: "staff-test-1", role: "bevox_support" });
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/staff/executions/${executionId}/${action}`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { reason: "test action" },
+    });
+  }
+
+  async function seedExecution(
+    opts: { mode?: "manual_assisted" | "autonomous_supervised"; status?: string } = {},
+  ): Promise<{ executionId: string; token: string; conversationId: string }> {
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 1);
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: opts.mode ?? "autonomous_supervised",
+      status: opts.status ?? "dispatching",
+    });
+    return { ...e, conversationId: c.conversationId };
+  }
+
+  /** dispatching → processing through the harness's `running`. */
+  async function seedRunning(
+    opts: { mode?: "manual_assisted" | "autonomous_supervised"; attempt?: number } = {},
+  ): Promise<{ executionId: string; token: string; conversationId: string }> {
+    const e = await seedExecution({ mode: opts.mode });
+    const body = opts.attempt === undefined ? {} : { attempt: opts.attempt };
+    const res = await postStatus(e.executionId, e.token, { status: "running", ...body });
+    expect(res.statusCode, res.body).toBe(200);
+    return e;
+  }
+
+  it("running opens attempt 1; running again in the same attempt changes nothing", async () => {
+    const e = await seedRunning();
+    const [first] = await attemptsOf(e.executionId);
+    expect(await historyOf(e.executionId)).toEqual([[1, "running", null, false]]);
+
+    expect((await postStatus(e.executionId, e.token, { status: "running" })).statusCode).toBe(200);
+    expect(
+      (await postStatus(e.executionId, e.token, { status: "running", attempt: 1 })).statusCode,
+    ).toBe(200);
+    const after = await attemptsOf(e.executionId);
+    expect(after).toHaveLength(1);
+    expect(after[0]!.started_at).toEqual(first!.started_at);
+  });
+
+  it("running with attempt 2 closes attempt 1 as retried at the moment 2 opens", async () => {
+    const e = await seedRunning({ attempt: 1 });
+    const res = await postStatus(e.executionId, e.token, { status: "running", attempt: 2 });
+    expect(res.statusCode, res.body).toBe(200);
+
+    expect(await historyOf(e.executionId)).toEqual([
+      [1, "retried", null, true],
+      [2, "running", null, false],
+    ]);
+    const [one, two] = await attemptsOf(e.executionId);
+    expect(one!.ended_at).toEqual(two!.started_at);
+
+    // A late `running` of attempt 1 does not reopen or change it.
+    expect(
+      (await postStatus(e.executionId, e.token, { status: "running", attempt: 1 })).statusCode,
+    ).toBe(200);
+    expect(await historyOf(e.executionId)).toEqual([
+      [1, "retried", null, true],
+      [2, "running", null, false],
+    ]);
+  });
+
+  it("paused leaves the attempt open", async () => {
+    const e = await seedRunning();
+    expect((await postStatus(e.executionId, e.token, { status: "paused" })).statusCode).toBe(200);
+    expect(await historyOf(e.executionId)).toEqual([[1, "running", null, false]]);
+  });
+
+  it("/complete ending in done closes the attempt as completed", async () => {
+    const e = await seedRunning({ mode: "autonomous_supervised" });
+    const res = await complete(e.executionId, e.token);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ ok: true, status: "done" });
+    expect(await historyOf(e.executionId)).toEqual([[1, "completed", null, true]]);
+  });
+
+  it("/complete ending in waiting_approval closes the attempt as completed; the decision does not touch it", async () => {
+    const e = await seedRunning({ mode: "manual_assisted" });
+    const res = await complete(e.executionId, e.token);
+    expect(JSON.parse(res.body)).toEqual({ ok: true, status: "waiting_approval" });
+    expect(await historyOf(e.executionId)).toEqual([[1, "completed", null, true]]);
+    const before = await attemptsOf(e.executionId);
+
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const rejected = await app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${orgId}/executions/${e.executionId}/reject`,
+      headers: { "x-test-clerk-organization": orgId, "idempotency-key": `reject-${uuidv7()}` },
+      payload: { rejection_reason_code: "other" },
+    });
+    expect(rejected.statusCode, rejected.body).toBe(200);
+    expect(await attemptsOf(e.executionId)).toEqual(before);
+  });
+
+  it("/complete ending in error closes the attempt as failed, with a code and never the answer", async () => {
+    const e = await seedRunning();
+    const res = await complete(e.executionId, e.token, "failed");
+    expect(JSON.parse(res.body)).toEqual({ ok: true, status: "error" });
+    expect(await historyOf(e.executionId)).toEqual([[1, "failed", "harness_failed", true]]);
+  });
+
+  it("an execution that never got running ends with attempt 1, started at its dispatch time", async () => {
+    const e = await seedExecution({ status: "dispatching" });
+    await pool.query(
+      `UPDATE executions SET dispatched_at = now() - interval '30 seconds' WHERE id = $1`,
+      [e.executionId],
+    );
+    const res = await complete(e.executionId, e.token);
+    expect(res.statusCode, res.body).toBe(200);
+
+    expect(await historyOf(e.executionId)).toEqual([[1, "completed", null, true]]);
+    const dispatched = await pool.query<{ dispatched_at: Date }>(
+      `SELECT dispatched_at FROM executions WHERE id = $1`,
+      [e.executionId],
+    );
+    const [attempt] = await attemptsOf(e.executionId);
+    expect(attempt!.started_at).toEqual(dispatched.rows[0]!.dispatched_at);
+    expect(attempt!.ended_at!.getTime()).toBeGreaterThanOrEqual(attempt!.started_at.getTime());
+  });
+
+  it("dead_letter closes the open attempt with the harness's reason, cut to 500 characters", async () => {
+    const e = await seedRunning({ attempt: 7 });
+    const reason = "provider unavailable ".repeat(50);
+    const res = await postStatus(e.executionId, e.token, {
+      status: "dead_letter",
+      failedReason: reason,
+    });
+    expect(JSON.parse(res.body)).toEqual({ ok: true, outcome: "transitioned" });
+
+    const [attempt] = await attemptsOf(e.executionId);
+    expect(attempt).toMatchObject({ attempt_number: 7, outcome: "dead_letter" });
+    expect(attempt!.error_summary).toBe(reason.slice(0, 500));
+    expect(attempt!.error_summary).toHaveLength(500);
+    expect(attempt!.ended_at).not.toBeNull();
+  });
+
+  it("a repeated dead_letter does not change the attempt", async () => {
+    const e = await seedRunning();
+    await postStatus(e.executionId, e.token, { status: "dead_letter", failedReason: "first" });
+    const before = await attemptsOf(e.executionId);
+    expect(before).toHaveLength(1);
+    expect(before[0]).toMatchObject({ outcome: "dead_letter", error_summary: "first" });
+
+    const again = await postStatus(e.executionId, e.token, {
+      status: "dead_letter",
+      failedReason: "second",
+    });
+    expect(JSON.parse(again.body)).toEqual({ ok: true, outcome: "noop_idempotent" });
+    expect(await attemptsOf(e.executionId)).toEqual(before);
+  });
+
+  it("dead_letter after a failed /complete leaves the failed attempt as it was", async () => {
+    const e = await seedRunning();
+    await complete(e.executionId, e.token, "failed");
+    const before = await attemptsOf(e.executionId);
+
+    const res = await postStatus(e.executionId, e.token, {
+      status: "dead_letter",
+      failedReason: "attempts exhausted",
+    });
+    expect(JSON.parse(res.body)).toEqual({ ok: true, outcome: "transitioned" });
+    expect(await attemptsOf(e.executionId)).toEqual(before);
+  });
+
+  it("a dead_letter ignored on a done execution changes nothing", async () => {
+    const e = await seedRunning();
+    await complete(e.executionId, e.token);
+    const before = await attemptsOf(e.executionId);
+    const res = await postStatus(e.executionId, e.token, { status: "dead_letter" });
+    expect(JSON.parse(res.body)).toEqual({ ok: true, outcome: "noop_done_anomaly" });
+    expect(await attemptsOf(e.executionId)).toEqual(before);
+  });
+
+  it("status cancelled closes the attempt as cancelled", async () => {
+    const e = await seedRunning();
+    expect((await postStatus(e.executionId, e.token, { status: "cancelled" })).statusCode).toBe(
+      200,
+    );
+    expect(await historyOf(e.executionId)).toEqual([[1, "cancelled", null, true]]);
+  });
+
+  it("the staff cancel closes the attempt as cancelled; a refused cancel changes nothing", async () => {
+    const e = await seedRunning();
+    expect((await staffAction(e.executionId, "cancel")).statusCode).toBe(200);
+    expect(await historyOf(e.executionId)).toEqual([[1, "cancelled", null, true]]);
+    const before = await attemptsOf(e.executionId);
+
+    expect((await staffAction(e.executionId, "cancel")).statusCode).toBe(409);
+    expect(await attemptsOf(e.executionId)).toEqual(before);
+  });
+
+  it("the staff overrides that cancel a live execution close its attempt as cancelled", async () => {
+    const toHuman = await seedRunning();
+    const human = await staffAction(toHuman.executionId, "override-human");
+    expect(human.statusCode, human.body).toBe(200);
+    expect(await historyOf(toHuman.executionId)).toEqual([[1, "cancelled", null, true]]);
+
+    const toAi = await seedRunning();
+    const ai = await staffAction(toAi.executionId, "override-ai");
+    expect(ai.statusCode, ai.body).toBe(200);
+    expect(await historyOf(toAi.executionId)).toEqual([[1, "cancelled", null, true]]);
+    // The execution that replaces it has no attempt until its own `running`.
+    const newId = (JSON.parse(ai.body) as { new_execution_id: string }).new_execution_id;
+    expect(await attemptsOf(newId)).toEqual([]);
+  });
+
+  it("the staff unlock closes the attempt as failed, with a code", async () => {
+    const e = await seedRunning();
+    const res = await staffAction(e.executionId, "unlock");
+    expect(res.statusCode, res.body).toBe(200);
+    expect(await statusOf(e.executionId)).toBe("error");
+    expect(await historyOf(e.executionId)).toEqual([[1, "failed", "staff_unlock", true]]);
+  });
+
+  it("the timeout scan closes the attempts of every execution it claims", async () => {
+    const { handleTimeoutScan } = await import("@/modules/orchestration/timeout.js");
+    const running = await seedRunning({ attempt: 2 });
+    const silent = await seedExecution({ status: "dispatching" });
+    for (const id of [running.executionId, silent.executionId]) {
+      await pool.query(
+        `UPDATE executions SET dispatched_at = now() - interval '10 minutes' WHERE id = $1`,
+        [id],
+      );
+    }
+
+    await handleTimeoutScan();
+
+    expect(await statusOf(running.executionId)).toBe("timeout");
+    expect(await historyOf(running.executionId)).toEqual([[2, "timeout", null, true]]);
+    expect(await historyOf(silent.executionId)).toEqual([[1, "timeout", null, true]]);
+  });
+
+  it("two running callbacks at the same moment record one attempt", async () => {
+    const e = await seedExecution({ status: "dispatching" });
+    const answers = await Promise.all([
+      postStatus(e.executionId, e.token, { status: "running" }),
+      postStatus(e.executionId, e.token, { status: "running" }),
+      postStatus(e.executionId, e.token, { status: "running" }),
+    ]);
+    expect(answers.map((a) => a.statusCode)).toEqual([200, 200, 200]);
+    expect(await historyOf(e.executionId)).toEqual([[1, "running", null, false]]);
+
+    const retried = await Promise.all([
+      postStatus(e.executionId, e.token, { status: "running", attempt: 2 }),
+      postStatus(e.executionId, e.token, { status: "running", attempt: 2 }),
+    ]);
+    expect(retried.map((a) => a.statusCode)).toEqual([200, 200]);
+    expect(await historyOf(e.executionId)).toEqual([
+      [1, "retried", null, true],
+      [2, "running", null, false],
+    ]);
+  });
+
+  it("a failure to record the attempt never changes the callback's answer", async () => {
+    const e = await seedExecution({ status: "dispatching" });
+    // Every write of attempts of this execution fails.
+    await pool.query(
+      `ALTER TABLE execution_attempts ADD CONSTRAINT test_attempts_write_fails
+         CHECK (execution_id <> '${e.executionId}'::uuid) NOT VALID`,
+    );
+    try {
+      const running = await postStatus(e.executionId, e.token, { status: "running", attempt: 1 });
+      expect(running.statusCode, running.body).toBe(200);
+      expect(JSON.parse(running.body)).toEqual({ ok: true });
+      expect(await statusOf(e.executionId)).toBe("processing");
+
+      const done = await complete(e.executionId, e.token);
+      expect(done.statusCode, done.body).toBe(200);
+      expect(JSON.parse(done.body)).toEqual({ ok: true, status: "done" });
+      expect(await statusOf(e.executionId)).toBe("done");
+      expect(await attemptsOf(e.executionId)).toEqual([]);
+    } finally {
+      await pool.query(`ALTER TABLE execution_attempts DROP CONSTRAINT test_attempts_write_fails`);
+    }
+  });
+});

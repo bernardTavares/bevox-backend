@@ -16,6 +16,7 @@
 import type { FastifyInstance, FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 
+import { completeErrorSummary } from "@/modules/executions/attempts.js";
 import { resolveComplete } from "@/modules/executions/complete-service.js";
 import { releaseGuardAndPromote } from "@/modules/orchestration/guard.js";
 import { getRedis } from "@/lib/redis.js";
@@ -123,7 +124,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
       const { id } = idParamSchema.parse(req.params);
       const body = StatusCallbackSchema.parse(req.body);
       if (body.status === "dead_letter") {
-        const outcome = await markExecutionDeadLetter(id);
+        const outcome = await markExecutionDeadLetter(id, body.failedReason);
         if (outcome === "not_found") throw errors.notFound("Execution", id);
         if (outcome === "transitioned") {
           // Handoff BEFORE the release: the release settles a pending open
@@ -141,7 +142,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         }
         return reply.status(200).send({ ok: true, outcome });
       }
-      const ok = await applyStatusTransition(id, body.status);
+      const ok = await applyStatusTransition(id, body.status, body.attempt);
       if (!ok) throw errors.notFound("Execution", id);
       if (body.status === "cancelled") await releaseGuardAndPromote(id, "cancelled");
       return reply.status(200).send({ ok: true });
@@ -286,6 +287,11 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         outcome.finalStatus === "waiting_approval"
           ? { suggestion_type: outcome.suggestionType }
           : {},
+        // The attempt's error summary: a code from the failure_reason the
+        // outcome already carries, never the answer nor the handoff reason.
+        outcome.finalStatus === "error"
+          ? completeErrorSummary(outcome.resultPayloadExtra["failure_reason"])
+          : null,
       );
       // Terminal outcome → hand the conversation back to the pipeline so the
       // next cutoff can dispatch (see CompleteOutcome.releaseConversationGuard).

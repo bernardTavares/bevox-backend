@@ -29,8 +29,13 @@ import {
   setConversationWaitingHuman,
   writeConversationActionAndAudit,
   writeManualActionAndAudit,
+  type AttemptClose,
   type OpsExecutionRow,
 } from "./actions.repository.js";
+
+// How each staff status change ends the execution's open attempt.
+const CANCELLED: AttemptClose = { outcome: "cancelled" };
+const UNLOCKED: AttemptClose = { outcome: "failed", errorSummary: "staff_unlock" };
 
 async function loaded(id: string): Promise<OpsExecutionRow> {
   const row = await findExecutionForAction(id);
@@ -88,7 +93,7 @@ export async function deadLetterReplay(id: string, reason: string, actorStaffId:
 
 export async function cancel(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
-  const won = await guardedSetStatus(id, ["dispatching", "processing"], "cancelled");
+  const won = await guardedSetStatus(id, ["dispatching", "processing"], "cancelled", CANCELLED);
   if (!won)
     throw errors.conflict("Execution cannot be cancelled", {
       execution_id: id,
@@ -110,7 +115,7 @@ const REPLACED_BY_OVERRIDE_AI = ["dispatching", "processing", "waiting_approval"
 export async function overrideAi(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
   if (REPLACED_BY_OVERRIDE_AI.includes(row.status)) {
-    await guardedSetStatus(id, REPLACED_BY_OVERRIDE_AI, "cancelled");
+    await guardedSetStatus(id, REPLACED_BY_OVERRIDE_AI, "cancelled", CANCELLED);
   }
   const newId = await redispatchExecution(row);
   await ledger(row, "override_ai", reason, actorStaffId, { new_execution_id: newId });
@@ -125,7 +130,7 @@ export async function overrideHuman(id: string, reason: string, actorStaffId: st
   const row = await loaded(id);
   await setConversationWaitingHuman(row.conversation_id);
   if (["dispatching", "processing"].includes(row.status)) {
-    await guardedSetStatus(id, ["dispatching", "processing"], "cancelled");
+    await guardedSetStatus(id, ["dispatching", "processing"], "cancelled", CANCELLED);
   }
   await releaseGuardAndPromote(id, "cancelled");
   await ledger(row, "override_human", reason, actorStaffId, { conversation: "waiting_human" });
@@ -136,7 +141,7 @@ export async function unlock(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
   await clearPipelineLease(row.conversation_id);
   if (row.status === "processing") {
-    const won = await guardedSetStatus(id, ["processing"], "error");
+    const won = await guardedSetStatus(id, ["processing"], "error", UNLOCKED);
     if (won) await releaseGuardAndPromote(id, "error");
   }
   await ledger(row, "unlock", reason, actorStaffId, { lease: "cleared" });

@@ -133,7 +133,8 @@ describe("execution token is bound to its own execution", () => {
       payload: { status: "cancelled" },
     });
     expect(res.statusCode).toBe(200);
-    expect(repo.applyStatusTransition).toHaveBeenCalledWith(EXEC_A, "cancelled");
+    // The third argument is the attempt number, sent only with `running`.
+    expect(repo.applyStatusTransition).toHaveBeenCalledWith(EXEC_A, "cancelled", undefined);
     expect(orchestrationGuard.releaseGuardAndPromote).toHaveBeenCalledWith(EXEC_A, "cancelled");
   });
 });

@@ -9,6 +9,7 @@
 import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
+import { closeAttempts } from "@/modules/executions/attempts.js";
 import { parseRoutingConfig } from "@/modules/channels/routing-config.schema.js";
 import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
 import { uuidv7, uuidv7Timestamp } from "@/shared/uuid.js";
@@ -591,6 +592,12 @@ export async function claimTimedOutExecutions(): Promise<TimedOutExecution[]> {
     conversation_id: string;
   }>;
   for (const r of claimed) void publishExecutionUpdated(r.organization_id, r.id, "timeout");
+  // The attempts of every claimed execution, closed in one go (not one query
+  // per execution).
+  await closeAttempts(
+    claimed.map((r) => r.id),
+    "timeout",
+  );
   return claimed.map((r) => ({
     executionId: r.id,
     organizationId: r.organization_id,

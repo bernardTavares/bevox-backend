@@ -334,3 +334,46 @@ describe("0023 stores trace steps once per execution, attempt and step", () => {
     }
   });
 });
+
+describe("0024 records each attempt of an execution once", () => {
+  it("execution_attempts is unique per execution and attempt number", async () => {
+    const { rows } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes WHERE indexname = 'execution_attempts_number_uniq'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.indexdef).toContain("UNIQUE");
+    expect(rows[0]!.indexdef).toMatch(/\(execution_id, attempt_number\)/);
+  });
+
+  it("an attempt goes with its execution and its organization", async () => {
+    const { rows } = await pool.query<{ column: string; target: string; on_delete: string }>(
+      `SELECT kcu.column_name AS column, ccu.table_name AS target, rc.delete_rule AS on_delete
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name
+         JOIN information_schema.constraint_column_usage ccu
+           ON ccu.constraint_name = tc.constraint_name
+         JOIN information_schema.referential_constraints rc
+           ON rc.constraint_name = tc.constraint_name
+        WHERE tc.table_name = 'execution_attempts' AND tc.constraint_type = 'FOREIGN KEY'
+        ORDER BY kcu.column_name`,
+    );
+    expect(rows).toEqual([
+      { column: "execution_id", target: "executions", on_delete: "CASCADE" },
+      { column: "organization_id", target: "organizations", on_delete: "CASCADE" },
+    ]);
+  });
+
+  it("a new attempt is open: outcome running, no end", async () => {
+    const { rows } = await pool.query<{ column_name: string; column_default: string | null }>(
+      `SELECT column_name, column_default FROM information_schema.columns
+        WHERE table_name = 'execution_attempts'
+          AND column_name IN ('outcome', 'ended_at', 'error_summary')
+        ORDER BY column_name`,
+    );
+    expect(rows).toEqual([
+      { column_name: "ended_at", column_default: null },
+      { column_name: "error_summary", column_default: null },
+      { column_name: "outcome", column_default: "'running'::text" },
+    ]);
+  });
+});
