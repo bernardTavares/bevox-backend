@@ -30,6 +30,18 @@ export interface paths {
          *     custo e resumos de entrada e saída. Todos esses campos são opcionais:
          *     um trace 1.1.0, só com os quatro campos obrigatórios, continua válido.
          *     Ver `TraceEntry`.
+         *
+         *     ### Limites e reenvio (1.2.0)
+         *     - Um lote leva de 1 a 100 traces.
+         *     - O backend avalia cada trace sozinho: um trace fora do formato, ou
+         *       grande demais (16 KB serializado), é recusado e os demais do lote são
+         *       guardados. Há também um teto de traces por execução (500); o que
+         *       passa dele é recusado.
+         *     - Um trace é identificado por tentativa e passo (`attempt`, `step`).
+         *       Reenviar um lote é seguro: o que já foi guardado não é guardado de
+         *       novo e não conta como recusado.
+         *     - A resposta diz quantos foram guardados e quantos recusados. Um
+         *       recusado não é erro do callback: reenviar não o faz ser aceito.
          */
         post: operations["sendTrace"];
         delete?: never;
@@ -1436,18 +1448,41 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    /** @description Lista de entradas de trace a registrar. */
+                    /** @description Lista de entradas de trace a registrar (até 100 por lote). */
                     traces: components["schemas"]["TraceEntry"][];
                 };
             };
         };
         responses: {
-            /** @description Traces registrados com sucesso. */
+            /**
+             * @description Lote recebido. O corpo diz o que foi feito com ele. Um backend
+             *     anterior ao contrato 1.2.0 responde só `accepted`.
+             */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    /**
+                     * @example {
+                     *       "accepted": 4,
+                     *       "rejected": 1
+                     *     }
+                     */
+                    "application/json": {
+                        /**
+                         * @description Traces deste lote guardados agora.
+                         * @example 4
+                         */
+                        accepted?: number;
+                        /**
+                         * @description Traces deste lote recusados: fora do formato, grandes
+                         *     demais ou além do teto por execução (1.2.0).
+                         * @example 1
+                         */
+                        rejected?: number;
+                    };
+                };
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["ExecutionNotFound"];
