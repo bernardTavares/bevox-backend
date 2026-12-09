@@ -2,6 +2,10 @@
  * Realtime fan-out (PRD §10.4). Eventos do pipeline IA são publicados num
  * canal Redis por organização; o endpoint SSE (routes.ts) faz o fan-out
  * ao cliente. Sem entidade nova — payload é JSON livre por tipo de evento.
+ *
+ * Platform alerts go to a staff-only channel (`realtime:staff`): the staff
+ * stream subscribes to `realtime:*` and sees them; an organization's stream
+ * subscribes only to its own channel and never does.
  */
 import { getRedis } from "@/lib/redis.js";
 import { logger } from "@/shared/logger.js";
@@ -10,7 +14,12 @@ export type RealtimeEventType =
   | "execution.updated"
   | "execution.traces"
   | "execution.stream"
-  | "waitlist.offered";
+  | "waitlist.offered"
+  | "alert.opened"
+  | "alert.resolved";
+
+/** The channel of the events only staff may see (platform alerts). */
+export const STAFF_REALTIME_CHANNEL = "realtime:staff";
 
 export function realtimeChannel(orgId: string): string {
   return `realtime:${orgId}`;
@@ -59,6 +68,34 @@ export async function publishExecutionUpdated(
         error: err instanceof Error ? err.message : String(err),
       },
       "realtime: execution.updated publish failed",
+    );
+  }
+}
+
+/**
+ * Publishes a staff-only event on `realtime:staff`, as `{ type, data, ts }`.
+ *
+ * Best effort: the promise never rejects. A publish that fails is logged at
+ * warn level with the type and the alert id (never the rest of the payload).
+ */
+export async function publishStaffRealtime(
+  type: "alert.opened" | "alert.resolved",
+  data: Record<string, unknown>,
+): Promise<void> {
+  try {
+    await getRedis().publish(
+      STAFF_REALTIME_CHANNEL,
+      JSON.stringify({ type, data, ts: new Date().toISOString() }),
+    );
+  } catch (err) {
+    const alertId = typeof data["alert_id"] === "string" ? data["alert_id"] : null;
+    logger().warn(
+      {
+        type,
+        alert_id: alertId,
+        error: err instanceof Error ? err.message : String(err),
+      },
+      "realtime: staff event publish failed",
     );
   }
 }

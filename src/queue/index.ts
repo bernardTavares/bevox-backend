@@ -20,6 +20,12 @@ import { closeDb } from "@/db/client.js";
 import { BUFFER_CUTOFF_QUEUE, INGESTION_EVENT_QUEUE, closeQueues } from "@/lib/queues.js";
 import { createBullMQConnection } from "@/lib/redis.js";
 import {
+  ALERT_EVALUATION_JOB_NAME,
+  ALERT_EVALUATION_QUEUE,
+  ALERT_EVALUATION_SCHEDULER_ID,
+} from "@/modules/alerts/constants.js";
+import { handleAlertEvaluation } from "@/modules/alerts/evaluator.js";
+import {
   GOOGLE_INCREMENTAL_SAFETY_CRON,
   GOOGLE_INCREMENTAL_SAFETY_JOB_NAME,
   GOOGLE_INCREMENTAL_SYNC_QUEUE,
@@ -149,6 +155,11 @@ async function main(): Promise<void> {
     new Worker(PAYMENTS_RECONCILE_REFUND_QUEUE, async () => reconcileStuckRefunds(), {
       connection: createBullMQConnection(),
     }),
+    // Alerts — evaluates the alert rules. The handler takes
+    // pg_try_advisory_xact_lock(0x4256, 0x0003) before deciding and writing.
+    new Worker(ALERT_EVALUATION_QUEUE, async () => handleAlertEvaluation(), {
+      connection: createBullMQConnection(),
+    }),
   ];
 
   const timeoutQueue = new Queue(TIMEOUT_QUEUE, {
@@ -263,6 +274,20 @@ async function main(): Promise<void> {
     },
   );
 
+  // Alerts — the evaluation schedule. This one uses the job scheduler API
+  // with a fixed id instead of `add(..., { repeat })`: a repeatable is keyed
+  // by (name, pattern), so changing ALERT_EVALUATION_CRON would leave the old
+  // schedule running next to the new one; upserting the scheduler by id
+  // replaces it.
+  const alertEvaluationQueue = new Queue(ALERT_EVALUATION_QUEUE, {
+    connection: createBullMQConnection(),
+  });
+  await alertEvaluationQueue.upsertJobScheduler(
+    ALERT_EVALUATION_SCHEDULER_ID,
+    { pattern: cfg.ALERT_EVALUATION_CRON },
+    { name: ALERT_EVALUATION_JOB_NAME, data: {} },
+  );
+
   for (const w of workers) {
     w.on("failed", (job, err) => {
       log.error({ worker: w.name, jobId: job?.id, err }, "worker job failed");
@@ -292,6 +317,7 @@ async function main(): Promise<void> {
     await packageExpiryQueue.close();
     await paymentsReconcileIntentQueue.close();
     await paymentsReconcileRefundQueue.close();
+    await alertEvaluationQueue.close();
     await closeQueues();
     try {
       await closeDb();
