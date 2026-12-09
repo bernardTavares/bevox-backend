@@ -37,6 +37,14 @@ const optionalString = z
   .transform((v) => (v.length === 0 ? undefined : v))
   .optional();
 
+// Same as `optionalString`, then checked as an http(s) URL when present.
+const optionalHttpUrl = z
+  .string()
+  .transform((v) => v.trim())
+  .transform((v) => (v.length === 0 ? undefined : v))
+  .pipe(z.url({ protocol: /^https?$/ }).optional())
+  .optional();
+
 // ---------------------------------------------------------------------------
 // Schema principal
 // ---------------------------------------------------------------------------
@@ -76,6 +84,28 @@ const baseSchema = z.object({
   // espera, em segundos, do job mais antigo da fila de despacho acima da qual
   // o estado é `degraded`. Lido por src/config/ops-thresholds.ts.
   HARNESS_QUEUE_WAIT_DEGRADED_SECONDS: z.coerce.number().int().min(1).max(86_400).default(60),
+
+  // Platform alerts (src/modules/alerts). All optional: a channel without
+  // its configuration is reported as not configured, never as an error.
+  // The bot token and the webhook secret are secrets: they never go to a
+  // log, an error message, a route response or a database row.
+  ALERT_EVALUATION_CRON: z.string().min(1).default("* * * * *"),
+  ALERT_TELEGRAM_BOT_TOKEN: optionalString,
+  ALERT_TELEGRAM_CHAT_ID: optionalString,
+  // Configurable so that tests and local runs can point at a fake receiver.
+  ALERT_TELEGRAM_API_BASE_URL: z.url({ protocol: /^https?$/ }).default("https://api.telegram.org"),
+  ALERT_WEBHOOK_URL: optionalHttpUrl,
+  // HMAC-SHA256 key of the webhook signature; at least 32 characters.
+  ALERT_WEBHOOK_SECRET: z
+    .string()
+    .transform((v) => v.trim())
+    .transform((v) => (v.length === 0 ? undefined : v))
+    .pipe(z.string().min(32, "must have at least 32 characters").optional())
+    .optional(),
+  // Base URL of the staff console; without it a notice carries no link.
+  ALERT_CONSOLE_BASE_URL: optionalHttpUrl,
+  // Language of the alert text sent to Telegram (the webhook body is not translated).
+  ALERT_LANGUAGE: z.enum(["en", "pt-BR"]).default("en"),
 
   // Google Calendar (C2 — integração calendar provider).
   GOOGLE_CLIENT_ID: optionalString,
@@ -184,6 +214,20 @@ const baseSchema = z.object({
 // ---------------------------------------------------------------------------
 
 const envSchema = baseSchema.superRefine((val, ctx) => {
+  // Alert channels: each one is configured in full or not at all.
+  const pairs: Array<[keyof typeof val, keyof typeof val]> = [
+    ["ALERT_TELEGRAM_BOT_TOKEN", "ALERT_TELEGRAM_CHAT_ID"],
+    ["ALERT_WEBHOOK_URL", "ALERT_WEBHOOK_SECRET"],
+  ];
+  for (const [a, b] of pairs) {
+    if (val[a] && !val[b]) {
+      ctx.addIssue({ code: "custom", path: [b], message: `${b} is required when ${a} is set` });
+    }
+    if (val[b] && !val[a]) {
+      ctx.addIssue({ code: "custom", path: [a], message: `${a} is required when ${b} is set` });
+    }
+  }
+
   // Em produção, restrições adicionais.
   if (val.NODE_ENV === "production") {
     const requiredInProd: Array<keyof typeof val> = [
