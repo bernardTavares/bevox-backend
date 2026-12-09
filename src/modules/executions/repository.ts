@@ -9,6 +9,7 @@
  */
 import { sql } from "drizzle-orm";
 import { getDb } from "@/db/client.js";
+import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
 
 export interface PendingExecutionRow {
   id: string;
@@ -68,6 +69,15 @@ export async function findApprovable(
   return (res.rows[0] as ApprovableExecutionRow | undefined) ?? null;
 }
 
+/**
+ * Publishes execution.updated for a guarded transition that changed the row
+ * (a lost race changed nothing and publishes nothing). Returns `won`.
+ */
+function announced(won: boolean, orgId: string, id: string, status: string): boolean {
+  if (won) void publishExecutionUpdated(orgId, id, status);
+  return won;
+}
+
 export async function transitionApproved(
   orgId: string,
   id: string,
@@ -82,7 +92,7 @@ export async function transitionApproved(
           AND status = 'waiting_approval'
         RETURNING id`,
   );
-  return res.rows.length > 0;
+  return announced(res.rows.length > 0, orgId, id, "done");
 }
 
 export async function transitionRejected(orgId: string, id: string): Promise<boolean> {
@@ -93,7 +103,7 @@ export async function transitionRejected(orgId: string, id: string): Promise<boo
           AND status = 'waiting_approval'
         RETURNING id`,
   );
-  return res.rows.length > 0;
+  return announced(res.rows.length > 0, orgId, id, "rejected");
 }
 
 /**
@@ -118,7 +128,7 @@ export async function transitionError(
           AND status = 'waiting_approval'
         RETURNING id`,
   );
-  return res.rows.length > 0;
+  return announced(res.rows.length > 0, orgId, id, "error");
 }
 
 export async function expireStaleApprovals(
@@ -131,11 +141,13 @@ export async function expireStaleApprovals(
           AND completed_at < now() - (${ttlHours} || ' hours')::interval
         RETURNING id, organization_id, conversation_id`,
   );
-  return res.rows as unknown as Array<{
+  const expired = res.rows as unknown as Array<{
     id: string;
     organization_id: string;
     conversation_id: string;
   }>;
+  for (const e of expired) void publishExecutionUpdated(e.organization_id, e.id, "expired");
+  return expired;
 }
 
 export async function insertApprovalAudit(input: {

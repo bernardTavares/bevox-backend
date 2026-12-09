@@ -10,6 +10,7 @@ import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
 import { parseRoutingConfig } from "@/modules/channels/routing-config.schema.js";
+import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
 import { uuidv7, uuidv7Timestamp } from "@/shared/uuid.js";
 
 import { DEFAULT_SYSTEM_PROMPT, DISPATCH_HISTORY_LIMIT } from "./constants.js";
@@ -584,13 +585,13 @@ export async function claimTimedOutExecutions(): Promise<TimedOutExecution[]> {
         )
         RETURNING id, organization_id, conversation_id`,
   );
-  return (
-    res.rows as unknown as Array<{
-      id: string;
-      organization_id: string;
-      conversation_id: string;
-    }>
-  ).map((r) => ({
+  const claimed = res.rows as unknown as Array<{
+    id: string;
+    organization_id: string;
+    conversation_id: string;
+  }>;
+  for (const r of claimed) void publishExecutionUpdated(r.organization_id, r.id, "timeout");
+  return claimed.map((r) => ({
     executionId: r.id,
     organizationId: r.organization_id,
     conversationId: r.conversation_id,

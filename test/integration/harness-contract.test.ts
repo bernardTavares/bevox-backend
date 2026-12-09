@@ -24,6 +24,7 @@ import pg from "pg";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
+import type { Redis } from "ioredis";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
@@ -2297,5 +2298,352 @@ describe("agent profiles travel in the dispatch", () => {
     ]);
 
     await clearAgentProfiles(orgId);
+  });
+});
+
+// Every status change of an execution that was written publishes one
+// `execution.updated` event on the organization channel; a guarded update that
+// changed nothing publishes nothing. A second connection subscribes to the
+// channel, the way the staff SSE stream does.
+describe("realtime: execution.updated on every status change", () => {
+  interface ExecutionEvent {
+    execution_id: string;
+    status?: string;
+    [key: string]: unknown;
+  }
+
+  let subscriber: Redis;
+  const received: Array<{ type: string; data: Record<string, unknown> }> = [];
+  const flushed = new Set<string>();
+
+  beforeAll(async () => {
+    const ioredis = await import("ioredis");
+    const { realtimeChannel } = await import("@/modules/realtime/publish.js");
+    subscriber = new ioredis.Redis(process.env.REDIS_URL!);
+    subscriber.on("message", (_channel: string, message: string) => {
+      const event = JSON.parse(message) as { type: string; data: Record<string, unknown> };
+      if (event.type === "test.flush") flushed.add(String(event.data["marker"]));
+      else received.push(event);
+    });
+    await subscriber.subscribe(realtimeChannel(orgId));
+  });
+
+  afterAll(async () => {
+    await subscriber?.quit();
+  });
+
+  /**
+   * Publishes a marker on the backend's own Redis connection and waits for
+   * it: Redis delivers the messages of one connection in order, so every
+   * event the backend published before the marker has arrived.
+   */
+  async function flush(): Promise<void> {
+    const { getRedis } = await import("@/lib/redis.js");
+    const { realtimeChannel } = await import("@/modules/realtime/publish.js");
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const marker = uuidv7();
+    await getRedis().publish(
+      realtimeChannel(orgId),
+      JSON.stringify({ type: "test.flush", data: { marker } }),
+    );
+    const deadline = Date.now() + 5_000;
+    while (!flushed.has(marker)) {
+      if (Date.now() > deadline) throw new Error("realtime flush marker never arrived");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  /** The execution.updated events of one execution, in the order received. */
+  async function eventsOf(executionId: string): Promise<ExecutionEvent[]> {
+    await flush();
+    return received
+      .filter((e) => e.type === "execution.updated" && e.data["execution_id"] === executionId)
+      .map((e) => e.data as ExecutionEvent);
+  }
+
+  async function statusesOf(executionId: string): Promise<Array<string | undefined>> {
+    return (await eventsOf(executionId)).map((e) => e.status);
+  }
+
+  function complete(id: string, token: string, strategy = "direct") {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/complete`,
+      headers: { "x-execution-token": token },
+      payload: {
+        response_text: "We open at 10am.",
+        sentiment: "neutral",
+        strategy,
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+      },
+    });
+  }
+
+  function postStatus(id: string, token: string, status: string) {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${id}/status`,
+      headers: { "x-execution-token": token },
+      payload: { status },
+    });
+  }
+
+  async function staffHeaders(): Promise<{ authorization: string }> {
+    const { signStaffAccessToken } = await import("@/plugins/staff-auth.js");
+    const token = await signStaffAccessToken({ staff_id: "staff-test-1", role: "bevox_support" });
+    return { authorization: `Bearer ${token}` };
+  }
+
+  async function decide(executionId: string, action: "approve" | "reject") {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${orgId}/executions/${executionId}/${action}`,
+      headers: {
+        "x-test-clerk-organization": orgId,
+        "idempotency-key": `${action}-${uuidv7()}`,
+      },
+      payload: action === "reject" ? { rejection_reason_code: "other" } : undefined,
+    });
+  }
+
+  /** An AI answer waiting for approval, in a conversation the AI owns. */
+  async function seedPendingApproval(): Promise<{ conversationId: string; executionId: string }> {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "manual_assisted",
+      status: "waiting_approval",
+    });
+    await pool.query(`UPDATE executions SET result_payload = $1::jsonb WHERE id = $2`, [
+      JSON.stringify({ response_text: "answer written by the AI", proposals: [] }),
+      e.executionId,
+    ]);
+    return { conversationId: c.conversationId, executionId: e.executionId };
+  }
+
+  it("a whole path: cutoff → dispatching, running → processing, /complete → completing then done", async () => {
+    const { handleCutoff } = await import("@/modules/orchestration/cutoff.js");
+    const { getExecutionDispatchQueue } = await import("@/lib/queues.js");
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 1);
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    await handleCutoff({
+      data: { buffer_window_id: windowId, conversation_id: c.conversationId },
+    } as never);
+    const executionId = (await activeExecutionOf(c.conversationId))!;
+    expect(executionId).toBeTruthy();
+    expect(await eventsOf(executionId)).toEqual([
+      { execution_id: executionId, status: "dispatching" },
+    ]);
+
+    const job = await getExecutionDispatchQueue().getJob(executionId);
+    const token = (job!.data as { execution_token: string }).execution_token;
+
+    expect((await postStatus(executionId, token, "running")).statusCode).toBe(200);
+    expect(await statusesOf(executionId)).toEqual(["dispatching", "processing"]);
+
+    // The conversation has no execution mode override: the organization
+    // default decides. Whatever it is, the final status is what /complete
+    // answered, and it is published once, after `completing`.
+    const res = await complete(executionId, token);
+    expect(res.statusCode, res.body).toBe(200);
+    const finalStatus = (JSON.parse(res.body) as { status: string }).status;
+    expect(await statusesOf(executionId)).toEqual([
+      "dispatching",
+      "processing",
+      "completing",
+      finalStatus,
+    ]);
+  });
+
+  it("autonomous /complete → completing, done", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    expect((await complete(e.executionId, e.token)).statusCode).toBe(200);
+    expect(await statusesOf(e.executionId)).toEqual(["completing", "done"]);
+  });
+
+  it("manual_assisted /complete → waiting_approval published once, with its suggestion_type", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "manual_assisted",
+      status: "processing",
+    });
+    expect((await complete(e.executionId, e.token)).statusCode).toBe(200);
+    expect(await eventsOf(e.executionId)).toEqual([
+      { execution_id: e.executionId, status: "completing" },
+      { execution_id: e.executionId, status: "waiting_approval", suggestion_type: "reply" },
+    ]);
+  });
+
+  it("a failed run → completing, error", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    expect((await complete(e.executionId, e.token, "failed")).statusCode).toBe(200);
+    expect(await statusesOf(e.executionId)).toEqual(["completing", "error"]);
+  });
+
+  it("a /complete that loses the guard (409) publishes nothing", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "waiting_approval",
+    });
+    expect((await complete(e.executionId, e.token)).statusCode).toBe(409);
+    expect(await eventsOf(e.executionId)).toEqual([]);
+  });
+
+  it("/status paused → waiting_input, cancelled → cancelled", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    expect((await postStatus(e.executionId, e.token, "paused")).statusCode).toBe(200);
+    expect((await postStatus(e.executionId, e.token, "cancelled")).statusCode).toBe(200);
+    expect(await statusesOf(e.executionId)).toEqual(["waiting_input", "cancelled"]);
+  });
+
+  it("/status dead_letter → dead_letter once; the idempotent re-POST and a done execution publish nothing", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "error",
+    });
+    expect((await postStatus(e.executionId, e.token, "dead_letter")).statusCode).toBe(200);
+    expect((await postStatus(e.executionId, e.token, "dead_letter")).statusCode).toBe(200);
+    expect(await statusesOf(e.executionId)).toEqual(["dead_letter"]);
+
+    const done = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "done",
+    });
+    expect((await postStatus(done.executionId, done.token, "dead_letter")).statusCode).toBe(200);
+    expect(await eventsOf(done.executionId)).toEqual([]);
+  });
+
+  it("the timeout scan → timeout", async () => {
+    const { handleTimeoutScan } = await import("@/modules/orchestration/timeout.js");
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    await pool.query(
+      `UPDATE executions SET dispatched_at = now() - interval '10 minutes' WHERE id = $1`,
+      [e.executionId],
+    );
+    await handleTimeoutScan();
+    expect(await statusesOf(e.executionId)).toEqual(["timeout"]);
+  });
+
+  it("an approval → done, a rejection → rejected, a second decision publishes nothing", async () => {
+    const approved = await seedPendingApproval();
+    expect((await decide(approved.executionId, "approve")).statusCode).toBe(200);
+    expect(await statusesOf(approved.executionId)).toEqual(["done"]);
+
+    const rejected = await seedPendingApproval();
+    expect((await decide(rejected.executionId, "reject")).statusCode).toBe(200);
+    expect((await decide(rejected.executionId, "reject")).statusCode).toBe(409);
+    expect(await statusesOf(rejected.executionId)).toEqual(["rejected"]);
+  });
+
+  // Takes about 7s: the delivery seam really retries before it gives up.
+  it("an approval whose delivery fails → error", async () => {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    const gatewayEnv: Record<string, string> = {
+      META_API_BASE_URL: "http://test-meta-api.invalid",
+      META_API_APP_ID: "test-app",
+      META_API_KEY_ID: "test-key-id",
+      META_API_PRIVATE_KEY_PEM: "dummy-pem-not-used-in-test",
+    };
+    const previousEnv: Record<string, string | undefined> = {};
+    for (const [name, value] of Object.entries(gatewayEnv)) {
+      previousEnv[name] = process.env[name];
+      process.env[name] = value;
+    }
+    await pool.query(
+      `INSERT INTO organization_meta_api_tenant (organization_id, meta_api_tenant_id)
+       VALUES ($1, 'metaapi_tenant_realtime_test')`,
+      [orgId],
+    );
+    try {
+      const p = await seedPendingApproval();
+      const channelConnectionId = uuidv7();
+      await pool.query(
+        `INSERT INTO channel_connections
+           (id, organization_id, provider, external_account_id, status)
+         VALUES ($1,$2,'wa',$3,'connected')`,
+        [channelConnectionId, orgId, `acc-${channelConnectionId}`],
+      );
+      await pool.query(`UPDATE conversations SET channel_connection_id = $1 WHERE id = $2`, [
+        channelConnectionId,
+        p.conversationId,
+      ]);
+      await pool.query(
+        `UPDATE customers SET primary_phone = '5500000000000'
+          WHERE id = (SELECT customer_id FROM conversations WHERE id = $1)`,
+        [p.conversationId],
+      );
+
+      const res = await decide(p.executionId, "approve");
+      expect(res.statusCode, res.body).toBe(200);
+      expect(JSON.parse(res.body)).toMatchObject({ status: "error" });
+      expect(await statusesOf(p.executionId)).toEqual(["error"]);
+    } finally {
+      await pool.query(`DELETE FROM organization_meta_api_tenant WHERE organization_id = $1`, [
+        orgId,
+      ]);
+      for (const [name, value] of Object.entries(previousEnv)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  }, 30_000);
+
+  it("the expiry scan → expired", async () => {
+    const { handleExpiryScan } = await import("@/modules/executions/expiry.js");
+    const p = await seedPendingApproval();
+    await pool.query(
+      `UPDATE executions SET completed_at = now() - interval '1000 hours' WHERE id = $1`,
+      [p.executionId],
+    );
+    await handleExpiryScan();
+    expect(await statusesOf(p.executionId)).toEqual(["expired"]);
+  });
+
+  it("a staff cancel → cancelled, then the action event; a refused cancel publishes nothing", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "processing",
+    });
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/executions/${e.executionId}/cancel`,
+      headers: await staffHeaders(),
+      payload: { reason: "stuck run" },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(await eventsOf(e.executionId)).toEqual([
+      { execution_id: e.executionId, status: "cancelled" },
+      { execution_id: e.executionId, action: "cancel" },
+    ]);
+
+    const refused = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/executions/${e.executionId}/cancel`,
+      headers: await staffHeaders(),
+      payload: { reason: "stuck run" },
+    });
+    expect(refused.statusCode).toBe(409);
+    expect(await eventsOf(e.executionId)).toHaveLength(2);
   });
 });
