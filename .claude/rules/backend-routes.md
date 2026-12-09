@@ -53,3 +53,12 @@ fastify.post('/customers', {
 - `test/unit/openapi-staff-read-contract.test.ts` falha quando uma rota de staff não está no contrato ou quando uma leitura responde objeto livre. O `pnpm typecheck` falha quando um formato diverge do contrato (campo, tipo ou nulidade).
 - Filtros passam por `src/modules/staff-ops/schemas.ts`: identificador é uuid, data é ISO 8601 com fuso.
 - Hash de token, endpoint interno e snapshot de remetente não saem em leitura de staff.
+
+## Alertas (`/api/v1/staff/alerts`, `/api/v1/staff/alert-rules`)
+
+- As quatro rotas ficam em `src/modules/alerts/routes.ts`; o formato de saída, as funções `to*` e o corpo do `PATCH` ficam em `src/modules/alerts/schemas.ts`. O teste de contrato cobre esse arquivo de rotas como cobre os de `staff-ops`.
+- Leituras (`GET /alerts`, `GET /alert-rules`): os três papéis. Alerta pendente nunca sai em `GET /alerts`.
+- Escritas (`PATCH /alert-rules/{id}`, `POST /alert-rules/{id}/test`): só `bevox_admin`, com `reason` obrigatório.
+- Edição de regra e aviso de teste são registrados em `alert_rule_changes` (quem, quando, motivo, antes e depois), não em `audit_events`: a trilha de auditoria é por organização e regra de alerta é da plataforma.
+- O limite de cada campo depende do tipo da regra (`checkAlertRuleUpdate`): campo que o tipo não usa é recusado com 400.
+- Nenhuma resposta e nenhuma linha gravada leva token, segredo ou URL de envio. Erro de envio é um código curto (`HTTP 500`, `timeout`, `network`).

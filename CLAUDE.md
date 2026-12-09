@@ -256,3 +256,41 @@ embutido.
   (`AgentProfilesError`) em vez de despachar.
 - Ordem de implantação: o harness com o contrato 1.1.0 sobe antes de
   qualquer organização ganhar perfis. Um harness antigo ignora os campos.
+
+## 12. Alertas
+
+Quatro regras, uma linha por tipo em `alert_rules`, criadas pelo próprio
+código quando faltam (`ensureDefaultAlertRules`, a partir de
+`ALERT_RULE_CATALOG` em `src/modules/alerts/rules.ts`). O escopo e a
+unidade do limiar são do tipo, no código; a tabela guarda o que o staff
+pode mudar.
+
+| Tipo | Escopo | Condição |
+|---|---|---|
+| `dead_letter_spike` | plataforma | dead-letters na janela acima do limiar (pela data da transição, `executions.updated_at`) |
+| `error_rate` | por organização | com o mínimo de execuções na janela, a parcela de erros acima do limiar |
+| `harness_down` | plataforma | harness `down` em avaliações seguidas (o limiar é esse número) |
+| `stuck_window` | plataforma | a janela aberta mais antiga acima do limiar, em minutos |
+
+- **Estados** (`alert_events`): `pending` (condição verdadeira, ainda sem
+  as avaliações seguidas que a regra pede; não avisa e não aparece),
+  `open` e `resolved`. Um índice único parcial garante um só alerta
+  pendente ou aberto por regra e escopo.
+- **Avaliação:** job repetido no processo de workers (regra
+  `backend-workers`).
+- **Envios** (`src/modules/alerts/notifiers/`): Telegram e webhook
+  assinado (`X-Bevox-Timestamp` e `X-Bevox-Signature`, HMAC-SHA256 de
+  `"<timestamp>.<corpo>"`), os dois opcionais. Variáveis `ALERT_*` em
+  `.env.example`. Canal sem configuração fica registrado como
+  `not_configured`.
+- **Intervalo mínimo entre avisos:** dentro dele o alerta abre do mesmo
+  jeito, e o envio externo fica registrado como `suppressed`.
+- **Segredos:** o token do bot e o segredo do webhook nunca vão para log,
+  erro, resposta de rota, linha de banco ou evento. A URL do Telegram leva
+  o token no caminho: nenhum texto de erro pode conter a URL.
+- **Conteúdo do aviso:** regra, estado, escopo (nome e id da organização,
+  quando houver), valor, limiar, janela, horário e link. Nunca texto de
+  cliente.
+- **Tempo real:** `alert.opened` e `alert.resolved` saem no canal
+  `realtime:staff`, que só o SSE de staff assina.
+- **Rotas de staff e registro das mudanças:** regra `backend-routes`.
