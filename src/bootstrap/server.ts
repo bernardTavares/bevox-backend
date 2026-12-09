@@ -57,6 +57,7 @@ import { realtimeRoutes } from "@/modules/realtime/routes.js";
 import { staffOpsReadRoutes } from "@/modules/staff-ops/read.routes.js";
 import { staffOpsRealtimeRoutes } from "@/modules/staff-ops/realtime.routes.js";
 import { staffOpsActionsRoutes } from "@/modules/staff-ops/actions.routes.js";
+import { alertRoutes } from "@/modules/alerts/routes.js";
 import { calendarRoutes } from "@/modules/calendar/routes.js";
 import { waitlistRoutes } from "@/modules/calendar/waitlist/routes.js";
 import { paymentsRoutes } from "@/modules/payments/routes.js";
@@ -216,6 +217,8 @@ export async function buildServer(): Promise<FastifyInstance> {
   await app.register(staffOpsReadRoutes);
   await app.register(staffOpsRealtimeRoutes);
   await app.register(staffOpsActionsRoutes);
+  // Platform alerts: the list, the rules, a rule edit and a test notice.
+  await app.register(alertRoutes);
   await app.register(calendarRoutes);
   await app.register(waitlistRoutes);
   // C2 Google — rotas org-scoped do cliente + webhooks públicos

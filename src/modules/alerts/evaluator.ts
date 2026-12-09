@@ -300,7 +300,12 @@ function noticeOf(row: AlertNoticeRow, kind: "fired" | "resolved"): AlertNotice 
   };
 }
 
-function errorSummary(err: unknown): string {
+/**
+ * The error stored in a delivery row for a failed send: the sender's short
+ * code, cut to the column's limit. Also used by the test notice of the staff
+ * routes, so both write the same thing.
+ */
+export function deliveryErrorSummary(err: unknown): string {
   const summary = err instanceof AlertSendError ? err.summary : "error";
   return summary.slice(0, ALERT_DELIVERY_ERROR_MAX_LENGTH);
 }
@@ -338,7 +343,7 @@ async function attemptSend(
       status = "sent";
     } catch (err) {
       status = "failed";
-      error = errorSummary(err);
+      error = deliveryErrorSummary(err);
       ctx.result.failedSends.push({
         alertId: input.row.id,
         channel: input.channel,

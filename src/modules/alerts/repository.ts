@@ -386,3 +386,174 @@ export async function getAlertNoticeRow(
   );
   return (res.rows[0] as unknown as AlertNoticeRow | undefined) ?? null;
 }
+
+// ---------------------------------------------------------------------------
+// Staff routes: the alerts page, the rules and their change log
+// ---------------------------------------------------------------------------
+
+type Row = Record<string, unknown>;
+
+export interface AlertListFilters {
+  status?: "open" | "resolved" | undefined;
+  ruleKind?: AlertRuleKind | undefined;
+  organizationId?: string | undefined;
+}
+
+const ALERT_LIST_COLUMNS = sql`
+  e.id, e.rule_id, r.kind AS rule_kind, e.organization_id, o.name AS organization_name,
+  e.status, e.value, e.threshold, e.window_minutes, e.total_executions, e.error_executions,
+  e.stuck_windows, e.opened_at, e.resolved_at, e.resolved_value, e.resolution`;
+
+const ALERT_LIST_FROM = sql`
+  FROM alert_events e
+  JOIN alert_rules r ON r.id = e.rule_id
+  LEFT JOIN organizations o ON o.id = e.organization_id`;
+
+/**
+ * One page of open and resolved alerts, newest opening first, and the
+ * number of alerts the filters match. A pending alert is never listed.
+ */
+export async function listAlertsPage(
+  db: AlertDbOrTx,
+  filters: AlertListFilters,
+  page: number,
+  perPage: number,
+): Promise<{ rows: Row[]; total: number }> {
+  const conds = [
+    filters.status ? sql`e.status = ${filters.status}` : sql`e.status IN ('open','resolved')`,
+  ];
+  if (filters.ruleKind) conds.push(sql`r.kind = ${filters.ruleKind}`);
+  if (filters.organizationId) conds.push(sql`e.organization_id = ${filters.organizationId}`);
+  const where = sql`WHERE ${sql.join(conds, sql` AND `)}`;
+  const offset = (page - 1) * perPage;
+
+  const totalRes = await db.execute(
+    sql`SELECT COUNT(*)::text AS total ${ALERT_LIST_FROM} ${where}`,
+  );
+  const dataRes = await db.execute(
+    sql`SELECT ${ALERT_LIST_COLUMNS} ${ALERT_LIST_FROM} ${where}
+         ORDER BY e.opened_at DESC, e.id DESC
+         LIMIT ${perPage} OFFSET ${offset}`,
+  );
+  const total = Number((totalRes.rows[0] as { total: string } | undefined)?.total ?? 0);
+  return { rows: dataRes.rows as Row[], total };
+}
+
+/** The deliveries of these alerts, each alert's oldest first. */
+export async function listDeliveriesOfAlerts(db: AlertDbOrTx, alertIds: string[]): Promise<Row[]> {
+  if (alertIds.length === 0) return [];
+  const ids = sql.join(
+    alertIds.map((id) => sql`${id}`),
+    sql`, `,
+  );
+  const res = await db.execute(
+    sql`SELECT id, alert_event_id, kind, channel, attempt, status, error, created_at
+          FROM alert_deliveries
+         WHERE alert_event_id IN (${ids})
+         ORDER BY alert_event_id, created_at, id`,
+  );
+  return res.rows as Row[];
+}
+
+/** One rule, or null. `forUpdate` locks its row until the transaction ends. */
+export async function getAlertRule(
+  db: AlertDbOrTx,
+  id: string,
+  options: { forUpdate?: boolean } = {},
+): Promise<AlertRuleRow | null> {
+  const lock = options.forUpdate ? sql`FOR UPDATE` : sql``;
+  const res = await db.execute(
+    sql`SELECT ${RULE_COLUMNS} FROM alert_rules WHERE id = ${id} ${lock}`,
+  );
+  return (res.rows[0] as unknown as AlertRuleRow | undefined) ?? null;
+}
+
+/** What staff may change on a rule; also the shape stored in the change log. */
+export interface AlertRuleEditable {
+  enabled: boolean;
+  threshold: number;
+  window_minutes: number | null;
+  min_sample: number | null;
+  channels: string[];
+  min_interval_minutes: number;
+}
+
+/** Writes the editable fields of a rule and its `updated_at`; returns the rule. */
+export async function updateAlertRule(
+  db: AlertDbOrTx,
+  input: { id: string; fields: AlertRuleEditable; at: Date },
+): Promise<AlertRuleRow> {
+  const f = input.fields;
+  const channels = sql.join(
+    f.channels.map((channel) => sql`${channel}`),
+    sql`, `,
+  );
+  const res = await db.execute(
+    sql`UPDATE alert_rules
+           SET enabled = ${f.enabled},
+               threshold = ${f.threshold},
+               window_minutes = ${f.window_minutes}::int,
+               min_sample = ${f.min_sample}::int,
+               channels = ARRAY[${channels}]::text[],
+               min_interval_minutes = ${f.min_interval_minutes},
+               updated_at = ${iso(input.at)}::timestamptz
+         WHERE id = ${input.id}
+     RETURNING ${RULE_COLUMNS}`,
+  );
+  return res.rows[0] as unknown as AlertRuleRow;
+}
+
+export interface AlertRuleChangeRow {
+  id: string;
+  rule_id: string;
+  action: "updated" | "test_sent";
+  actor_staff_id: string;
+  reason: string;
+  created_at: Date;
+}
+
+/** Writes one row of the change log (an edit or a test notice); returns it. */
+export async function insertAlertRuleChange(
+  db: AlertDbOrTx,
+  input: {
+    ruleId: string;
+    action: "updated" | "test_sent";
+    actorStaffId: string;
+    reason: string;
+    before: unknown;
+    after: unknown;
+    at: Date;
+  },
+): Promise<AlertRuleChangeRow> {
+  const json = (value: unknown) => (value === null ? null : JSON.stringify(value));
+  const res = await db.execute(
+    sql`INSERT INTO alert_rule_changes
+          (id, rule_id, action, actor_staff_id, reason, before_json, after_json, created_at)
+        VALUES (${uuidv7()}, ${input.ruleId}, ${input.action}, ${input.actorStaffId},
+                ${input.reason}, ${json(input.before)}::jsonb, ${json(input.after)}::jsonb,
+                ${iso(input.at)}::timestamptz)
+     RETURNING id, rule_id, action, actor_staff_id, reason, created_at`,
+  );
+  return res.rows[0] as unknown as AlertRuleChangeRow;
+}
+
+/** The latest change of each of these rules, by rule id (absent when none). */
+export async function latestAlertRuleChanges(
+  db: AlertDbOrTx,
+  ruleIds: string[],
+): Promise<Map<string, AlertRuleChangeRow>> {
+  const byRule = new Map<string, AlertRuleChangeRow>();
+  if (ruleIds.length === 0) return byRule;
+  const ids = sql.join(
+    ruleIds.map((id) => sql`${id}`),
+    sql`, `,
+  );
+  const res = await db.execute(
+    sql`SELECT DISTINCT ON (rule_id) id, rule_id, action, actor_staff_id, reason, created_at
+          FROM alert_rule_changes
+         WHERE rule_id IN (${ids})
+         ORDER BY rule_id, created_at DESC, id DESC`,
+  );
+  for (const row of res.rows as unknown as AlertRuleChangeRow[]) byRule.set(row.rule_id, row);
+  return byRule;
+}

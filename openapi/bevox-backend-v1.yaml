@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.14.0
+  version: 1.15.0
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -35,7 +35,9 @@ tags:
       staff role), each answering a declared format (components `Staff*`);
       the audit export is bevox_admin only. Realtime SSE and 7 manual
       actions (bevox_admin|bevox_support; not observer). Own-domain
-      reconciliation of the orchestration service (ADR-019).
+      reconciliation of the orchestration service (ADR-019). Platform
+      alerts: the list and the rules (any staff role), a rule edit and a
+      test notice (bevox_admin).
   - name: webhooks
     description: Webhooks de provedores externos
   - name: organizations
@@ -780,6 +782,240 @@ components:
           type: [string, "null"]
           format: date-time
           description: Last completion of any execution, in any organization; null when none has completed.
+    StaffAlertDelivery:
+      type: object
+      description: |
+        One attempt to notify one channel of an alert (`fired` or `resolved`)
+        or of a rule's test notice (`test`). Never holds a URL, a token or a
+        secret.
+      required: [id, kind, channel, attempt, status, error, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        kind:
+          type: string
+          enum: [fired, resolved, test]
+        channel:
+          type: string
+          enum: [telegram, webhook]
+        attempt: { type: integer, minimum: 1, description: From 1, per notice and channel. }
+        status:
+          type: string
+          enum: [sent, failed, suppressed, not_configured]
+          description: |
+            `suppressed`: a `fired` notice inside the rule's minimum interval
+            since the last one sent; `not_configured`: the channel has no
+            configuration, nothing was sent.
+        error:
+          type: [string, "null"]
+          maxLength: 200
+          description: Short code of a failed send (`HTTP 500`, `timeout`, `network`); null otherwise.
+        created_at: { type: string, format: date-time }
+    StaffAlert:
+      type: object
+      description: |
+        A platform alert, open or resolved (a pending alert is never listed).
+        The value, threshold and window are the ones of the moment it opened.
+      required:
+        - id
+        - rule_id
+        - rule_kind
+        - scope
+        - organization_id
+        - organization_name
+        - status
+        - value
+        - threshold
+        - threshold_unit
+        - window_minutes
+        - total_executions
+        - error_executions
+        - stuck_windows
+        - opened_at
+        - resolved_at
+        - resolved_value
+        - resolution
+        - deliveries
+      properties:
+        id: { type: string, format: uuid }
+        rule_id: { type: string, format: uuid }
+        rule_kind:
+          type: string
+          enum: [dead_letter_spike, error_rate, harness_down, stuck_window]
+        scope:
+          type: string
+          enum: [platform, organization]
+        organization_id:
+          type: [string, "null"]
+          format: uuid
+          description: Null on a platform alert.
+        organization_name:
+          type: [string, "null"]
+          description: Null on a platform alert.
+        status:
+          type: string
+          enum: [open, resolved]
+        value:
+          type: number
+          description: The value measured when the alert opened, in `threshold_unit`.
+        threshold: { type: integer }
+        threshold_unit:
+          type: string
+          enum: [count, percent, evaluations, minutes]
+        window_minutes: { type: [integer, "null"] }
+        total_executions: { type: [integer, "null"], minimum: 0 }
+        error_executions: { type: [integer, "null"], minimum: 0 }
+        stuck_windows: { type: [integer, "null"], minimum: 0 }
+        opened_at: { type: string, format: date-time }
+        resolved_at: { type: [string, "null"], format: date-time }
+        resolved_value:
+          type: [number, "null"]
+          description: The value when the alert closed, if it was measured.
+        resolution:
+          type: [string, "null"]
+          enum: [condition_cleared, rule_disabled, null]
+          description: |
+            `rule_disabled`: the rule was turned off while the alert was open
+            (no notice is sent). Null while open.
+        deliveries:
+          type: array
+          description: Oldest first.
+          items:
+            $ref: "#/components/schemas/StaffAlertDelivery"
+    StaffAlertPage:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/StaffAlert"
+        pagination:
+          $ref: "#/components/schemas/StaffPagination"
+    StaffAlertRuleChange:
+      type: object
+      description: The latest edit (`updated`) or test notice (`test_sent`) of a rule.
+      required: [action, actor_staff_id, reason, created_at]
+      properties:
+        action:
+          type: string
+          enum: [updated, test_sent]
+        actor_staff_id: { type: string }
+        reason: { type: string }
+        created_at: { type: string, format: date-time }
+    StaffAlertRule:
+      type: object
+      description: |
+        One alert rule (one per kind). The scope and the unit of the
+        threshold belong to the kind.
+      required:
+        - id
+        - kind
+        - scope
+        - enabled
+        - threshold
+        - threshold_unit
+        - window_minutes
+        - min_sample
+        - channels
+        - min_interval_minutes
+        - updated_at
+        - last_change
+      properties:
+        id: { type: string, format: uuid }
+        kind:
+          type: string
+          enum: [dead_letter_spike, error_rate, harness_down, stuck_window]
+        scope:
+          type: string
+          enum: [platform, organization]
+        enabled: { type: boolean }
+        threshold: { type: integer }
+        threshold_unit:
+          type: string
+          enum: [count, percent, evaluations, minutes]
+        window_minutes:
+          type: [integer, "null"]
+          description: Null when the kind has no counting window.
+        min_sample:
+          type: [integer, "null"]
+          description: Minimum number of executions; `error_rate` only, null otherwise.
+        channels:
+          type: array
+          description: Where a notice goes; empty when the alert shows in the console only.
+          items:
+            type: string
+            enum: [telegram, webhook]
+        min_interval_minutes: { type: integer, minimum: 0 }
+        updated_at: { type: string, format: date-time }
+        last_change:
+          description: Null when the rule never changed.
+          oneOf:
+            - $ref: "#/components/schemas/StaffAlertRuleChange"
+            - type: "null"
+    StaffAlertChannel:
+      type: object
+      required: [channel, configured]
+      properties:
+        channel:
+          type: string
+          enum: [telegram, webhook]
+        configured:
+          type: boolean
+          description: Whether the environment holds the channel's configuration.
+    StaffAlertRuleList:
+      type: object
+      required: [rules, channels]
+      properties:
+        rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/StaffAlertRule"
+        channels:
+          type: array
+          description: Telegram, then webhook.
+          items:
+            $ref: "#/components/schemas/StaffAlertChannel"
+    StaffAlertRuleEnvelope:
+      type: object
+      required: [rule]
+      properties:
+        rule:
+          $ref: "#/components/schemas/StaffAlertRule"
+    StaffAlertRuleUpdate:
+      type: object
+      description: |
+        The reason and at least one other field. `threshold` is at most 100
+        when the kind's unit is `percent` and at most 10 when it is
+        `evaluations`. `window_minutes` is refused on a kind without a window
+        and `min_sample` on any kind but `error_rate`.
+      required: [reason]
+      additionalProperties: false
+      minProperties: 2
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          description: Required; stored with the change. Blank is refused.
+        enabled: { type: boolean }
+        threshold: { type: integer, minimum: 1, maximum: 10000 }
+        window_minutes: { type: integer, minimum: 1, maximum: 1440 }
+        min_sample: { type: integer, minimum: 1, maximum: 10000 }
+        channels:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            enum: [telegram, webhook]
+        min_interval_minutes: { type: integer, minimum: 0, maximum: 1440 }
+    StaffAlertTestResult:
+      type: object
+      required: [deliveries]
+      properties:
+        deliveries:
+          type: array
+          description: One per channel of the rule, telegram then webhook.
+          items:
+            $ref: "#/components/schemas/StaffAlertDelivery"
     MetaApiEventEnvelope:
       type: object
       required: [event_id, event_type, occurred_at, data]
@@ -2021,6 +2257,139 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/staff/alerts:
+    get:
+      tags: [staff-ops]
+      summary: List the platform alerts (paginated)
+      description: |
+        Open and resolved alerts, newest opening first; a pending alert is
+        never listed. Each alert carries its deliveries, oldest first. The
+        number of open alerts is `pagination.total` of `status=open`. Any
+        staff role.
+      security:
+        - staffBearer: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: Without it, open and resolved.
+          schema:
+            type: string
+            enum: [open, resolved]
+        - name: rule_kind
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [dead_letter_spike, error_rate, harness_down, stuck_window]
+        - name: organization_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+        - name: per_page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: A page of alerts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffAlertPage"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/staff/alert-rules:
+    get:
+      tags: [staff-ops]
+      summary: List the alert rules and the channels
+      description: |
+        The four rules (a missing one is created with its defaults first),
+        each with its latest change, and whether each channel is configured.
+        Any staff role.
+      security:
+        - staffBearer: []
+      responses:
+        "200":
+          description: The rules and the channels
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffAlertRuleList"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/staff/alert-rules/{id}:
+    patch:
+      tags: [staff-ops]
+      summary: Change an alert rule (bevox_admin)
+      description: |
+        Changes the fields sent. The rule and one `updated` row of the rule's
+        change log (who, the reason, the fields before and after) are written
+        in one transaction; nothing is written when the body is refused.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StaffAlertRuleUpdate"
+      responses:
+        "200":
+          description: The rule as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffAlertRuleEnvelope"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/staff/alert-rules/{id}/test:
+    post:
+      tags: [staff-ops]
+      summary: Send a test notice of an alert rule (bevox_admin)
+      description: |
+        Sends a notice marked as a test to each channel of the rule. A channel
+        without its configuration answers `not_configured` and nothing is
+        sent to it; a failed send answers `failed` with its short code and
+        does not fail the call. Each delivery and one `test_sent` row of the
+        rule's change log are stored. The reason is stored with the change.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StaffOpsActionBody"
+      responses:
+        "200":
+          description: One delivery per channel of the rule
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffAlertTestResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /api/v1/webhooks/clerk:
     post:

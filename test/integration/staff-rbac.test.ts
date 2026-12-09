@@ -338,6 +338,77 @@ describe("staff harness health", () => {
   });
 });
 
+describe("staff alerts", () => {
+  async function ruleId(access: string, kind: string): Promise<string> {
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/staff/alert-rules",
+      headers: { authorization: `Bearer ${access}` },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    const rules = (res.json() as { rules: Array<{ id: string; kind: string }> }).rules;
+    return rules.find((r) => r.kind === kind)!.id;
+  }
+
+  it("GET /api/v1/staff/alerts and /alert-rules are open to bevox_admin|bevox_support|bevox_observer", async () => {
+    for (const email of [ADMIN_EMAIL, SUPPORT_EMAIL, OBSERVER_EMAIL]) {
+      const { access } = await login(email);
+      for (const url of ["/api/v1/staff/alerts", "/api/v1/staff/alert-rules"]) {
+        const res = await app.inject({
+          method: "GET",
+          url,
+          headers: { authorization: `Bearer ${access}` },
+        });
+        expect(res.statusCode, `${email} ${url}: ${res.body}`).toBe(200);
+      }
+    }
+    for (const url of ["/api/v1/staff/alerts", "/api/v1/staff/alert-rules"]) {
+      const anonymous = await app.inject({ method: "GET", url });
+      expect(anonymous.statusCode, url).toBe(401);
+    }
+  });
+
+  it("PATCH /api/v1/staff/alert-rules/:id and POST .../test are bevox_admin only", async () => {
+    const admin = await login(ADMIN_EMAIL);
+    const id = await ruleId(admin.access, "dead_letter_spike");
+
+    for (const email of [SUPPORT_EMAIL, OBSERVER_EMAIL]) {
+      const { access } = await login(email);
+      const patch = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/staff/alert-rules/${id}`,
+        headers: { authorization: `Bearer ${access}` },
+        payload: { reason: "rbac check", channels: [] },
+      });
+      expect(patch.statusCode, email).toBe(403);
+      const test = await app.inject({
+        method: "POST",
+        url: `/api/v1/staff/alert-rules/${id}/test`,
+        headers: { authorization: `Bearer ${access}` },
+        payload: { reason: "rbac check" },
+      });
+      expect(test.statusCode, email).toBe(403);
+    }
+
+    // No channel on the rule: the test notice sends nothing anywhere.
+    const patch = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/staff/alert-rules/${id}`,
+      headers: { authorization: `Bearer ${admin.access}` },
+      payload: { reason: "rbac check", channels: [] },
+    });
+    expect(patch.statusCode, patch.body).toBe(200);
+    const test = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/alert-rules/${id}/test`,
+      headers: { authorization: `Bearer ${admin.access}` },
+      payload: { reason: "rbac check" },
+    });
+    expect(test.statusCode, test.body).toBe(200);
+    expect(test.json()).toEqual({ deliveries: [] });
+  });
+});
+
 describe("staff profile and logout", () => {
   it("GET /api/v1/staff/me returns the account behind the token", async () => {
     const { access } = await login(SUPPORT_EMAIL);
