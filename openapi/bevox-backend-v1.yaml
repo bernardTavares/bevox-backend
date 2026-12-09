@@ -22,6 +22,8 @@ info:
       - `partnerKey` — partner key, server to server (partner routes).
       - `embedService` — embed service secret, for Bevox's own embed server
         only (embed routes).
+      - `embedAccess` — embed access token of a partner's person, on the
+        organization routes that list it.
   license:
     name: Proprietary — Bevox
 servers:
@@ -109,6 +111,17 @@ components:
         embed server only: `Authorization: Bearer <secret>`. Never given to a
         partner, never sent from a browser. A missing, malformed or wrong
         secret answers the same 401.
+    embedAccess:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Embed access token (JWT HS256, audience `bevox-embed`), the
+        `access_token` of a redeemed embed grant: a partner's person acting in
+        one organization. Accepted only by the routes that list this scheme,
+        and only when the embedded access is configured on the server. An
+        expired, forged or malformed token answers 401; another organization
+        in the path answers 403.
   parameters:
     OrganizationId:
       name: organization_id
@@ -2735,6 +2748,7 @@ paths:
       summary: Obter organization
       security:
         - clerkBearer: []
+        - embedAccess: []
       parameters:
         - $ref: "#/components/parameters/OrganizationId"
       responses:

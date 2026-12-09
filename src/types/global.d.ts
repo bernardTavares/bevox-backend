@@ -16,6 +16,7 @@ import "fastify";
 import type { preHandlerHookHandler } from "fastify";
 
 import type { LocalUserRow } from "@/modules/auth/repository.js";
+import type { OrgActor } from "@/plugins/organization-actor.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -36,6 +37,13 @@ declare module "fastify" {
      * and add `requireRole(roles)` middleware.
      */
     user?: LocalUserRow | null;
+    /**
+     * Who acts inside the organization (organization-actor plugin): a Bevox
+     * login or a partner's person. Set only on routes that run
+     * `requireOrganizationActor`. For a partner's person, `auth` and `user`
+     * stay unset.
+     */
+    orgActor?: OrgActor;
     /** Bevox staff principal (staff-auth plugin). */
     staff?: {
       staff_id: string;
@@ -59,6 +67,11 @@ declare module "fastify" {
   interface FastifyInstance {
     /** Clerk client-final auth preHandler (401 if missing/invalid). */
     requireClerkAuth: () => preHandlerHookHandler;
+    /**
+     * A Bevox login or a partner's person with an embed access token (401 if
+     * neither); sets `req.orgActor`. Used route by route.
+     */
+    requireOrganizationActor: () => preHandlerHookHandler;
     /** Staff HS256 auth preHandler enforcing global roles. */
     requireStaff: (opts?: {
       roles?: Array<"bevox_admin" | "bevox_support" | "bevox_observer">;

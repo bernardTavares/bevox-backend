@@ -1,5 +1,6 @@
 /**
- * SSE endpoint (PRD §10.4). Clerk + org-scope; assina o canal Redis da
+ * SSE endpoint (PRD §10.4). Organization actor (a Bevox login or a
+ * partner's person) + org-scope; assina o canal Redis da
  * org via conexão dedicada (subscriber monopoliza a conexão), faz fan-out,
  * heartbeat e cleanup no disconnect. bevox-client (a criar) consome.
  */
@@ -23,9 +24,13 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
     for (const c of [...active]) c();
   });
 
+  // Also open to a partner's person with an embed access token
+  // (requireOrganizationActor); the organization comes from the actor. The
+  // other organization routes switch guard together with the module that
+  // needs them: several read the caller's login id to record who acted.
   app.get(
     "/api/v1/realtime",
-    { preHandler: [app.requireClerkAuth(), app.requireOrganizationScope()] },
+    { preHandler: [app.requireOrganizationActor(), app.requireOrganizationScope()] },
     async (req, reply) => {
       const orgId = req.organizationId;
       if (!orgId) {

@@ -25,7 +25,8 @@
  * `requireRole(roles)` middleware.
  *
  * Decora `request.auth` e `request.user`. Expõe `app.requireClerkAuth()`
- * (preHandler 401).
+ * (preHandler 401). Its core, `authenticateClerkLogin`, is also the login
+ * path of `requireOrganizationActor()` (organization-actor plugin).
  */
 
 import fp from "fastify-plugin";
@@ -34,6 +35,7 @@ import type {
   FastifyBaseLogger,
   FastifyInstance,
   FastifyPluginAsync,
+  FastifyRequest,
   preHandlerHookHandler,
 } from "fastify";
 
@@ -138,49 +140,59 @@ async function resolveLocalUser(
   }
 }
 
+/**
+ * The login guard's core, shared by `requireClerkAuth()` and
+ * `requireOrganizationActor()` (organization-actor plugin): authenticates a
+ * Bevox login and sets `req.auth` and `req.user`, or throws a 401. On
+ * success `req.auth` is always set.
+ */
+export async function authenticateClerkLogin(req: FastifyRequest): Promise<void> {
+  // Test seam — honored ONLY when the explicit feature flag
+  // TEST_AUTH_BYPASS_ENABLED=true is set (mirrors the
+  // organization-scope test seam). Lets integration tests exercise
+  // Clerk-guarded routes without a live JWKS endpoint. Read
+  // process.env directly so it never depends on full config
+  // validation. Defense-in-depth: the env schema additionally
+  // REJECTS TEST_AUTH_BYPASS_ENABLED=true when NODE_ENV=production,
+  // so a production deploy never reaches this branch even if the
+  // env var is accidentally set.
+  if (isTestAuthBypassEnabled()) {
+    const h = req.headers["x-test-clerk-organization"];
+    const v = Array.isArray(h) ? h[0] : h;
+    if (typeof v === "string" && v.length > 0) {
+      req.auth = {
+        clerk_user_id: "test_clerk_user",
+        organization_id: v,
+        role: "member",
+      };
+      // Additive local-user resolution under the test seam too so
+      // integration tests can stage a `users` row and assert
+      // `req.user` without spinning up JWKS.
+      req.user = await resolveLocalUser(req.log, req.auth.clerk_user_id);
+      return;
+    }
+  }
+
+  const header = req.headers.authorization;
+  if (typeof header !== "string" || !header.startsWith("Bearer ")) {
+    throw errors.unauthenticated("Missing Bearer token");
+  }
+  const token = header.slice("Bearer ".length).trim();
+  if (token.length === 0) {
+    throw errors.unauthenticated("Empty Bearer token");
+  }
+  req.auth = await verifyClerkJwt(token);
+  // Additive: resolve local user row (null if not provisioned).
+  req.user = await resolveLocalUser(req.log, req.auth.clerk_user_id);
+}
+
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.decorateRequest("auth", undefined);
   app.decorateRequest("user", undefined);
 
   app.decorate("requireClerkAuth", (): preHandlerHookHandler => {
     return async (req) => {
-      // Test seam — honored ONLY when the explicit feature flag
-      // TEST_AUTH_BYPASS_ENABLED=true is set (mirrors the
-      // organization-scope test seam). Lets integration tests exercise
-      // Clerk-guarded routes without a live JWKS endpoint. Read
-      // process.env directly so it never depends on full config
-      // validation. Defense-in-depth: the env schema additionally
-      // REJECTS TEST_AUTH_BYPASS_ENABLED=true when NODE_ENV=production,
-      // so a production deploy never reaches this branch even if the
-      // env var is accidentally set.
-      if (isTestAuthBypassEnabled()) {
-        const h = req.headers["x-test-clerk-organization"];
-        const v = Array.isArray(h) ? h[0] : h;
-        if (typeof v === "string" && v.length > 0) {
-          req.auth = {
-            clerk_user_id: "test_clerk_user",
-            organization_id: v,
-            role: "member",
-          };
-          // Additive local-user resolution under the test seam too so
-          // integration tests can stage a `users` row and assert
-          // `req.user` without spinning up JWKS.
-          req.user = await resolveLocalUser(req.log, req.auth.clerk_user_id);
-          return;
-        }
-      }
-
-      const header = req.headers.authorization;
-      if (typeof header !== "string" || !header.startsWith("Bearer ")) {
-        throw errors.unauthenticated("Missing Bearer token");
-      }
-      const token = header.slice("Bearer ".length).trim();
-      if (token.length === 0) {
-        throw errors.unauthenticated("Empty Bearer token");
-      }
-      req.auth = await verifyClerkJwt(token);
-      // Additive: resolve local user row (null if not provisioned).
-      req.user = await resolveLocalUser(req.log, req.auth.clerk_user_id);
+      await authenticateClerkLogin(req);
     };
   });
 };

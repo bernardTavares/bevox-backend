@@ -1,8 +1,9 @@
 /**
  * HTTP routes — organizations module (PRD §10.1). The PRD prose module is
  * `workspaces`; built as `organizations` with `:organization_id` per
- * ADR-021. ALL routes: requireClerkAuth + requireOrganizationScope;
- * mutations also requireIdempotency.
+ * ADR-021. Routes: requireClerkAuth + requireOrganizationScope, except the
+ * organization read, which takes requireOrganizationActor (a Bevox login or
+ * a partner's person); mutations also requireIdempotency.
  *
  *  - GET/PATCH  /api/v1/organizations/:organization_id
  *  - GET/PATCH  /api/v1/organizations/:organization_id/settings
@@ -35,7 +36,15 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
     preHandler: [app.requireClerkAuth(), app.requireOrganizationScope(), app.requireIdempotency()],
   };
 
-  app.get("/api/v1/organizations/:organization_id", read, async (req, reply) => {
+  // Reading the organization also accepts a partner's person with an embed
+  // access token (requireOrganizationActor). The other organization routes
+  // switch guard together with the module that needs them: several read the
+  // caller's login id to record who acted.
+  const readByActor = {
+    preHandler: [app.requireOrganizationActor(), app.requireOrganizationScope()],
+  };
+
+  app.get("/api/v1/organizations/:organization_id", readByActor, async (req, reply) => {
     const { organization_id } = organizationIdParamSchema.parse(req.params);
     return reply.status(200).send(await fetchOrganization(organization_id));
   });

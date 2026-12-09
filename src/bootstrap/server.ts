@@ -34,6 +34,7 @@ import executionToken, {
   setExecutionTokenLookupForTraces,
 } from "@/plugins/execution-token.js";
 import idempotency from "@/plugins/idempotency.js";
+import organizationActor from "@/plugins/organization-actor.js";
 import partnerAuth from "@/plugins/partner-auth.js";
 import rateLimit from "@/plugins/rate-limit.js";
 import staffAuth from "@/plugins/staff-auth.js";
@@ -140,6 +141,8 @@ export async function buildServer(): Promise<FastifyInstance> {
   await app.register(telemetry);
   await app.register(rateLimit);
   await app.register(clerkAuth);
+  // After the login plugin (it shares its core), before organization-scope.
+  await app.register(organizationActor);
   await app.register(staffAuth);
   await app.register(partnerAuth);
   await app.register(embedServiceAuth);
