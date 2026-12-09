@@ -2,7 +2,7 @@ openapi: 3.1.0
 
 info:
   title: Bevox Agent Harness — API de Integração
-  version: 1.1.0
+  version: 1.2.0
   description: |
     Documentação das interfaces de integração do Agent Harness da Bevox.
 
@@ -146,14 +146,38 @@ paths:
         - Bevox Callbacks
       summary: Enviar traces de raciocínio
       description: |
-        Envia um ou mais registros de trace referentes a passos intermediários
-        da execução. Chamado após cada `step()` do reasoning engine quando um
-        `TraceCallback` está registrado.
+        Envia um lote de registros de trace, um por passo da execução. O
+        harness junta os passos e os envia em segundo plano: o envio nunca
+        atrasa a resposta ao cliente.
 
-        Tipos de trace produzidos pelo harness:
+        Tipos de trace do contrato 1.1.0:
         - `thought` — cadeia de raciocínio do ReAct antes de uma ação
         - `action` — chamada de ferramenta disparada
         - `observation` — resumo do resultado do passo (via `observation.summary`)
+
+        A partir do contrato 1.2.0 um trace pode descrever qualquer passo da
+        execução (classificação, busca na base, chamada ao modelo, chamada de
+        ferramenta, desfecho) e trazer tentativa, duração, modelo, tokens,
+        custo e resumos de entrada e saída. Todos esses campos são opcionais:
+        um trace 1.1.0, só com os quatro campos obrigatórios, continua válido.
+        Ver `TraceEntry`.
+
+        ### Limites e reenvio (1.2.0)
+        - Um lote leva de 1 a 100 traces.
+        - O backend avalia cada trace sozinho: um trace fora do formato, ou
+          grande demais (16 KB serializado), é recusado e os demais do lote são
+          guardados. Há também um teto de traces por execução (500); o que
+          passa dele é recusado.
+        - Um trace é identificado por tentativa e passo (`attempt`, `step`).
+          Reenviar um lote é seguro: o que já foi guardado não é guardado de
+          novo e não conta como recusado.
+        - A resposta diz quantos foram guardados e quantos recusados. Um
+          recusado não é erro do callback: reenviar não o faz ser aceito.
+        - O token da execução continua valendo para este callback por até 10
+          minutos depois do fim da execução (`done`, `error`, `cancelled` ou
+          `dead_letter`), para o harness enviar os últimos passos sem segurar
+          o `/complete`. Passado esse prazo a resposta é 401. Os outros
+          callbacks não mudam.
       operationId: sendTrace
       security:
         - ExecutionToken: []
@@ -171,7 +195,8 @@ paths:
                 traces:
                   type: array
                   minItems: 1
-                  description: Lista de entradas de trace a registrar.
+                  maxItems: 100
+                  description: Lista de entradas de trace a registrar (até 100 por lote).
                   items:
                     $ref: '#/components/schemas/TraceEntry'
             examples:
@@ -183,9 +208,52 @@ paths:
                       type: "observation"
                       content: "Encontrei 3 horários disponíveis para amanhã: 9h, 14h e 16h."
                       timestamp: "2026-04-05T10:30:00.000Z"
+              passo_de_modelo:
+                summary: Trace de uma chamada ao modelo, com os campos opcionais (1.2.0)
+                value:
+                  traces:
+                    - step: 2
+                      type: "llm"
+                      content: "O modelo pediu a ferramenta read-calendar para amanhã."
+                      timestamp: "2026-04-05T10:30:01.250Z"
+                      name: "reason"
+                      attempt: 1
+                      duration_ms: 840
+                      model: "openai/gpt-4o-mini"
+                      usage:
+                        prompt_tokens: 1200
+                        completion_tokens: 85
+                      cost_usd_micros: 231
+                      input:
+                        mensagens: 4
+                      output:
+                        ferramenta: "read-calendar"
+                      is_error: false
       responses:
         '200':
-          description: Traces registrados com sucesso.
+          description: |
+            Lote recebido. O corpo diz o que foi feito com ele. Um backend
+            anterior ao contrato 1.2.0 responde só `accepted`.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accepted:
+                    type: integer
+                    minimum: 0
+                    description: Traces deste lote guardados agora.
+                    example: 4
+                  rejected:
+                    type: integer
+                    minimum: 0
+                    description: |
+                      Traces deste lote recusados: fora do formato, grandes
+                      demais ou além do teto por execução (1.2.0).
+                    example: 1
+              example:
+                accepted: 4
+                rejected: 1
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -242,7 +310,8 @@ paths:
 
         - `running` — sinalizado uma vez no início do `try` e, no caminho de
           RAG assíncrono, novamente antes de retomar o loop. Best-effort (uma
-          falha do backend não derruba a execução).
+          falha do backend não derruba a execução). Pode levar `attempt`, o
+          número da tentativa (contrato 1.2.0, opcional).
         - `dead_letter` — sinal AUTORITATIVO de dead-letter escrito pelo
           listener `worker.on("failed")` do BullMQ quando o job esgota todas as
           tentativas (`attempts:7`). Acompanha um objeto `meta` com
@@ -321,11 +390,24 @@ paths:
                     Número de tentativas já feitas pelo BullMQ antes do
                     dead-letter. Presente apenas no sinal `dead_letter`.
                   example: 7
+                attempt:
+                  type: integer
+                  minimum: 1
+                  description: |
+                    Número da tentativa que está começando (base 1), enviado
+                    com `running` (contrato 1.2.0). Opcional: um harness 1.1.0
+                    não o envia, e o backend numera a tentativa sozinho.
+                  example: 1
             examples:
               running:
                 summary: Status intermediário (início da execução)
                 value:
                   status: running
+              running_com_tentativa:
+                summary: Início de uma nova tentativa, com o número dela (1.2.0)
+                value:
+                  status: running
+                  attempt: 2
               dead_letter:
                 summary: Sinal autoritativo de dead-letter (retry exhausted)
                 value:
@@ -1401,12 +1483,16 @@ components:
         - type
         - content
         - timestamp
-      description: Registro de um passo intermediário do processo de raciocínio do agente.
+      description: |
+        Registro de um passo da execução do agente. Os quatro campos
+        obrigatórios são os do contrato 1.1.0; os demais (1.2.0) são opcionais
+        e descrevem o passo com mais detalhe. Um trace só com os obrigatórios
+        continua válido.
       properties:
         step:
           type: integer
           minimum: 0
-          description: Índice do passo de raciocínio (base 0).
+          description: Ordem do passo dentro da tentativa (base 0).
           example: 0
         type:
           type: string
@@ -1414,21 +1500,100 @@ components:
             - thought
             - action
             - observation
+            - classification
+            - retrieval
+            - llm
+            - tool_call
+            - outcome
           description: |
             Tipo do trace:
             - `thought` — cadeia de raciocínio interna do agente (ReAct)
             - `action` — chamada de ferramenta disparada
             - `observation` — resumo do resultado após execução da ferramenta
+            - `classification` — análise da mensagem (intenção, sentimento) (1.2.0)
+            - `retrieval` — busca na base de conhecimento (1.2.0)
+            - `llm` — uma chamada ao modelo (1.2.0)
+            - `tool_call` — uma chamada de ferramenta com o seu resultado (1.2.0)
+            - `outcome` — desfecho da tentativa (1.2.0)
           example: "observation"
         content:
           type: string
-          description: Conteúdo textual do trace (resumo do `observation.summary` ou texto de raciocínio).
+          maxLength: 2000
+          description: |
+            Resumo legível do passo (texto de raciocínio, resumo do
+            `observation.summary`, desfecho), até 2.000 caracteres.
           example: "Encontrei 3 horários disponíveis para amanhã: 9h, 14h e 16h."
         timestamp:
           type: string
           format: date-time
           description: Momento exato em que o trace foi gerado (UTC, formato ISO 8601).
           example: "2026-04-05T10:30:00.000Z"
+        name:
+          type: string
+          maxLength: 120
+          description: |
+            Nome do passo: o papel da chamada ao modelo, o nome da ferramenta
+            ou o nome do agente de pipeline. Opcional (1.2.0).
+          example: "read-calendar"
+        attempt:
+          type: integer
+          minimum: 1
+          description: |
+            Número da tentativa a que o passo pertence (base 1). Opcional
+            (1.2.0); ausente equivale a 1.
+          example: 1
+        duration_ms:
+          type: integer
+          minimum: 0
+          description: Duração do passo em milissegundos. Opcional (1.2.0).
+          example: 840
+        model:
+          type: string
+          maxLength: 120
+          description: |
+            Identificador do modelo, só em passos que chamam o modelo.
+            Opcional (1.2.0).
+          example: "openai/gpt-4o-mini"
+        usage:
+          type: object
+          description: |
+            Tokens consumidos pelo passo, com os mesmos nomes do `usage` de
+            `CompletePayload`. Opcional (1.2.0); cada contagem também é opcional.
+          properties:
+            prompt_tokens:
+              type: integer
+              minimum: 0
+              description: Tokens de entrada do passo.
+              example: 1200
+            completion_tokens:
+              type: integer
+              minimum: 0
+              description: Tokens de saída do passo.
+              example: 85
+        cost_usd_micros:
+          type: integer
+          minimum: 0
+          description: |
+            Custo estimado do passo em milionésimos de dólar (1 centavo são
+            10 000), inteiro. É a conta do harness pela tabela de preços dele,
+            não a fatura do provedor. Opcional (1.2.0).
+          example: 231
+        input:
+          description: |
+            Resumo da entrada do passo, em qualquer JSON. O harness o envia já
+            mascarado e cortado; nunca o prompt completo. Opcional (1.2.0).
+          example:
+            data: "2026-04-06"
+        output:
+          description: |
+            Resumo da saída do passo, em qualquer JSON, mascarado e cortado
+            como `input`. Opcional (1.2.0).
+          example:
+            horarios_livres: 3
+        is_error:
+          type: boolean
+          description: Verdadeiro quando o passo terminou em erro. Opcional (1.2.0).
+          example: false
 
     # ------------------------------------------------------------------
     # Stream Chunk

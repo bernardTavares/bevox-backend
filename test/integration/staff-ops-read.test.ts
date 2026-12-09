@@ -54,6 +54,7 @@ const KEY_A = "channel:wa:acc-a:conversation-a";
 const KEY_B = "channel:wa:acc-b:conversation-b";
 
 const EXECUTION_KEYS = [
+  "attempt_count",
   "buffer_window_id",
   "completed_at",
   "conversation_id",
@@ -69,8 +70,102 @@ const EXECUTION_KEYS = [
   "processing_timeout_ms",
   "status",
   "timeout_at",
+  "total_cost_usd_micros",
+  "total_tokens",
   "updated_at",
 ];
+const DETAIL_KEYS = [
+  ...EXECUTION_KEYS,
+  "attempts",
+  "manual_actions",
+  "result_payload",
+  "traces_rejected",
+].sort();
+const TRACE_KEYS = [
+  "attempt",
+  "completion_tokens",
+  "content",
+  "cost_usd_micros",
+  "created_at",
+  "duration_ms",
+  "id",
+  "input_json",
+  "is_error",
+  "model",
+  "output_json",
+  "prompt_tokens",
+  "step",
+  "step_at",
+  "step_name",
+  "step_type",
+];
+/** The largest value of an integer column: two traces of it pass 32 bits. */
+const INT4_MAX = 2147483647;
+
+async function seedAttempt(opts: {
+  executionId: string;
+  orgId: string;
+  number: number;
+  startedAt: string;
+  endedAt: string | null;
+  outcome: string;
+  errorSummary?: string;
+}): Promise<void> {
+  await pool.query(
+    `INSERT INTO execution_attempts
+       (id, execution_id, organization_id, attempt_number, started_at, ended_at, outcome, error_summary)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [
+      newId(),
+      opts.executionId,
+      opts.orgId,
+      opts.number,
+      opts.startedAt,
+      opts.endedAt,
+      opts.outcome,
+      opts.errorSummary ?? null,
+    ],
+  );
+}
+
+/** A trace in the 1.2.0 format: attempt, step and the time of the step. */
+async function seedStep(opts: {
+  executionId: string;
+  orgId: string;
+  attempt: number;
+  step: number;
+  stepType: string;
+  content: string;
+  stepAt: string;
+  model?: string;
+  promptTokens?: number;
+  completionTokens?: number;
+  costUsdMicros?: number;
+  isError?: boolean;
+}): Promise<void> {
+  await pool.query(
+    `INSERT INTO execution_traces
+       (id, execution_id, organization_id, step_type, step_name, attempt_number, step_index,
+        content, model, prompt_tokens, completion_tokens, cost_usd_micros, is_error, step_at,
+        duration_ms)
+     VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,12)`,
+    [
+      newId(),
+      opts.executionId,
+      opts.orgId,
+      opts.stepType,
+      opts.attempt,
+      opts.step,
+      opts.content,
+      opts.model ?? null,
+      opts.promptTokens ?? null,
+      opts.completionTokens ?? null,
+      opts.costUsdMicros ?? null,
+      opts.isError ?? false,
+      opts.stepAt,
+    ],
+  );
+}
 
 async function seedExecution(opts: {
   id: string;
@@ -284,6 +379,135 @@ beforeAll(async () => {
      VALUES ($1,$2,$3,'tool_call','search-faq','{"query":"hours"}'::jsonb,'{"hits":1}'::jsonb,88)`,
     [uuidv7(), ids.execDone, ids.orgA],
   );
+
+  // execDone ran twice: attempt 1 failed and was retried, attempt 2 completed.
+  // Inserted out of order; the reads order them.
+  await seedAttempt({
+    executionId: ids.execDone,
+    orgId: ids.orgA,
+    number: 2,
+    startedAt: "2026-12-07T10:00:02.000Z",
+    endedAt: "2026-12-07T10:00:04.250Z",
+    outcome: "completed",
+  });
+  await seedAttempt({
+    executionId: ids.execDone,
+    orgId: ids.orgA,
+    number: 1,
+    startedAt: "2026-12-07T10:00:00.000Z",
+    endedAt: "2026-12-07T10:00:01.500Z",
+    outcome: "retried",
+    errorSummary: "harness_failed",
+  });
+  await pool.query(`UPDATE executions SET rejected_trace_count = 3 WHERE id = $1`, [ids.execDone]);
+  await seedStep({
+    executionId: ids.execDone,
+    orgId: ids.orgA,
+    attempt: 2,
+    step: 1,
+    stepType: "llm",
+    content: "step content a2s1",
+    stepAt: "2026-12-07T10:00:03.000Z",
+    model: "test-model",
+    promptTokens: 100,
+    completionTokens: 20,
+    costUsdMicros: 297,
+  });
+  await seedStep({
+    executionId: ids.execDone,
+    orgId: ids.orgA,
+    attempt: 2,
+    step: 0,
+    stepType: "classification",
+    content: "step content a2s0",
+    stepAt: "2026-12-07T10:00:02.100Z",
+  });
+  await seedStep({
+    executionId: ids.execDone,
+    orgId: ids.orgA,
+    attempt: 1,
+    step: 1,
+    stepType: "llm",
+    content: "step content a1s1",
+    stepAt: "2026-12-07T10:00:00.500Z",
+    model: "test-model",
+    promptTokens: 50,
+    completionTokens: 10,
+    costUsdMicros: 231,
+    isError: true,
+  });
+
+  // execDead: one attempt that ended in dead letter, one step without cost.
+  await seedAttempt({
+    executionId: ids.execDead,
+    orgId: ids.orgA,
+    number: 1,
+    startedAt: "2026-12-07T09:00:00.000Z",
+    endedAt: "2026-12-07T09:02:00.000Z",
+    outcome: "dead_letter",
+    errorSummary: "dead letter summary text",
+  });
+  await seedStep({
+    executionId: ids.execDead,
+    orgId: ids.orgA,
+    attempt: 1,
+    step: 0,
+    stepType: "llm",
+    content: "step content dead",
+    stepAt: "2026-12-07T09:00:01.000Z",
+    promptTokens: 7,
+    completionTokens: 3,
+  });
+
+  // execProcessing: an attempt still open.
+  await seedAttempt({
+    executionId: ids.execProcessing,
+    orgId: ids.orgA,
+    number: 1,
+    startedAt: "2026-12-07T11:00:00.000Z",
+    endedAt: null,
+    outcome: "running",
+  });
+
+  // execOld: the largest values a trace can carry, so the sums pass 32 bits.
+  for (const step of [0, 1]) {
+    await seedStep({
+      executionId: ids.execOld,
+      orgId: ids.orgA,
+      attempt: 1,
+      step,
+      stepType: "llm",
+      content: "step content large",
+      stepAt: "2026-12-07T08:00:00.000Z",
+      promptTokens: INT4_MAX,
+      completionTokens: INT4_MAX,
+      costUsdMicros: INT4_MAX,
+    });
+  }
+
+  // execB, of organization B: what must not reach a read scoped to A.
+  await seedAttempt({
+    executionId: ids.execB,
+    orgId: ids.orgB,
+    number: 1,
+    startedAt: "2026-12-07T12:00:00.000Z",
+    endedAt: "2026-12-07T12:00:01.000Z",
+    outcome: "completed",
+    errorSummary: "org-b-attempt-summary",
+  });
+  await seedStep({
+    executionId: ids.execB,
+    orgId: ids.orgB,
+    attempt: 1,
+    step: 0,
+    stepType: "llm",
+    content: "org-b-step-content",
+    stepAt: "2026-12-07T12:00:00.500Z",
+    promptTokens: 1000,
+    completionTokens: 1000,
+    costUsdMicros: 9_900,
+  });
+
   await pool.query(
     `INSERT INTO audit_events
        (id, organization_id, entity_type, entity_id, action, actor_type, reason_text, execution_id, after_json)
@@ -364,7 +588,17 @@ describe("staff reads: executions", () => {
     const dead = (await get(`/api/v1/staff/executions/${ids.execDead}`)).json() as {
       execution: Item & { manual_actions: Item[] };
     };
-    expect(dead.execution["attempts"]).toEqual([]);
+    expect(Object.keys(dead.execution).sort()).toEqual(DETAIL_KEYS);
+    expect(dead.execution["attempts"]).toEqual([
+      {
+        attempt_number: 1,
+        started_at: "2026-12-07T09:00:00.000Z",
+        ended_at: "2026-12-07T09:02:00.000Z",
+        outcome: "dead_letter",
+        error_summary: "dead letter summary text",
+        duration_ms: 120000,
+      },
+    ]);
     expect(dead.execution["result_payload"]).toBeNull();
     expect(dead.execution.manual_actions).toHaveLength(1);
     expect(Object.keys(dead.execution.manual_actions[0]!).sort()).toEqual([
@@ -463,16 +697,8 @@ describe("staff reads: executions", () => {
     const traces = (await get(`/api/v1/staff/executions/${ids.execDone}/traces`)).json() as {
       data: Item[];
     };
-    expect(traces.data).toHaveLength(1);
-    expect(Object.keys(traces.data[0]!).sort()).toEqual([
-      "created_at",
-      "duration_ms",
-      "id",
-      "input_json",
-      "output_json",
-      "step_name",
-      "step_type",
-    ]);
+    expect(traces.data).toHaveLength(4);
+    for (const trace of traces.data) expect(Object.keys(trace).sort()).toEqual(TRACE_KEYS);
     const reasoning = (await get(`/api/v1/staff/executions/${ids.execDone}/reasoning`)).json() as {
       data: Item[];
     };
@@ -484,6 +710,198 @@ describe("staff reads: executions", () => {
     };
     expect(intents.data).toEqual([{ name: "question" }]);
     expect(intents.last_intent).toBeNull();
+  });
+});
+
+describe("staff reads: attempts, trace steps and totals", () => {
+  type Detail = { execution: Item & { attempts: Item[] } };
+
+  it("returns the attempts of an execution, first to last, with their durations", async () => {
+    const res = await get(`/api/v1/staff/executions/${ids.execDone}`);
+    expect(res.statusCode, res.body).toBe(200);
+    const { execution } = res.json() as Detail;
+    expect(execution.attempts).toEqual([
+      {
+        attempt_number: 1,
+        started_at: "2026-12-07T10:00:00.000Z",
+        ended_at: "2026-12-07T10:00:01.500Z",
+        outcome: "retried",
+        error_summary: "harness_failed",
+        duration_ms: 1500,
+      },
+      {
+        attempt_number: 2,
+        started_at: "2026-12-07T10:00:02.000Z",
+        ended_at: "2026-12-07T10:00:04.250Z",
+        outcome: "completed",
+        error_summary: null,
+        duration_ms: 2250,
+      },
+    ]);
+    expect(execution["traces_rejected"]).toBe(3);
+    expect(execution["attempt_count"]).toBe(2);
+    expect(execution["total_tokens"]).toBe(180);
+    expect(execution["total_cost_usd_micros"]).toBe(528);
+  });
+
+  it("returns an open attempt without an end and without a duration", async () => {
+    const { execution } = (
+      await get(`/api/v1/staff/executions/${ids.execProcessing}`)
+    ).json() as Detail;
+    expect(execution.attempts).toEqual([
+      {
+        attempt_number: 1,
+        started_at: "2026-12-07T11:00:00.000Z",
+        ended_at: null,
+        outcome: "running",
+        error_summary: null,
+        duration_ms: null,
+      },
+    ]);
+    expect(execution["traces_rejected"]).toBe(0);
+  });
+
+  it("answers zeros and no attempt for an execution with nothing recorded", async () => {
+    const { execution } = (await get(`/api/v1/staff/executions/${ids.execError}`)).json() as Detail;
+    expect(execution.attempts).toEqual([]);
+    expect(execution["traces_rejected"]).toBe(0);
+    expect(execution["attempt_count"]).toBe(0);
+    expect(execution["total_tokens"]).toBe(0);
+    expect(execution["total_cost_usd_micros"]).toBe(0);
+  });
+
+  it("returns the trace steps by attempt, then step, with every field", async () => {
+    const res = await get(`/api/v1/staff/executions/${ids.execDone}/traces`);
+    expect(res.statusCode, res.body).toBe(200);
+    const { data } = res.json() as { data: Item[] };
+    expect(data.map((t) => [t["attempt"], t["step"], t["content"]])).toEqual([
+      [1, 0, null],
+      [1, 1, "step content a1s1"],
+      [2, 0, "step content a2s0"],
+      [2, 1, "step content a2s1"],
+    ]);
+    // The row written before contract 1.2.0 keeps its fields and has no step time.
+    expect(data[0]).toMatchObject({
+      step_type: "tool_call",
+      step_name: "search-faq",
+      input_json: { query: "hours" },
+      output_json: { hits: 1 },
+      duration_ms: 88,
+      model: null,
+      prompt_tokens: null,
+      completion_tokens: null,
+      cost_usd_micros: null,
+      is_error: false,
+      step_at: null,
+    });
+    expect(typeof data[0]!["created_at"]).toBe("string");
+    expect(data[1]).toMatchObject({
+      step_type: "llm",
+      model: "test-model",
+      prompt_tokens: 50,
+      completion_tokens: 10,
+      cost_usd_micros: 231,
+      is_error: true,
+      step_at: "2026-12-07T10:00:00.500Z",
+      duration_ms: 12,
+    });
+    expect(data[3]).toMatchObject({
+      prompt_tokens: 100,
+      completion_tokens: 20,
+      cost_usd_micros: 297,
+      is_error: false,
+      step_at: "2026-12-07T10:00:03.000Z",
+    });
+
+    const reasoning = (await get(`/api/v1/staff/executions/${ids.execDone}/reasoning`)).json() as {
+      data: Item[];
+    };
+    expect(reasoning.data).toEqual(data);
+  });
+
+  it("puts the totals in every list of executions, numbers only", async () => {
+    const res = await get("/api/v1/staff/executions?per_page=50");
+    const list = res.json() as Page<Item>;
+    const byId = new Map(list.data.map((e) => [e["id"], e]));
+    const totals = (id: string) => {
+      const e = byId.get(id)!;
+      return [e["attempt_count"], e["total_tokens"], e["total_cost_usd_micros"]];
+    };
+    expect(totals(ids.execDone)).toEqual([2, 180, 528]);
+    expect(totals(ids.execDead)).toEqual([1, 10, 0]);
+    expect(totals(ids.execProcessing)).toEqual([1, 0, 0]);
+    expect(totals(ids.execError)).toEqual([0, 0, 0]);
+    expect(totals(ids.execB)).toEqual([1, 2000, 9_900]);
+    // Past 32 bits, still an exact number.
+    expect(totals(ids.execOld)).toEqual([0, 4 * INT4_MAX, 2 * INT4_MAX]);
+    // No step content and no failure text in a list.
+    expect(res.body).not.toContain("step content");
+    expect(res.body).not.toContain("org-b-step-content");
+    expect(res.body).not.toContain("summary");
+    expect(res.body).not.toContain("harness_failed");
+
+    const dead = (await get("/api/v1/staff/dead-letters")).json() as Page<Item>;
+    expect(dead.data.map((e) => [e["attempt_count"], e["total_tokens"]])).toEqual([[1, 10]]);
+    expect(dead.data[0]!["total_cost_usd_micros"]).toBe(0);
+
+    const ofConversation = await get(`/api/v1/staff/conversations/${ids.conversationA}/executions`);
+    const conv = ofConversation.json() as { data: Item[] };
+    const convDone = conv.data.find((e) => e["id"] === ids.execDone)!;
+    expect([
+      convDone["attempt_count"],
+      convDone["total_tokens"],
+      convDone["total_cost_usd_micros"],
+    ]).toEqual([2, 180, 528]);
+    expect(ofConversation.body).not.toContain("step content");
+
+    // The page keeps its order and its size with the totals joined.
+    const page = (await get("/api/v1/staff/executions?per_page=2&page=2")).json() as Page<Item>;
+    expect(page.data.map((e) => e["id"])).toEqual(list.data.slice(2, 4).map((e) => e["id"]));
+    expect(page.pagination.total).toBe(6);
+  });
+
+  it("never returns an attempt or a step of another organization", async () => {
+    const scopeA = `organization_id=${ids.orgA}`;
+    expect((await get(`/api/v1/staff/executions/${ids.execB}?${scopeA}`)).statusCode).toBe(404);
+    const traces = await get(`/api/v1/staff/executions/${ids.execB}/traces?${scopeA}`);
+    expect(traces.statusCode).toBe(200);
+    expect((traces.json() as { data: unknown[] }).data).toEqual([]);
+    expect(
+      (await get(`/api/v1/staff/executions/${ids.execB}/reasoning?${scopeA}`)).statusCode,
+    ).toBe(404);
+
+    const list = await get(`/api/v1/staff/executions?per_page=50&${scopeA}`);
+    const listed = list.json() as Page<Item>;
+    expect(listed.data.map((e) => e["id"])).not.toContain(ids.execB);
+    expect(listed.data.reduce((sum, e) => sum + Number(e["total_cost_usd_micros"]), 0)).toBe(
+      528 + 2 * INT4_MAX,
+    );
+    expect(list.body).not.toContain("org-b");
+
+    const ofB = await get(`/api/v1/staff/conversations/${ids.conversationB}/executions?${scopeA}`);
+    expect((ofB.json() as { data: unknown[] }).data).toEqual([]);
+    const deadOfB = await get(`/api/v1/staff/dead-letters?organization_id=${ids.orgB}`);
+    expect((deadOfB.json() as Page<Item>).data).toEqual([]);
+
+    // Unscoped, organization B reads its own.
+    const ownB = (await get(`/api/v1/staff/executions/${ids.execB}`)).json() as Detail;
+    expect(ownB.execution.attempts.map((a) => a["error_summary"])).toEqual([
+      "org-b-attempt-summary",
+    ]);
+    const ownTraces = (
+      await get(`/api/v1/staff/executions/${ids.execB}/traces?organization_id=${ids.orgB}`)
+    ).json() as { data: Item[] };
+    expect(ownTraces.data.map((t) => t["content"])).toEqual(["org-b-step-content"]);
+  });
+
+  it("lets every staff role read the attempts and the steps", async () => {
+    for (const role of ["observer", "support"] as const) {
+      const detail = await get(`/api/v1/staff/executions/${ids.execDone}`, role);
+      expect(detail.statusCode).toBe(200);
+      expect((detail.json() as Detail).execution.attempts).toHaveLength(2);
+      const traces = await get(`/api/v1/staff/executions/${ids.execDone}/traces`, role);
+      expect((traces.json() as { data: unknown[] }).data).toHaveLength(4);
+    }
   });
 });
 

@@ -5,7 +5,9 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import {
+  ATTEMPT_OUTCOMES,
   EXECUTION_STATUSES,
+  StaffExecutionSummarySchema,
   toAuditEvent,
   toExecutionDetail,
   toExecutionSummary,
@@ -35,6 +37,10 @@ const executionRow = {
   completed_at: new Date("2026-12-07T10:00:02.500Z"),
   created_at: new Date("2026-12-07T09:59:59.000Z"),
   updated_at: new Date("2026-12-07T10:00:02.500Z"),
+  attempt_count: 2,
+  total_tokens: 8589934588,
+  total_cost_usd_micros: 528,
+  rejected_trace_count: 3,
   // Columns the contract does not declare:
   execution_token_hash: "must-not-leave",
   processing_endpoint_url: "http://internal.example",
@@ -47,7 +53,20 @@ describe("staff read wire format", () => {
     expect(out).not.toHaveProperty("execution_token_hash");
     expect(out).not.toHaveProperty("processing_endpoint_url");
     expect(out).not.toHaveProperty("result_payload");
+    expect(out).not.toHaveProperty("rejected_trace_count");
     expect(out.organization_name).toBe("Org Alpha");
+  });
+
+  it("carries the attempt count and the totals of the traces, numbers only", () => {
+    const out = toExecutionSummary(executionRow);
+    expect(out.attempt_count).toBe(2);
+    expect(out.total_tokens).toBe(8589934588);
+    expect(out.total_cost_usd_micros).toBe(528);
+    const keys = Object.keys(StaffExecutionSummarySchema.shape);
+    for (const content of ["content", "input_json", "output_json", "error_summary", "attempts"]) {
+      expect(keys).not.toContain(content);
+    }
+    expect(() => toExecutionSummary({ ...executionRow, total_tokens: "180" })).toThrow();
   });
 
   it("writes timestamps as ISO 8601 in UTC and computes the duration", () => {
@@ -88,24 +107,102 @@ describe("staff read wire format", () => {
   });
 
   it("builds the execution detail with payload, attempts and manual actions", () => {
-    const out = toExecutionDetail(executionRow, [
+    const out = toExecutionDetail(executionRow, [], []);
+    expect(out.attempts).toEqual([]);
+    expect(out.traces_rejected).toBe(3);
+    expect(out).not.toHaveProperty("rejected_trace_count");
+    const withActions = toExecutionDetail(
+      executionRow,
+      [
+        {
+          id: "0193e45a-c5e4-7000-b000-000000000f01",
+          action_type: "replay",
+          reason: "endpoint is back",
+          actor_staff_id: "0193e45a-c5e4-7000-b000-00000000a001",
+          buffer_window_id: null,
+          request_payload_json: null,
+          result_snapshot_json: { new_execution_id: EXEC },
+          created_at: new Date("2026-12-07T11:00:00.000Z"),
+          organization_id: ORG,
+        },
+      ],
+      [],
+    );
+    expect(withActions.result_payload).toEqual({ intents: [{ name: "question" }] });
+    expect(withActions.manual_actions).toHaveLength(1);
+    expect(withActions.manual_actions[0]).not.toHaveProperty("organization_id");
+    expect(withActions.manual_actions[0]!.created_at).toBe("2026-12-07T11:00:00.000Z");
+  });
+
+  it("builds the attempts of the detail, with their durations", () => {
+    const out = toExecutionDetail(
+      executionRow,
+      [],
+      [
+        {
+          attempt_number: 1,
+          started_at: new Date("2026-12-07T10:00:00.000Z"),
+          ended_at: new Date("2026-12-07T10:00:01.500Z"),
+          outcome: "retried",
+          error_summary: "harness_failed",
+          duration_ms: 1500,
+          id: "0193e45a-c5e4-7000-b000-0000000000c9",
+          organization_id: ORG,
+        },
+        {
+          attempt_number: 2,
+          started_at: new Date("2026-12-07T10:00:02.000Z"),
+          ended_at: null,
+          outcome: "running",
+          error_summary: null,
+          duration_ms: null,
+        },
+      ],
+    );
+    expect(out.attempts).toEqual([
       {
-        id: "0193e45a-c5e4-7000-b000-000000000f01",
-        action_type: "replay",
-        reason: "endpoint is back",
-        actor_staff_id: "0193e45a-c5e4-7000-b000-00000000a001",
-        buffer_window_id: null,
-        request_payload_json: null,
-        result_snapshot_json: { new_execution_id: EXEC },
-        created_at: new Date("2026-12-07T11:00:00.000Z"),
-        organization_id: ORG,
+        attempt_number: 1,
+        started_at: "2026-12-07T10:00:00.000Z",
+        ended_at: "2026-12-07T10:00:01.500Z",
+        outcome: "retried",
+        error_summary: "harness_failed",
+        duration_ms: 1500,
+      },
+      {
+        attempt_number: 2,
+        started_at: "2026-12-07T10:00:02.000Z",
+        ended_at: null,
+        outcome: "running",
+        error_summary: null,
+        duration_ms: null,
       },
     ]);
-    expect(out.result_payload).toEqual({ intents: [{ name: "question" }] });
-    expect(out.attempts).toEqual([]);
-    expect(out.manual_actions).toHaveLength(1);
-    expect(out.manual_actions[0]).not.toHaveProperty("organization_id");
-    expect(out.manual_actions[0]!.created_at).toBe("2026-12-07T11:00:00.000Z");
+  });
+
+  it("lists the seven attempt outcomes and refuses another", () => {
+    expect([...ATTEMPT_OUTCOMES].sort()).toEqual(
+      ["cancelled", "completed", "dead_letter", "failed", "retried", "running", "timeout"].sort(),
+    );
+    let thrown: unknown;
+    try {
+      toExecutionDetail(
+        executionRow,
+        [],
+        [
+          {
+            attempt_number: 1,
+            started_at: new Date("2026-12-07T10:00:00.000Z"),
+            ended_at: null,
+            outcome: "exploded",
+            error_summary: null,
+            duration_ms: null,
+          },
+        ],
+      );
+    } catch (err) {
+      thrown = err;
+    }
+    expect((thrown as { code?: string }).code).toBe("INTERNAL");
   });
 
   it("builds the window detail with its messages", () => {
@@ -152,10 +249,47 @@ describe("staff read wire format", () => {
       output_json: null,
       duration_ms: 88,
       created_at: new Date("2026-12-07T10:00:01.000Z"),
+      step: 2,
+      attempt: 1,
+      content: "searched the FAQ",
+      model: null,
+      prompt_tokens: null,
+      completion_tokens: null,
+      cost_usd_micros: null,
+      is_error: false,
+      step_at: new Date("2026-12-07T10:00:00.900Z"),
       is_critical: false,
+      ingest_status: "ingested",
     });
     expect(trace).not.toHaveProperty("is_critical");
+    expect(trace).not.toHaveProperty("ingest_status");
     expect(trace.duration_ms).toBe(88);
+    expect(trace.step).toBe(2);
+    expect(trace.attempt).toBe(1);
+    expect(trace.content).toBe("searched the FAQ");
+    expect(trace.step_at).toBe("2026-12-07T10:00:00.900Z");
+
+    // A row written before contract 1.2.0: no step time, no content.
+    const old = toTrace({
+      id: "0193e45a-c5e4-7000-b000-000000000072",
+      step_type: "tool_call",
+      step_name: "search-faq",
+      input_json: null,
+      output_json: null,
+      duration_ms: null,
+      created_at: new Date("2026-12-07T10:00:01.000Z"),
+      step: 0,
+      attempt: 1,
+      content: null,
+      model: null,
+      prompt_tokens: null,
+      completion_tokens: null,
+      cost_usd_micros: null,
+      is_error: false,
+      step_at: null,
+    });
+    expect(old.step_at).toBeNull();
+    expect(old.content).toBeNull();
 
     const audit = toAuditEvent({
       id: "0193e45a-c5e4-7000-b000-0000000000a9",

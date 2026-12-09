@@ -49,6 +49,10 @@ export const executions = pgTable(
     completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
     // { dispatch: {...}, result: {...} } (PRD §11.2).
     resultPayload: jsonb("result_payload"),
+    // Trace entries of this execution the /traces callback refused (out of
+    // format, too large, or past the cap of rows per execution). Tells whoever
+    // reads the traces that steps are missing; added to, never rewritten.
+    rejectedTraceCount: integer("rejected_trace_count").notNull().default(0),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },

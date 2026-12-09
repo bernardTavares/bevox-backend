@@ -17,6 +17,7 @@ import type { z } from "zod";
 import type {
   StaffAuditEventSchema,
   StaffDashboardOverviewSchema,
+  StaffExecutionAttemptSchema,
   StaffExecutionDetailSchema,
   StaffExecutionSummarySchema,
   StaffIntentsSchema,
@@ -112,6 +113,7 @@ describe("openapi contract — staff routes", () => {
       "StaffPagination",
       "StaffExecutionSummary",
       "StaffExecutionDetail",
+      "StaffExecutionAttempt",
       "StaffExecutionPage",
       "StaffExecutionList",
       "StaffExecutionEnvelope",
@@ -144,6 +146,19 @@ describe("openapi contract — staff routes", () => {
     expect(types).toContain('"/api/v1/staff/audit-events/export"');
     expect(types).toContain("StaffExecutionSummary");
     expect(types).toContain("StaffDashboardOverview");
+    expect(types).toContain("StaffExecutionAttempt");
+  });
+
+  it("keeps the execution summary to numbers: no step content in a list", () => {
+    const start = yamlLines.findIndex((line) => line === "    StaffExecutionSummary:");
+    const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
+    const block = yamlLines.slice(start, end).join("\n");
+    for (const field of ["attempt_count", "total_tokens", "total_cost_usd_micros"]) {
+      expect(block, field).toMatch(new RegExp(`^ {8}${field}:`, "m"));
+    }
+    for (const field of ["content", "input_json", "output_json", "error_summary", "attempts"]) {
+      expect(block, field).not.toMatch(new RegExp(`^ {8}${field}:`, "m"));
+    }
   });
 });
 
@@ -166,6 +181,7 @@ type Api = components["schemas"];
 export type StaffReadAssertions = [
   Expect<Same<Api["StaffExecutionSummary"], z.infer<typeof StaffExecutionSummarySchema>>>,
   Expect<Same<Api["StaffManualAction"], z.infer<typeof StaffManualActionSchema>>>,
+  Expect<Same<Api["StaffExecutionAttempt"], z.infer<typeof StaffExecutionAttemptSchema>>>,
   Expect<Same<Api["StaffExecutionDetail"], z.infer<typeof StaffExecutionDetailSchema>>>,
   Expect<Same<Api["StaffWindowSummary"], z.infer<typeof StaffWindowSummarySchema>>>,
   Expect<Same<Api["StaffMessage"], z.infer<typeof StaffMessageSchema>>>,

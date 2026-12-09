@@ -8,7 +8,7 @@
  *
  * Nota id: staff_manual_actions.id é uuid PRIMARY KEY NOT NULL SEM default
  * de DB (migration 0006_majestic_the_phantom.sql) — raw `sql` execute NÃO
- * dispara o $defaultFn do Drizzle (precedente E+B3 insertExecutionTraces).
+ * dispara o $defaultFn do Drizzle (mesmo caso de storeTraceBatch).
  * Logo geramos o id app-side com uuidv7(). audit_events.id mantém default
  * de DB (precedente insertApprovalAudit omite id).
  */
@@ -17,6 +17,7 @@ import { sql } from "drizzle-orm";
 import { getDb } from "@/db/client.js";
 import { dispatchExecution } from "@/integration/harness-dispatcher.js";
 import { resolveExecutionMode } from "@/modules/autonomy/resolver.js";
+import { closeAttempt, type AttemptCloseOutcome } from "@/modules/executions/attempts.js";
 import { getAgentDispatchConfig } from "@/modules/orchestration/agent-profiles.js";
 import { buildDispatchMessages, getOrgContext } from "@/modules/orchestration/repository.js";
 import { publishExecutionUpdated, publishRealtime } from "@/modules/realtime/publish.js";
@@ -47,15 +48,23 @@ export async function findExecutionForAction(id: string): Promise<OpsExecutionRo
   return (r.rows[0] as OpsExecutionRow | undefined) ?? null;
 }
 
+/** How a staff status change ends the execution's open attempt. */
+export interface AttemptClose {
+  outcome: AttemptCloseOutcome;
+  errorSummary?: string;
+}
+
 /**
  * Guarded status change of a staff action. Publishes execution.updated with
- * the new status when it changed the row; the ledger event that follows
- * (writeManualActionAndAudit) names the action and carries no status.
+ * the new status when it changed the row, and closes the open attempt as
+ * `attempt` says; the ledger event that follows (writeManualActionAndAudit)
+ * names the action and carries no status. A lost race changes nothing.
  */
 export async function guardedSetStatus(
   id: string,
   fromStatuses: string[],
   toStatus: string,
+  attempt: AttemptClose,
 ): Promise<boolean> {
   const r = await getDb().execute(sql`
     UPDATE executions SET status = ${toStatus}, updated_at = now()
@@ -67,6 +76,7 @@ export async function guardedSetStatus(
   const updated = r.rows[0] as { id: string; organization_id: string } | undefined;
   if (!updated) return false;
   void publishExecutionUpdated(updated.organization_id, id, toStatus);
+  await closeAttempt(id, attempt.outcome, attempt.errorSummary ?? null);
   return true;
 }
 

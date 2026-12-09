@@ -39,8 +39,8 @@ Endpoints em `src/modules/executions/routes.ts`:
 
 | Endpoint | Quando | Body |
 |---|---|---|
-| `POST /v1/executions/:id/status` (PATCH aceito como alias) | mudança de status (running/done/error/dead_letter) | `{ status, meta? }` |
-| `POST /v1/executions/:id/traces` | trace estruturado (tool call, reasoning step) | `{ trace }` |
+| `POST /v1/executions/:id/status` (PATCH aceito como alias) | mudança de status (running/paused/cancelled/dead_letter) | `{ status, attempt?, failedReason? }` |
+| `POST /v1/executions/:id/traces` | passos da execução (classificação, busca, modelo, ferramenta, desfecho) | `{ traces: TraceEntry[] }` (até 100) |
 | `POST /v1/executions/:id/stream` | streaming de tokens LLM | `{ chunk }` |
 | `POST /v1/executions/:id/complete` | desfecho terminal | `{ result, proposals?, strategy }` |
 
@@ -61,4 +61,7 @@ Mudança em campo obrigatório do payload ou shape de callback = breaking → bu
 - `openapi/vendor/agent-harness-v1.yaml` é cópia byte a byte do OpenAPI do harness. Não editar aqui: a mudança começa no repositório do harness; depois `cp` + `pnpm openapi:harness-types`.
 - `src/types/harness-contract.ts` é gerado dessa cópia.
 - `test/unit/harness-contract-types.test.ts` quebra o `pnpm typecheck` quando os schemas Zod dos callbacks divergem do contrato (enum de `strategy`, `handoff_reason`, `idempotency_key` das propostas) e quando `AgentProfileSchema` diverge de `AgentProfile` e `Intent` (contrato 1.1.0).
+- O mesmo teste cobre `TraceEntry` e o corpo de `/status` (contrato 1.2.0): campo, limite ou valor de `type` que divirja quebra o `pnpm typecheck`.
+- `/traces` (1.2.0): cada entrada é julgada sozinha (`src/integration/harness-traces.ts`). Fora do formato, acima de 16 KB ou que o banco não guarda → recusada e contada em `executions.rejected_trace_count`; as demais do lote são guardadas. Teto de 500 por execução. Uma entrada é identificada por tentativa e passo: reenvio não duplica nem conta como recusa. Resposta `{ accepted, rejected }`. Nada de uma entrada vai para o log. O token da execução continua valendo só para `/traces` por `TRACE_GRACE_AFTER_END_MINUTES` (10) depois do fim (`COALESCE(completed_at, updated_at)`); os outros callbacks (fora o `dead_letter` de `/status`) recusam com 401 o token de uma execução encerrada.
+- `/status` com `running` abre uma tentativa em `execution_attempts` (`attempt` do contrato 1.2.0, ou numerada pelo backend para um harness 1.1.0); o desfecho da execução a encerra (`src/modules/executions/attempts.ts`). Registrar tentativa é melhor esforço: nunca muda a resposta do callback.
 - `/complete`: nove valores de `strategy` (`direct`, `react`, `plan-execute`, `rewoo`, `workflow`, `request-human`, `failed`, `aborted_timeout`, `aborted_cost`) e `handoff_reason` opcional (até 500 caracteres) com `request-human`.

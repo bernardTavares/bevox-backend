@@ -9,7 +9,9 @@
  * a Task 4/6 conecta — a lógica de formato + hash é real e testável aqui.
  *
  * Decora `request.executionContext = { execution_id }`.
- * Expõe `app.requireExecutionToken()` (preHandler).
+ * Expõe `app.requireExecutionToken(resolve?)` (preHandler). Sem argumento usa
+ * a resolução padrão (execução viva); `/traces` passa
+ * `resolveExecutionTokenForTraces`.
  */
 
 import { createHash } from "node:crypto";
@@ -57,6 +59,15 @@ export function setExecutionTokenLookupAnyStatus(fn: ExecutionTokenLookup): void
   lookupAnyStatusImpl = fn;
 }
 
+// /traces lookup seam — used ONLY by POST /traces (harness contract 1.2.0).
+// Resolves a live execution, and one that ended a short time ago, so the
+// harness can send its last trace steps after /complete.
+let lookupForTracesImpl: ExecutionTokenLookup = async () => null;
+
+export function setExecutionTokenLookupForTraces(fn: ExecutionTokenLookup): void {
+  lookupForTracesImpl = fn;
+}
+
 async function resolveWith(
   token: string,
   lookup: ExecutionTokenLookup,
@@ -71,7 +82,10 @@ async function resolveWith(
   return { execution_id: executionId };
 }
 
-/** Default resolution (excludes terminal executions) — the 3 non-dead_letter callbacks. */
+/**
+ * Default resolution (excludes terminal executions) — /status (except
+ * `dead_letter`), /stream and /complete.
+ */
 export async function resolveExecutionToken(token: string): Promise<{ execution_id: string }> {
   return resolveWith(token, lookupImpl);
 }
@@ -82,6 +96,16 @@ export async function resolveExecutionTokenAnyStatus(
 ): Promise<{ execution_id: string }> {
   return resolveWith(token, lookupAnyStatusImpl);
 }
+
+/** Live or recently ended execution — ONLY POST /traces. */
+export async function resolveExecutionTokenForTraces(
+  token: string,
+): Promise<{ execution_id: string }> {
+  return resolveWith(token, lookupForTracesImpl);
+}
+
+/** Resolves a token to its execution; throws 401 when it does not resolve. */
+export type ExecutionTokenResolver = (token: string) => Promise<{ execution_id: string }>;
 
 /**
  * A token resolves to exactly one execution. The callback route's `:id`
@@ -98,18 +122,21 @@ export function assertTokenBoundToRoute(params: unknown, ctx: { execution_id: st
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.decorateRequest("executionContext", undefined);
 
-  app.decorate("requireExecutionToken", (): preHandlerHookHandler => {
-    return async (req) => {
-      const headerVal = req.headers["x-execution-token"];
-      const token = Array.isArray(headerVal) ? headerVal[0] : headerVal;
-      if (typeof token !== "string" || token.length === 0) {
-        throw errors.unauthenticated("Missing X-Execution-Token header");
-      }
-      const ctx = await resolveExecutionToken(token);
-      assertTokenBoundToRoute(req.params, ctx);
-      req.executionContext = ctx;
-    };
-  });
+  app.decorate(
+    "requireExecutionToken",
+    (resolve: ExecutionTokenResolver = resolveExecutionToken): preHandlerHookHandler => {
+      return async (req) => {
+        const headerVal = req.headers["x-execution-token"];
+        const token = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+        if (typeof token !== "string" || token.length === 0) {
+          throw errors.unauthenticated("Missing X-Execution-Token header");
+        }
+        const ctx = await resolve(token);
+        assertTokenBoundToRoute(req.params, ctx);
+        req.executionContext = ctx;
+      };
+    },
+  );
 };
 
 export default fp(plugin, {

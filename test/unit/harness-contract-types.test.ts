@@ -8,7 +8,8 @@
  *    or a field of the schema drifts from the contract, and
  *    `BackendOpenApiAssertions` does the same against the backend's own
  *    OpenAPI (src/types/api.ts);
- *  - run time: payloads typed by the contract must parse with the schema.
+ *  - run time: payloads typed by the contract must parse with the schema,
+ *    and payloads outside its limits must not.
  */
 import { describe, expect, it } from "vitest";
 import type { z } from "zod";
@@ -21,9 +22,13 @@ import {
 import {
   CompleteCallbackSchema,
   type ProposalSchema,
+  StatusCallbackSchema,
+  TraceEntrySchema,
+  TracesCallbackSchema,
+  type TracesCallbackAnswer,
 } from "@/integration/harness-callbacks.schema.js";
 import type { components as BackendApi } from "@/types/api.js";
-import type { components } from "@/types/harness-contract.js";
+import type { components, operations } from "@/types/harness-contract.js";
 
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -200,5 +205,188 @@ describe("agent profiles typed by the harness contract", () => {
       complaint: "human",
     };
     expect(checkAgentProfiles({ agents: { attendant: profile }, routing }).issues).toEqual([]);
+  });
+});
+
+// --- Trace entries and the status body (harness contract 1.2.0) -------------
+
+type ContractTrace = components["schemas"]["TraceEntry"];
+type ContractTracesBody = operations["sendTrace"]["requestBody"]["content"]["application/json"];
+type ContractTracesAnswer =
+  operations["sendTrace"]["responses"][200]["content"]["application/json"];
+type ContractStatusBody = operations["updateStatus"]["requestBody"]["content"]["application/json"];
+// `attempt` has a default, so what the harness may send is the input type.
+type BackendTraceIn = z.input<typeof TraceEntrySchema>;
+type BackendTrace = z.output<typeof TraceEntrySchema>;
+type BackendTracesBody = z.input<typeof TracesCallbackSchema>;
+type BackendStatusIn = z.input<typeof StatusCallbackSchema>;
+
+export type TraceContractAssertions = [
+  // Same fields, same optionality, same types, same `type` values.
+  Expect<Equal<ContractTrace, BackendTraceIn>>,
+  Expect<Equal<ContractTrace["type"], BackendTrace["type"]>>,
+  Expect<Equal<ContractTrace["usage"], BackendTraceIn["usage"]>>,
+  // Once parsed, every entry belongs to an attempt.
+  Expect<Equal<BackendTrace["attempt"], number>>,
+  // Every body the harness may send passes the list check.
+  Expect<ContractTracesBody extends BackendTracesBody ? true : false>,
+  // The route answers both fields of the contract's 200 (optional there only
+  // because a backend before 1.2.0 answers `accepted` alone), and nothing else.
+  Expect<Equal<Required<ContractTracesAnswer>, TracesCallbackAnswer>>,
+  Expect<TracesCallbackAnswer extends ContractTracesAnswer ? true : false>,
+];
+
+export type StatusContractAssertions = [
+  // The backend accepts at least the statuses the contract declares (it also
+  // keeps `paused` and `cancelled`, which the contract does not send).
+  Expect<ContractStatusBody["status"] extends BackendStatusIn["status"] ? true : false>,
+  Expect<Equal<ContractStatusBody["attempt"], BackendStatusIn["attempt"]>>,
+  Expect<Equal<ContractStatusBody["failedReason"], BackendStatusIn["failedReason"]>>,
+];
+
+const step110: ContractTrace = {
+  step: 0,
+  type: "observation",
+  content: "Found 3 free slots tomorrow.",
+  timestamp: "2026-04-05T10:30:00.000Z",
+};
+
+const fullStep: ContractTrace = {
+  step: 2,
+  type: "llm",
+  content: "The model asked for the calendar tool.",
+  timestamp: "2026-04-05T10:30:01.250Z",
+  name: "reason",
+  attempt: 2,
+  duration_ms: 840,
+  model: "example/model-small",
+  usage: { prompt_tokens: 1200, completion_tokens: 85 },
+  cost_usd_micros: 231,
+  input: { messages: 4 },
+  output: { tool: "read-calendar" },
+  is_error: false,
+};
+
+const traceTypes: Array<ContractTrace["type"]> = [
+  "thought",
+  "action",
+  "observation",
+  "classification",
+  "retrieval",
+  "llm",
+  "tool_call",
+  "outcome",
+];
+
+describe("harness contract: trace entry", () => {
+  it("accepts a 1.1.0 entry with only the four required fields, as attempt 1", () => {
+    const parsed = TraceEntrySchema.safeParse(step110);
+    expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+    expect(parsed.data?.attempt).toBe(1);
+  });
+
+  it("accepts an entry with every optional field and keeps them", () => {
+    const parsed = TraceEntrySchema.safeParse(fullStep);
+    expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+    expect(parsed.data).toEqual(fullStep);
+  });
+
+  it.each(traceTypes)("accepts the type %s", (type) => {
+    expect(TraceEntrySchema.safeParse({ ...step110, type }).success).toBe(true);
+  });
+
+  it("accepts content of exactly 2000 characters", () => {
+    expect(TraceEntrySchema.safeParse({ ...step110, content: "x".repeat(2000) }).success).toBe(
+      true,
+    );
+  });
+
+  it("drops a field the contract does not declare instead of refusing the entry", () => {
+    const parsed = TraceEntrySchema.safeParse({ ...step110, future_field: "x" });
+    expect(parsed.success).toBe(true);
+    expect(parsed.data).not.toHaveProperty("future_field");
+  });
+
+  it.each([
+    ["attempt 0", { ...step110, attempt: 0 }],
+    ["an unknown type", { ...step110, type: "daydream" }],
+    ["content of 2001 characters", { ...step110, content: "x".repeat(2001) }],
+    ["a negative token count", { ...step110, usage: { prompt_tokens: -1 } }],
+    ["a negative step", { ...step110, step: -1 }],
+    ["a name of 121 characters", { ...step110, name: "x".repeat(121) }],
+    ["a timestamp that is not a date-time", { ...step110, timestamp: "yesterday" }],
+    ["a missing required field", { step: 0, type: "thought", content: "x" }],
+  ])("refuses %s", (_label, entry) => {
+    expect(TraceEntrySchema.safeParse(entry).success).toBe(false);
+  });
+});
+
+describe("harness contract: /traces body", () => {
+  it("accepts a contract-shaped body", () => {
+    const body: ContractTracesBody = { traces: [step110, fullStep] };
+    expect(TracesCallbackSchema.safeParse(body).success).toBe(true);
+  });
+
+  it("accepts 100 entries without validating each one (the route does)", () => {
+    const parsed = TracesCallbackSchema.safeParse({
+      traces: Array.from({ length: 100 }, () => ({ type: "daydream" })),
+    });
+    expect(parsed.success).toBe(true);
+  });
+
+  it("refuses more than 100 entries", () => {
+    expect(
+      TracesCallbackSchema.safeParse({ traces: Array.from({ length: 101 }, () => step110) })
+        .success,
+    ).toBe(false);
+  });
+
+  it("refuses traces that are not a list", () => {
+    expect(TracesCallbackSchema.safeParse({ traces: step110 }).success).toBe(false);
+  });
+});
+
+describe("harness contract: /status body", () => {
+  const bodies: Array<[string, ContractStatusBody]> = [
+    ["running (1.1.0)", { status: "running" }],
+    ["running with its attempt (1.2.0)", { status: "running", attempt: 2 }],
+    [
+      "dead_letter",
+      {
+        status: "dead_letter",
+        action: "retry_exhausted",
+        failedReason: "callback /complete failed: 503 Service Unavailable",
+        attemptsMade: 7,
+      },
+    ],
+  ];
+
+  it.each(bodies)("accepts a contract-shaped body: %s", (_label, body) => {
+    const parsed = StatusCallbackSchema.safeParse(body);
+    expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+  });
+
+  it("keeps the attempt and the failure reason", () => {
+    const parsed = StatusCallbackSchema.parse({
+      status: "dead_letter",
+      attempt: 7,
+      failedReason: "timeout",
+    });
+    expect(parsed).toMatchObject({ attempt: 7, failedReason: "timeout" });
+  });
+
+  it("accepts a dead_letter whose failure reason is very long", () => {
+    const parsed = StatusCallbackSchema.safeParse({
+      status: "dead_letter",
+      failedReason: "x".repeat(20_000),
+    });
+    expect(parsed.success).toBe(true);
+  });
+
+  it.each([
+    ["attempt 0", { status: "running", attempt: 0 }],
+    ["a fractional attempt", { status: "running", attempt: 1.5 }],
+  ])("refuses %s", (_label, body) => {
+    expect(StatusCallbackSchema.safeParse(body).success).toBe(false);
   });
 });

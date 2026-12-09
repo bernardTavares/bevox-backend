@@ -24,6 +24,7 @@ export * from "./ingestion.js";
 export * from "./buffer_windows.js";
 export * from "./executions.js";
 export * from "./execution_traces.js";
+export * from "./execution_attempts.js";
 export * from "./audit.js";
 export * from "./staff.js";
 export * from "./staff_manual_actions.js";

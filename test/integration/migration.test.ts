@@ -59,6 +59,21 @@ function databaseUrl(database: string): string {
   )}/${database}`;
 }
 
+/** A copy of the migrations folder whose journal stops before `tag`. */
+function migrationsBefore(tag: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "bevox-migrations-"));
+  cpSync("./db/migrations", dir, { recursive: true });
+  const journalPath = join(dir, "meta", "_journal.json");
+  const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
+    entries: Array<{ idx: number; tag: string }>;
+  };
+  const stop = journal.entries.findIndex((e) => e.tag === tag);
+  expect(stop, `migration ${tag} is not in the journal`).toBeGreaterThan(0);
+  journal.entries = journal.entries.slice(0, stop);
+  writeFileSync(journalPath, JSON.stringify(journal));
+  return dir;
+}
+
 beforeAll(async () => {
   container = await new GenericContainer(PG_IMAGE)
     .withEnvironment({
@@ -161,21 +176,6 @@ describe("0022 links past executions to their window", () => {
   const BACKFILL_TAG = "0022_executions_buffer_window_backfill";
   const BACKFILL_DB = "bevox_backfill_test";
 
-  /** A copy of the migrations folder whose journal stops before `tag`. */
-  function migrationsBefore(tag: string): string {
-    const dir = mkdtempSync(join(tmpdir(), "bevox-migrations-"));
-    cpSync("./db/migrations", dir, { recursive: true });
-    const journalPath = join(dir, "meta", "_journal.json");
-    const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
-      entries: Array<{ idx: number; tag: string }>;
-    };
-    const stop = journal.entries.findIndex((e) => e.tag === tag);
-    expect(stop, `migration ${tag} is not in the journal`).toBeGreaterThan(0);
-    journal.entries = journal.entries.slice(0, stop);
-    writeFileSync(journalPath, JSON.stringify(journal));
-    return dir;
-  }
-
   it("gives a dispatched execution and its replay the window that points at the execution", async () => {
     await pool.query(`CREATE DATABASE ${BACKFILL_DB}`);
     const backfillPool = new pg.Pool({ connectionString: databaseUrl(BACKFILL_DB), max: 2 });
@@ -248,5 +248,132 @@ describe("0022 links past executions to their window", () => {
       rmSync(before, { recursive: true, force: true });
       await backfillPool.end();
     }
+  });
+});
+
+describe("0023 stores trace steps once per execution, attempt and step", () => {
+  const TRACES_TAG = "0023_execution_traces_steps";
+  const TRACES_DB = "bevox_traces_test";
+
+  it("the unique index is partial: only rows with step_at", async () => {
+    const { rows } = await pool.query<{ indexdef: string; indisunique: boolean }>(
+      `SELECT i.indexdef, x.indisunique
+         FROM pg_indexes i
+         JOIN pg_class c ON c.relname = i.indexname
+         JOIN pg_index x ON x.indexrelid = c.oid
+        WHERE i.indexname = 'execution_traces_step_uniq'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.indisunique).toBe(true);
+    expect(rows[0]!.indexdef).toMatch(/\(execution_id, attempt_number, step_index\)/);
+    expect(rows[0]!.indexdef).toMatch(/WHERE \(?step_at IS NOT NULL\)?/i);
+  });
+
+  it("applies on a table that already holds traces of one execution", async () => {
+    await pool.query(`CREATE DATABASE ${TRACES_DB}`);
+    const tracesPool = new pg.Pool({ connectionString: databaseUrl(TRACES_DB), max: 2 });
+    const before = migrationsBefore(TRACES_TAG);
+    try {
+      const db = drizzle(tracesPool);
+      await migrate(db, { migrationsFolder: before });
+
+      const ids = (
+        await tracesPool.query<Record<"org" | "customer" | "conversation" | "exec", string>>(
+          `SELECT uuid_generate_v7() AS org, uuid_generate_v7() AS customer,
+                  uuid_generate_v7() AS conversation, uuid_generate_v7() AS exec`,
+        )
+      ).rows[0]!;
+      await tracesPool.query(
+        `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+         VALUES ($1,'Org Traces','Org Traces','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+        [ids.org],
+      );
+      await tracesPool.query(
+        `INSERT INTO customers (id, organization_id, full_name) VALUES ($1,$2,'Test Customer')`,
+        [ids.customer, ids.org],
+      );
+      await tracesPool.query(
+        `INSERT INTO conversations (id, organization_id, customer_id, status, current_owner_type)
+         VALUES ($1,$2,$3,'open','ai')`,
+        [ids.conversation, ids.org, ids.customer],
+      );
+      await tracesPool.query(
+        `INSERT INTO executions
+           (id, organization_id, conversation_id, execution_mode, status,
+            execution_token_hash, processing_endpoint_url, processing_timeout_ms)
+         VALUES ($1,$2,$3,'autonomous_supervised','done',$4,'http://h.local',120000)`,
+        [ids.exec, ids.org, ids.conversation, "d".repeat(64)],
+      );
+      // Two traces of one execution, as written before the steps were numbered.
+      for (let i = 0; i < 2; i++) {
+        await tracesPool.query(
+          `INSERT INTO execution_traces
+             (id, execution_id, organization_id, step_type, step_name, duration_ms)
+           VALUES (uuid_generate_v7(), $1, $2, 'thought', 'unknown', 0)`,
+          [ids.exec, ids.org],
+        );
+      }
+
+      await migrate(db, { migrationsFolder: "./db/migrations" });
+
+      const traces = await tracesPool.query(
+        `SELECT step_index, attempt_number, is_error, step_at FROM execution_traces`,
+      );
+      expect(traces.rows).toEqual([
+        { step_index: 0, attempt_number: 1, is_error: false, step_at: null },
+        { step_index: 0, attempt_number: 1, is_error: false, step_at: null },
+      ]);
+      const execution = await tracesPool.query(
+        `SELECT rejected_trace_count FROM executions WHERE id = $1`,
+        [ids.exec],
+      );
+      expect(execution.rows).toEqual([{ rejected_trace_count: 0 }]);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await tracesPool.end();
+    }
+  });
+});
+
+describe("0024 records each attempt of an execution once", () => {
+  it("execution_attempts is unique per execution and attempt number", async () => {
+    const { rows } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes WHERE indexname = 'execution_attempts_number_uniq'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.indexdef).toContain("UNIQUE");
+    expect(rows[0]!.indexdef).toMatch(/\(execution_id, attempt_number\)/);
+  });
+
+  it("an attempt goes with its execution and its organization", async () => {
+    const { rows } = await pool.query<{ column: string; target: string; on_delete: string }>(
+      `SELECT kcu.column_name AS column, ccu.table_name AS target, rc.delete_rule AS on_delete
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name
+         JOIN information_schema.constraint_column_usage ccu
+           ON ccu.constraint_name = tc.constraint_name
+         JOIN information_schema.referential_constraints rc
+           ON rc.constraint_name = tc.constraint_name
+        WHERE tc.table_name = 'execution_attempts' AND tc.constraint_type = 'FOREIGN KEY'
+        ORDER BY kcu.column_name`,
+    );
+    expect(rows).toEqual([
+      { column: "execution_id", target: "executions", on_delete: "CASCADE" },
+      { column: "organization_id", target: "organizations", on_delete: "CASCADE" },
+    ]);
+  });
+
+  it("a new attempt is open: outcome running, no end", async () => {
+    const { rows } = await pool.query<{ column_name: string; column_default: string | null }>(
+      `SELECT column_name, column_default FROM information_schema.columns
+        WHERE table_name = 'execution_attempts'
+          AND column_name IN ('outcome', 'ended_at', 'error_summary')
+        ORDER BY column_name`,
+    );
+    expect(rows).toEqual([
+      { column_name: "ended_at", column_default: null },
+      { column_name: "error_summary", column_default: null },
+      { column_name: "outcome", column_default: "'running'::text" },
+    ]);
   });
 });

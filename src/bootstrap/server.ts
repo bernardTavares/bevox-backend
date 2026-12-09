@@ -30,6 +30,7 @@ import errorHandlerPlugin from "@/plugins/error-handler.js";
 import executionToken, {
   setExecutionTokenLookup,
   setExecutionTokenLookupAnyStatus,
+  setExecutionTokenLookupForTraces,
 } from "@/plugins/execution-token.js";
 import idempotency from "@/plugins/idempotency.js";
 import rateLimit from "@/plugins/rate-limit.js";
@@ -67,6 +68,7 @@ import { harnessCallbackRoutes } from "@/integration/harness-callbacks.routes.js
 import {
   findExecutionIdByTokenHash,
   findExecutionIdByTokenHashAnyStatus,
+  findExecutionIdByTokenHashForTraces,
 } from "@/integration/harness-callbacks.repository.js";
 
 import { registerOpenApiDocs } from "@/bootstrap/openapi-docs.js";
@@ -142,6 +144,7 @@ export async function buildServer(): Promise<FastifyInstance> {
   // execution_id lookup against executions.execution_token_hash.
   setExecutionTokenLookup(findExecutionIdByTokenHash);
   setExecutionTokenLookupAnyStatus(findExecutionIdByTokenHashAnyStatus);
+  setExecutionTokenLookupForTraces(findExecutionIdByTokenHashForTraces);
 
   // -------------------------------------------------------------------------
   // Hooks: request context (AsyncLocalStorage) + response headers
