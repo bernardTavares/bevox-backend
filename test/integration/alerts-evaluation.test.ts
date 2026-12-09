@@ -258,7 +258,7 @@ async function insertOpenWindow(openedAt: Date): Promise<string> {
   await pool.query(
     `INSERT INTO buffer_windows
        (id, organization_id, conversation_id, conversation_key, window_sequence, state,
-        opened_at, message_count)
+        created_at, message_count)
      VALUES ($1,$2,$3,$4,1,'open',$5,1)`,
     [id, orgA.id, orgA.conversationId, `test-key-${id}`, openedAt.toISOString()],
   );

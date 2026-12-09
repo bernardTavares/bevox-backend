@@ -205,13 +205,14 @@ export async function readHarnessDown(
 
 /**
  * The open windows: the age in whole minutes of the oldest one, and how many
- * are older than the threshold.
+ * are older than the threshold. A window's opening time is its `created_at`
+ * column (the staff reads show it as `opened_at`).
  */
 export async function readStuckWindows(rule: AlertRuleRow, now: Date): Promise<Observed> {
   const res = await getDb().execute(
     sql`SELECT MAX(age_minutes)::int AS oldest_age_minutes,
                COUNT(*) FILTER (WHERE age_minutes > ${rule.threshold})::int AS stuck_windows
-          FROM (SELECT GREATEST(0, floor(extract(epoch FROM (${now.toISOString()}::timestamptz - opened_at)) / 60))
+          FROM (SELECT GREATEST(0, floor(extract(epoch FROM (${now.toISOString()}::timestamptz - created_at)) / 60))
                          AS age_minutes
                   FROM buffer_windows
                  WHERE state = 'open') AS open_windows`,
