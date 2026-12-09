@@ -12,6 +12,7 @@
 import { sql } from "drizzle-orm";
 
 import type { getDb } from "@/db/client.js";
+import { errors } from "@/shared/errors.js";
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -69,6 +70,62 @@ export interface OrganizationPartnerRow {
 }
 
 // ---------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------
+
+type Raw = Record<string, unknown>;
+
+/**
+ * A raw query returns a timestamptz column as the driver's text, not as a
+ * Date. The rows of this module are converted here, so the types above hold.
+ */
+function asDate(value: unknown): Date {
+  const date = value instanceof Date ? value : new Date(String(value));
+  if (Number.isNaN(date.getTime())) throw errors.internal("partners: unexpected timestamp value");
+  return date;
+}
+
+function asDateOrNull(value: unknown): Date | null {
+  return value === null || value === undefined ? null : asDate(value);
+}
+
+function toPartnerRow(row: unknown): PartnerRow | null {
+  if (!row) return null;
+  const r = row as Raw;
+  return {
+    id: String(r["id"]),
+    public_id: String(r["public_id"]),
+    name: String(r["name"]),
+    status: r["status"] as PartnerStatus,
+    created_at: asDate(r["created_at"]),
+    updated_at: asDate(r["updated_at"]),
+  };
+}
+
+function toCredentialSummaryRow(row: unknown): PartnerCredentialSummaryRow | null {
+  if (!row) return null;
+  const r = row as Raw;
+  return {
+    id: String(r["id"]),
+    key_prefix: String(r["key_prefix"]),
+    label: r["label"] === null || r["label"] === undefined ? null : String(r["label"]),
+    created_at: asDate(r["created_at"]),
+    last_used_at: asDateOrNull(r["last_used_at"]),
+    revoked_at: asDateOrNull(r["revoked_at"]),
+  };
+}
+
+function toOriginRow(row: unknown): PartnerOriginRow | null {
+  if (!row) return null;
+  const r = row as Raw;
+  return { id: String(r["id"]), origin: String(r["origin"]), created_at: asDate(r["created_at"]) };
+}
+
+function present<T>(rows: Array<T | null>): T[] {
+  return rows.filter((row): row is T => row !== null);
+}
+
+// ---------------------------------------------------------------------------
 // Partners
 // ---------------------------------------------------------------------------
 
@@ -83,12 +140,12 @@ export async function insertPartner(
         ON CONFLICT (public_id) DO NOTHING
         RETURNING ${PARTNER_COLUMNS}`,
   );
-  return (res.rows[0] as unknown as PartnerRow | undefined) ?? null;
+  return toPartnerRow(res.rows[0]);
 }
 
 export async function getPartnerById(db: PartnerDbOrTx, id: string): Promise<PartnerRow | null> {
   const res = await db.execute(sql`SELECT ${PARTNER_COLUMNS} FROM partners WHERE id = ${id}`);
-  return (res.rows[0] as unknown as PartnerRow | undefined) ?? null;
+  return toPartnerRow(res.rows[0]);
 }
 
 export async function getPartnerByPublicId(
@@ -98,7 +155,7 @@ export async function getPartnerByPublicId(
   const res = await db.execute(
     sql`SELECT ${PARTNER_COLUMNS} FROM partners WHERE public_id = ${publicId}`,
   );
-  return (res.rows[0] as unknown as PartnerRow | undefined) ?? null;
+  return toPartnerRow(res.rows[0]);
 }
 
 /** Sets the partner's status. Returns the row, or null when there is no such partner. */
@@ -114,7 +171,7 @@ export async function updatePartnerStatus(
          WHERE id = ${id}
      RETURNING ${PARTNER_COLUMNS}`,
   );
-  return (res.rows[0] as unknown as PartnerRow | undefined) ?? null;
+  return toPartnerRow(res.rows[0]);
 }
 
 // ---------------------------------------------------------------------------
@@ -132,7 +189,7 @@ export async function insertCredential(
         ON CONFLICT (key_prefix) DO NOTHING
         RETURNING ${CREDENTIAL_SUMMARY_COLUMNS}`,
   );
-  return (res.rows[0] as unknown as PartnerCredentialSummaryRow | undefined) ?? null;
+  return toCredentialSummaryRow(res.rows[0]);
 }
 
 /**
@@ -149,7 +206,7 @@ export async function revokeCredentialByPrefix(
          WHERE key_prefix = ${prefix}
      RETURNING ${CREDENTIAL_SUMMARY_COLUMNS}`,
   );
-  return (res.rows[0] as unknown as PartnerCredentialSummaryRow | undefined) ?? null;
+  return toCredentialSummaryRow(res.rows[0]);
 }
 
 /**
@@ -169,7 +226,16 @@ export async function findActiveCredentialByPrefix(
           JOIN partners p ON p.id = c.partner_id
          WHERE c.key_prefix = ${prefix}`,
   );
-  return (res.rows[0] as unknown as PartnerCredentialLookupRow | undefined) ?? null;
+  const row = res.rows[0] as Raw | undefined;
+  if (!row) return null;
+  return {
+    credential_id: String(row["credential_id"]),
+    key_hash: String(row["key_hash"]),
+    revoked_at: asDateOrNull(row["revoked_at"]),
+    partner_id: String(row["partner_id"]),
+    partner_public_id: String(row["partner_public_id"]),
+    partner_status: row["partner_status"] as PartnerStatus,
+  };
 }
 
 /** The partner's credentials, oldest first, without their hashes. */
@@ -183,7 +249,7 @@ export async function listCredentials(
          WHERE partner_id = ${partnerId}
          ORDER BY created_at, id`,
   );
-  return res.rows as unknown as PartnerCredentialSummaryRow[];
+  return present(res.rows.map(toCredentialSummaryRow));
 }
 
 // ---------------------------------------------------------------------------
@@ -201,7 +267,7 @@ export async function insertOrigin(
         ON CONFLICT (partner_id, origin) DO NOTHING
         RETURNING id, origin, created_at`,
   );
-  return (res.rows[0] as unknown as PartnerOriginRow | undefined) ?? null;
+  return toOriginRow(res.rows[0]);
 }
 
 /** Removes an origin of the partner. Returns false when the partner did not have it. */
@@ -229,7 +295,7 @@ export async function listOrigins(
          WHERE partner_id = ${partnerId}
          ORDER BY created_at, id`,
   );
-  return res.rows as unknown as PartnerOriginRow[];
+  return present(res.rows.map(toOriginRow));
 }
 
 // ---------------------------------------------------------------------------
