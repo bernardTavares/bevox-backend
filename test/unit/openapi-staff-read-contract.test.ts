@@ -32,6 +32,17 @@ import type {
   StaffWindowDetailSchema,
   StaffWindowSummarySchema,
 } from "@/modules/staff-ops/read.schemas.js";
+import type {
+  alertRuleUpdateBodySchema,
+  StaffAlertChannelSchema,
+  StaffAlertDeliverySchema,
+  StaffAlertRuleChangeSchema,
+  StaffAlertRuleEnvelopeSchema,
+  StaffAlertRuleListSchema,
+  StaffAlertRuleSchema,
+  StaffAlertSchema,
+  StaffAlertTestResultSchema,
+} from "@/modules/alerts/schemas.js";
 import type { StaffMe } from "@/modules/auth/schemas.js";
 import type { components } from "@/types/api.js";
 
@@ -44,6 +55,7 @@ const ROUTE_FILES = [
   "src/modules/staff-ops/actions.routes.ts",
   "src/modules/staff-ops/realtime.routes.ts",
   "src/modules/auth/routes.ts",
+  "src/modules/alerts/routes.ts",
 ];
 const STAFF_PREFIX = "/api/v1/staff";
 
@@ -83,9 +95,11 @@ describe("openapi contract — staff routes", () => {
   const routes = staffRoutesInCode();
 
   it("finds the staff routes in the code", () => {
-    // 14 reads, 7 actions, 1 event stream, 6 in the auth module.
-    expect(routes.length).toBeGreaterThanOrEqual(28);
+    // 14 reads, 7 actions, 1 event stream, 6 in the auth module, 4 in the alerts module.
+    expect(routes.length).toBeGreaterThanOrEqual(32);
     expect(routes).toContainEqual({ method: "get", path: `${STAFF_PREFIX}/harness-health` });
+    expect(routes).toContainEqual({ method: "get", path: `${STAFF_PREFIX}/alerts` });
+    expect(routes).toContainEqual({ method: "patch", path: `${STAFF_PREFIX}/alert-rules/{id}` });
   });
 
   it("declares every staff route of the code, with its method", () => {
@@ -141,6 +155,16 @@ describe("openapi contract — staff routes", () => {
       "StaffDispatchQueue",
       "StaffMe",
       "StaffLogout",
+      "StaffAlert",
+      "StaffAlertDelivery",
+      "StaffAlertPage",
+      "StaffAlertRule",
+      "StaffAlertRuleChange",
+      "StaffAlertChannel",
+      "StaffAlertRuleList",
+      "StaffAlertRuleEnvelope",
+      "StaffAlertRuleUpdate",
+      "StaffAlertTestResult",
     ]) {
       expect(yaml, name).toMatch(new RegExp(`^ {4}${name}:\\s*$`, "m"));
     }
@@ -156,6 +180,9 @@ describe("openapi contract — staff routes", () => {
     expect(types).toContain("StaffExecutionAttempt");
     expect(types).toContain('"/api/v1/staff/harness-health"');
     expect(types).toContain("StaffHarnessHealth");
+    expect(types).toContain('"/api/v1/staff/alerts"');
+    expect(types).toContain('"/api/v1/staff/alert-rules/{id}/test"');
+    expect(types).toContain("StaffAlertRule");
   });
 
   it("declares the harness health read with no parameters, 503 included", () => {
@@ -259,4 +286,14 @@ export type StaffReadAssertions = [
   Expect<Same<Api["StaffDispatchQueue"], z.infer<typeof StaffDispatchQueueSchema>>>,
   Expect<Same<Api["StaffHarnessHealth"], z.infer<typeof StaffHarnessHealthSchema>>>,
   Expect<Same<Api["StaffMe"], StaffMe>>,
+  Expect<Same<Api["StaffAlertDelivery"], z.infer<typeof StaffAlertDeliverySchema>>>,
+  Expect<Same<Api["StaffAlert"], z.infer<typeof StaffAlertSchema>>>,
+  Expect<Same<Api["StaffAlertRuleChange"], z.infer<typeof StaffAlertRuleChangeSchema>>>,
+  Expect<Same<Api["StaffAlertRule"], z.infer<typeof StaffAlertRuleSchema>>>,
+  Expect<Same<Api["StaffAlertChannel"], z.infer<typeof StaffAlertChannelSchema>>>,
+  Expect<Same<Api["StaffAlertRuleList"], z.infer<typeof StaffAlertRuleListSchema>>>,
+  Expect<Same<Api["StaffAlertRuleEnvelope"], z.infer<typeof StaffAlertRuleEnvelopeSchema>>>,
+  Expect<Same<Api["StaffAlertTestResult"], z.infer<typeof StaffAlertTestResultSchema>>>,
+  // The request body of PATCH /alert-rules/{id}.
+  Expect<Same<Api["StaffAlertRuleUpdate"], z.input<typeof alertRuleUpdateBodySchema>>>,
 ];

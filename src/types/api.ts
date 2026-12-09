@@ -1427,6 +1427,205 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/staff/alerts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the platform alerts (paginated)
+         * @description Open and resolved alerts, newest opening first; a pending alert is
+         *     never listed. Each alert carries its deliveries, oldest first. The
+         *     number of open alerts is `pagination.total` of `status=open`. Any
+         *     staff role.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Without it, open and resolved. */
+                    status?: "open" | "resolved";
+                    rule_kind?: "dead_letter_spike" | "error_rate" | "harness_down" | "stuck_window";
+                    organization_id?: string;
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of alerts */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffAlertPage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/alert-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the alert rules and the channels
+         * @description The four rules (a missing one is created with its defaults first),
+         *     each with its latest change, and whether each channel is configured.
+         *     Any staff role.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The rules and the channels */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffAlertRuleList"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/alert-rules/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Change an alert rule (bevox_admin)
+         * @description Changes the fields sent. The rule and one `updated` row of the rule's
+         *     change log (who, the reason, the fields before and after) are written
+         *     in one transaction; nothing is written when the body is refused.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffAlertRuleUpdate"];
+                };
+            };
+            responses: {
+                /** @description The rule as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffAlertRuleEnvelope"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        trace?: never;
+    };
+    "/api/v1/staff/alert-rules/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send a test notice of an alert rule (bevox_admin)
+         * @description Sends a notice marked as a test to each channel of the rule. A channel
+         *     without its configuration answers `not_configured` and nothing is
+         *     sent to it; a failed send answers `failed` with its short code and
+         *     does not fail the call. Each delivery and one `test_sent` row of the
+         *     rule's change log are stored. The reason is stored with the change.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffOpsActionBody"];
+                };
+            };
+            responses: {
+                /** @description One delivery per channel of the rule */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffAlertTestResult"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/webhooks/clerk": {
         parameters: {
             query?: never;
@@ -5319,6 +5518,152 @@ export interface components {
              * @description Last completion of any execution, in any organization; null when none has completed.
              */
             last_completed_at: string | null;
+        };
+        /**
+         * @description One attempt to notify one channel of an alert (`fired` or `resolved`)
+         *     or of a rule's test notice (`test`). Never holds a URL, a token or a
+         *     secret.
+         */
+        StaffAlertDelivery: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            kind: "fired" | "resolved" | "test";
+            /** @enum {string} */
+            channel: "telegram" | "webhook";
+            /** @description From 1 */
+            attempt: number;
+            /**
+             * @description `suppressed`: a `fired` notice inside the rule's minimum interval
+             *     since the last one sent; `not_configured`: the channel has no
+             *     configuration, nothing was sent.
+             * @enum {string}
+             */
+            status: "sent" | "failed" | "suppressed" | "not_configured";
+            /** @description Short code of a failed send (`HTTP 500`, `timeout`, `network`); null otherwise. */
+            error: string | null;
+            /** Format: date-time */
+            created_at: string;
+        };
+        /**
+         * @description A platform alert, open or resolved (a pending alert is never listed).
+         *     The value, threshold and window are the ones of the moment it opened.
+         */
+        StaffAlert: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            rule_id: string;
+            /** @enum {string} */
+            rule_kind: "dead_letter_spike" | "error_rate" | "harness_down" | "stuck_window";
+            /** @enum {string} */
+            scope: "platform" | "organization";
+            /**
+             * Format: uuid
+             * @description Null on a platform alert.
+             */
+            organization_id: string | null;
+            /** @description Null on a platform alert. */
+            organization_name: string | null;
+            /** @enum {string} */
+            status: "open" | "resolved";
+            /** @description The value measured when the alert opened, in `threshold_unit`. */
+            value: number;
+            threshold: number;
+            /** @enum {string} */
+            threshold_unit: "count" | "percent" | "evaluations" | "minutes";
+            window_minutes: number | null;
+            total_executions: number | null;
+            error_executions: number | null;
+            stuck_windows: number | null;
+            /** Format: date-time */
+            opened_at: string;
+            /** Format: date-time */
+            resolved_at: string | null;
+            /** @description The value when the alert closed, if it was measured. */
+            resolved_value: number | null;
+            /**
+             * @description `rule_disabled`: the rule was turned off while the alert was open
+             *     (no notice is sent). Null while open.
+             * @enum {string|null}
+             */
+            resolution: "condition_cleared" | "rule_disabled" | null;
+            /** @description Oldest first. */
+            deliveries: components["schemas"]["StaffAlertDelivery"][];
+        };
+        StaffAlertPage: {
+            data: components["schemas"]["StaffAlert"][];
+            pagination: components["schemas"]["StaffPagination"];
+        };
+        /** @description The latest edit (`updated`) or test notice (`test_sent`) of a rule. */
+        StaffAlertRuleChange: {
+            /** @enum {string} */
+            action: "updated" | "test_sent";
+            actor_staff_id: string;
+            reason: string;
+            /** Format: date-time */
+            created_at: string;
+        };
+        /**
+         * @description One alert rule (one per kind). The scope and the unit of the
+         *     threshold belong to the kind.
+         */
+        StaffAlertRule: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            kind: "dead_letter_spike" | "error_rate" | "harness_down" | "stuck_window";
+            /** @enum {string} */
+            scope: "platform" | "organization";
+            enabled: boolean;
+            threshold: number;
+            /** @enum {string} */
+            threshold_unit: "count" | "percent" | "evaluations" | "minutes";
+            /** @description Null when the kind has no counting window. */
+            window_minutes: number | null;
+            /** @description Minimum number of executions; `error_rate` only, null otherwise. */
+            min_sample: number | null;
+            /** @description Where a notice goes; empty when the alert shows in the console only. */
+            channels: ("telegram" | "webhook")[];
+            min_interval_minutes: number;
+            /** Format: date-time */
+            updated_at: string;
+            /** @description Null when the rule never changed. */
+            last_change: components["schemas"]["StaffAlertRuleChange"] | null;
+        };
+        StaffAlertChannel: {
+            /** @enum {string} */
+            channel: "telegram" | "webhook";
+            /** @description Whether the environment holds the channel's configuration. */
+            configured: boolean;
+        };
+        StaffAlertRuleList: {
+            rules: components["schemas"]["StaffAlertRule"][];
+            /** @description Telegram, then webhook. */
+            channels: components["schemas"]["StaffAlertChannel"][];
+        };
+        StaffAlertRuleEnvelope: {
+            rule: components["schemas"]["StaffAlertRule"];
+        };
+        /**
+         * @description The reason and at least one other field. `threshold` is at most 100
+         *     when the kind's unit is `percent` and at most 10 when it is
+         *     `evaluations`. `window_minutes` is refused on a kind without a window
+         *     and `min_sample` on any kind but `error_rate`.
+         */
+        StaffAlertRuleUpdate: {
+            /** @description Required; stored with the change. Blank is refused. */
+            reason: string;
+            enabled?: boolean;
+            threshold?: number;
+            window_minutes?: number;
+            min_sample?: number;
+            channels?: ("telegram" | "webhook")[];
+            min_interval_minutes?: number;
+        };
+        StaffAlertTestResult: {
+            /** @description One per channel of the rule, telegram then webhook. */
+            deliveries: components["schemas"]["StaffAlertDelivery"][];
         };
         MetaApiEventEnvelope: {
             /**
