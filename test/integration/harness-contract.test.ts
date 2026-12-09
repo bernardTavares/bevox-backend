@@ -1058,6 +1058,22 @@ describe("conversation ownership gates the dispatch", () => {
     });
   });
 
+  it("links the execution it dispatches to the window it cut off", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 1);
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+
+    await runCutoff(windowId, c.conversationId);
+
+    const r = await pool.query<{ id: string; buffer_window_id: string | null }>(
+      `SELECT id, buffer_window_id FROM executions WHERE conversation_id = $1`,
+      [c.conversationId],
+    );
+    expect(r.rows).toHaveLength(1);
+    expect(r.rows[0]!.buffer_window_id).toBe(windowId);
+    expect(r.rows[0]!.id).toBe(await activeExecutionOf(c.conversationId));
+  });
+
   it("claimPipelineForCutoff refuses a conversation the AI does not own, even with a free guard", async () => {
     const { claimPipelineForCutoff } = await import("@/modules/orchestration/repository.js");
     const c = await seedConversation({ owner: "queue" });
@@ -1480,6 +1496,38 @@ describe("staff: who owns the conversation", () => {
 
     expect(res.statusCode, res.body).toBe(200);
     expect(await ownerOf(c.conversationId)).toEqual({ status: "open", current_owner_type: "ai" });
+  });
+
+  it("a staff replay answers the same window as the execution it replays", async () => {
+    const c = await seedConversation({ owner: "ai" });
+    await seedMessages(c.conversationKey, 1);
+    const windowId = await seedOpenWindow(c.conversationId, c.conversationKey);
+    const e = await seedGuardedExecution(c.conversationId, {
+      mode: "autonomous_supervised",
+      status: "error",
+    });
+    await pool.query(`UPDATE executions SET buffer_window_id = $1 WHERE id = $2`, [
+      windowId,
+      e.executionId,
+    ]);
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/executions/${e.executionId}/replay`,
+      headers: { authorization: `Bearer ${await staffToken()}` },
+      payload: { reason: "transient LLM error" },
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    const newId = (res.json() as { new_execution_id: string }).new_execution_id;
+    const r = await pool.query<{
+      buffer_window_id: string | null;
+      original_execution_id: string | null;
+    }>(`SELECT buffer_window_id, original_execution_id FROM executions WHERE id = $1`, [newId]);
+    expect(r.rows[0]).toEqual({
+      buffer_window_id: windowId,
+      original_execution_id: e.executionId,
+    });
   });
 });
 

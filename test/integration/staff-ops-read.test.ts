@@ -51,6 +51,7 @@ const ids = {
   execB: "",
 };
 const KEY_A = "channel:wa:acc-a:conversation-a";
+const KEY_B = "channel:wa:acc-b:conversation-b";
 
 const EXECUTION_KEYS = [
   "buffer_window_id",
@@ -170,9 +171,9 @@ beforeAll(async () => {
     tokens[role] = (res.json() as { access_token: string }).access_token;
   }
 
-  for (const [orgId, conversationId] of [
-    [ids.orgA, ids.conversationA],
-    [ids.orgB, ids.conversationB],
+  for (const [orgId, conversationId, conversationKey] of [
+    [ids.orgA, ids.conversationA, KEY_A],
+    [ids.orgB, ids.conversationB, KEY_B],
   ] as const) {
     const customerId = uuidv7();
     await pool.query(
@@ -183,6 +184,12 @@ beforeAll(async () => {
       `INSERT INTO conversations (id, organization_id, customer_id, status, current_owner_type)
        VALUES ($1,$2,$3,'open','ai')`,
       [conversationId, orgId, customerId],
+    );
+    await pool.query(
+      `INSERT INTO conversation_pipeline_state
+         (id, organization_id, conversation_id, conversation_key, version)
+       VALUES ($1,$2,$3,$4,'1')`,
+      [uuidv7(), orgId, conversationId, conversationKey],
     );
   }
 
@@ -398,6 +405,58 @@ describe("staff reads: executions", () => {
     ).json() as { data: Item[] };
     expect(ofConversation.data).toHaveLength(5);
     expect(Object.keys(ofConversation.data[0]!).sort()).toEqual(EXECUTION_KEYS);
+  });
+
+  it("reads the conversation key of an execution without a window from its conversation", async () => {
+    const list = (await get("/api/v1/staff/executions?per_page=50")).json() as Page<Item>;
+    const byId = new Map(list.data.map((e) => [e["id"], e]));
+    expect(byId.get(ids.execB)!["buffer_window_id"]).toBeNull();
+    expect(byId.get(ids.execB)!["conversation_key"]).toBe(KEY_B);
+    expect(byId.get(ids.execError)!["conversation_key"]).toBe(KEY_A);
+    // With a window, the key is still the one of the window.
+    expect(byId.get(ids.execDone)!["buffer_window_id"]).toBe(ids.windowDone);
+    expect(byId.get(ids.execDone)!["conversation_key"]).toBe(KEY_A);
+
+    const detail = (await get(`/api/v1/staff/executions/${ids.execB}`)).json() as {
+      execution: Item;
+    };
+    expect(detail.execution["conversation_key"]).toBe(KEY_B);
+  });
+
+  it("filters executions by conversation key, with or without a window", async () => {
+    const ofA = (
+      await get(
+        `/api/v1/staff/executions?per_page=50&conversation_key=${encodeURIComponent(KEY_A)}`,
+      )
+    ).json() as Page<Item>;
+    expect(ofA.data.map((e) => e["id"]).sort()).toEqual(
+      [ids.execDone, ids.execError, ids.execDead, ids.execOld, ids.execProcessing].sort(),
+    );
+    expect(ofA.pagination.total).toBe(5);
+
+    const ofB = (
+      await get(`/api/v1/staff/executions?conversation_key=${encodeURIComponent(KEY_B)}`)
+    ).json() as Page<Item>;
+    expect(ofB.data.map((e) => e["id"])).toEqual([ids.execB]);
+
+    const none = (
+      await get("/api/v1/staff/executions?conversation_key=channel%3Awa%3Anone%3Anone")
+    ).json() as Page<Item>;
+    expect(none.data).toEqual([]);
+  });
+
+  it("filters dead letters by conversation key, without a window", async () => {
+    const ofA = (
+      await get(`/api/v1/staff/dead-letters?conversation_key=${encodeURIComponent(KEY_A)}`)
+    ).json() as Page<Item>;
+    expect(ofA.data.map((e) => e["id"])).toEqual([ids.execDead]);
+    expect(ofA.data[0]!["conversation_key"]).toBe(KEY_A);
+    expect(ofA.pagination.total).toBe(1);
+
+    const ofB = (
+      await get(`/api/v1/staff/dead-letters?conversation_key=${encodeURIComponent(KEY_B)}`)
+    ).json() as Page<Item>;
+    expect(ofB.data).toEqual([]);
   });
 
   it("returns traces, reasoning and intents", async () => {

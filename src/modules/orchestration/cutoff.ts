@@ -86,6 +86,7 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
       context: { timezone: orgCtx.timezone, locale: orgCtx.locale },
       agentConfig,
       skills: [],
+      bufferWindowId: buffer_window_id,
     });
     dispatched = { execution_id: result.execution_id };
 

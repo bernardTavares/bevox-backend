@@ -12,6 +12,10 @@
  * (precisa Docker).
  */
 
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
@@ -49,6 +53,12 @@ const EXPECTED_TABLES = [
 let container: StartedTestContainer;
 let pool: pg.Pool;
 
+function databaseUrl(database: string): string {
+  return `postgresql://${PG_USER}:${PG_PASSWORD}@${container.getHost()}:${container.getMappedPort(
+    5432,
+  )}/${database}`;
+}
+
 beforeAll(async () => {
   container = await new GenericContainer(PG_IMAGE)
     .withEnvironment({
@@ -61,11 +71,7 @@ beforeAll(async () => {
     .withStartupTimeout(90_000)
     .start();
 
-  const url = `postgresql://${PG_USER}:${PG_PASSWORD}@${container.getHost()}:${container.getMappedPort(
-    5432,
-  )}/${PG_DB}`;
-
-  pool = new pg.Pool({ connectionString: url, max: 2 });
+  pool = new pg.Pool({ connectionString: databaseUrl(PG_DB), max: 2 });
   const db = drizzle(pool);
   await migrate(db, { migrationsFolder: "./db/migrations" });
 }, 120_000);
@@ -148,5 +154,99 @@ describe("foundation migration (PRD §11.2, ADR-021)", () => {
           AND column_name = 'organization_id'`,
     );
     expect(rows).toHaveLength(1);
+  });
+});
+
+describe("0022 links past executions to their window", () => {
+  const BACKFILL_TAG = "0022_executions_buffer_window_backfill";
+  const BACKFILL_DB = "bevox_backfill_test";
+
+  /** A copy of the migrations folder whose journal stops before `tag`. */
+  function migrationsBefore(tag: string): string {
+    const dir = mkdtempSync(join(tmpdir(), "bevox-migrations-"));
+    cpSync("./db/migrations", dir, { recursive: true });
+    const journalPath = join(dir, "meta", "_journal.json");
+    const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
+      entries: Array<{ idx: number; tag: string }>;
+    };
+    const stop = journal.entries.findIndex((e) => e.tag === tag);
+    expect(stop, `migration ${tag} is not in the journal`).toBeGreaterThan(0);
+    journal.entries = journal.entries.slice(0, stop);
+    writeFileSync(journalPath, JSON.stringify(journal));
+    return dir;
+  }
+
+  it("gives a dispatched execution and its replay the window that points at the execution", async () => {
+    await pool.query(`CREATE DATABASE ${BACKFILL_DB}`);
+    const backfillPool = new pg.Pool({ connectionString: databaseUrl(BACKFILL_DB), max: 2 });
+    const before = migrationsBefore(BACKFILL_TAG);
+    try {
+      const db = drizzle(backfillPool);
+      await migrate(db, { migrationsFolder: before });
+
+      const ids = (
+        await backfillPool.query<
+          Record<
+            "org" | "customer" | "conversation" | "win" | "root" | "replay" | "unlinked",
+            string
+          >
+        >(
+          `SELECT uuid_generate_v7() AS org, uuid_generate_v7() AS customer,
+                  uuid_generate_v7() AS conversation, uuid_generate_v7() AS win,
+                  uuid_generate_v7() AS root, uuid_generate_v7() AS replay,
+                  uuid_generate_v7() AS unlinked`,
+        )
+      ).rows[0]!;
+      await backfillPool.query(
+        `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+         VALUES ($1,'Org Backfill','Org Backfill','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+        [ids.org],
+      );
+      await backfillPool.query(
+        `INSERT INTO customers (id, organization_id, full_name) VALUES ($1,$2,'Test Customer')`,
+        [ids.customer, ids.org],
+      );
+      await backfillPool.query(
+        `INSERT INTO conversations (id, organization_id, customer_id, status, current_owner_type)
+         VALUES ($1,$2,$3,'open','ai')`,
+        [ids.conversation, ids.org, ids.customer],
+      );
+      // As the dispatcher wrote them before the fix: no buffer_window_id.
+      for (const [id, original, hash] of [
+        [ids.root, null, "a".repeat(64)],
+        [ids.replay, ids.root, "b".repeat(64)],
+        [ids.unlinked, null, "c".repeat(64)],
+      ] as const) {
+        await backfillPool.query(
+          `INSERT INTO executions
+             (id, organization_id, conversation_id, execution_mode, status,
+              execution_token_hash, processing_endpoint_url, processing_timeout_ms,
+              original_execution_id)
+           VALUES ($1,$2,$3,'autonomous_supervised','error',$4,'http://h.local',120000,$5)`,
+          [id, ids.org, ids.conversation, hash, original],
+        );
+      }
+      await backfillPool.query(
+        `INSERT INTO buffer_windows
+           (id, organization_id, conversation_id, conversation_key, window_sequence, state,
+            message_count, latest_execution_id, latest_execution_status)
+         VALUES ($1,$2,$3,'channel:wa:acc-test:conversation-test',1,'closed',1,$4,'dispatching')`,
+        [ids.win, ids.org, ids.conversation, ids.root],
+      );
+
+      await migrate(db, { migrationsFolder: "./db/migrations" });
+
+      const { rows } = await backfillPool.query<{ id: string; buffer_window_id: string | null }>(
+        `SELECT id, buffer_window_id FROM executions`,
+      );
+      const windowOf = new Map(rows.map((r) => [r.id, r.buffer_window_id]));
+      expect(windowOf.get(ids.root)).toBe(ids.win);
+      expect(windowOf.get(ids.replay)).toBe(ids.win);
+      // No window points at it and it replays nothing: it stays without one.
+      expect(windowOf.get(ids.unlinked)).toBeNull();
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await backfillPool.end();
+    }
   });
 });
