@@ -225,24 +225,24 @@ async function grantFor(
 
 function redeem(
   payload: Record<string, unknown>,
-  authorization: string | undefined = SERVICE,
+  authorization: string | null = SERVICE,
 ): Promise<LightMyRequestResponse> {
   return app.inject({
     method: "POST",
     url: URL_REDEEM,
-    headers: authorization === undefined ? {} : { authorization },
+    headers: authorization === null ? {} : { authorization },
     payload,
   });
 }
 
 function origins(
   publicId: string,
-  authorization: string | undefined = SERVICE,
+  authorization: string | null = SERVICE,
 ): Promise<LightMyRequestResponse> {
   return app.inject({
     method: "GET",
     url: urlOrigins(publicId),
-    headers: authorization === undefined ? {} : { authorization },
+    headers: authorization === null ? {} : { authorization },
   });
 }
 
@@ -456,7 +456,7 @@ describe("POST /api/v1/embed/grants/redeem — service secret", () => {
     const p = await partnerWith(orgA);
     const code = await grantFor(p);
     for (const [label, header] of [
-      ["missing", undefined],
+      ["missing", null],
       ["wrong", "Bearer test-wrong-service-secret-not-real-000"],
       ["malformed", `Token ${EMBED_SERVICE_SECRET}`],
       ["empty", "Bearer "],
@@ -527,7 +527,7 @@ describe("GET /api/v1/embed/partners/{public_id}/origins", () => {
   it("answers 401 to a wrong or missing secret, and to a partner key", async () => {
     const p = await partnerWith();
     for (const header of [
-      undefined,
+      null,
       "Bearer test-wrong-service-secret-not-real-000",
       `Bearer ${p.key}`,
     ]) {
@@ -548,7 +548,7 @@ describe("embed service routes — feature off", () => {
     delete process.env.EMBED_SERVICE_SECRET;
     resetEnvCache();
 
-    for (const header of [undefined, SERVICE]) {
+    for (const header of [null, SERVICE]) {
       const r = await redeem({ code, origin: ORIGIN }, header);
       expect(r.statusCode, r.body).toBe(501);
       expect(errorOf(r).code).toBe("NOT_IMPLEMENTED");
