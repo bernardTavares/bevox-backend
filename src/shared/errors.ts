@@ -20,10 +20,14 @@ export const ERROR_CODES = [
   "UPSTREAM_UNAVAILABLE",
   "NOT_IMPLEMENTED",
   "HARNESS_HEALTH_UNAVAILABLE",
+  "EMBED_GRANT_INVALID",
   "INTERNAL",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
+
+/** The one message of `EMBED_GRANT_INVALID`. */
+export const EMBED_GRANT_INVALID_MESSAGE = "The embed grant cannot be redeemed";
 
 const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   UNAUTHENTICATED: 401,
@@ -36,6 +40,7 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   UPSTREAM_UNAVAILABLE: 502,
   NOT_IMPLEMENTED: 501,
   HARNESS_HEALTH_UNAVAILABLE: 503,
+  EMBED_GRANT_INVALID: 400,
   INTERNAL: 500,
 };
 
@@ -137,6 +142,18 @@ export const errors = {
       code: "HARNESS_HEALTH_UNAVAILABLE",
       message: "Harness health is unavailable: Redis or the dispatch queue did not answer",
       cause,
+    }),
+
+  /**
+   * An embed grant code that cannot be redeemed. One fixed message and no
+   * details, whatever the reason (unknown, expired or used code, wrong or
+   * missing origin, disabled partner or organization), so a caller learns
+   * nothing about which check failed.
+   */
+  embedGrantInvalid: () =>
+    new AppError({
+      code: "EMBED_GRANT_INVALID",
+      message: EMBED_GRANT_INVALID_MESSAGE,
     }),
 
   internal: (message: string, cause?: unknown) =>

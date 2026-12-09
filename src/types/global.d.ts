@@ -1,7 +1,8 @@
 /**
  * Module augmentation for Fastify request decoration + cross-cutting
  * plugin decorators (Task 3: clerk-auth, staff-auth, execution-token,
- * organization-scope, idempotency, rate-limit; later: partner-auth).
+ * organization-scope, idempotency, rate-limit; later: partner-auth,
+ * embed-service-auth).
  *
  * Tenant identity = organizationId (canon _shared/ADR-021, accepted,
  * supersedes hub-ADR-003). The harness is organization_id-native
@@ -71,6 +72,11 @@ declare module "fastify" {
     ) => preHandlerHookHandler;
     /** Partner key preHandler (the same 401 for every refusal); sets `req.partner`. */
     requirePartner: () => preHandlerHookHandler;
+    /**
+     * Embed service secret preHandler, for Bevox's own embed server (the same
+     * 401 for every refusal). Sets nothing on the request.
+     */
+    requireEmbedService: () => preHandlerHookHandler;
     /** Organization tenancy guard preHandler (403 on scope mismatch). */
     requireOrganizationScope: () => preHandlerHookHandler;
     /** Idempotency preHandler for POST/PATCH mutation routes (ADR-015). */

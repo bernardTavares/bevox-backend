@@ -26,6 +26,7 @@ import { buildRedactionConfig } from "@/shared/redactors.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 import clerkAuth from "@/plugins/clerk-auth.js";
+import embedServiceAuth from "@/plugins/embed-service-auth.js";
 import errorHandlerPlugin from "@/plugins/error-handler.js";
 import executionToken, {
   setExecutionTokenLookup,
@@ -60,6 +61,7 @@ import { staffOpsRealtimeRoutes } from "@/modules/staff-ops/realtime.routes.js";
 import { staffOpsActionsRoutes } from "@/modules/staff-ops/actions.routes.js";
 import { alertRoutes } from "@/modules/alerts/routes.js";
 import { partnerEmbedRoutes } from "@/modules/embed/partner.routes.js";
+import { embedServiceRoutes } from "@/modules/embed/service.routes.js";
 import { calendarRoutes } from "@/modules/calendar/routes.js";
 import { waitlistRoutes } from "@/modules/calendar/waitlist/routes.js";
 import { paymentsRoutes } from "@/modules/payments/routes.js";
@@ -140,6 +142,7 @@ export async function buildServer(): Promise<FastifyInstance> {
   await app.register(clerkAuth);
   await app.register(staffAuth);
   await app.register(partnerAuth);
+  await app.register(embedServiceAuth);
   await app.register(executionToken);
   await app.register(organizationScope);
   await app.register(idempotency);
@@ -224,6 +227,9 @@ export async function buildServer(): Promise<FastifyInstance> {
   await app.register(alertRoutes);
   // Embedded access: a partner's server asks for a one-time grant (partner key).
   await app.register(partnerEmbedRoutes);
+  // Embedded access: Bevox's own embed server redeems a grant and reads a
+  // partner's origins (embed service secret).
+  await app.register(embedServiceRoutes);
   await app.register(calendarRoutes);
   await app.register(waitlistRoutes);
   // C2 Google — rotas org-scoped do cliente + webhooks públicos

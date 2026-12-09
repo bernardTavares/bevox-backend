@@ -2,8 +2,13 @@ import { describe, expect, it } from "vitest";
 import type { z } from "zod";
 
 import {
+  type EmbedAccess,
+  type EmbedPartnerOrigins,
   embedGrantRequestSchema,
+  embedRedeemRequestSchema,
   type PartnerEmbedGrant,
+  toEmbedAccess,
+  toEmbedPartnerOrigins,
   toPartnerEmbedGrant,
 } from "@/modules/embed/schemas.js";
 import type { components } from "@/types/api.js";
@@ -144,6 +149,62 @@ describe("toPartnerEmbedGrant", () => {
   });
 });
 
+describe("embedRedeemRequestSchema", () => {
+  const accepts = (body: unknown) => embedRedeemRequestSchema.safeParse(body).success;
+
+  it("accepts a code with an origin, with null, or without one", () => {
+    expect(accepts({ code: "c", origin: "https://app.example.com" })).toBe(true);
+    expect(accepts({ code: "c", origin: null })).toBe(true);
+    expect(accepts({ code: "c" })).toBe(true);
+  });
+
+  it("takes a code of 1 to 200 characters and an origin of at most 300", () => {
+    expect(accepts({ code: "a".repeat(200) })).toBe(true);
+    expect(accepts({ code: "a".repeat(201) })).toBe(false);
+    expect(accepts({ code: "" })).toBe(false);
+    expect(accepts({})).toBe(false);
+    expect(accepts({ code: "c", origin: "a".repeat(300) })).toBe(true);
+    expect(accepts({ code: "c", origin: "a".repeat(301) })).toBe(false);
+    expect(accepts({ code: "c", origin: 1 })).toBe(false);
+  });
+
+  it("refuses an unknown key", () => {
+    expect(accepts({ code: "c", extra: true })).toBe(false);
+  });
+});
+
+describe("toEmbedAccess and toEmbedPartnerOrigins", () => {
+  const value = {
+    token: "test-access-token",
+    expiresAt: new Date("2026-01-02T03:04:05.000Z"),
+    organization: { id: ORG_ID, name: "Example Org" },
+    person: { id: "p1", external_id: "u_1", name: "Test Person", role: "admin" as const },
+    partner: { id: "pa1", public_id: `ptn_${"t".repeat(20)}` },
+    modules: ["diagnostic"],
+  };
+
+  it("answers the declared keys only", () => {
+    const extra = { ...value, organization: { ...value.organization, status: "active" } };
+    expect(toEmbedAccess(extra)).toEqual({
+      access_token: "test-access-token",
+      expires_at: "2026-01-02T03:04:05.000Z",
+      organization: { id: ORG_ID, name: "Example Org" },
+      person: { id: "p1", external_id: "u_1", name: "Test Person", role: "admin" },
+      partner: { id: "pa1", public_id: `ptn_${"t".repeat(20)}` },
+      modules: ["diagnostic"],
+    });
+    expect(toEmbedPartnerOrigins(["https://app.example.com"])).toEqual({
+      origins: ["https://app.example.com"],
+    });
+  });
+
+  it("is an internal error when the value does not fit", () => {
+    expect(() => toEmbedAccess({ ...value, expiresAt: new Date(Number.NaN) })).toThrow(
+      expect.objectContaining({ code: "INTERNAL" }),
+    );
+  });
+});
+
 // ----- Compile time: `pnpm typecheck` fails when the formats drift from the contract. -----
 
 type Equal<A, B> =
@@ -156,3 +217,12 @@ type RequestInput = z.input<typeof embedGrantRequestSchema>;
 
 export type GrantMatchesContract = Expect<Equal<PartnerEmbedGrant, ContractGrant>>;
 export type RequestMatchesContract = Expect<Equal<RequestInput, ContractRequest>>;
+
+type ContractRedeemRequest = components["schemas"]["EmbedGrantRedeemRequest"];
+type ContractAccess = components["schemas"]["EmbedAccess"];
+type ContractOrigins = components["schemas"]["EmbedPartnerOrigins"];
+type RedeemInput = z.input<typeof embedRedeemRequestSchema>;
+
+export type RedeemRequestMatchesContract = Expect<Equal<RedeemInput, ContractRedeemRequest>>;
+export type AccessMatchesContract = Expect<Equal<EmbedAccess, ContractAccess>>;
+export type OriginsMatchContract = Expect<Equal<EmbedPartnerOrigins, ContractOrigins>>;

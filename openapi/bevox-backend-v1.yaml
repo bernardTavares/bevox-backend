@@ -14,12 +14,14 @@ info:
     léxico de tenant legado NÃO aparece aqui; ele vive apenas na ponte de
     fronteira do harness em `src/integration/`.
 
-    Quatro modelos de autenticação:
+    Modelos de autenticação:
       - `clerkBearer` — JWT Clerk (usuários do produto / cliente-final).
       - `staffBearer` — JWT staff Bevox HS256 (painel staff; roles
         `bevox_admin|bevox_support|bevox_observer`, ADR-013).
       - `executionToken` — header `X-Execution-Token` (callbacks do harness).
       - `partnerKey` — partner key, server to server (partner routes).
+      - `embedService` — embed service secret, for Bevox's own embed server
+        only (embed routes).
   license:
     name: Proprietary — Bevox
 servers:
@@ -67,6 +69,12 @@ tags:
       Routes an integration partner's server calls with its partner key, to
       open an organization's screens inside the partner's own product. Off
       (501) unless the embedded access is configured on the server.
+  - name: embed
+    description: |
+      Routes for Bevox's own embed server only, with the embed service
+      secret: redeem a partner's one-time code for a short access token, and
+      read a partner's origins. Not for partners, not for browsers. Off (501)
+      unless the embedded access is configured on the server.
 
 components:
   securitySchemes:
@@ -93,6 +101,14 @@ components:
         once per credential by the operators; the server keeps only its
         SHA-256. Never sent from a browser. A missing, malformed, unknown or
         revoked key, and a key of a disabled partner, all answer the same 401.
+    embedService:
+      type: http
+      scheme: bearer
+      description: |
+        Embed service secret (`EMBED_SERVICE_SECRET`), held by Bevox's own
+        embed server only: `Authorization: Bearer <secret>`. Never given to a
+        partner, never sent from a browser. A missing, malformed or wrong
+        secret answers the same 401.
   parameters:
     OrganizationId:
       name: organization_id
@@ -129,7 +145,7 @@ components:
           properties:
             code:
               type: string
-              examples: ["NOT_FOUND", "FORBIDDEN", "INVALID_INPUT"]
+              examples: ["NOT_FOUND", "FORBIDDEN", "INVALID_INPUT", "EMBED_GRANT_INVALID"]
             message:
               type: string
             details:
@@ -1093,6 +1109,69 @@ components:
           type: string
           format: date-time
           description: When the code stops being redeemable (EMBED_CODE_TTL_SECONDS ahead).
+    EmbedGrantRedeemRequest:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: The one-time code a partner obtained for the person.
+        origin:
+          type: [string, "null"]
+          maxLength: 300
+          description: |
+            The origin of the page that hosts the frame, for a `frame` code:
+            it must normalize to one of the partner's origins. Absent or null
+            for a `direct` code.
+    EmbedAccess:
+      type: object
+      required: [access_token, expires_at, organization, person, partner, modules]
+      properties:
+        access_token:
+          type: string
+          description: |
+            Short access token (JWT HS256, audience `bevox-embed`) for the
+            person in the organization. Returned here only.
+        expires_at:
+          type: string
+          format: date-time
+          description: When the access token expires (EMBED_ACCESS_TTL_SECONDS ahead).
+        organization:
+          type: object
+          required: [id, name]
+          properties:
+            id: { type: string, format: uuid }
+            name: { type: string }
+        person:
+          type: object
+          required: [id, external_id, name, role]
+          properties:
+            id: { type: string, format: uuid }
+            external_id: { type: string }
+            name: { type: string }
+            role:
+              type: string
+              enum: [owner, admin, operator, professional_viewer]
+        partner:
+          type: object
+          required: [id, public_id]
+          properties:
+            id: { type: string, format: uuid }
+            public_id: { type: string }
+        modules:
+          type: array
+          items: { type: string }
+    EmbedPartnerOrigins:
+      type: object
+      required: [origins]
+      properties:
+        origins:
+          type: array
+          description: The partner's origins, in the order they were added.
+          items: { type: string }
     MetaApiEventEnvelope:
       type: object
       required: [event_id, event_type, occurred_at, data]
@@ -2515,6 +2594,75 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /api/v1/embed/grants/redeem:
+    post:
+      tags: [embed]
+      summary: Redeem a one-time embed grant code for a short access token
+      description: |
+        For Bevox's own embed server only. A code redeems once: of concurrent
+        calls with one code, exactly one succeeds. Checks, in order: the
+        feature is configured (else 501); the embed service secret (401); the
+        body (400 `INVALID_INPUT`); the code is known, not used and not
+        expired; the origin fits the code's delivery (`frame`: one of the
+        partner's origins; `direct`: no origin); the partner is active; the
+        organization is still the partner's and active. Every refusal after
+        the body is the same 400 `EMBED_GRANT_INVALID`, with one message that
+        does not say which check failed; a code refused after it was claimed
+        stays spent.
+      security:
+        - embedService: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmbedGrantRedeemRequest"
+      responses:
+        "200":
+          description: The access token and what the embedded screens show
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmbedAccess"
+        "400":
+          description: |
+            Invalid body (`INVALID_INPUT`), or a code that cannot be redeemed
+            (`EMBED_GRANT_INVALID`, no details)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /api/v1/embed/partners/{public_id}/origins:
+    get:
+      tags: [embed]
+      summary: The origins of a partner
+      description: |
+        For Bevox's own embed server only. The origins of an active partner,
+        in the order they were added. An unknown public id, one without the
+        partner public id format and a disabled partner all answer an empty
+        list: this route never says whether a partner exists.
+      security:
+        - embedService: []
+      parameters:
+        - name: public_id
+          in: path
+          required: true
+          description: The partner's public id (`ptn_` and 20 characters).
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The origins
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmbedPartnerOrigins"
+        "401": { $ref: "#/components/responses/Unauthorized" }
         "501": { $ref: "#/components/responses/NotImplemented" }
 
   /api/v1/webhooks/clerk:

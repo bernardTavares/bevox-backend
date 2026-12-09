@@ -12,8 +12,9 @@
 import { sql } from "drizzle-orm";
 
 import type { getDb } from "@/db/client.js";
+import { errors } from "@/shared/errors.js";
 
-import type { EmbedDelivery, EmbedRole } from "./schemas.js";
+import { EMBED_DELIVERIES, EMBED_ROLES, type EmbedDelivery, type EmbedRole } from "./schemas.js";
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -108,4 +109,123 @@ export async function insertEmbedGrant(db: EmbedDbOrTx, input: EmbedGrantInput):
                 ${input.expiresAt.toISOString()}::timestamptz,
                 ${input.createdAt.toISOString()}::timestamptz)`,
   );
+}
+
+// ---------------------------------------------------------------------------
+// Redeem
+// ---------------------------------------------------------------------------
+
+/** A grant just claimed by `claimEmbedGrant`. */
+export interface ClaimedEmbedGrant {
+  id: string;
+  partner_id: string;
+  organization_id: string;
+  person_id: string;
+  modules: string[];
+  delivery: EmbedDelivery;
+}
+
+/**
+ * Marks the grant of this code hash as redeemed at `now`, from `origin`, in
+ * one statement, only when it is not redeemed yet and has not expired at
+ * `now`. Of concurrent calls for one code, exactly one gets the row; the
+ * others (and every later call) get null, as does an unknown or expired
+ * code. Runs on its own (not in a caller's transaction) so that the claim
+ * stays even when a later check refuses the redeem.
+ */
+export async function claimEmbedGrant(
+  db: EmbedDbOrTx,
+  input: { codeHash: string; origin: string | null; now: Date },
+): Promise<ClaimedEmbedGrant | null> {
+  const now = input.now.toISOString();
+  const res = await db.execute(
+    sql`UPDATE embed_grants
+           SET redeemed_at = ${now}::timestamptz,
+               redeemed_origin = ${input.origin}
+         WHERE code_hash = ${input.codeHash}
+           AND redeemed_at IS NULL
+           AND expires_at > ${now}::timestamptz
+     RETURNING id, partner_id, organization_id, person_id, modules, delivery`,
+  );
+  const row = res.rows[0] as Record<string, unknown> | undefined;
+  if (!row) return null;
+  const modules = row["modules"];
+  const delivery = row["delivery"];
+  if (!Array.isArray(modules) || !(EMBED_DELIVERIES as readonly unknown[]).includes(delivery)) {
+    throw errors.internal("embed: unexpected grant row");
+  }
+  return {
+    id: String(row["id"]),
+    partner_id: String(row["partner_id"]),
+    organization_id: String(row["organization_id"]),
+    person_id: String(row["person_id"]),
+    modules: modules.map(String),
+    delivery: delivery as EmbedDelivery,
+  };
+}
+
+/** What a redeem checks and shows, read after the claim. */
+export interface EmbedRedeemContext {
+  partner: { id: string; public_id: string; status: string };
+  /** Null when the organization does not exist. */
+  organization: { id: string; name: string; status: string; partner_id: string | null } | null;
+  /** Null when the person does not exist. */
+  person: { id: string; external_id: string; name: string; role: EmbedRole } | null;
+}
+
+/**
+ * The partner, the organization and the person of a claimed grant, with what
+ * the redeem checks (statuses, the organization's partner) and what it shows
+ * (names). Null when the partner does not exist.
+ */
+export async function findEmbedRedeemContext(
+  db: EmbedDbOrTx,
+  grant: Pick<ClaimedEmbedGrant, "partner_id" | "organization_id" | "person_id">,
+): Promise<EmbedRedeemContext | null> {
+  const res = await db.execute(
+    sql`SELECT p.id AS partner_id, p.public_id AS partner_public_id, p.status AS partner_status,
+               o.id AS organization_id, o.name AS organization_name,
+               o.status AS organization_status, o.partner_id AS organization_partner_id,
+               pp.id AS person_id, pp.external_id AS person_external_id,
+               pp.name AS person_name, pp.role AS person_role
+          FROM partners p
+          LEFT JOIN organizations o ON o.id = ${grant.organization_id}
+          LEFT JOIN partner_people pp ON pp.id = ${grant.person_id}
+         WHERE p.id = ${grant.partner_id}`,
+  );
+  const row = res.rows[0] as Record<string, unknown> | undefined;
+  if (!row) return null;
+  const text = (key: string) => String(row[key]);
+  const role = row["person_role"];
+  return {
+    partner: {
+      id: text("partner_id"),
+      public_id: text("partner_public_id"),
+      status: text("partner_status"),
+    },
+    organization:
+      row["organization_id"] === null || row["organization_id"] === undefined
+        ? null
+        : {
+            id: text("organization_id"),
+            name: text("organization_name"),
+            status: text("organization_status"),
+            partner_id:
+              row["organization_partner_id"] === null ||
+              row["organization_partner_id"] === undefined
+                ? null
+                : text("organization_partner_id"),
+          },
+    person:
+      row["person_id"] === null ||
+      row["person_id"] === undefined ||
+      !(EMBED_ROLES as readonly unknown[]).includes(role)
+        ? null
+        : {
+            id: text("person_id"),
+            external_id: text("person_external_id"),
+            name: text("person_name"),
+            role: role as EmbedRole,
+          },
+  };
 }
