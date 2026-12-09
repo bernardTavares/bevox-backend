@@ -406,6 +406,17 @@ export async function organizationHealth(orgId: string | undefined, window: Dash
   });
 }
 
+/**
+ * The last completion of any execution: the same definition as
+ * `last_completed_at` of organizationHealth, without the organization filter.
+ */
+export async function lastCompletedAt(): Promise<string | null> {
+  const r = await getDb().execute(
+    sql`SELECT MAX(completed_at) AS last_completed_at FROM executions`,
+  );
+  return toIso((r.rows[0] as Row | undefined)?.["last_completed_at"]);
+}
+
 export interface AuditFilters {
   organization_id?: string;
   entity_type?: string;

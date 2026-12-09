@@ -125,6 +125,9 @@ afterAll(async () => {
   await app?.close();
   const { closeDb } = await import("@/db/client.js");
   await closeDb();
+  // The harness health read opens a handle on the dispatch queue.
+  const { closeQueues } = await import("@/lib/queues.js");
+  await closeQueues();
   await pool?.end();
   await pgContainer?.stop();
   await redisContainer?.stop();
@@ -314,6 +317,24 @@ describe("staff impersonation audit", () => {
       payload: { refresh_token: refresh },
     });
     expect(reuse.statusCode).toBe(401);
+  });
+});
+
+describe("staff harness health", () => {
+  it("GET /api/v1/staff/harness-health is open to bevox_admin|bevox_support|bevox_observer", async () => {
+    for (const email of [ADMIN_EMAIL, SUPPORT_EMAIL, OBSERVER_EMAIL]) {
+      const { access } = await login(email);
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/staff/harness-health",
+        headers: { authorization: `Bearer ${access}` },
+      });
+      expect(res.statusCode, `${email}: ${res.body}`).toBe(200);
+      expect(["ok", "degraded", "down"]).toContain((res.json() as { status: string }).status);
+    }
+
+    const anonymous = await app.inject({ method: "GET", url: "/api/v1/staff/harness-health" });
+    expect(anonymous.statusCode).toBe(401);
   });
 });
 

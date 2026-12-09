@@ -19,6 +19,23 @@ info:
     4. Pipeline: `MessageAnalyzerAgent` → `MemoryExtractorAgent` → `AgentRouter`
     5. Surface agent executa loop de raciocínio (ReAct / Plan-Execute / ReWOO)
     6. `sendComplete` com resposta, sentimento e estratégia
+
+    ### Batimento
+    Cada instância do harness anuncia que está viva no mesmo Redis da fila.
+    **Não é uma rota HTTP**: o harness continua sem expor porta; quem quer
+    saber quais instâncias estão vivas lê o Redis.
+
+    - `harness:heartbeat:<instance_id>` — string com um JSON no formato
+      `HarnessHeartbeat`, regravada a cada 15 segundos com validade
+      (`EX`) de 45 segundos.
+    - `harness:heartbeat:index` — sorted set com os `instance_id`; o score é
+      o momento do último batimento em milissegundos desde a época Unix.
+
+    Uma instância está viva quando a sua chave existe. O índice só diz onde
+    procurar: um id no índice sem chave é de uma instância parada. No
+    desligamento a instância apaga a própria chave e sai do índice antes de
+    esperar as execuções em andamento. A cada batimento, as entradas do
+    índice mais antigas que uma hora são removidas.
   contact:
     name: Time de Engenharia Bevox
   license:
@@ -2386,6 +2403,55 @@ components:
             totalTokenCount:
               type: integer
               description: Total de tokens consumidos.
+
+    # ------------------------------------------------------------------
+    # Harness Heartbeat
+    # ------------------------------------------------------------------
+
+    HarnessHeartbeat:
+      type: object
+      required:
+        - instance_id
+        - version
+        - contract_version
+        - started_at
+        - beat_at
+      description: |
+        Valor JSON gravado pelo harness na chave Redis
+        `harness:heartbeat:<instance_id>` a cada batimento (ver "Batimento"
+        na descrição geral). Não é corpo de rota HTTP. Leva só estes cinco
+        campos.
+      properties:
+        instance_id:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: |
+            Identificador opaco da instância (UUID sorteado quando o processo
+            sobe). Muda a cada reinício.
+          example: "6f0c1d0e-6f0a-4a3e-9d55-2f1f0f6f7a11"
+        version:
+          type: string
+          minLength: 1
+          maxLength: 60
+          description: Versão do harness (`version` do `package.json`); `unknown` se não puder ser lida.
+          example: "0.1.0"
+        contract_version:
+          type: string
+          minLength: 1
+          maxLength: 20
+          description: Versão deste contrato que a instância implementa (`info.version`).
+          example: "1.2.0"
+        started_at:
+          type: string
+          format: date-time
+          description: Momento em que a instância começou a bater (UTC, ISO 8601).
+          example: "2026-12-09T14:00:00.000Z"
+        beat_at:
+          type: string
+          format: date-time
+          description: Momento do último batimento (UTC, ISO 8601).
+          example: "2026-12-09T14:05:15.000Z"
 
     # ------------------------------------------------------------------
     # Error Response

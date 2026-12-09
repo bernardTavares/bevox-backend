@@ -390,3 +390,93 @@ export type StaffOrganizationHealthList = z.infer<typeof StaffOrganizationHealth
 export function toOrganizationHealthList(value: unknown): StaffOrganizationHealthList {
   return build(StaffOrganizationHealthListSchema, value);
 }
+
+// ----- Harness health -----
+
+/**
+ * down: no live harness instance; degraded: instances are alive but the
+ * oldest waiting dispatch job has waited longer than the limit; ok otherwise.
+ */
+export const HARNESS_STATUSES = ["ok", "degraded", "down"] as const;
+
+export const StaffHarnessInstanceSchema = z.object({
+  instance_id: z.string(),
+  version: z.string(),
+  contract_version: z.string(),
+  // contract_version equals the version this backend implements.
+  contract_matches: z.boolean(),
+  started_at: isoDateTime,
+  last_beat_at: isoDateTime,
+});
+export type StaffHarnessInstance = z.infer<typeof StaffHarnessInstanceSchema>;
+
+export const StaffDispatchQueueSchema = z.object({
+  waiting: count,
+  active: count,
+  delayed: count,
+  failed: count,
+  // Whole seconds since the job at the head of the wait list was created;
+  // null when nothing waits.
+  oldest_waiting_age_seconds: count.nullable(),
+});
+export type StaffDispatchQueue = z.infer<typeof StaffDispatchQueueSchema>;
+
+export const StaffHarnessHealthSchema = z.object({
+  status: z.enum(HARNESS_STATUSES),
+  checked_at: isoDateTime,
+  expected_contract_version: z.string(),
+  queue_wait_degraded_seconds: z.number().int().positive(),
+  // Oldest first.
+  instances: z.array(StaffHarnessInstanceSchema),
+  queue: StaffDispatchQueueSchema,
+  last_completed_at: isoDateTime.nullable(),
+});
+export type StaffHarnessHealth = z.infer<typeof StaffHarnessHealthSchema>;
+
+export interface HarnessHealthInput {
+  status: (typeof HARNESS_STATUSES)[number];
+  checkedAt: Date;
+  expectedContractVersion: string;
+  queueWaitDegradedSeconds: number;
+  /** Heartbeat values (harness contract `HarnessHeartbeat`), already validated. */
+  instances: Array<{
+    instance_id: string;
+    version: string;
+    contract_version: string;
+    started_at: string;
+    beat_at: string;
+  }>;
+  queue: {
+    waiting: number;
+    active: number;
+    delayed: number;
+    failed: number;
+    oldestWaitingAgeSeconds: number | null;
+  };
+  lastCompletedAt: unknown;
+}
+
+export function toHarnessHealth(input: HarnessHealthInput): StaffHarnessHealth {
+  return build(StaffHarnessHealthSchema, {
+    status: input.status,
+    checked_at: toIso(input.checkedAt),
+    expected_contract_version: input.expectedContractVersion,
+    queue_wait_degraded_seconds: input.queueWaitDegradedSeconds,
+    instances: input.instances.map((instance) => ({
+      instance_id: instance.instance_id,
+      version: instance.version,
+      contract_version: instance.contract_version,
+      contract_matches: instance.contract_version === input.expectedContractVersion,
+      started_at: toIso(instance.started_at),
+      last_beat_at: toIso(instance.beat_at),
+    })),
+    queue: {
+      waiting: input.queue.waiting,
+      active: input.queue.active,
+      delayed: input.queue.delayed,
+      failed: input.queue.failed,
+      oldest_waiting_age_seconds: input.queue.oldestWaitingAgeSeconds,
+    },
+    last_completed_at: toIso(input.lastCompletedAt),
+  });
+}

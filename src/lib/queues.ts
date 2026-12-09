@@ -62,6 +62,24 @@ export function getExecutionDispatchQueue(): Queue {
   return executionDispatch;
 }
 
+let executionDispatchReader: Queue | null = null;
+
+/**
+ * Read-only handle on `bevox.execution.dispatch`, for the staff harness health
+ * read. A BullMQ Queue writes its meta hash when it opens unless
+ * `skipMetasUpdate` is set; with it, opening this handle writes nothing.
+ * Never add jobs through it: producers use getExecutionDispatchQueue().
+ */
+export function getExecutionDispatchQueueReader(): Queue {
+  if (!executionDispatchReader) {
+    executionDispatchReader = new Queue(EXECUTION_DISPATCH_QUEUE, {
+      connection: createBullMQConnection(),
+      skipMetasUpdate: true,
+    });
+  }
+  return executionDispatchReader;
+}
+
 let ingestionEvent: Queue | null = null;
 
 export function getIngestionEventQueue(): Queue {
@@ -137,6 +155,10 @@ export async function closeQueues(): Promise<void> {
     await executionDispatch.close();
     executionDispatch = null;
   }
+  if (executionDispatchReader) {
+    await executionDispatchReader.close();
+    executionDispatchReader = null;
+  }
   if (ingestionEvent) {
     await ingestionEvent.close();
     ingestionEvent = null;
@@ -161,6 +183,7 @@ export async function closeQueues(): Promise<void> {
 
 export function __resetQueuesForTests(): void {
   executionDispatch = null;
+  executionDispatchReader = null;
   ingestionEvent = null;
   bufferCutoff = null;
   googlePush = null;

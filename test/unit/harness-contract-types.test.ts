@@ -27,6 +27,7 @@ import {
   TracesCallbackSchema,
   type TracesCallbackAnswer,
 } from "@/integration/harness-callbacks.schema.js";
+import { HarnessHeartbeatSchema } from "@/integration/harness-heartbeat.js";
 import type { components as BackendApi } from "@/types/api.js";
 import type { components, operations } from "@/types/harness-contract.js";
 
@@ -388,5 +389,49 @@ describe("harness contract: /status body", () => {
     ["a fractional attempt", { status: "running", attempt: 1.5 }],
   ])("refuses %s", (_label, body) => {
     expect(StatusCallbackSchema.safeParse(body).success).toBe(false);
+  });
+});
+
+// --- Heartbeat (harness contract 1.2.0) --------------------------------------
+
+type ContractHeartbeat = components["schemas"]["HarnessHeartbeat"];
+type BackendHeartbeat = z.infer<typeof HarnessHeartbeatSchema>;
+
+export type HeartbeatContractAssertions = [
+  // Same five fields, same types, all required.
+  Expect<Equal<ContractHeartbeat, BackendHeartbeat>>,
+];
+
+describe("harness contract: heartbeat value", () => {
+  const value: ContractHeartbeat = {
+    instance_id: "6f0c1d0e-6f0a-4a3e-9d55-2f1f0f6f7a11",
+    version: "0.1.0",
+    contract_version: "1.2.0",
+    started_at: "2026-12-09T14:00:00.000Z",
+    beat_at: "2026-12-09T14:05:15.000Z",
+  };
+
+  it("accepts a contract-shaped value", () => {
+    expect(HarnessHeartbeatSchema.safeParse(value).success).toBe(true);
+  });
+
+  it("accepts the limits of the contract", () => {
+    const atLimits = {
+      ...value,
+      instance_id: "x".repeat(120),
+      version: "x".repeat(60),
+      contract_version: "x".repeat(20),
+    };
+    expect(HarnessHeartbeatSchema.safeParse(atLimits).success).toBe(true);
+  });
+
+  it.each([
+    ["an instance_id of 121 characters", { ...value, instance_id: "x".repeat(121) }],
+    ["an empty version", { ...value, version: "" }],
+    ["a version of 61 characters", { ...value, version: "x".repeat(61) }],
+    ["a contract_version of 21 characters", { ...value, contract_version: "x".repeat(21) }],
+    ["a beat_at that is not a date-time", { ...value, beat_at: "now" }],
+  ])("refuses %s", (_label, beat) => {
+    expect(HarnessHeartbeatSchema.safeParse(beat).success).toBe(false);
   });
 });

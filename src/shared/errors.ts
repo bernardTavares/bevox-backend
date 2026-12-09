@@ -19,6 +19,7 @@ export const ERROR_CODES = [
   "RATE_LIMITED",
   "UPSTREAM_UNAVAILABLE",
   "NOT_IMPLEMENTED",
+  "HARNESS_HEALTH_UNAVAILABLE",
   "INTERNAL",
 ] as const;
 
@@ -34,6 +35,7 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   RATE_LIMITED: 429,
   UPSTREAM_UNAVAILABLE: 502,
   NOT_IMPLEMENTED: 501,
+  HARNESS_HEALTH_UNAVAILABLE: 503,
   INTERNAL: 500,
 };
 
@@ -124,6 +126,17 @@ export const errors = {
       code: "NOT_IMPLEMENTED",
       message: `${feature} is not yet implemented`,
       details: { feature, ...details },
+    }),
+
+  /**
+   * The staff harness health read could not reach Redis or the dispatch
+   * queue. No partial answer is sent.
+   */
+  harnessHealthUnavailable: (cause?: unknown) =>
+    new AppError({
+      code: "HARNESS_HEALTH_UNAVAILABLE",
+      message: "Harness health is unavailable: Redis or the dispatch queue did not answer",
+      cause,
     }),
 
   internal: (message: string, cause?: unknown) =>
