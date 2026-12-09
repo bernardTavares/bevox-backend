@@ -39,7 +39,7 @@ const executionRow = {
   updated_at: new Date("2026-12-07T10:00:02.500Z"),
   attempt_count: 2,
   total_tokens: 8589934588,
-  total_cost_usd_cents: 5,
+  total_cost_usd_micros: 528,
   rejected_trace_count: 3,
   // Columns the contract does not declare:
   execution_token_hash: "must-not-leave",
@@ -61,7 +61,7 @@ describe("staff read wire format", () => {
     const out = toExecutionSummary(executionRow);
     expect(out.attempt_count).toBe(2);
     expect(out.total_tokens).toBe(8589934588);
-    expect(out.total_cost_usd_cents).toBe(5);
+    expect(out.total_cost_usd_micros).toBe(528);
     const keys = Object.keys(StaffExecutionSummarySchema.shape);
     for (const content of ["content", "input_json", "output_json", "error_summary", "attempts"]) {
       expect(keys).not.toContain(content);
@@ -255,7 +255,7 @@ describe("staff read wire format", () => {
       model: null,
       prompt_tokens: null,
       completion_tokens: null,
-      cost_usd_cents: null,
+      cost_usd_micros: null,
       is_error: false,
       step_at: new Date("2026-12-07T10:00:00.900Z"),
       is_critical: false,
@@ -284,7 +284,7 @@ describe("staff read wire format", () => {
       model: null,
       prompt_tokens: null,
       completion_tokens: null,
-      cost_usd_cents: null,
+      cost_usd_micros: null,
       is_error: false,
       step_at: null,
     });

@@ -109,7 +109,8 @@ export const StaffExecutionSummarySchema = z.object({
   attempt_count: count,
   // Prompt plus completion tokens over the traces of the execution.
   total_tokens: count,
-  total_cost_usd_cents: count,
+  // Estimated cost over the traces, in millionths of a US dollar.
+  total_cost_usd_micros: count,
 });
 export type StaffExecutionSummary = z.infer<typeof StaffExecutionSummarySchema>;
 
@@ -270,7 +271,7 @@ export const StaffTraceSchema = z.object({
   model: z.string().nullable(),
   prompt_tokens: z.number().int().nullable(),
   completion_tokens: z.number().int().nullable(),
-  cost_usd_cents: z.number().int().nullable(),
+  cost_usd_micros: z.number().int().nullable(),
   is_error: z.boolean(),
   step_at: isoDateTime.nullable(),
 });

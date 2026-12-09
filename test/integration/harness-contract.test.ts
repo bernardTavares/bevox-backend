@@ -2662,7 +2662,7 @@ describe("harness → backend /traces (contract 1.2.0)", () => {
     model: string | null;
     prompt_tokens: number | null;
     completion_tokens: number | null;
-    cost_usd_cents: number | null;
+    cost_usd_micros: number | null;
     is_error: boolean;
     duration_ms: number | null;
     step_at: Date | null;
@@ -2752,7 +2752,7 @@ describe("harness → backend /traces (contract 1.2.0)", () => {
   async function rowsOf(executionId: string): Promise<TraceRow[]> {
     const r = await pool.query<TraceRow>(
       `SELECT step_type, step_name, step_index, attempt_number, content, model,
-              prompt_tokens, completion_tokens, cost_usd_cents, is_error,
+              prompt_tokens, completion_tokens, cost_usd_micros, is_error,
               duration_ms, step_at, input_json, output_json,
               input_json IS NULL AS input_is_sql_null,
               output_json IS NULL AS output_is_sql_null
@@ -2804,7 +2804,7 @@ describe("harness → backend /traces (contract 1.2.0)", () => {
     duration_ms: 840,
     model: "example/model-small",
     usage: { prompt_tokens: 1200, completion_tokens: 85 },
-    cost_usd_cents: 3,
+    cost_usd_micros: 231,
     input: { messages: 4 },
     output: { tool: "read-calendar" },
     is_error: true,
@@ -2832,7 +2832,7 @@ describe("harness → backend /traces (contract 1.2.0)", () => {
       model: null,
       prompt_tokens: null,
       completion_tokens: null,
-      cost_usd_cents: null,
+      cost_usd_micros: null,
       is_error: false,
       duration_ms: null,
       step_at: new Date("2026-04-05T10:30:00.000Z"),
@@ -2850,7 +2850,7 @@ describe("harness → backend /traces (contract 1.2.0)", () => {
       model: "example/model-small",
       prompt_tokens: 1200,
       completion_tokens: 85,
-      cost_usd_cents: 3,
+      cost_usd_micros: 231,
       is_error: true,
       duration_ms: 840,
       step_at: new Date("2026-04-05T10:30:01.250Z"),

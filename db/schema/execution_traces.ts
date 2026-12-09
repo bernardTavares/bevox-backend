@@ -40,14 +40,15 @@ export const executionTraces = pgTable(
     durationMs: integer("duration_ms"),
     // Harness contract 1.2.0 (`TraceEntry`): the step's order within its
     // attempt, the attempt number, the step summary and, for model steps,
-    // the model, token usage and cost in whole US cents.
+    // the model, token usage and estimated cost.
     stepIndex: integer("step_index").notNull().default(0),
     attemptNumber: integer("attempt_number").notNull().default(1),
     content: text("content"),
     model: text("model"),
     promptTokens: integer("prompt_tokens"),
     completionTokens: integer("completion_tokens"),
-    costUsdCents: integer("cost_usd_cents"),
+    // Estimated cost of the step in millionths of a US dollar (1 cent is 10_000).
+    costUsdMicros: integer("cost_usd_micros"),
     isError: boolean("is_error").notNull().default(false),
     // When the step happened (the entry's `timestamp`). Every row written by
     // the /traces callback has it; rows from before 1.2.0 do not.

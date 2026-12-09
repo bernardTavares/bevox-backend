@@ -64,7 +64,7 @@ const PAGE_COLUMNS = sql`
  * 2^31 - 1 completion tokens, stays below 2^41. Prompt and completion are
  * summed apart: adding them per row would overflow int4.
  */
-const TOTAL_COLUMNS = sql`ac.attempt_count, tt.total_tokens, tt.total_cost_usd_cents`;
+const TOTAL_COLUMNS = sql`ac.attempt_count, tt.total_tokens, tt.total_cost_usd_micros`;
 const TOTALS_JOIN = sql`
   LEFT JOIN LATERAL (
     SELECT COUNT(*)::int AS attempt_count
@@ -72,7 +72,7 @@ const TOTALS_JOIN = sql`
   LEFT JOIN LATERAL (
     SELECT (COALESCE(SUM(t.prompt_tokens), 0)
             + COALESCE(SUM(t.completion_tokens), 0))::float8 AS total_tokens,
-           COALESCE(SUM(t.cost_usd_cents), 0)::float8 AS total_cost_usd_cents
+           COALESCE(SUM(t.cost_usd_micros), 0)::float8 AS total_cost_usd_micros
       FROM execution_traces t WHERE t.execution_id = p.id) tt ON true`;
 
 /**
@@ -116,7 +116,7 @@ const WINDOW_FROM = sql`
 const TRACE_COLUMNS = sql`
   t.id, t.step_type, t.step_name, t.input_json, t.output_json, t.duration_ms, t.created_at,
   t.step_index AS step, t.attempt_number AS attempt, t.content, t.model, t.prompt_tokens,
-  t.completion_tokens, t.cost_usd_cents, t.is_error, t.step_at`;
+  t.completion_tokens, t.cost_usd_micros, t.is_error, t.step_at`;
 
 // Duration in whole milliseconds, null while the attempt is open (GREATEST
 // would turn a null into 0). float8: EXTRACT answers numeric, which

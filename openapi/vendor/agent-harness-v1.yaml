@@ -223,7 +223,7 @@ paths:
                       usage:
                         prompt_tokens: 1200
                         completion_tokens: 85
-                      cost_usd_cents: 1
+                      cost_usd_micros: 231
                       input:
                         mensagens: 4
                       output:
@@ -1570,11 +1570,14 @@ components:
               minimum: 0
               description: Tokens de saída do passo.
               example: 85
-        cost_usd_cents:
+        cost_usd_micros:
           type: integer
           minimum: 0
-          description: Custo estimado do passo em centavos de dólar, inteiro. Opcional (1.2.0).
-          example: 1
+          description: |
+            Custo estimado do passo em milionésimos de dólar (1 centavo são
+            10 000), inteiro. É a conta do harness pela tabela de preços dele,
+            não a fatura do provedor. Opcional (1.2.0).
+          example: 231
         input:
           description: |
             Resumo da entrada do passo, em qualquer JSON. O harness o envia já

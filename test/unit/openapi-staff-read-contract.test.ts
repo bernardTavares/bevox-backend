@@ -153,7 +153,7 @@ describe("openapi contract — staff routes", () => {
     const start = yamlLines.findIndex((line) => line === "    StaffExecutionSummary:");
     const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
     const block = yamlLines.slice(start, end).join("\n");
-    for (const field of ["attempt_count", "total_tokens", "total_cost_usd_cents"]) {
+    for (const field of ["attempt_count", "total_tokens", "total_cost_usd_micros"]) {
       expect(block, field).toMatch(new RegExp(`^ {8}${field}:`, "m"));
     }
     for (const field of ["content", "input_json", "output_json", "error_summary", "attempts"]) {

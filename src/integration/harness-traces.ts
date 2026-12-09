@@ -73,7 +73,7 @@ function storable(entry: TraceEntry): boolean {
     entry.duration_ms,
     entry.usage?.prompt_tokens,
     entry.usage?.completion_tokens,
-    entry.cost_usd_cents,
+    entry.cost_usd_micros,
   ];
   if (integers.some((n) => n !== undefined && n > MAX_INT32)) return false;
   if (entry.timestamp.startsWith("0000")) return false;

@@ -4960,8 +4960,13 @@ export interface components {
              *     execution keep it far below 2^53).
              */
             total_tokens: number;
-            /** @description Cost over the traces of the execution, in whole US cents; 0 when there is no trace. */
-            total_cost_usd_cents: number;
+            /**
+             * @description Estimated cost over the traces of the execution, in millionths of a
+             *     US dollar (1 cent is 10,000); 0 when there is no trace. It is the
+             *     harness's estimate from its own price table, not the provider's
+             *     invoice.
+             */
+            total_cost_usd_micros: number;
         };
         StaffManualAction: {
             /** Format: uuid */
@@ -5089,8 +5094,12 @@ export interface components {
             model: string | null;
             prompt_tokens: number | null;
             completion_tokens: number | null;
-            /** @description Cost of the step in whole US cents. */
-            cost_usd_cents: number | null;
+            /**
+             * @description Estimated cost of the step in millionths of a US dollar (1 cent is
+             *     10,000). It is the harness's estimate from its own price table, not
+             *     the provider's invoice.
+             */
+            cost_usd_micros: number | null;
             is_error: boolean;
             /**
              * Format: date-time

@@ -59,7 +59,7 @@ export const TraceEntrySchema = z.object({
       completion_tokens: z.number().int().min(0).optional(),
     })
     .optional(),
-  cost_usd_cents: z.number().int().min(0).optional(),
+  cost_usd_micros: z.number().int().min(0).optional(),
   input: z.unknown().optional(),
   output: z.unknown().optional(),
   is_error: z.boolean().optional(),

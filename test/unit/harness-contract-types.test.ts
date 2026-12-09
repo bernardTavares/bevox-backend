@@ -261,7 +261,7 @@ const fullStep: ContractTrace = {
   duration_ms: 840,
   model: "example/model-small",
   usage: { prompt_tokens: 1200, completion_tokens: 85 },
-  cost_usd_cents: 1,
+  cost_usd_micros: 231,
   input: { messages: 4 },
   output: { tool: "read-calendar" },
   is_error: false,

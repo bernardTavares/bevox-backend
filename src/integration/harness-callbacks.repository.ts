@@ -299,7 +299,7 @@ export async function storeTraceBatch(
           sql`(${uuidv7()}, ${executionId}, ${organizationId}, ${e.type}, ${e.name ?? e.type},
                ${e.step}, ${e.attempt}, ${e.content}, ${e.model ?? null},
                ${e.usage?.prompt_tokens ?? null}, ${e.usage?.completion_tokens ?? null},
-               ${e.cost_usd_cents ?? null}, ${e.is_error ?? false}, ${e.duration_ms ?? null},
+               ${e.cost_usd_micros ?? null}, ${e.is_error ?? false}, ${e.duration_ms ?? null},
                ${e.timestamp}::timestamptz, ${jsonOrNull(e.input)}::jsonb,
                ${jsonOrNull(e.output)}::jsonb)`,
       );
@@ -308,7 +308,7 @@ export async function storeTraceBatch(
               (id, execution_id, organization_id, step_type, step_name,
                step_index, attempt_number, content, model,
                prompt_tokens, completion_tokens,
-               cost_usd_cents, is_error, duration_ms,
+               cost_usd_micros, is_error, duration_ms,
                step_at, input_json,
                output_json)
             VALUES ${sql.join(values, sql`, `)}

@@ -70,7 +70,7 @@ const EXECUTION_KEYS = [
   "processing_timeout_ms",
   "status",
   "timeout_at",
-  "total_cost_usd_cents",
+  "total_cost_usd_micros",
   "total_tokens",
   "updated_at",
 ];
@@ -85,7 +85,7 @@ const TRACE_KEYS = [
   "attempt",
   "completion_tokens",
   "content",
-  "cost_usd_cents",
+  "cost_usd_micros",
   "created_at",
   "duration_ms",
   "id",
@@ -140,13 +140,13 @@ async function seedStep(opts: {
   model?: string;
   promptTokens?: number;
   completionTokens?: number;
-  costUsdCents?: number;
+  costUsdMicros?: number;
   isError?: boolean;
 }): Promise<void> {
   await pool.query(
     `INSERT INTO execution_traces
        (id, execution_id, organization_id, step_type, step_name, attempt_number, step_index,
-        content, model, prompt_tokens, completion_tokens, cost_usd_cents, is_error, step_at,
+        content, model, prompt_tokens, completion_tokens, cost_usd_micros, is_error, step_at,
         duration_ms)
      VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,12)`,
     [
@@ -160,7 +160,7 @@ async function seedStep(opts: {
       opts.model ?? null,
       opts.promptTokens ?? null,
       opts.completionTokens ?? null,
-      opts.costUsdCents ?? null,
+      opts.costUsdMicros ?? null,
       opts.isError ?? false,
       opts.stepAt,
     ],
@@ -411,7 +411,7 @@ beforeAll(async () => {
     model: "test-model",
     promptTokens: 100,
     completionTokens: 20,
-    costUsdCents: 3,
+    costUsdMicros: 297,
   });
   await seedStep({
     executionId: ids.execDone,
@@ -433,7 +433,7 @@ beforeAll(async () => {
     model: "test-model",
     promptTokens: 50,
     completionTokens: 10,
-    costUsdCents: 2,
+    costUsdMicros: 231,
     isError: true,
   });
 
@@ -481,7 +481,7 @@ beforeAll(async () => {
       stepAt: "2026-12-07T08:00:00.000Z",
       promptTokens: INT4_MAX,
       completionTokens: INT4_MAX,
-      costUsdCents: INT4_MAX,
+      costUsdMicros: INT4_MAX,
     });
   }
 
@@ -505,7 +505,7 @@ beforeAll(async () => {
     stepAt: "2026-12-07T12:00:00.500Z",
     promptTokens: 1000,
     completionTokens: 1000,
-    costUsdCents: 99,
+    costUsdMicros: 9_900,
   });
 
   await pool.query(
@@ -741,7 +741,7 @@ describe("staff reads: attempts, trace steps and totals", () => {
     expect(execution["traces_rejected"]).toBe(3);
     expect(execution["attempt_count"]).toBe(2);
     expect(execution["total_tokens"]).toBe(180);
-    expect(execution["total_cost_usd_cents"]).toBe(5);
+    expect(execution["total_cost_usd_micros"]).toBe(528);
   });
 
   it("returns an open attempt without an end and without a duration", async () => {
@@ -767,7 +767,7 @@ describe("staff reads: attempts, trace steps and totals", () => {
     expect(execution["traces_rejected"]).toBe(0);
     expect(execution["attempt_count"]).toBe(0);
     expect(execution["total_tokens"]).toBe(0);
-    expect(execution["total_cost_usd_cents"]).toBe(0);
+    expect(execution["total_cost_usd_micros"]).toBe(0);
   });
 
   it("returns the trace steps by attempt, then step, with every field", async () => {
@@ -790,7 +790,7 @@ describe("staff reads: attempts, trace steps and totals", () => {
       model: null,
       prompt_tokens: null,
       completion_tokens: null,
-      cost_usd_cents: null,
+      cost_usd_micros: null,
       is_error: false,
       step_at: null,
     });
@@ -800,7 +800,7 @@ describe("staff reads: attempts, trace steps and totals", () => {
       model: "test-model",
       prompt_tokens: 50,
       completion_tokens: 10,
-      cost_usd_cents: 2,
+      cost_usd_micros: 231,
       is_error: true,
       step_at: "2026-12-07T10:00:00.500Z",
       duration_ms: 12,
@@ -808,7 +808,7 @@ describe("staff reads: attempts, trace steps and totals", () => {
     expect(data[3]).toMatchObject({
       prompt_tokens: 100,
       completion_tokens: 20,
-      cost_usd_cents: 3,
+      cost_usd_micros: 297,
       is_error: false,
       step_at: "2026-12-07T10:00:03.000Z",
     });
@@ -825,13 +825,13 @@ describe("staff reads: attempts, trace steps and totals", () => {
     const byId = new Map(list.data.map((e) => [e["id"], e]));
     const totals = (id: string) => {
       const e = byId.get(id)!;
-      return [e["attempt_count"], e["total_tokens"], e["total_cost_usd_cents"]];
+      return [e["attempt_count"], e["total_tokens"], e["total_cost_usd_micros"]];
     };
-    expect(totals(ids.execDone)).toEqual([2, 180, 5]);
+    expect(totals(ids.execDone)).toEqual([2, 180, 528]);
     expect(totals(ids.execDead)).toEqual([1, 10, 0]);
     expect(totals(ids.execProcessing)).toEqual([1, 0, 0]);
     expect(totals(ids.execError)).toEqual([0, 0, 0]);
-    expect(totals(ids.execB)).toEqual([1, 2000, 99]);
+    expect(totals(ids.execB)).toEqual([1, 2000, 9_900]);
     // Past 32 bits, still an exact number.
     expect(totals(ids.execOld)).toEqual([0, 4 * INT4_MAX, 2 * INT4_MAX]);
     // No step content and no failure text in a list.
@@ -842,7 +842,7 @@ describe("staff reads: attempts, trace steps and totals", () => {
 
     const dead = (await get("/api/v1/staff/dead-letters")).json() as Page<Item>;
     expect(dead.data.map((e) => [e["attempt_count"], e["total_tokens"]])).toEqual([[1, 10]]);
-    expect(dead.data[0]!["total_cost_usd_cents"]).toBe(0);
+    expect(dead.data[0]!["total_cost_usd_micros"]).toBe(0);
 
     const ofConversation = await get(`/api/v1/staff/conversations/${ids.conversationA}/executions`);
     const conv = ofConversation.json() as { data: Item[] };
@@ -850,8 +850,8 @@ describe("staff reads: attempts, trace steps and totals", () => {
     expect([
       convDone["attempt_count"],
       convDone["total_tokens"],
-      convDone["total_cost_usd_cents"],
-    ]).toEqual([2, 180, 5]);
+      convDone["total_cost_usd_micros"],
+    ]).toEqual([2, 180, 528]);
     expect(ofConversation.body).not.toContain("step content");
 
     // The page keeps its order and its size with the totals joined.
@@ -873,8 +873,8 @@ describe("staff reads: attempts, trace steps and totals", () => {
     const list = await get(`/api/v1/staff/executions?per_page=50&${scopeA}`);
     const listed = list.json() as Page<Item>;
     expect(listed.data.map((e) => e["id"])).not.toContain(ids.execB);
-    expect(listed.data.reduce((sum, e) => sum + Number(e["total_cost_usd_cents"]), 0)).toBe(
-      5 + 2 * INT4_MAX,
+    expect(listed.data.reduce((sum, e) => sum + Number(e["total_cost_usd_micros"]), 0)).toBe(
+      528 + 2 * INT4_MAX,
     );
     expect(list.body).not.toContain("org-b");
 

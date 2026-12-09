@@ -93,7 +93,7 @@ describe("judgeTraceBatch", () => {
     ["an attempt beyond a 32-bit integer", step(0, { attempt: 2_147_483_648 })],
     ["a token count beyond a 32-bit integer", step(0, { usage: { prompt_tokens: 2 ** 31 } })],
     ["a duration beyond a 32-bit integer", step(0, { duration_ms: 2 ** 31 })],
-    ["a cost beyond a 32-bit integer", step(0, { cost_usd_cents: 2 ** 31 })],
+    ["a cost beyond a 32-bit integer", step(0, { cost_usd_micros: 2 ** 31 })],
     ["a NUL character in the content", step(0, { content: "a\u0000b" })],
     ["a NUL character in the name", step(0, { name: "a\u0000b" })],
     ["a NUL character inside the input", step(0, { input: { q: ["a\u0000b"] } })],
@@ -108,6 +108,19 @@ describe("judgeTraceBatch", () => {
     const judged = judgeTraceBatch([entry, step(9)]);
     expect(judged.refused).toBe(1);
     expect(judged.entries.map((e) => e.step)).toEqual([9]);
+  });
+
+  it("keeps the cost of a step in millionths of a dollar", () => {
+    const judged = judgeTraceBatch([step(0, { cost_usd_micros: 231 })]);
+    expect(judged.refused).toBe(0);
+    expect(judged.entries[0]).toMatchObject({ cost_usd_micros: 231 });
+  });
+
+  it("drops the retired cents field instead of refusing the entry", () => {
+    const judged = judgeTraceBatch([step(0, { cost_usd_cents: 1 })]);
+    expect(judged.refused).toBe(0);
+    expect(judged.entries[0]).not.toHaveProperty("cost_usd_cents");
+    expect(judged.entries[0]).not.toHaveProperty("cost_usd_micros");
   });
 
   it("keeps the largest values a 32-bit column holds and a well-formed surrogate pair", () => {

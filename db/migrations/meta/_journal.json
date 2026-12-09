@@ -176,6 +176,13 @@
       "when": 1796726512114,
       "tag": "0024_execution_attempts",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1796819654718,
+      "tag": "0025_execution_traces_cost_micros",
+      "breakpoints": true
     }
   ]
 }

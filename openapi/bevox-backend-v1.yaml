@@ -268,7 +268,7 @@ components:
         - duration_ms
         - attempt_count
         - total_tokens
-        - total_cost_usd_cents
+        - total_cost_usd_micros
       properties:
         id: { type: string, format: uuid }
         organization_id: { type: string, format: uuid }
@@ -316,10 +316,14 @@ components:
             Prompt plus completion tokens over the traces of the execution; 0
             when there is no trace. An exact integer (at most 500 traces per
             execution keep it far below 2^53).
-        total_cost_usd_cents:
+        total_cost_usd_micros:
           type: integer
           minimum: 0
-          description: Cost over the traces of the execution, in whole US cents; 0 when there is no trace.
+          description: |
+            Estimated cost over the traces of the execution, in millionths of a
+            US dollar (1 cent is 10,000); 0 when there is no trace. It is the
+            harness's estimate from its own price table, not the provider's
+            invoice.
     StaffManualAction:
       type: object
       required:
@@ -499,7 +503,7 @@ components:
         - model
         - prompt_tokens
         - completion_tokens
-        - cost_usd_cents
+        - cost_usd_micros
         - is_error
         - step_at
       properties:
@@ -526,9 +530,12 @@ components:
           description: The model of a model step.
         prompt_tokens: { type: [integer, "null"] }
         completion_tokens: { type: [integer, "null"] }
-        cost_usd_cents:
+        cost_usd_micros:
           type: [integer, "null"]
-          description: Cost of the step in whole US cents.
+          description: |
+            Estimated cost of the step in millionths of a US dollar (1 cent is
+            10,000). It is the harness's estimate from its own price table, not
+            the provider's invoice.
         is_error: { type: boolean }
         step_at:
           type: [string, "null"]

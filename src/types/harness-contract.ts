@@ -735,10 +735,12 @@ export interface components {
                 completion_tokens?: number;
             };
             /**
-             * @description Custo estimado do passo em centavos de dólar, inteiro. Opcional (1.2.0).
-             * @example 1
+             * @description Custo estimado do passo em milionésimos de dólar (1 centavo são
+             *     10 000), inteiro. É a conta do harness pela tabela de preços dele,
+             *     não a fatura do provedor. Opcional (1.2.0).
+             * @example 231
              */
-            cost_usd_cents?: number;
+            cost_usd_micros?: number;
             /**
              * @description Resumo da entrada do passo, em qualquer JSON. O harness o envia já
              *     mascarado e cortado; nunca o prompt completo. Opcional (1.2.0).
