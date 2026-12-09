@@ -36,6 +36,12 @@ Hook `PostToolUse-tenancy.sh` avisa fora desses dois paths.
 - Nunca `crypto.randomUUID()` (UUIDv4) ou `gen_random_uuid()` em código TS novo
 - Em migration SQL: extension `pg_uuidv7` está disponível na imagem custom (`ghcr.io/bernardtavares/bevox-postgres`)
 
+## Parceiro acima da organização
+
+- Uma organização pode pertencer a um parceiro (`organizations.partner_id`, nulo; sem parceiro, a organização é da própria plataforma). O tenant continua sendo a organização: `partner_people` e `embed_grants` levam `organization_id` além de `partner_id`.
+- De onde vem a organização de um pedido (`claimOrganizationId`, `src/plugins/organization-scope.ts`), nesta ordem: `req.orgActor.organization_id` (rotas com `requireOrganizationActor()`); o login (`req.auth.organization_id`); a impersonação do staff (`req.staff.impersonation_id`); o cabeçalho de teste `x-test-claim-organization`, só com `TEST_AUTH_BYPASS_ENABLED=true`. Nunca do corpo.
+- Um parceiro nunca alcança organização que não seja sua. "Não é sua" responde exatamente como "não existe": o mesmo 404 no pedido de acesso, o mesmo `EMBED_GRANT_INVALID` na troca. O token de acesso vale para uma organização só; outra no caminho dá 403.
+
 ## ADRs
 
 - `_shared/ADR-021` — organization como tenant canon (supersedes hub-ADR-003)
