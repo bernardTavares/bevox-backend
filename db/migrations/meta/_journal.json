@@ -183,6 +183,13 @@
       "when": 1796819654718,
       "tag": "0025_execution_traces_cost_micros",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796840336424,
+      "tag": "0026_alerts",
+      "breakpoints": true
     }
   ]
 }

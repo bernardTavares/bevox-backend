@@ -33,3 +33,4 @@ export * from "./agent_configs.js";
 export * from "./agent_profiles.js";
 export * from "./channel-subscriptions.js";
 export * from "./organization-meta-api-tenant.js";
+export * from "./alerts.js";
