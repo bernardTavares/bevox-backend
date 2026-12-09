@@ -9,6 +9,7 @@ import type { FastifyInstance, FastifyPluginAsync } from "fastify";
 import { errors } from "@/shared/errors.js";
 import { STAFF_ROLES } from "@/plugins/staff-auth.js";
 import { AUDIT_EXPORT_MAX_ROWS, auditEventsToCsv } from "./audit-export.js";
+import { readHarnessHealth } from "./harness-health.js";
 import {
   auditExportQuerySchema,
   auditQuerySchema,
@@ -97,6 +98,12 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.get(`${B}/organization-health`, guard, async (req, reply) => {
     const q = windowQuerySchema.parse(req.query);
     return reply.send(await repo.organizationHealth(q.organization_id, q.window));
+  });
+
+  // Is the harness up: its live instances, the dispatch queue and the last
+  // completion. No parameters; reads only.
+  app.get(`${B}/harness-health`, guard, async (_req, reply) => {
+    return reply.send(await readHarnessHealth());
   });
 
   app.get(`${B}/audit-events`, guard, async (req, reply) => {

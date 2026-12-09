@@ -20,6 +20,9 @@ import type {
   StaffExecutionAttemptSchema,
   StaffExecutionDetailSchema,
   StaffExecutionSummarySchema,
+  StaffHarnessHealthSchema,
+  StaffHarnessInstanceSchema,
+  StaffDispatchQueueSchema,
   StaffIntentsSchema,
   StaffManualActionSchema,
   StaffMessageSchema,
@@ -80,8 +83,9 @@ describe("openapi contract — staff routes", () => {
   const routes = staffRoutesInCode();
 
   it("finds the staff routes in the code", () => {
-    // 13 reads, 7 actions, 1 event stream, 6 in the auth module.
-    expect(routes.length).toBeGreaterThanOrEqual(27);
+    // 14 reads, 7 actions, 1 event stream, 6 in the auth module.
+    expect(routes.length).toBeGreaterThanOrEqual(28);
+    expect(routes).toContainEqual({ method: "get", path: `${STAFF_PREFIX}/harness-health` });
   });
 
   it("declares every staff route of the code, with its method", () => {
@@ -132,6 +136,9 @@ describe("openapi contract — staff routes", () => {
       "StaffAuditEvent",
       "StaffAuditEventPage",
       "StaffAuditExport",
+      "StaffHarnessHealth",
+      "StaffHarnessInstance",
+      "StaffDispatchQueue",
       "StaffMe",
       "StaffLogout",
     ]) {
@@ -147,6 +154,60 @@ describe("openapi contract — staff routes", () => {
     expect(types).toContain("StaffExecutionSummary");
     expect(types).toContain("StaffDashboardOverview");
     expect(types).toContain("StaffExecutionAttempt");
+    expect(types).toContain('"/api/v1/staff/harness-health"');
+    expect(types).toContain("StaffHarnessHealth");
+  });
+
+  it("declares the harness health read with no parameters, 503 included", () => {
+    const block = pathBlock(`${STAFF_PREFIX}/harness-health`);
+    expect(block).not.toBeNull();
+    expect(block).toContain('$ref: "#/components/schemas/StaffHarnessHealth"');
+    expect(block).not.toMatch(/^ {6}parameters:/m);
+    expect(block).toMatch(/^ {8}"503":/m);
+  });
+
+  it("requires every field of the harness health format", () => {
+    for (const [name, fields] of [
+      [
+        "StaffHarnessHealth",
+        [
+          "status",
+          "checked_at",
+          "expected_contract_version",
+          "queue_wait_degraded_seconds",
+          "instances",
+          "queue",
+          "last_completed_at",
+        ],
+      ],
+      [
+        "StaffHarnessInstance",
+        [
+          "instance_id",
+          "version",
+          "contract_version",
+          "contract_matches",
+          "started_at",
+          "last_beat_at",
+        ],
+      ],
+      [
+        "StaffDispatchQueue",
+        ["waiting", "active", "delayed", "failed", "oldest_waiting_age_seconds"],
+      ],
+    ] as const) {
+      const start = yamlLines.findIndex((line) => line === `    ${name}:`);
+      expect(start, name).toBeGreaterThan(-1);
+      const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
+      const block = yamlLines.slice(start, end).join("\n");
+      // `required: [a, b]` or one `- a` line per field.
+      const inline = /^ {6}required:\s*\[([^\]]*)\]/m.exec(block)?.[1];
+      const listed = /^ {6}required:\s*\n((?: {8}- \S+\n?)+)/m.exec(block)?.[1];
+      const required = inline
+        ? inline.split(",").map((f) => f.trim())
+        : (listed ?? "").split("\n").map((f) => f.replace(/^ {8}- /, "").trim());
+      expect(required.filter(Boolean).sort(), name).toEqual([...fields].sort());
+    }
   });
 
   it("keeps the execution summary to numbers: no step content in a list", () => {
@@ -194,5 +255,8 @@ export type StaffReadAssertions = [
     Same<Api["StaffOrganizationHealthList"], z.infer<typeof StaffOrganizationHealthListSchema>>
   >,
   Expect<Same<Api["StaffAuditEvent"], z.infer<typeof StaffAuditEventSchema>>>,
+  Expect<Same<Api["StaffHarnessInstance"], z.infer<typeof StaffHarnessInstanceSchema>>>,
+  Expect<Same<Api["StaffDispatchQueue"], z.infer<typeof StaffDispatchQueueSchema>>>,
+  Expect<Same<Api["StaffHarnessHealth"], z.infer<typeof StaffHarnessHealthSchema>>>,
   Expect<Same<Api["StaffMe"], StaffMe>>,
 ];

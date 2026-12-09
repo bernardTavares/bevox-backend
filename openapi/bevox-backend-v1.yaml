@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.13.0
+  version: 1.14.0
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -706,6 +706,80 @@ components:
           items:
             $ref: "#/components/schemas/StaffAuditEvent"
         count: { type: integer, minimum: 0 }
+    StaffHarnessInstance:
+      type: object
+      description: |
+        A live harness instance, read from its heartbeat in the queue's Redis
+        (`HarnessHeartbeat`, harness contract 1.2.0). An instance is alive
+        while its heartbeat key exists.
+      required:
+        - instance_id
+        - version
+        - contract_version
+        - contract_matches
+        - started_at
+        - last_beat_at
+      properties:
+        instance_id: { type: string, description: Opaque id of the instance; changes on every restart. }
+        version: { type: string, description: Version of the harness. }
+        contract_version: { type: string, description: Harness contract version the instance implements. }
+        contract_matches:
+          type: boolean
+          description: True when `contract_version` equals `expected_contract_version`.
+        started_at: { type: string, format: date-time }
+        last_beat_at: { type: string, format: date-time, description: Time of the last heartbeat. }
+    StaffDispatchQueue:
+      type: object
+      description: The `bevox.execution.dispatch` queue that the harness consumes.
+      required: [waiting, active, delayed, failed, oldest_waiting_age_seconds]
+      properties:
+        waiting: { type: integer, minimum: 0 }
+        active: { type: integer, minimum: 0 }
+        delayed: { type: integer, minimum: 0 }
+        failed: { type: integer, minimum: 0 }
+        oldest_waiting_age_seconds:
+          type: [integer, "null"]
+          minimum: 0
+          description: |
+            Whole seconds since the job at the head of the wait list (the one
+            that has waited longest) was created; null when no job waits.
+    StaffHarnessHealth:
+      type: object
+      required:
+        - status
+        - checked_at
+        - expected_contract_version
+        - queue_wait_degraded_seconds
+        - instances
+        - queue
+        - last_completed_at
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded, down]
+          description: |
+            `down` when no harness instance is alive; `degraded` when one is
+            alive but the oldest waiting job has waited longer than
+            `queue_wait_degraded_seconds`; `ok` otherwise.
+        checked_at: { type: string, format: date-time }
+        expected_contract_version:
+          type: string
+          description: Harness contract version this backend implements.
+        queue_wait_degraded_seconds:
+          type: integer
+          minimum: 1
+          description: Limit of the oldest wait (`HARNESS_QUEUE_WAIT_DEGRADED_SECONDS`).
+        instances:
+          type: array
+          description: Live instances, oldest first (at most 100 are read).
+          items:
+            $ref: "#/components/schemas/StaffHarnessInstance"
+        queue:
+          $ref: "#/components/schemas/StaffDispatchQueue"
+        last_completed_at:
+          type: [string, "null"]
+          format: date-time
+          description: Last completion of any execution, in any organization; null when none has completed.
     MetaApiEventEnvelope:
       type: object
       required: [event_id, event_type, occurred_at, data]
@@ -1539,6 +1613,34 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/staff/harness-health:
+    get:
+      tags: [staff-ops]
+      summary: Harness health (instances, dispatch queue, state)
+      description: |
+        Whether the agent harness is up. The harness has no HTTP API: the read
+        looks at the heartbeat of its instances in the queue's Redis (harness
+        contract 1.2.0), at the dispatch queue and at the last completion of
+        an execution. It only reads. Any staff role.
+      security:
+        - staffBearer: []
+      responses:
+        "200":
+          description: Harness health
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffHarnessHealth"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503":
+          description: |
+            Redis or the dispatch queue did not answer (code
+            `HARNESS_HEALTH_UNAVAILABLE`). No partial answer.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /api/v1/staff/audit-events:
     get:
       tags: [staff-ops]

@@ -72,6 +72,11 @@ const baseSchema = z.object({
   AI_SUGGESTION_TTL_HOURS: z.coerce.number().int().positive().max(8760).default(24),
   DEFAULT_LLM_MODEL: z.string().min(1).default("openai/gpt-4o-mini"),
 
+  // Saúde do harness lida pelo staff (GET /api/v1/staff/harness-health):
+  // espera, em segundos, do job mais antigo da fila de despacho acima da qual
+  // o estado é `degraded`. Lido por src/config/ops-thresholds.ts.
+  HARNESS_QUEUE_WAIT_DEGRADED_SECONDS: z.coerce.number().int().min(1).max(86_400).default(60),
+
   // Google Calendar (C2 — integração calendar provider).
   GOOGLE_CLIENT_ID: optionalString,
   GOOGLE_CLIENT_SECRET: optionalString,

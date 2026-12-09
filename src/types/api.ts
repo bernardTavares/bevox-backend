@@ -872,6 +872,62 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/staff/harness-health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Harness health (instances, dispatch queue, state)
+         * @description Whether the agent harness is up. The harness has no HTTP API: the read
+         *     looks at the heartbeat of its instances in the queue's Redis (harness
+         *     contract 1.2.0), at the dispatch queue and at the last completion of
+         *     an execution. It only reads. Any staff role.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Harness health */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffHarnessHealth"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                /**
+                 * @description Redis or the dispatch queue did not answer (code
+                 *     `HARNESS_HEALTH_UNAVAILABLE`). No partial answer.
+                 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/staff/audit-events": {
         parameters: {
             query?: never;
@@ -5206,6 +5262,63 @@ export interface components {
         StaffAuditExport: {
             data: components["schemas"]["StaffAuditEvent"][];
             count: number;
+        };
+        /**
+         * @description A live harness instance, read from its heartbeat in the queue's Redis
+         *     (`HarnessHeartbeat`, harness contract 1.2.0). An instance is alive
+         *     while its heartbeat key exists.
+         */
+        StaffHarnessInstance: {
+            /** @description Opaque id of the instance; changes on every restart. */
+            instance_id: string;
+            /** @description Version of the harness. */
+            version: string;
+            /** @description Harness contract version the instance implements. */
+            contract_version: string;
+            /** @description True when `contract_version` equals `expected_contract_version`. */
+            contract_matches: boolean;
+            /** Format: date-time */
+            started_at: string;
+            /**
+             * Format: date-time
+             * @description Time of the last heartbeat.
+             */
+            last_beat_at: string;
+        };
+        /** @description The `bevox.execution.dispatch` queue that the harness consumes. */
+        StaffDispatchQueue: {
+            waiting: number;
+            active: number;
+            delayed: number;
+            failed: number;
+            /**
+             * @description Whole seconds since the job at the head of the wait list (the one
+             *     that has waited longest) was created; null when no job waits.
+             */
+            oldest_waiting_age_seconds: number | null;
+        };
+        StaffHarnessHealth: {
+            /**
+             * @description `down` when no harness instance is alive; `degraded` when one is
+             *     alive but the oldest waiting job has waited longer than
+             *     `queue_wait_degraded_seconds`; `ok` otherwise.
+             * @enum {string}
+             */
+            status: "ok" | "degraded" | "down";
+            /** Format: date-time */
+            checked_at: string;
+            /** @description Harness contract version this backend implements. */
+            expected_contract_version: string;
+            /** @description Limit of the oldest wait (`HARNESS_QUEUE_WAIT_DEGRADED_SECONDS`). */
+            queue_wait_degraded_seconds: number;
+            /** @description Live instances, oldest first (at most 100 are read). */
+            instances: components["schemas"]["StaffHarnessInstance"][];
+            queue: components["schemas"]["StaffDispatchQueue"];
+            /**
+             * Format: date-time
+             * @description Last completion of any execution, in any organization; null when none has completed.
+             */
+            last_completed_at: string | null;
         };
         MetaApiEventEnvelope: {
             /**

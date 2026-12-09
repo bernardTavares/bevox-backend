@@ -1351,6 +1351,42 @@ export interface components {
                 totalTokenCount?: number;
             };
         };
+        /**
+         * @description Valor JSON gravado pelo harness na chave Redis
+         *     `harness:heartbeat:<instance_id>` a cada batimento (ver "Batimento"
+         *     na descrição geral). Não é corpo de rota HTTP. Leva só estes cinco
+         *     campos.
+         */
+        HarnessHeartbeat: {
+            /**
+             * @description Identificador opaco da instância (UUID sorteado quando o processo
+             *     sobe). Muda a cada reinício.
+             * @example 6f0c1d0e-6f0a-4a3e-9d55-2f1f0f6f7a11
+             */
+            instance_id: string;
+            /**
+             * @description Versão do harness (`version` do `package.json`); `unknown` se não puder ser lida.
+             * @example 0.1.0
+             */
+            version: string;
+            /**
+             * @description Versão deste contrato que a instância implementa (`info.version`).
+             * @example 1.2.0
+             */
+            contract_version: string;
+            /**
+             * Format: date-time
+             * @description Momento em que a instância começou a bater (UTC, ISO 8601).
+             * @example 2026-12-09T14:00:00.000Z
+             */
+            started_at: string;
+            /**
+             * Format: date-time
+             * @description Momento do último batimento (UTC, ISO 8601).
+             * @example 2026-12-09T14:05:15.000Z
+             */
+            beat_at: string;
+        };
         /** @description Formato padrão de resposta de erro. */
         ErrorResponse: {
             /**

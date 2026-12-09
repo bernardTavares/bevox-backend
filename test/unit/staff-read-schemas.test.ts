@@ -11,6 +11,7 @@ import {
   toAuditEvent,
   toExecutionDetail,
   toExecutionSummary,
+  toHarnessHealth,
   toIso,
   toTrace,
   toWindowDetail,
@@ -330,5 +331,81 @@ describe("dashboard window buckets", () => {
     expect(w.starts).toHaveLength(7);
     expect(w.starts[0]!.toISOString()).toBe("2026-12-01T00:00:00.000Z");
     expect(w.starts[6]!.toISOString()).toBe("2026-12-07T00:00:00.000Z");
+  });
+});
+
+describe("harness health wire format", () => {
+  const instance = {
+    instance_id: "6f0c1d0e-6f0a-4a3e-9d55-2f1f0f6f7a11",
+    version: "0.1.0",
+    contract_version: "1.2.0",
+    started_at: "2026-12-09T11:00:00.000-03:00",
+    beat_at: "2026-12-09T14:05:15.000Z",
+  };
+  const input = {
+    status: "ok" as const,
+    checkedAt: new Date("2026-12-09T14:05:20.000Z"),
+    expectedContractVersion: "1.2.0",
+    queueWaitDegradedSeconds: 60,
+    instances: [instance, { ...instance, instance_id: "other", contract_version: "1.1.0" }],
+    queue: { waiting: 0, active: 1, delayed: 0, failed: 3, oldestWaitingAgeSeconds: null },
+    lastCompletedAt: new Date("2026-12-09T14:04:58.000Z"),
+  };
+
+  it("builds every field, with contract_matches and last_beat_at, in UTC", () => {
+    const out = toHarnessHealth(input);
+    expect(out).toEqual({
+      status: "ok",
+      checked_at: "2026-12-09T14:05:20.000Z",
+      expected_contract_version: "1.2.0",
+      queue_wait_degraded_seconds: 60,
+      instances: [
+        {
+          instance_id: instance.instance_id,
+          version: "0.1.0",
+          contract_version: "1.2.0",
+          contract_matches: true,
+          started_at: "2026-12-09T14:00:00.000Z",
+          last_beat_at: "2026-12-09T14:05:15.000Z",
+        },
+        {
+          instance_id: "other",
+          version: "0.1.0",
+          contract_version: "1.1.0",
+          contract_matches: false,
+          started_at: "2026-12-09T14:00:00.000Z",
+          last_beat_at: "2026-12-09T14:05:15.000Z",
+        },
+      ],
+      queue: { waiting: 0, active: 1, delayed: 0, failed: 3, oldest_waiting_age_seconds: null },
+      last_completed_at: "2026-12-09T14:04:58.000Z",
+    });
+  });
+
+  it("carries the age of the oldest waiting job and a null last completion", () => {
+    const out = toHarnessHealth({
+      ...input,
+      status: "degraded",
+      queue: { ...input.queue, waiting: 2, oldestWaitingAgeSeconds: 90 },
+      lastCompletedAt: null,
+    });
+    expect(out.queue.oldest_waiting_age_seconds).toBe(90);
+    expect(out.last_completed_at).toBeNull();
+    expect(out.status).toBe("degraded");
+  });
+
+  it("drops what the format does not declare", () => {
+    const out = toHarnessHealth({
+      ...input,
+      instances: [{ ...instance, extra: "must-not-leave" } as typeof instance],
+      queue: { ...input.queue, paused: 4 } as typeof input.queue,
+    });
+    expect(out.instances[0]).not.toHaveProperty("extra");
+    expect(out.instances[0]).not.toHaveProperty("beat_at");
+    expect(out.queue).not.toHaveProperty("paused");
+  });
+
+  it("refuses a count that is not a whole non-negative number", () => {
+    expect(() => toHarnessHealth({ ...input, queue: { ...input.queue, waiting: -1 } })).toThrow();
   });
 });
