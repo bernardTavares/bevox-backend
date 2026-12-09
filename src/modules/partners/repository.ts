@@ -238,6 +238,23 @@ export async function findActiveCredentialByPrefix(
   };
 }
 
+/**
+ * Records that the credential was just used, at most once a minute: a
+ * credential used less than a minute ago is left as it is, so a busy key
+ * does not write on every request.
+ */
+export async function touchCredentialLastUsed(
+  db: PartnerDbOrTx,
+  credentialId: string,
+): Promise<void> {
+  await db.execute(
+    sql`UPDATE partner_credentials
+           SET last_used_at = now()
+         WHERE id = ${credentialId}
+           AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')`,
+  );
+}
+
 /** The partner's credentials, oldest first, without their hashes. */
 export async function listCredentials(
   db: PartnerDbOrTx,

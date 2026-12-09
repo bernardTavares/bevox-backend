@@ -1626,6 +1626,61 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/partner/embed-grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask for a one-time embed grant for a person of an organization
+         * @description Records the person (created on first sight, updated after: name,
+         *     email, role) and returns a one-time code that the embedded screens
+         *     redeem for a short access token. The code is in this answer only.
+         *
+         *     Checks, in order: the feature is configured (else 501); at most 300
+         *     requests per minute per network address; the partner key (401); at
+         *     most PARTNER_RATE_LIMIT_PER_MINUTE requests per minute per key (429);
+         *     the body (400); the organization (404).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["PartnerEmbedGrantRequest"];
+                };
+            };
+            responses: {
+                /** @description The grant */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PartnerEmbedGrant"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                404: components["responses"]["NotFound"];
+                429: components["responses"]["TooManyRequests"];
+                501: components["responses"]["NotImplemented"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/webhooks/clerk": {
         parameters: {
             query?: never;
@@ -5665,6 +5720,45 @@ export interface components {
             /** @description One per channel of the rule, telegram then webhook. */
             deliveries: components["schemas"]["StaffAlertDelivery"][];
         };
+        /**
+         * @description A one-time grant for a person of the partner, in an organization linked
+         *     to the partner, to open the listed modules.
+         */
+        PartnerEmbedGrantRequest: {
+            /**
+             * Format: uuid
+             * @description An active organization linked to the calling partner. Any other
+             *     (unknown, of another partner, not active) answers the same 404.
+             */
+            organization_id: string;
+            person: {
+                /** @description The partner's own identifier for the person (trimmed). */
+                external_id: string;
+                /** @description Trimmed. */
+                name: string;
+                /** Format: email */
+                email?: string;
+                /** @enum {string} */
+                role: "owner" | "admin" | "operator" | "professional_viewer";
+            };
+            modules: string[];
+            /**
+             * @description `frame` (when absent): the code is redeemed for a page of the
+             *     partner, from one of its origins. `direct`: redeemed with no host
+             *     page and no origin. A code redeems only in its own mode.
+             * @enum {string}
+             */
+            delivery?: "frame" | "direct";
+        };
+        PartnerEmbedGrant: {
+            /** @description One-time code, returned here only; the server keeps its SHA-256. */
+            code: string;
+            /**
+             * Format: date-time
+             * @description When the code stops being redeemable (EMBED_CODE_TTL_SECONDS ahead).
+             */
+            expires_at: string;
+        };
         MetaApiEventEnvelope: {
             /**
              * Format: uuid
@@ -5870,6 +5964,25 @@ export interface components {
         };
         /** @description Conflito (idempotência / corrida de estado) */
         Conflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description Rate limit exceeded (`RATE_LIMITED`); `Retry-After` says when to try again */
+        TooManyRequests: {
+            headers: {
+                "Retry-After"?: number;
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description The feature is not configured on this server (`NOT_IMPLEMENTED`) */
+        NotImplemented: {
             headers: {
                 [name: string]: unknown;
             };

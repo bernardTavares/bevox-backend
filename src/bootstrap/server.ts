@@ -33,6 +33,7 @@ import executionToken, {
   setExecutionTokenLookupForTraces,
 } from "@/plugins/execution-token.js";
 import idempotency from "@/plugins/idempotency.js";
+import partnerAuth from "@/plugins/partner-auth.js";
 import rateLimit from "@/plugins/rate-limit.js";
 import staffAuth from "@/plugins/staff-auth.js";
 import telemetry from "@/plugins/telemetry.js";
@@ -58,6 +59,7 @@ import { staffOpsReadRoutes } from "@/modules/staff-ops/read.routes.js";
 import { staffOpsRealtimeRoutes } from "@/modules/staff-ops/realtime.routes.js";
 import { staffOpsActionsRoutes } from "@/modules/staff-ops/actions.routes.js";
 import { alertRoutes } from "@/modules/alerts/routes.js";
+import { partnerEmbedRoutes } from "@/modules/embed/partner.routes.js";
 import { calendarRoutes } from "@/modules/calendar/routes.js";
 import { waitlistRoutes } from "@/modules/calendar/waitlist/routes.js";
 import { paymentsRoutes } from "@/modules/payments/routes.js";
@@ -137,6 +139,7 @@ export async function buildServer(): Promise<FastifyInstance> {
   await app.register(rateLimit);
   await app.register(clerkAuth);
   await app.register(staffAuth);
+  await app.register(partnerAuth);
   await app.register(executionToken);
   await app.register(organizationScope);
   await app.register(idempotency);
@@ -219,6 +222,8 @@ export async function buildServer(): Promise<FastifyInstance> {
   await app.register(staffOpsActionsRoutes);
   // Platform alerts: the list, the rules, a rule edit and a test notice.
   await app.register(alertRoutes);
+  // Embedded access: a partner's server asks for a one-time grant (partner key).
+  await app.register(partnerEmbedRoutes);
   await app.register(calendarRoutes);
   await app.register(waitlistRoutes);
   // C2 Google — rotas org-scoped do cliente + webhooks públicos

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.15.0
+  version: 1.16.0
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -14,11 +14,12 @@ info:
     léxico de tenant legado NÃO aparece aqui; ele vive apenas na ponte de
     fronteira do harness em `src/integration/`.
 
-    Três modelos de autenticação:
+    Quatro modelos de autenticação:
       - `clerkBearer` — JWT Clerk (usuários do produto / cliente-final).
       - `staffBearer` — JWT staff Bevox HS256 (painel staff; roles
         `bevox_admin|bevox_support|bevox_observer`, ADR-013).
       - `executionToken` — header `X-Execution-Token` (callbacks do harness).
+      - `partnerKey` — partner key, server to server (partner routes).
   license:
     name: Proprietary — Bevox
 servers:
@@ -61,6 +62,11 @@ tags:
       (scoped por organization). slot_conflict ⇒ 409.
   - name: meta-api
     description: bevox-meta-api gateway consumer (inbound + health)
+  - name: partner
+    description: |
+      Routes an integration partner's server calls with its partner key, to
+      open an organization's screens inside the partner's own product. Off
+      (501) unless the embedded access is configured on the server.
 
 components:
   securitySchemes:
@@ -79,6 +85,14 @@ components:
       in: header
       name: X-Execution-Token
       description: Token efêmero por execução; autentica callbacks do harness.
+    partnerKey:
+      type: http
+      scheme: bearer
+      description: |
+        Partner key, server to server: `Authorization: Bearer <key>`. Issued
+        once per credential by the operators; the server keeps only its
+        SHA-256. Never sent from a browser. A missing, malformed, unknown or
+        revoked key, and a key of a disabled partner, all answer the same 401.
   parameters:
     OrganizationId:
       name: organization_id
@@ -1016,6 +1030,69 @@ components:
           description: One per channel of the rule, telegram then webhook.
           items:
             $ref: "#/components/schemas/StaffAlertDelivery"
+    PartnerEmbedGrantRequest:
+      type: object
+      description: |
+        A one-time grant for a person of the partner, in an organization linked
+        to the partner, to open the listed modules.
+      required: [organization_id, person, modules]
+      additionalProperties: false
+      properties:
+        organization_id:
+          type: string
+          format: uuid
+          description: |
+            An active organization linked to the calling partner. Any other
+            (unknown, of another partner, not active) answers the same 404.
+        person:
+          type: object
+          required: [external_id, name, role]
+          additionalProperties: false
+          properties:
+            external_id:
+              type: string
+              minLength: 1
+              maxLength: 200
+              description: The partner's own identifier for the person (trimmed).
+            name:
+              type: string
+              minLength: 1
+              maxLength: 200
+              description: Trimmed.
+            email:
+              type: string
+              format: email
+              maxLength: 320
+            role:
+              type: string
+              enum: [owner, admin, operator, professional_viewer]
+        modules:
+          type: array
+          minItems: 1
+          maxItems: 20
+          uniqueItems: true
+          items:
+            type: string
+            pattern: "^[a-z][a-z0-9-]{1,39}$"
+        delivery:
+          type: string
+          enum: [frame, direct]
+          description: |
+            `frame` (when absent): the code is redeemed for a page of the
+            partner, from one of its origins. `direct`: redeemed with no host
+            page and no origin. A code redeems only in its own mode.
+    PartnerEmbedGrant:
+      type: object
+      required: [code, expires_at]
+      properties:
+        code:
+          type: string
+          description: |
+            One-time code, returned here only; the server keeps its SHA-256.
+        expires_at:
+          type: string
+          format: date-time
+          description: When the code stops being redeemable (EMBED_CODE_TTL_SECONDS ahead).
     MetaApiEventEnvelope:
       type: object
       required: [event_id, event_type, occurred_at, data]
@@ -1300,6 +1377,21 @@ components:
             $ref: "#/components/schemas/Error"
     Conflict:
       description: Conflito (idempotência / corrida de estado)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    TooManyRequests:
+      description: Rate limit exceeded (`RATE_LIMITED`); `Retry-After` says when to try again
+      headers:
+        Retry-After:
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotImplemented:
+      description: The feature is not configured on this server (`NOT_IMPLEMENTED`)
       content:
         application/json:
           schema:
@@ -2390,6 +2482,40 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/partner/embed-grants:
+    post:
+      tags: [partner]
+      summary: Ask for a one-time embed grant for a person of an organization
+      description: |
+        Records the person (created on first sight, updated after: name,
+        email, role) and returns a one-time code that the embedded screens
+        redeem for a short access token. The code is in this answer only.
+
+        Checks, in order: the feature is configured (else 501); at most 300
+        requests per minute per network address; the partner key (401); at
+        most PARTNER_RATE_LIMIT_PER_MINUTE requests per minute per key (429);
+        the body (400); the organization (404).
+      security:
+        - partnerKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PartnerEmbedGrantRequest"
+      responses:
+        "201":
+          description: The grant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PartnerEmbedGrant"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
 
   /api/v1/webhooks/clerk:
     post:
