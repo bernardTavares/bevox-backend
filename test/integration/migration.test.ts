@@ -377,3 +377,208 @@ describe("0024 records each attempt of an execution once", () => {
     ]);
   });
 });
+
+describe("0028 organizations, partner limit and partner history", () => {
+  const CHECK_VIOLATION = "23514";
+  const UNIQUE_VIOLATION = "23505";
+
+  async function newPartner(): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO partners (id, public_id, name)
+       VALUES (uuid_generate_v7(), 'ptn_' || substr(md5(random()::text), 1, 20), 'Test Partner')
+       RETURNING id`,
+    );
+    return rows[0]!.id;
+  }
+
+  async function newOrganization(
+    fields: { partnerId?: string | null; externalId?: string | null } = {},
+  ): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO organizations
+         (id, name, business_name, niche, timezone, currency, locale, partner_id, external_id)
+       VALUES (uuid_generate_v7(),'Org Test','Org Test','clinic','America/Sao_Paulo','BRL','pt-BR',$1,$2)
+       RETURNING id`,
+      [fields.partnerId ?? null, fields.externalId ?? null],
+    );
+    return rows[0]!.id;
+  }
+
+  it("organizations has the external id and the status author, time and reason, all nullable", async () => {
+    const { rows } = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns
+        WHERE table_name = 'organizations'
+          AND column_name IN ('external_id', 'status_changed_by', 'status_changed_at', 'status_reason')
+        ORDER BY column_name`,
+    );
+    expect(rows).toEqual([
+      { column_name: "external_id", data_type: "text", is_nullable: "YES", column_default: null },
+      {
+        column_name: "status_changed_at",
+        data_type: "timestamp with time zone",
+        is_nullable: "YES",
+        column_default: null,
+      },
+      {
+        column_name: "status_changed_by",
+        data_type: "text",
+        is_nullable: "YES",
+        column_default: null,
+      },
+      { column_name: "status_reason", data_type: "text", is_nullable: "YES", column_default: null },
+    ]);
+  });
+
+  it("status_changed_by is staff, partner or null", async () => {
+    const org = await newOrganization();
+    for (const author of ["staff", "partner", null]) {
+      await pool.query(
+        `UPDATE organizations
+            SET status_changed_by = $2, status_changed_at = now(), status_reason = 'test'
+          WHERE id = $1`,
+        [org, author],
+      );
+    }
+    await expect(
+      pool.query(`UPDATE organizations SET status_changed_by = 'system' WHERE id = $1`, [org]),
+    ).rejects.toMatchObject({ code: CHECK_VIOLATION });
+  });
+
+  it("the unique index on partner and external id is partial: both not null", async () => {
+    const { rows } = await pool.query<{ indexdef: string; indisunique: boolean }>(
+      `SELECT i.indexdef, x.indisunique
+         FROM pg_indexes i
+         JOIN pg_class c ON c.relname = i.indexname
+         JOIN pg_index x ON x.indexrelid = c.oid
+        WHERE i.indexname = 'organizations_partner_external_uniq'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.indisunique).toBe(true);
+    expect(rows[0]!.indexdef).toMatch(/\(partner_id, external_id\)/);
+    expect(rows[0]!.indexdef).toMatch(/WHERE .*partner_id IS NOT NULL.*external_id IS NOT NULL/i);
+  });
+
+  it("a partner's external id names one of its organizations; other rows are free", async () => {
+    const partnerA = await newPartner();
+    const partnerB = await newPartner();
+
+    await newOrganization({ partnerId: partnerA, externalId: "ext-1" });
+    // Two organizations of one partner cannot share an identifier.
+    await expect(
+      newOrganization({ partnerId: partnerA, externalId: "ext-1" }),
+    ).rejects.toMatchObject({ code: UNIQUE_VIOLATION });
+    // Another partner can use the same identifier.
+    await newOrganization({ partnerId: partnerB, externalId: "ext-1" });
+    // A partner's organizations without an identifier are not constrained.
+    await newOrganization({ partnerId: partnerA });
+    await newOrganization({ partnerId: partnerA });
+    // Organizations without a partner are not constrained, with or without one.
+    await newOrganization({ externalId: "ext-1" });
+    await newOrganization({ externalId: "ext-1" });
+    await newOrganization();
+  });
+
+  it("partners.max_organizations defaults to 50 and is never negative", async () => {
+    const { rows: column } = await pool.query(
+      `SELECT data_type, is_nullable, column_default FROM information_schema.columns
+        WHERE table_name = 'partners' AND column_name = 'max_organizations'`,
+    );
+    expect(column).toEqual([{ data_type: "integer", is_nullable: "NO", column_default: "50" }]);
+
+    const partner = await newPartner();
+    const { rows } = await pool.query(`SELECT max_organizations FROM partners WHERE id = $1`, [
+      partner,
+    ]);
+    expect(rows).toEqual([{ max_organizations: 50 }]);
+
+    await pool.query(`UPDATE partners SET max_organizations = 0 WHERE id = $1`, [partner]);
+    await expect(
+      pool.query(`UPDATE partners SET max_organizations = -1 WHERE id = $1`, [partner]),
+    ).rejects.toMatchObject({ code: CHECK_VIOLATION });
+  });
+
+  it("audit_actor_type has the partner value", async () => {
+    const { rows } = await pool.query<{ value: string }>(
+      `SELECT unnest(enum_range(NULL::audit_actor_type))::text AS value`,
+    );
+    expect(rows.map((r) => r.value)).toEqual(["user", "ai", "system", "webhook", "partner"]);
+  });
+
+  it("partner_changes has its columns, foreign keys and index", async () => {
+    const { rows: columns } = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+    }>(
+      `SELECT column_name, data_type, is_nullable FROM information_schema.columns
+        WHERE table_name = 'partner_changes'
+        ORDER BY column_name`,
+    );
+    expect(columns).toEqual([
+      { column_name: "action", data_type: "text", is_nullable: "NO" },
+      { column_name: "actor_staff_id", data_type: "uuid", is_nullable: "YES" },
+      { column_name: "actor_type", data_type: "text", is_nullable: "NO" },
+      { column_name: "after_json", data_type: "jsonb", is_nullable: "YES" },
+      { column_name: "before_json", data_type: "jsonb", is_nullable: "YES" },
+      { column_name: "created_at", data_type: "timestamp with time zone", is_nullable: "NO" },
+      { column_name: "id", data_type: "uuid", is_nullable: "NO" },
+      { column_name: "partner_id", data_type: "uuid", is_nullable: "NO" },
+      { column_name: "reason", data_type: "text", is_nullable: "YES" },
+    ]);
+
+    const { rows: fks } = await pool.query<{ column: string; target: string }>(
+      `SELECT kcu.column_name AS column, ccu.table_name AS target
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name
+         JOIN information_schema.constraint_column_usage ccu
+           ON ccu.constraint_name = tc.constraint_name
+        WHERE tc.table_name = 'partner_changes' AND tc.constraint_type = 'FOREIGN KEY'
+        ORDER BY kcu.column_name`,
+    );
+    expect(fks).toEqual([
+      { column: "actor_staff_id", target: "staff_accounts" },
+      { column: "partner_id", target: "partners" },
+    ]);
+
+    const { rows: index } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes WHERE indexname = 'partner_changes_partner_created_idx'`,
+    );
+    expect(index).toHaveLength(1);
+    expect(index[0]!.indexdef).toMatch(/\(partner_id, created_at\)/);
+  });
+
+  it("partner_changes accepts only the listed actions and actor types", async () => {
+    const partner = await newPartner();
+    const record = (action: string, actorType: string) =>
+      pool.query(
+        `INSERT INTO partner_changes (id, partner_id, action, actor_type, reason, after_json)
+         VALUES (uuid_generate_v7(), $1, $2, $3, 'test', '{"key_prefix":"test"}'::jsonb)`,
+        [partner, action, actorType],
+      );
+
+    for (const action of [
+      "created",
+      "renamed",
+      "limit_changed",
+      "disabled",
+      "enabled",
+      "key_issued",
+      "key_revoked",
+      "origin_added",
+      "origin_removed",
+      "organization_linked",
+      "organization_unlinked",
+    ]) {
+      await record(action, "cli");
+    }
+    await record("created", "staff");
+
+    await expect(record("deleted", "cli")).rejects.toMatchObject({ code: CHECK_VIOLATION });
+    await expect(record("created", "partner")).rejects.toMatchObject({ code: CHECK_VIOLATION });
+  });
+});

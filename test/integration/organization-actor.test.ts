@@ -1,11 +1,14 @@
 /**
- * Integration test — the organization actor guard on the two routes that use
- * it, and the routes that still take only a Bevox login:
+ * Integration test — the organization actor guard on routes that use it, and
+ * a route that still takes only a Bevox login:
  *
  *   GET   /api/v1/organizations/{organization_id}   (organization actor)
  *   GET   /api/v1/realtime                          (organization actor)
- *   PATCH /api/v1/organizations/{organization_id}   (Bevox login only)
+ *   PATCH /api/v1/organizations/{organization_id}   (organization actor; not a partner's person)
  *   GET   /api/v1/organizations/{organization_id}/customers (Bevox login only)
+ *
+ * The partner key on the organization routes is covered by
+ * test/integration/partner-organizations.test.ts.
  *
  * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
  * ephemeral ports and drives the real HTTP module through `app.inject`. The
@@ -39,6 +42,8 @@ import type * as Service from "@/modules/partners/service.js";
 import type * as Publish from "@/modules/realtime/publish.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
+// The author of the partner changes these tests make (recorded in its history).
+const CLI = { kind: "cli" } as const;
 const PG_DB = "bevox_backend_test";
 const PG_USER = "bevox";
 const PG_PASSWORD = "bevox_test_password";
@@ -138,6 +143,7 @@ afterEach(async () => {
   await pool.query(`DELETE FROM partner_people`);
   await pool.query(`DELETE FROM partner_credentials`);
   await pool.query(`DELETE FROM partner_origins`);
+  await pool.query(`DELETE FROM partner_changes`);
   await pool.query(`DELETE FROM partners`);
   await flushRedis();
   setEmbedEnv();
@@ -181,10 +187,10 @@ async function seedOrganization(name: string): Promise<string> {
  * path: a partner with a key and an origin, a grant, then the redeem route.
  */
 async function embedTokenForOrgA(): Promise<string> {
-  const partner = await svc.createPartner("Example Partner");
-  await svc.issueCredential(partner.id, "test key");
-  await svc.addOrigin(partner.id, ORIGIN);
-  await svc.linkOrganization(partner.id, orgA);
+  const partner = await svc.createPartner("Example Partner", CLI);
+  await svc.issueCredential(partner.id, "test key", CLI);
+  await svc.addOrigin(partner.id, ORIGIN, CLI);
+  await svc.linkOrganization(partner.id, orgA, CLI);
   const body = schemas.embedGrantRequestSchema.parse({
     organization_id: orgA,
     person: { external_id: "u_123", name: "Test Person", role: "operator" },
@@ -360,23 +366,24 @@ describe("organization event stream — a partner's person with an embed token",
   });
 });
 
-describe("routes that keep the Bevox login only — refuse an embed token", () => {
-  // In this environment the login guard answers 401 UNAUTHENTICATED to an
-  // embed token: no login keys are configured, and the login path accepts
-  // only RS256 anyway. Never a 2xx.
+describe("routes not open to a partner's person — refuse an embed token", () => {
+  // The edit takes the organization actor but not a partner's person: 403.
   it("PATCH of the organization", async () => {
     const token = await embedTokenForOrgA();
     const res = await patchOrganization(orgA, bearer(token), "Org Alpha Renamed");
     expect(res.statusCode, res.body).toBeGreaterThanOrEqual(300);
-    expect(res.statusCode, res.body).toBe(401);
-    expect(errorCode(res)).toBe("UNAUTHENTICATED");
+    expect(res.statusCode, res.body).toBe(403);
+    expect(errorCode(res)).toBe("FORBIDDEN");
     const row = await pool.query<{ name: string }>(`SELECT name FROM organizations WHERE id = $1`, [
       orgA,
     ]);
     expect(row.rows[0]!.name).toBe("Org Alpha");
   });
 
-  it("the customers list", async () => {
+  // In this environment the login guard answers 401 UNAUTHENTICATED to an
+  // embed token: no login keys are configured, and the login path accepts
+  // only RS256 anyway. Never a 2xx.
+  it("the customers list (Bevox login only)", async () => {
     const token = await embedTokenForOrgA();
     const res = await get(urlCustomers(orgA), bearer(token));
     expect(res.statusCode, res.body).toBeGreaterThanOrEqual(300);

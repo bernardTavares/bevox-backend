@@ -6,6 +6,7 @@ import { deliverToChannel } from "@/modules/executions/seams.js";
 // Modules we mock:
 import * as repo from "@/modules/channels/metaapi/repository.js";
 import * as client from "@/modules/channels/metaapi/client.js";
+import * as organizations from "@/modules/organizations/repository.js";
 
 const ORG_ID = "0193e45a-c5e4-7000-9000-000000000010";
 const EXEC_ID = "0193e45a-c5e4-7000-9000-000000000020";
@@ -18,6 +19,8 @@ beforeAll(() => {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  // The organization's status is read without a database; active by default.
+  vi.spyOn(organizations, "getOrganizationStatus").mockResolvedValue("active");
 });
 
 afterEach(() => {
@@ -263,5 +266,53 @@ describe("deliverToChannel — happy + retry paths", () => {
     });
     expect(auditSpy).toHaveBeenCalledTimes(1);
     expect(auditSpy.mock.calls[0]![0].action).toBe("metaapi.send.success");
+  });
+});
+
+describe("deliverToChannel — the organization's status", () => {
+  it("a disabled organization sends nothing: skipped_organization_disabled, no gateway call", async () => {
+    vi.spyOn(organizations, "getOrganizationStatus").mockResolvedValue("disabled");
+    mockHappyContext();
+    const sendSpy = vi.spyOn(client, "sendMessage");
+    const auditSpy = vi.spyOn(repo, "insertMessageAudit").mockResolvedValue(undefined);
+
+    const r = await deliverToChannel({
+      organizationId: ORG_ID,
+      conversationId: CONV_ID,
+      responseText: "hello",
+      executionId: EXEC_ID,
+    });
+
+    expect(r).toEqual({ status: "skipped_organization_disabled", organization_id: ORG_ID });
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(repo.findExecutionDeliveryContext).not.toHaveBeenCalled();
+    expect(auditSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "metaapi.send.skipped",
+        errorCode: "SKIPPED",
+        reason: "organization_disabled",
+      }),
+    );
+  });
+
+  it("a suspended organization still sends (a person or an approved suggestion)", async () => {
+    vi.spyOn(organizations, "getOrganizationStatus").mockResolvedValue("suspended");
+    mockHappyContext();
+    const sendSpy = vi.spyOn(client, "sendMessage").mockResolvedValue({
+      status: "sent",
+      channel: "whatsapp",
+      message_id: "msg-s",
+      provider_message_id: "wamid.s",
+    });
+
+    const r = await deliverToChannel({
+      organizationId: ORG_ID,
+      conversationId: CONV_ID,
+      responseText: "hello",
+      executionId: EXEC_ID,
+    });
+
+    expect(r.status).toBe("sent");
+    expect(sendSpy).toHaveBeenCalledTimes(1);
   });
 });

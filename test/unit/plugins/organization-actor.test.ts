@@ -95,7 +95,8 @@ async function build(): Promise<FastifyInstance> {
   await app.register(errorHandlerPlugin);
   await app.register(clerkAuth);
   await app.register(organizationActor);
-  await app.register(organizationScope);
+  // The organization's status is read without a database here.
+  await app.register(organizationScope, { readStatus: async () => "active" });
   // `user` is "unset" when the guard left it undefined, so the JSON tells it
   // apart from a null lookup.
   app.get("/actor", { preHandler: [app.requireOrganizationActor()] }, async (req) => ({

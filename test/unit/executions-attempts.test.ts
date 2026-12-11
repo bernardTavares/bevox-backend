@@ -121,6 +121,10 @@ describe("completeErrorSummary", () => {
     expect(completeErrorSummary("delivery_failed")).toBe("delivery_failed");
   });
 
+  it("says the organization was not active, so the answer was not sent", () => {
+    expect(completeErrorSummary("organization_not_active")).toBe("organization_not_active");
+  });
+
   it("never carries a text it does not know", () => {
     expect(completeErrorSummary("the customer said something private")).toBe("complete_error");
     expect(completeErrorSummary(undefined)).toBe("complete_error");

@@ -302,15 +302,17 @@ embute telas da Bevox no próprio produto, ou quem opera a plataforma para
 si. Uma organização pertence a no máximo um parceiro
 (`organizations.partner_id`); organização sem parceiro é da própria
 plataforma. O escopo continua sendo a organização (regra
-`backend-tenancy`). Tabelas: `partners`, `partner_credentials` e
-`partner_origins` (`db/schema/partners.ts`); `partner_people` e
-`embed_grants` (`db/schema/embed.ts`).
+`backend-tenancy`). Tabelas: `partners`, `partner_credentials`,
+`partner_origins` e `partner_changes` (`db/schema/partners.ts`);
+`partner_people` e `embed_grants` (`db/schema/embed.ts`).
 
 - **Linha de comando** (`pnpm partners`, `scripts/partners.ts`; uso em
-  `PARTNERS_USAGE`, `src/modules/partners/cli.ts`): `create`, `issue-key`,
-  `revoke-key`, `add-origin`, `remove-origin`, `link-org`, `unlink-org`,
-  `disable`, `enable`, `show`. O parceiro é indicado pelo id (UUID) ou
-  pelo id público (`ptn_...`). `issue-key` mostra a chave uma vez; com
+  `PARTNERS_USAGE`, `src/modules/partners/cli.ts`): `create`, `rename`,
+  `set-limit`, `issue-key`, `revoke-key`, `add-origin`, `remove-origin`,
+  `link-org` (com `--external-id`), `unlink-org`, `disable`, `enable`,
+  `show`. Todo comando que muda algo aceita `--reason` e grava no
+  histórico do parceiro, com a linha de comando como autora. O parceiro é
+  indicado pelo id (UUID) ou pelo id público (`ptn_...`). `issue-key` mostra a chave uma vez; com
   `--out <arquivo>` grava a chave num arquivo novo, só do dono (arquivo
   que já existe é recusado), e não a mostra. Nada além disso mostra uma
   chave: `show` lista só o prefixo. Saída: 0 sucesso, 1 falha, 2 erro de
@@ -337,8 +339,8 @@ plataforma. O escopo continua sendo a organização (regra
   `requireClerkAuth()`, `authenticateClerkLogin`) ou o token de acesso
   embutido, e preenche `req.orgActor`. Para a pessoa de um parceiro,
   `req.auth` e `req.user` não são preenchidos.
-- **O guarda entra rota por rota.** Hoje só em
-  `GET /api/v1/organizations/:organization_id` e `GET /api/v1/realtime`.
+- **O guarda entra rota por rota.** Hoje nas rotas de dados, ajustes e
+  onboarding da organização (seção 14) e em `GET /api/v1/realtime`.
   As demais rotas de organização continuam com `requireClerkAuth()`:
   várias leem o id de login de quem chama (`req.auth.clerk_user_id`) para
   registrar quem agiu. Antes de trocar o guarda de uma rota, o módulo
@@ -363,7 +365,58 @@ plataforma. O escopo continua sendo a organização (regra
 - **Limites conhecidos:** token emitido não tem revogação imediata (vale
   até vencer), e o tempo real aberto com ele não é cortado quando vence;
   `embed_grants` cresce sem limpeza; `partner_people` guarda nome e e-mail
-  sem política de retenção; não há tela nem API de administração de
-  parceiros (só a linha de comando); a chave do parceiro sozinha não abre
-  as rotas da organização.
+  sem política de retenção.
 - **Rotas, ordem dos guardas e recusas:** regra `backend-routes`.
+
+## 14. Organizações: criação, estado e a chave do parceiro
+
+Uma organização nasce por três portas, todas sobre o mesmo serviço
+(`src/modules/organizations/lifecycle.ts`): as rotas de staff, as rotas do
+parceiro e a linha de comando (`pnpm organizations`). Nenhuma regra mora
+na porta.
+
+- **Criar** exige nome, nicho, fuso, moeda e idioma, conferidos contra o
+  `Intl` do Node (`src/shared/locale-data.ts`). Não há padrão escondido.
+  Com parceiro e `external_id` (o identificador da organização no sistema
+  do parceiro, único por parceiro), o pedido repetido devolve a mesma
+  organização, sem mudar nada. A criação com a chave respeita o teto do
+  parceiro (`partners.max_organizations`, 409
+  `PARTNER_ORGANIZATION_LIMIT`); staff e linha de comando não.
+- **Estado** (`active`, `suspended`, `disabled`; `deleted` não é alvo nem
+  origem). A leitura que decide é `getOrganizationStatus`, sem cache; a
+  leitura da organização (`getOrganization`) fica 60 segundos no Redis e
+  não serve para isso.
+
+  | Ponto | `suspended` | `disabled` |
+  |---|---|---|
+  | chegada (`channels/metaapi/routes.ts`) | segue | 200 ao gateway, nada gravado nem enfileirado |
+  | corte (`orchestration/cutoff.ts`) | não despacha; conversa para a fila; janela `skipped_organization` | idem |
+  | volta do harness (`executions/complete-service.ts`) | resposta autônoma não sai; conversa para a fila | idem |
+  | envio (`deliverToChannel`) | como sempre | não envia (`skipped_organization_disabled`) |
+  | rotas por organização (`requireOrganizationScope()`) | abertas | 403 `ORGANIZATION_DISABLED` |
+  | acesso embutido (pedido e troca) | aceito | recusado, com as respostas de sempre |
+  | ações de staff que fazem a IA rodar | 409 `ORGANIZATION_NOT_ACTIVE` | idem |
+
+- **Quem muda o estado** (`mayChangeStatus`, em `policy.ts`): admin e
+  linha de comando, tudo; suporte suspende e reativa a partir de
+  suspensa; o parceiro suspende e reativa as dele, só o que ele mesmo
+  suspendeu (`status_changed_by`). Toda mudança pede motivo. O que o autor
+  não pode é 403 `ORGANIZATION_STATUS_FORBIDDEN`.
+- **O parceiro como autor:** `requireOrganizationActor()` tem três tipos:
+  o login, a pessoa embutida e a chave do parceiro (`kind: "partner"`,
+  sem papel de organização). A chave é reconhecida pelo prefixo do valor;
+  a organização do caminho tem de ser do parceiro, senão 404, a mesma
+  resposta para alheia e inexistente. Com a chave: ler e editar dados e
+  ajustes, ler e avançar o onboarding. A pessoa embutida continua só com a
+  leitura dos dados. A resposta dessas rotas não leva `partner_id`,
+  `external_id` nem os campos de quem mudou o estado.
+- **Registro:** toda escrita numa organização vai para `audit_events`
+  (`src/modules/organizations/audit.ts`): parceiro como `actor_type`
+  `partner`, com o prefixo da chave; staff no formato `staff.<ação>`, com
+  o id do staff no registro; linha de comando como `system`. Toda mudança
+  num parceiro vai para `partner_changes` (`src/modules/partners/changes.ts`),
+  na mesma transação. Nunca uma chave: só o prefixo.
+- **Idempotência:** o registro de um `Idempotency-Key` é guardado sob um
+  resumo da organização, do método e do caminho. A mesma chave em outro
+  pedido não repete a resposta do primeiro.
+- **Rotas e recusas:** regra `backend-routes`.

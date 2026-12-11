@@ -19,7 +19,14 @@
  *        a flag quando `NODE_ENV=production`, então um deploy de prod
  *        nunca alcança esse ramo, mesmo se a var for setada por engano).
  *   2. Compara com o route param `:organization_id`; 403 em mismatch.
- *   3. Decora `request.organizationId`.
+ *   3. Reads the organization's status (uncached): a disabled organization
+ *      answers 403 `ORGANIZATION_DISABLED`, whoever the caller. Only after
+ *      step 2, so the status never reaches a caller with no access to the
+ *      organization. An organization that does not exist goes on as before.
+ *   4. Decora `request.organizationId`.
+ *
+ * The status read is an option (default: `getOrganizationStatus`) so that
+ * unit tests run without a database.
  *
  * NUNCA lê organization_id do body. Expõe `app.requireOrganizationScope()`.
  */
@@ -33,7 +40,13 @@ import type {
   preHandlerHookHandler,
 } from "fastify";
 
-import { AppError } from "@/shared/errors.js";
+import { getOrganizationStatus } from "@/modules/organizations/repository.js";
+import { AppError, errors } from "@/shared/errors.js";
+
+export interface OrganizationScopeOptions {
+  /** Reads an organization's status (null: no such organization). */
+  readStatus?: (organizationId: string) => Promise<string | null>;
+}
 
 /**
  * Reads the TEST_AUTH_BYPASS_ENABLED flag directly from process.env. This
@@ -97,7 +110,12 @@ function denyWith(reply: FastifyReply, err: AppError, requestId: string): Fastif
   });
 }
 
-const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
+const plugin: FastifyPluginAsync<OrganizationScopeOptions> = async (
+  app: FastifyInstance,
+  opts: OrganizationScopeOptions,
+) => {
+  const readStatus = opts.readStatus ?? getOrganizationStatus;
+
   app.decorateRequest("organizationId", undefined);
 
   app.decorate("requireOrganizationScope", (): preHandlerHookHandler => {
@@ -126,6 +144,12 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
           }),
           req.id,
         );
+      }
+
+      // A disabled organization is closed on every route, to every caller.
+      // Read here, once the caller is known to reach this organization.
+      if ((await readStatus(claim)) === "disabled") {
+        return denyWith(reply, errors.organizationDisabled(claim), req.id);
       }
 
       req.organizationId = claim;

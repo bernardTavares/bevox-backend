@@ -16,6 +16,7 @@ import {
   insertMessageRecord,
 } from "@/modules/channels/metaapi/repository.js";
 import { validateAndBuild } from "@/modules/channels/metaapi/send-message-intent.js";
+import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 import { logger } from "@/shared/logger.js";
 import {
   metaapiOutboundMessagesTotal,
@@ -107,7 +108,8 @@ export type DeliveryResult =
   | { status: "failed_rejected"; channel: string; error_code: string; error_message: string }
   | { status: "skipped_empty_text" }
   | { status: "skipped_missing_recipient" }
-  | { status: "skipped_missing_tenant"; organization_id: string };
+  | { status: "skipped_missing_tenant"; organization_id: string }
+  | { status: "skipped_organization_disabled"; organization_id: string };
 
 /**
  * PRD §8.1: outbound delivery failure → execution.status='error'.
@@ -324,6 +326,26 @@ export async function deliverToChannel(input: {
   // (graceful shutdown vs. up to 7s hang per retry cycle).
   signal?: AbortSignal;
 }): Promise<DeliveryResult> {
+  // Step 0: a disabled organization sends nothing, whoever asks (the AI, a
+  // person, an approved suggestion). A suspended one still sends.
+  if ((await getOrganizationStatus(input.organizationId)) === "disabled") {
+    await insertMessageAudit({
+      organizationId: input.organizationId,
+      executionId: input.executionId,
+      conversationId: input.conversationId,
+      action: "metaapi.send.skipped",
+      channel: null,
+      errorCode: "SKIPPED",
+      reason: "organization_disabled",
+      attemptCount: 0,
+    });
+    metaapiOutboundMessagesTotal.inc({
+      channel: "unknown",
+      status: "skipped_organization_disabled",
+    });
+    return { status: "skipped_organization_disabled", organization_id: input.organizationId };
+  }
+
   // Step 1: empty text guard (cheapest check, no DB roundtrip)
   if (input.responseText.trim().length === 0) {
     await insertMessageAudit({

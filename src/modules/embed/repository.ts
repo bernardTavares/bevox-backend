@@ -21,9 +21,10 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type EmbedDbOrTx = Db | Tx;
 
 /**
- * The organization's id when it is linked to this partner and active; null
- * otherwise (no such organization, another partner's, or not active), so the
- * caller gives the same answer in every case.
+ * The organization's id when it is linked to this partner and open to
+ * embedded access (active or suspended, as `organizationOpenToEmbed` in
+ * `grants.ts`); null otherwise (no such organization, another partner's, or
+ * disabled or deleted), so the caller gives the same answer in every case.
  */
 export async function findActivePartnerOrganization(
   db: EmbedDbOrTx,
@@ -35,7 +36,7 @@ export async function findActivePartnerOrganization(
           FROM organizations
          WHERE id = ${organizationId}
            AND partner_id = ${partnerId}
-           AND status = 'active'`,
+           AND status IN ('active', 'suspended')`,
   );
   const row = res.rows[0] as { id: unknown } | undefined;
   return row ? { id: String(row.id) } : null;

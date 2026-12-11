@@ -21,6 +21,10 @@ export const ERROR_CODES = [
   "NOT_IMPLEMENTED",
   "HARNESS_HEALTH_UNAVAILABLE",
   "EMBED_GRANT_INVALID",
+  "ORGANIZATION_STATUS_FORBIDDEN",
+  "PARTNER_ORGANIZATION_LIMIT",
+  "ORGANIZATION_DISABLED",
+  "ORGANIZATION_NOT_ACTIVE",
   "INTERNAL",
 ] as const;
 
@@ -41,6 +45,10 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   NOT_IMPLEMENTED: 501,
   HARNESS_HEALTH_UNAVAILABLE: 503,
   EMBED_GRANT_INVALID: 400,
+  ORGANIZATION_STATUS_FORBIDDEN: 403,
+  PARTNER_ORGANIZATION_LIMIT: 409,
+  ORGANIZATION_DISABLED: 403,
+  ORGANIZATION_NOT_ACTIVE: 409,
   INTERNAL: 500,
 };
 
@@ -154,6 +162,38 @@ export const errors = {
     new AppError({
       code: "EMBED_GRANT_INVALID",
       message: EMBED_GRANT_INVALID_MESSAGE,
+    }),
+
+  /** The author may not take the organization from `from` to `to`. */
+  organizationStatusForbidden: (from: string, to: string) =>
+    new AppError({
+      code: "ORGANIZATION_STATUS_FORBIDDEN",
+      message: `The organization cannot be changed from ${from} to ${to} by this author`,
+      details: { from, to },
+    }),
+
+  /** The partner already has as many organizations as it may create. */
+  partnerOrganizationLimit: (limit: number) =>
+    new AppError({
+      code: "PARTNER_ORGANIZATION_LIMIT",
+      message: `The partner has reached its limit of ${limit} organizations`,
+      details: { limit },
+    }),
+
+  /** The organization is disabled: nothing is done for it. */
+  organizationDisabled: (organizationId: string) =>
+    new AppError({
+      code: "ORGANIZATION_DISABLED",
+      message: "The organization is disabled",
+      details: { organization_id: organizationId },
+    }),
+
+  /** The organization is not active, so this cannot be done now. */
+  organizationNotActive: (organizationId: string, status: string) =>
+    new AppError({
+      code: "ORGANIZATION_NOT_ACTIVE",
+      message: `The organization is ${status}, not active`,
+      details: { organization_id: organizationId, status },
     }),
 
   internal: (message: string, cause?: unknown) =>

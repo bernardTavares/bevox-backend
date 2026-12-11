@@ -31,12 +31,15 @@ const HANDED_TO_TEAM = "The AI assistant handed the conversation to the human te
 const COULD_NOT_ANSWER =
   "The AI assistant could not answer and the conversation was handed to the human team.";
 const RETURNED_TO_AI = "The human team returned the conversation to the AI assistant.";
+// The organization was suspended or disabled: the AI did not take part.
+const TO_TEAM = "The conversation was handed to the human team.";
 
 const OWNER_EVENT_TEXT: Record<string, string> = {
   "conversation.handoff_request_human": HANDED_TO_TEAM,
   "conversation.handoff_execution_failed": COULD_NOT_ANSWER,
   "conversation.handoff_dispatch_failed": COULD_NOT_ANSWER,
   "conversation.handoff_timeout": COULD_NOT_ANSWER,
+  "conversation.handoff_organization_suspended": TO_TEAM,
   "conversation.returned_to_ai": RETURNED_TO_AI,
 };
 

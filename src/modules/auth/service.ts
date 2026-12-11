@@ -10,6 +10,7 @@
  * de tenant legado (proibido neste schema).
  */
 
+import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 import { errors } from "@/shared/errors.js";
 import {
   generateStaffRefreshToken,
@@ -142,6 +143,11 @@ export async function startImpersonation(input: {
   const exists = await organizationExists(input.organizationId);
   if (!exists) {
     throw errors.notFound("Organization", input.organizationId);
+  }
+  // A disabled organization is closed to everyone, staff included; a
+  // suspended one can still be helped.
+  if ((await getOrganizationStatus(input.organizationId)) === "disabled") {
+    throw errors.organizationDisabled(input.organizationId);
   }
   const impersonationId = await insertImpersonation({
     staffId: input.staffId,

@@ -39,9 +39,9 @@ declare module "fastify" {
     user?: LocalUserRow | null;
     /**
      * Who acts inside the organization (organization-actor plugin): a Bevox
-     * login or a partner's person. Set only on routes that run
-     * `requireOrganizationActor`. For a partner's person, `auth` and `user`
-     * stay unset.
+     * login, a partner's person or a partner with its key. Set only on routes
+     * that run `requireOrganizationActor`. For a partner's person and a
+     * partner, `auth` and `user` stay unset.
      */
     orgActor?: OrgActor;
     /** Bevox staff principal (staff-auth plugin). */
@@ -50,11 +50,16 @@ declare module "fastify" {
       role: "bevox_admin" | "bevox_support" | "bevox_observer";
       impersonation_id?: string;
     };
-    /** Integration partner authenticated by its partner key (partner-auth plugin). */
+    /**
+     * Integration partner authenticated by its partner key (partner-auth
+     * plugin, or the partner path of the organization actor). The prefix is
+     * what an audit row records of the key; it is never logged.
+     */
     partner?: {
       id: string;
       public_id: string;
       credential_id: string;
+      credential_prefix: string;
     };
     /** Canonical tenant scope (organization-scope plugin). */
     organizationId?: string;
@@ -68,8 +73,10 @@ declare module "fastify" {
     /** Clerk client-final auth preHandler (401 if missing/invalid). */
     requireClerkAuth: () => preHandlerHookHandler;
     /**
-     * A Bevox login or a partner's person with an embed access token (401 if
-     * neither); sets `req.orgActor`. Used route by route.
+     * A Bevox login, a partner's person with an embed access token, or a
+     * partner key on a route with `:organization_id` of one of the partner's
+     * organizations (401 if none; 404 for an organization not the
+     * partner's); sets `req.orgActor`. Used route by route.
      */
     requireOrganizationActor: () => preHandlerHookHandler;
     /** Staff HS256 auth preHandler enforcing global roles. */

@@ -94,7 +94,12 @@ describe("requirePartner", () => {
 
     expect(res.statusCode, res.body).toBe(200);
     expect(res.json()).toEqual({
-      partner: { id: PARTNER_ID, public_id: PARTNER_PUBLIC_ID, credential_id: CREDENTIAL_ID },
+      partner: {
+        id: PARTNER_ID,
+        public_id: PARTNER_PUBLIC_ID,
+        credential_id: CREDENTIAL_ID,
+        credential_prefix: issued.prefix,
+      },
     });
     expect(lookup).toHaveBeenCalledWith(issued.prefix);
     expect(touch).toHaveBeenCalledWith(CREDENTIAL_ID);

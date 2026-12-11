@@ -1626,6 +1626,1055 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/staff/organizations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the organizations (paginated)
+         * @description Every organization that is not deleted, newest first, with its partner.
+         *     Any staff role.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    status?: "active" | "suspended" | "disabled";
+                    /** @description Only the organizations of this partner. */
+                    partner_id?: string;
+                    /** @description Part of the name, case-insensitive (`%` and `_` are taken literally). */
+                    q?: string;
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of organizations */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffOrganizationPage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        /**
+         * Create an organization (bevox_admin)
+         * @description Creates an active organization, optionally of a partner; staff is not
+         *     limited by the partner's ceiling. With `partner_id` and an `external_id`
+         *     the partner already gives an organization, that organization is returned
+         *     unchanged (200; the body is not compared). The reason is required and recorded in the organization's
+         *     audit trail (`staff.organization.created`) with the staff account. Only bevox_admin; another role answers 403 `FORBIDDEN`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffOrganizationCreateRequest"];
+                };
+            };
+            responses: {
+                /** @description The partner already had an organization with this `external_id` */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffOrganization"];
+                    };
+                };
+                /** @description Created */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffOrganization"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                /** @description The partner does not exist (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The `external_id` belongs to a deleted organization of the partner (`CONFLICT`) */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read an organization
+         * @description One organization with its partner, also when it is disabled: these routes
+         *     do not go through the organization's scope. A deleted or unknown
+         *     organization answers 404. Any staff role.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The organization */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffOrganization"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Edit an organization (bevox_admin)
+         * @description Changes the fields sent. An edit that changes nothing writes nothing.
+         *     The reason is required and recorded in the organization's audit trail (`staff.organization.updated`,
+         *     with the fields before and after) with the staff account. Only bevox_admin; another role answers 403 `FORBIDDEN`.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffOrganizationPatchRequest"];
+                };
+            };
+            responses: {
+                /** @description The organization as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffOrganization"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/suspend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Suspend an organization (bevox_admin, bevox_support)
+         * @description Suspends an active organization: its AI goes quiet. A disabled organization cannot be suspended (403 `ORGANIZATION_STATUS_FORBIDDEN`). The status it already has changes nothing and writes nothing.
+         *     Records who (staff), when and why on the organization; the reason is required and recorded in
+         *     its audit trail (`staff.organization.suspended`, `.reactivated` or
+         *     `.disabled`) with the staff account. bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffReasonRequest"];
+                };
+            };
+            responses: {
+                /** @description The organization as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffOrganization"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /** @description A role the route does not admit (`FORBIDDEN`), or a change the role may not make (`ORGANIZATION_STATUS_FORBIDDEN`) */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/reactivate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reactivate an organization (bevox_admin, bevox_support)
+         * @description Makes the organization active again. bevox_support reactivates only a suspended organization; a disabled one answers 403 `ORGANIZATION_STATUS_FORBIDDEN` for it. bevox_admin also reactivates a disabled one. The status it already has changes nothing and writes nothing.
+         *     Records who (staff), when and why on the organization; the reason is required and recorded in
+         *     its audit trail (`staff.organization.suspended`, `.reactivated` or
+         *     `.disabled`) with the staff account. bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffReasonRequest"];
+                };
+            };
+            responses: {
+                /** @description The organization as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffOrganization"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /** @description A role the route does not admit (`FORBIDDEN`), or a change the role may not make (`ORGANIZATION_STATUS_FORBIDDEN`) */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Disable an organization (bevox_admin)
+         * @description Disables an active or suspended organization: closed on every route of the organization; only an admin reopens it. The status it already has changes nothing and writes nothing.
+         *     Records who (staff), when and why on the organization; the reason is required and recorded in
+         *     its audit trail (`staff.organization.suspended`, `.reactivated` or
+         *     `.disabled`) with the staff account. Only bevox_admin; another role answers 403 `FORBIDDEN`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffReasonRequest"];
+                };
+            };
+            responses: {
+                /** @description The organization as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffOrganization"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /** @description A role the route does not admit (`FORBIDDEN`), or a change the role may not make (`ORGANIZATION_STATUS_FORBIDDEN`) */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/partners": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the partners (paginated)
+         * @description Every partner, newest first, with how many of its organizations are not
+         *     deleted. Never a key. Any staff role.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    status?: "active" | "disabled";
+                    /** @description Part of the name, case-insensitive (`%` and `_` are taken literally). */
+                    q?: string;
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of partners */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffPartnerPage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        /**
+         * Create a partner (bevox_admin)
+         * @description Creates an active partner with a new public id and the default ceiling.
+         *     The reason is required and recorded in the partner's history (`created`) with the staff account.
+         *     Only bevox_admin; another role answers 403 `FORBIDDEN`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffPartnerCreateRequest"];
+                };
+            };
+            responses: {
+                /** @description Created */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffPartner"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/partners/{partner_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a partner, its keys, origins and organizations
+         * @description The partner with its keys (prefix, label and dates; never the key nor its
+         *     hash), its origins and its organizations that are not deleted. Any staff role.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description The partner's id (UUID). */
+                    partner_id: components["parameters"]["PartnerId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The partner */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffPartnerDetail"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Rename a partner or change its ceiling (bevox_admin)
+         * @description Renames the partner (`renamed`) and sets how many organizations it may
+         *     create with its key (`limit_changed`), each when sent; a value it already
+         *     has changes nothing. The reason is required and recorded in the partner's history with each change.
+         *     Only bevox_admin; another role answers 403 `FORBIDDEN`.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description The partner's id (UUID). */
+                    partner_id: components["parameters"]["PartnerId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffPartnerPatchRequest"];
+                };
+            };
+            responses: {
+                /** @description The partner as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffPartner"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        trace?: never;
+    };
+    "/api/v1/staff/partners/{partner_id}/changes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a partner's history (paginated)
+         * @description Every change made to the partner, newest first: the action, who made it
+         *     (the staff account and its name, or the command line), the reason and the
+         *     fields before and after. Never a key: a key leaves its prefix and label.
+         *     Any staff role.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description The partner's id (UUID). */
+                    partner_id: components["parameters"]["PartnerId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of changes */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffPartnerChangePage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/partners/{partner_id}/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Disable a partner (bevox_admin)
+         * @description Disables the partner: its keys stop working at once (the same 401 as an unknown key). Recorded as `disabled`. The status it already has changes nothing and records nothing.
+         *     The reason is required and recorded in the partner's history with the staff account. Only bevox_admin; another role answers 403 `FORBIDDEN`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description The partner's id (UUID). */
+                    partner_id: components["parameters"]["PartnerId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffReasonRequest"];
+                };
+            };
+            responses: {
+                /** @description The partner as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffPartner"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/partners/{partner_id}/enable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enable a partner (bevox_admin)
+         * @description Enables the partner again: its keys that are not revoked work again. Recorded as `enabled`. The status it already has changes nothing and records nothing.
+         *     The reason is required and recorded in the partner's history with the staff account. Only bevox_admin; another role answers 403 `FORBIDDEN`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description The partner's id (UUID). */
+                    partner_id: components["parameters"]["PartnerId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffReasonRequest"];
+                };
+            };
+            responses: {
+                /** @description The partner as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffPartner"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/partners/{partner_id}/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Issue a partner key (bevox_admin)
+         * @description Issues a new key for the partner. **The only answer of the backend that
+         *     carries a key**, sent with `Cache-Control: no-store`: the key is shown here
+         *     once and never again; the server keeps its prefix and its SHA-256. A
+         *     disabled partner may be given a key; it works once the partner is enabled.
+         *     The reason is required and recorded in the partner's history (`key_issued`, with the prefix and label)
+         *     with the staff account. Only bevox_admin; another role answers 403 `FORBIDDEN`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description The partner's id (UUID). */
+                    partner_id: components["parameters"]["PartnerId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffPartnerCredentialRequest"];
+                };
+            };
+            responses: {
+                /** @description The new key */
+                201: {
+                    headers: {
+                        "Cache-Control"?: "no-store";
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffPartnerCredentialIssued"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/partners/{partner_id}/credentials/{credential_id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke a partner key (bevox_admin)
+         * @description Revokes the partner's key: it stops working at once. A key already revoked
+         *     keeps its first revocation and records nothing. A key of another partner
+         *     answers 404. The reason is required and recorded in the partner's history (`key_revoked`) with the
+         *     staff account. Only bevox_admin; another role answers 403 `FORBIDDEN`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description The partner's id (UUID). */
+                    partner_id: components["parameters"]["PartnerId"];
+                    credential_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffReasonRequest"];
+                };
+            };
+            responses: {
+                /** @description The key as it is now (never the key itself) */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffPartnerCredential"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/partners/{partner_id}/origins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Register an origin of a partner (bevox_admin)
+         * @description Registers an origin the partner's pages open embedded screens from,
+         *     normalized. One the partner already has answers 409 `CONFLICT`. The reason is required and recorded in
+         *     the partner's history (`origin_added`) with the staff account. Only bevox_admin; another role answers 403 `FORBIDDEN`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description The partner's id (UUID). */
+                    partner_id: components["parameters"]["PartnerId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffPartnerOriginRequest"];
+                };
+            };
+            responses: {
+                /** @description The origin */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffPartnerOrigin"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                /** @description The partner already has this origin (`CONFLICT`) */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/partners/{partner_id}/origins/{origin_id}/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Remove an origin of a partner (bevox_admin)
+         * @description Removes the partner's origin. An origin of another partner answers 404.
+         *     The reason is required and recorded in the partner's history (`origin_removed`) with the staff
+         *     account. Only bevox_admin; another role answers 403 `FORBIDDEN`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description The partner's id (UUID). */
+                    partner_id: components["parameters"]["PartnerId"];
+                    origin_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffReasonRequest"];
+                };
+            };
+            responses: {
+                /** @description The origin removed */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffPartnerOrigin"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/partners/{partner_id}/organizations/{organization_id}/link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Link an organization to a partner (bevox_admin)
+         * @description Links the organization to the partner, optionally with the partner's
+         *     identifier for it. Linking again to the same partner with the same
+         *     identifier, or none, changes nothing. An organization of another partner,
+         *     and an `external_id` the partner already gives another organization,
+         *     answer 409 `CONFLICT`; a deleted organization answers 404. The reason is required and recorded in the
+         *     partner's history (`organization_linked`) and in the organization's audit
+         *     trail (`staff.organization.partner_linked`) with the staff account.
+         *     Only bevox_admin; another role answers 403 `FORBIDDEN`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description The partner's id (UUID). */
+                    partner_id: components["parameters"]["PartnerId"];
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffPartnerLinkRequest"];
+                };
+            };
+            responses: {
+                /** @description The organization as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffOrganization"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                /** @description The organization belongs to another partner, or the `external_id` is taken (`CONFLICT`) */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/partners/{partner_id}/organizations/{organization_id}/unlink": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Unlink an organization from a partner (bevox_admin)
+         * @description Clears the organization's partner and the partner's identifier for it.
+         *     An organization not linked to that partner answers 404. The reason is required and recorded in the
+         *     partner's history (`organization_unlinked`) and in the organization's
+         *     audit trail (`staff.organization.partner_unlinked`) with the staff
+         *     account. Only bevox_admin; another role answers 403 `FORBIDDEN`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description The partner's id (UUID). */
+                    partner_id: components["parameters"]["PartnerId"];
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffReasonRequest"];
+                };
+            };
+            responses: {
+                /** @description The organization as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffOrganization"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/partner/embed-grants": {
         parameters: {
             query?: never;
@@ -1673,6 +2722,311 @@ export interface paths {
                 404: components["responses"]["NotFound"];
                 429: components["responses"]["TooManyRequests"];
                 501: components["responses"]["NotImplemented"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/partner/organizations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the partner's organizations
+         * @description The partner's organizations that are not deleted, newest first.
+         *
+         *     Checks, in order: at most 300 requests per minute per network
+         *     address; the partner key (401); at most PARTNER_RATE_LIMIT_PER_MINUTE
+         *     requests per minute per key (429); the filters (400).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    status?: "active" | "suspended" | "disabled";
+                    /** @description Exact match on the partner's identifier. */
+                    external_id?: string;
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of organizations */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PartnerOrganizationPage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        /**
+         * Create an organization of the partner
+         * @description Creates an active organization owned by the calling partner, or
+         *     returns the one it already has with this `external_id`, unchanged
+         *     (the body is not compared). Recorded in the organization's audit
+         *     trail with the partner and its key's prefix.
+         *
+         *     Checks, in order: at most 300 requests per minute per network
+         *     address; the partner key (401); at most PARTNER_RATE_LIMIT_PER_MINUTE
+         *     requests per minute per key (429); the body (400); an organization of
+         *     the partner with this `external_id` (200); the partner's ceiling of
+         *     organizations not deleted (409 `PARTNER_ORGANIZATION_LIMIT`).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["PartnerOrganizationCreateRequest"];
+                };
+            };
+            responses: {
+                /** @description The partner already had it (`created` false) */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PartnerOrganizationCreated"];
+                    };
+                };
+                /** @description Created (`created` true) */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PartnerOrganizationCreated"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The partner is at its ceiling (`PARTNER_ORGANIZATION_LIMIT`, with
+                 *     the limit in `details`), or the `external_id` belongs to a deleted
+                 *     organization (`CONFLICT`)
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/partner/organizations/{organization_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read an organization of the partner
+         * @description One of the partner's organizations, also when it is disabled.
+         *
+         *     Checks, in order: at most 300 requests per minute per network
+         *     address; the partner key (401); at most PARTNER_RATE_LIMIT_PER_MINUTE
+         *     requests per minute per key (429); the id (400); the organization
+         *     (404: another partner's, one with no partner, a deleted one and one
+         *     that does not exist answer the same).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The organization */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PartnerOrganization"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                404: components["responses"]["NotFound"];
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/partner/organizations/{organization_id}/suspend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Suspend an organization of the partner
+         * @description Suspends an active organization of the partner: its AI goes quiet.
+         *     Records who (the partner), when and why on the organization and in
+         *     its audit trail. An organization already suspended is returned as it
+         *     is.
+         *
+         *     Checks, in order: at most 300 requests per minute per network
+         *     address; the partner key (401); at most PARTNER_RATE_LIMIT_PER_MINUTE
+         *     requests per minute per key (429); the id and the body (400); the
+         *     organization (404, as on the read, except that a disabled one is
+         *     found); the change (403 `ORGANIZATION_STATUS_FORBIDDEN`, for a
+         *     disabled organization).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["OrganizationStatusChangeRequest"];
+                };
+            };
+            responses: {
+                /** @description The organization */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PartnerOrganization"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /** @description The partner may not make this change (`ORGANIZATION_STATUS_FORBIDDEN`) */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/partner/organizations/{organization_id}/reactivate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reactivate an organization the partner suspended
+         * @description Makes a suspended organization of the partner active again, only
+         *     when the partner itself suspended it. Records who, when and why on
+         *     the organization and in its audit trail. An organization already
+         *     active is returned as it is.
+         *
+         *     Checks, in order: at most 300 requests per minute per network
+         *     address; the partner key (401); at most PARTNER_RATE_LIMIT_PER_MINUTE
+         *     requests per minute per key (429); the id and the body (400); the
+         *     organization (404, as on the read, except that a disabled one is
+         *     found); the change (403 `ORGANIZATION_STATUS_FORBIDDEN`: suspended by
+         *     staff, or disabled).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["OrganizationStatusChangeRequest"];
+                };
+            };
+            responses: {
+                /** @description The organization */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PartnerOrganization"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /** @description The partner may not make this change (`ORGANIZATION_STATUS_FORBIDDEN`) */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
+                429: components["responses"]["TooManyRequests"];
             };
         };
         delete?: never;
@@ -1942,7 +3296,18 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Obter organization */
+        /**
+         * Obter organization
+         * @description Who may call: a Bevox login, a partner's person (embed access token)
+         *     and the partner with its key. The answer is the organization without
+         *     its partner fields: no `partner_id`, `external_id`,
+         *     `status_changed_by`, `status_changed_at` or `status_reason`, to any
+         *     caller (the partner reads them on `/api/v1/partner/organizations`).
+         *     With the partner key: the organization must be one of the partner's
+         *     and not deleted (404 otherwise, the same for another partner's, one
+         *     with no partner and one that does not exist), and the request counts
+         *     against the per-key limit (429).
+         */
         get: {
             parameters: {
                 query?: never;
@@ -1965,8 +3330,20 @@ export interface paths {
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description Another organization in the path (`FORBIDDEN`), or the organization
+                 *     is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 404: components["responses"]["NotFound"];
+                429: components["responses"]["TooManyRequests"];
             };
         };
         put?: never;
@@ -1974,7 +3351,18 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Atualizar organization */
+        /**
+         * Atualizar organization
+         * @description Who may call: a Bevox login and the partner with its key; a partner's
+         *     person gets 403. The change is recorded in the organization's audit
+         *     trail (`organization.updated`, with the fields before and after),
+         *     with the user or the partner and its key's prefix. The answer has the
+         *     same shape as the read.
+         *     With the partner key: the organization must be one of the partner's
+         *     and not deleted (404 otherwise, the same for another partner's, one
+         *     with no partner and one that does not exist), and the request counts
+         *     against the per-key limit (429).
+         */
         patch: {
             parameters: {
                 query?: never;
@@ -2005,9 +3393,22 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description A partner's person (`FORBIDDEN`), another organization in the path
+                 *     (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 404: components["responses"]["NotFound"];
                 409: components["responses"]["Conflict"];
+                429: components["responses"]["TooManyRequests"];
             };
         };
         trace?: never;
@@ -2019,7 +3420,15 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Obter settings da organization */
+        /**
+         * Obter settings da organization
+         * @description Who may call: a Bevox login and the partner with its key; a partner's
+         *     person gets 403.
+         *     With the partner key: the organization must be one of the partner's
+         *     and not deleted (404 otherwise, the same for another partner's, one
+         *     with no partner and one that does not exist), and the request counts
+         *     against the per-key limit (429).
+         */
         get: {
             parameters: {
                 query?: never;
@@ -2042,7 +3451,21 @@ export interface paths {
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description A partner's person (`FORBIDDEN`), another organization in the path
+                 *     (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                404: components["responses"]["NotFound"];
+                429: components["responses"]["TooManyRequests"];
             };
         };
         put?: never;
@@ -2050,7 +3473,17 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Atualizar settings da organization */
+        /**
+         * Atualizar settings da organization
+         * @description Who may call: a Bevox login and the partner with its key; a partner's
+         *     person gets 403. The change is recorded in the organization's audit
+         *     trail (`organization.settings_updated`, with the fields before and
+         *     after), with the user or the partner and its key's prefix.
+         *     With the partner key: the organization must be one of the partner's
+         *     and not deleted (404 otherwise, the same for another partner's, one
+         *     with no partner and one that does not exist), and the request counts
+         *     against the per-key limit (429).
+         */
         patch: {
             parameters: {
                 query?: never;
@@ -2081,7 +3514,21 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description A partner's person (`FORBIDDEN`), another organization in the path
+                 *     (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                404: components["responses"]["NotFound"];
+                429: components["responses"]["TooManyRequests"];
             };
         };
         trace?: never;
@@ -2093,7 +3540,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Listar usuários da organization */
+        /**
+         * Listar usuários da organization
+         * @description Who may call: a Bevox login only.
+         */
         get: {
             parameters: {
                 query?: never;
@@ -2116,7 +3566,18 @@ export interface paths {
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description Another organization in the path (`FORBIDDEN`), or the organization
+                 *     is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         put?: never;
@@ -2134,7 +3595,15 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Estado de onboarding */
+        /**
+         * Estado de onboarding
+         * @description Who may call: a Bevox login and the partner with its key; a partner's
+         *     person gets 403.
+         *     With the partner key: the organization must be one of the partner's
+         *     and not deleted (404 otherwise, the same for another partner's, one
+         *     with no partner and one that does not exist), and the request counts
+         *     against the per-key limit (429).
+         */
         get: {
             parameters: {
                 query?: never;
@@ -2157,7 +3626,21 @@ export interface paths {
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description A partner's person (`FORBIDDEN`), another organization in the path
+                 *     (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                404: components["responses"]["NotFound"];
+                429: components["responses"]["TooManyRequests"];
             };
         };
         put?: never;
@@ -2177,7 +3660,17 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Avançar estágio de onboarding */
+        /**
+         * Avançar estágio de onboarding
+         * @description Who may call: a Bevox login and the partner with its key; a partner's
+         *     person gets 403. The change is recorded in the organization's audit
+         *     trail (`organization.onboarding_advanced`, with the stage before and
+         *     after), with the user or the partner and its key's prefix.
+         *     With the partner key: the organization must be one of the partner's
+         *     and not deleted (404 otherwise, the same for another partner's, one
+         *     with no partner and one that does not exist), and the request counts
+         *     against the per-key limit (429).
+         */
         post: {
             parameters: {
                 query?: never;
@@ -2208,7 +3701,21 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description A partner's person (`FORBIDDEN`), another organization in the path
+                 *     (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                404: components["responses"]["NotFound"];
+                429: components["responses"]["TooManyRequests"];
             };
         };
         delete?: never;
@@ -5262,6 +6769,9 @@ export interface components {
                  * @example FORBIDDEN
                  * @example INVALID_INPUT
                  * @example EMBED_GRANT_INVALID
+                 * @example ORGANIZATION_DISABLED
+                 * @example ORGANIZATION_STATUS_FORBIDDEN
+                 * @example PARTNER_ORGANIZATION_LIMIT
                  */
                 code: string;
                 message: string;
@@ -5468,7 +6978,9 @@ export interface components {
             latest_execution_id: string | null;
             /**
              * @description With a linked execution, its current status. Without one, the
-             *     outcome stored on the window (for example `skipped_owner`).
+             *     outcome stored on the window (for example `skipped_owner`, or
+             *     `skipped_organization` when the organization was not active at
+             *     the cutoff).
              */
             latest_execution_status: string | null;
         };
@@ -5834,6 +7346,262 @@ export interface components {
             /** @description One per channel of the rule, telegram then webhook. */
             deliveries: components["schemas"]["StaffAlertDelivery"][];
         };
+        /** @description The body of a staff change that takes nothing but its reason. */
+        StaffReasonRequest: {
+            /** @description Why. Trimmed; blank is refused. Recorded with the change. */
+            reason: string;
+        };
+        /** @description The partner an organization belongs to. */
+        StaffOrganizationPartner: {
+            /** Format: uuid */
+            id: string;
+            public_id: string;
+            name: string;
+        };
+        /**
+         * @description An organization as staff reads it: with the partner's identifier, who
+         *     changed its status, when and why, and its partner. Never a deleted
+         *     organization.
+         */
+        StaffOrganization: {
+            /** Format: uuid */
+            id: string;
+            /** @description The partner's identifier for it; null without one. */
+            external_id: string | null;
+            name: string;
+            business_name: string;
+            legal_name: string | null;
+            niche: string;
+            timezone: string;
+            currency: string;
+            locale: string;
+            onboarding_stage: string;
+            ai_mode: string;
+            /** @enum {string} */
+            status: "active" | "suspended" | "disabled";
+            /**
+             * @description Who changed the status last; null when it never changed.
+             * @enum {string|null}
+             */
+            status_changed_by: "staff" | "partner" | null;
+            /** Format: date-time */
+            status_changed_at: string | null;
+            status_reason: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** @description Null for an organization of the platform itself. */
+            partner: components["schemas"]["StaffOrganizationPartner"] | null;
+        };
+        StaffOrganizationPage: {
+            data: components["schemas"]["StaffOrganization"][];
+            pagination: components["schemas"]["StaffPagination"];
+        };
+        /**
+         * @description A new active organization. With `partner_id`, it belongs to that
+         *     partner (staff is not limited by the partner's ceiling); an
+         *     `external_id` needs a `partner_id` and makes the creation repeatable.
+         */
+        StaffOrganizationCreateRequest: {
+            /** @description Not blank. */
+            name: string;
+            /** @description Not blank. */
+            niche: string;
+            /** @description An IANA time zone, such as America/Sao_Paulo. */
+            timezone: string;
+            /** @description An ISO 4217 currency code, such as BRL. */
+            currency: string;
+            /** @description A locale tag, such as pt-BR. */
+            locale: string;
+            /** @description Not blank. The name when absent. */
+            business_name?: string;
+            legal_name?: string;
+            /** Format: uuid */
+            partner_id?: string;
+            /** @description Trimmed. Only with `partner_id`; unique among the partner's organizations. */
+            external_id?: string;
+            /** @description Why. Trimmed; recorded in the organization's audit trail. */
+            reason: string;
+        };
+        /** @description The reason and at least one field to change. */
+        StaffOrganizationPatchRequest: {
+            /** @description Not blank. */
+            name?: string;
+            /** @description Not blank. */
+            business_name?: string;
+            legal_name?: string;
+            /** @description Not blank. */
+            niche?: string;
+            /** @description An IANA time zone, such as America/Sao_Paulo. */
+            timezone?: string;
+            /** @description An ISO 4217 currency code, such as BRL. */
+            currency?: string;
+            /** @description A locale tag, such as pt-BR. */
+            locale?: string;
+            /** @description Why. Trimmed; recorded in the organization's audit trail. */
+            reason: string;
+        };
+        /** @description A partner, with how many of its organizations are not deleted. */
+        StaffPartner: {
+            /** Format: uuid */
+            id: string;
+            public_id: string;
+            name: string;
+            /** @enum {string} */
+            status: "active" | "disabled";
+            /** @description How many organizations the partner may create with its key. */
+            max_organizations: number;
+            /** @description Its organizations that are not deleted, the count the ceiling applies to. */
+            organization_count: number;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        StaffPartnerPage: {
+            data: components["schemas"]["StaffPartner"][];
+            pagination: components["schemas"]["StaffPagination"];
+        };
+        /** @description A partner key as it is kept. Never the key nor its hash. */
+        StaffPartnerCredential: {
+            /** Format: uuid */
+            id: string;
+            prefix: string;
+            label: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            last_used_at: string | null;
+            /** Format: date-time */
+            revoked_at: string | null;
+        };
+        StaffPartnerOrigin: {
+            /** Format: uuid */
+            id: string;
+            /** @description scheme://host[:port], normalized. */
+            origin: string;
+            /** Format: date-time */
+            created_at: string;
+        };
+        StaffPartnerOrganization: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** @enum {string} */
+            status: "active" | "suspended" | "disabled";
+            external_id: string | null;
+        };
+        /**
+         * @description A partner with its keys (prefix, label and dates; never the key nor
+         *     its hash), oldest first; its origins, in the order they were added;
+         *     and its organizations that are not deleted, by name.
+         */
+        StaffPartnerDetail: {
+            /** Format: uuid */
+            id: string;
+            public_id: string;
+            name: string;
+            /** @enum {string} */
+            status: "active" | "disabled";
+            max_organizations: number;
+            organization_count: number;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            credentials: components["schemas"]["StaffPartnerCredential"][];
+            origins: components["schemas"]["StaffPartnerOrigin"][];
+            organizations: components["schemas"]["StaffPartnerOrganization"][];
+        };
+        /**
+         * @description A new partner key. The only answer of the backend that carries a key:
+         *     it is shown here once, and the server keeps only its prefix and its
+         *     SHA-256.
+         */
+        StaffPartnerCredentialIssued: {
+            /** @description The whole key. Returned here only; never again. */
+            key: string;
+            prefix: string;
+            /** Format: uuid */
+            credential_id: string;
+            label: string | null;
+        };
+        /**
+         * @description One change of the partner's history. An issued or revoked key leaves
+         *     its prefix and label, never the key.
+         */
+        StaffPartnerChange: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            action: "created" | "renamed" | "limit_changed" | "disabled" | "enabled" | "key_issued" | "key_revoked" | "origin_added" | "origin_removed" | "organization_linked" | "organization_unlinked";
+            /**
+             * @description A staff account, or the command line.
+             * @enum {string}
+             */
+            actor_type: "staff" | "cli";
+            /** Format: uuid */
+            actor_staff_id: string | null;
+            /** @description The staff account's full name; null for the command line. */
+            actor_name: string | null;
+            reason: string | null;
+            /** @description The fields before the change (an object), or null. */
+            before: unknown;
+            /** @description The fields after the change (an object), or null. */
+            after: unknown;
+            /** Format: date-time */
+            created_at: string;
+        };
+        StaffPartnerChangePage: {
+            data: components["schemas"]["StaffPartnerChange"][];
+            pagination: components["schemas"]["StaffPagination"];
+        };
+        StaffPartnerCreateRequest: {
+            /** @description Trimmed. */
+            name: string;
+            /** @description Why. Trimmed; recorded in the partner's history. */
+            reason: string;
+        };
+        /** @description The reason and a name, a ceiling or both. */
+        StaffPartnerPatchRequest: {
+            /** @description Trimmed. */
+            name?: string;
+            /**
+             * @description How many organizations the partner may create with its key.
+             *     Organizations it already has are kept when it goes below their
+             *     count.
+             */
+            max_organizations?: number;
+            /** @description Why. Trimmed; recorded in the partner's history. */
+            reason: string;
+        };
+        StaffPartnerCredentialRequest: {
+            /** @description Trimmed. */
+            label?: string;
+            /** @description Why. Trimmed; recorded in the partner's history. */
+            reason: string;
+        };
+        StaffPartnerOriginRequest: {
+            /**
+             * @description scheme://host[:port], without a path, a query or credentials;
+             *     http only for localhost. Stored normalized (lower case, no
+             *     trailing slash).
+             */
+            origin: string;
+            /** @description Why. Trimmed; recorded in the partner's history. */
+            reason: string;
+        };
+        StaffPartnerLinkRequest: {
+            /**
+             * @description Trimmed. The partner's identifier for the organization, unique
+             *     among its organizations. Linking again without one keeps the one
+             *     the organization has.
+             */
+            external_id?: string;
+            /** @description Why. Trimmed; recorded in the partner's history and the organization's audit trail. */
+            reason: string;
+        };
         /**
          * @description A one-time grant for a person of the partner, in an organization linked
          *     to the partner, to open the listed modules.
@@ -5872,6 +7640,90 @@ export interface components {
              * @description When the code stops being redeemable (EMBED_CODE_TTL_SECONDS ahead).
              */
             expires_at: string;
+        };
+        /** @description The page of a paged list, as the staff lists page. */
+        Pagination: {
+            page: number;
+            per_page: number;
+            total: number;
+            total_pages: number;
+        };
+        /**
+         * @description A new organization of the calling partner. Always the caller's: the
+         *     owner is not in the body. `external_id` is the partner's own
+         *     identifier for it and makes the creation repeatable; it cannot change
+         *     afterwards.
+         */
+        PartnerOrganizationCreateRequest: {
+            /** @description Trimmed. Unique among the partner's organizations. */
+            external_id: string;
+            /** @description Not blank. */
+            name: string;
+            /** @description Not blank. */
+            niche: string;
+            /** @description An IANA time zone, such as America/Sao_Paulo. */
+            timezone: string;
+            /** @description An ISO 4217 currency code, such as BRL. */
+            currency: string;
+            /** @description A locale tag, such as pt-BR. */
+            locale: string;
+            /** @description Not blank. The name when absent. */
+            business_name?: string;
+            legal_name?: string;
+        };
+        /**
+         * @description An organization as its partner reads it: with the partner's
+         *     identifier and who changed its status, when and why. Never the
+         *     partner's own id.
+         */
+        PartnerOrganization: {
+            /** Format: uuid */
+            id: string;
+            /** @description Null for an organization linked to the partner without one. */
+            external_id: string | null;
+            name: string;
+            business_name: string;
+            legal_name: string | null;
+            niche: string;
+            timezone: string;
+            currency: string;
+            locale: string;
+            onboarding_stage: string;
+            ai_mode: string;
+            /**
+             * @description `suspended`: the organization's AI is quiet. `disabled`: closed on
+             *     every route of the organization; only operators reopen it.
+             * @enum {string}
+             */
+            status: "active" | "suspended" | "disabled";
+            /**
+             * @description Who changed the status last; null when it never changed.
+             * @enum {string|null}
+             */
+            status_changed_by: "staff" | "partner" | null;
+            /** Format: date-time */
+            status_changed_at: string | null;
+            status_reason: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        PartnerOrganizationCreated: {
+            organization: components["schemas"]["PartnerOrganization"];
+            /**
+             * @description False when the partner already had an organization with this
+             *     `external_id`: that one is returned unchanged.
+             */
+            created: boolean;
+        };
+        PartnerOrganizationPage: {
+            data: components["schemas"]["PartnerOrganization"][];
+            pagination: components["schemas"]["Pagination"];
+        };
+        OrganizationStatusChangeRequest: {
+            /** @description Why the status changes. Trimmed; recorded on the organization and in its audit trail. */
+            reason: string;
         };
         EmbedGrantRedeemRequest: {
             /** @description The one-time code a partner obtained for the person. */
@@ -6103,7 +7955,11 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description Sem permissão / fora do escopo */
+        /**
+         * @description Sem permissão / fora do escopo (`FORBIDDEN`). On a route of an
+         *     organization (`/api/v1/organizations/{organization_id}/...`), also a
+         *     disabled organization (`ORGANIZATION_DISABLED`), whoever the caller.
+         */
         Forbidden: {
             headers: {
                 [name: string]: unknown;
@@ -6153,6 +8009,8 @@ export interface components {
     parameters: {
         /** @description ID da organization (UUIDv7, ADR-021). */
         OrganizationId: string;
+        /** @description The partner's id (UUID). */
+        PartnerId: string;
         ResourceId: string;
         /** @description Chave de idempotência obrigatória em toda mutação. */
         IdempotencyKey: string;

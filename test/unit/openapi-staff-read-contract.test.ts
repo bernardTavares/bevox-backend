@@ -56,6 +56,8 @@ const ROUTE_FILES = [
   "src/modules/staff-ops/realtime.routes.ts",
   "src/modules/auth/routes.ts",
   "src/modules/alerts/routes.ts",
+  "src/modules/organizations/staff.routes.ts",
+  "src/modules/partners/staff.routes.ts",
 ];
 const STAFF_PREFIX = "/api/v1/staff";
 
@@ -95,8 +97,14 @@ describe("openapi contract — staff routes", () => {
   const routes = staffRoutesInCode();
 
   it("finds the staff routes in the code", () => {
-    // 14 reads, 7 actions, 1 event stream, 6 in the auth module, 4 in the alerts module.
-    expect(routes.length).toBeGreaterThanOrEqual(32);
+    // 14 reads, 7 actions, 1 event stream, 6 in the auth module, 4 in the alerts module,
+    // 7 of organizations and 13 of partners.
+    expect(routes.length).toBeGreaterThanOrEqual(52);
+    expect(routes).toContainEqual({ method: "get", path: `${STAFF_PREFIX}/organizations` });
+    expect(routes).toContainEqual({
+      method: "post",
+      path: `${STAFF_PREFIX}/partners/{partner_id}/credentials`,
+    });
     expect(routes).toContainEqual({ method: "get", path: `${STAFF_PREFIX}/harness-health` });
     expect(routes).toContainEqual({ method: "get", path: `${STAFF_PREFIX}/alerts` });
     expect(routes).toContainEqual({ method: "patch", path: `${STAFF_PREFIX}/alert-rules/{id}` });
@@ -165,6 +173,18 @@ describe("openapi contract — staff routes", () => {
       "StaffAlertRuleEnvelope",
       "StaffAlertRuleUpdate",
       "StaffAlertTestResult",
+      "StaffReasonRequest",
+      "StaffOrganization",
+      "StaffOrganizationPage",
+      "StaffOrganizationCreateRequest",
+      "StaffOrganizationPatchRequest",
+      "StaffPartner",
+      "StaffPartnerPage",
+      "StaffPartnerDetail",
+      "StaffPartnerCredential",
+      "StaffPartnerCredentialIssued",
+      "StaffPartnerChange",
+      "StaffPartnerChangePage",
     ]) {
       expect(yaml, name).toMatch(new RegExp(`^ {4}${name}:\\s*$`, "m"));
     }

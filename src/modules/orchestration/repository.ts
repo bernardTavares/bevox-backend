@@ -164,13 +164,21 @@ export async function openOrExtendBufferWindow(input: {
 
 export async function getPromotableWindow(
   bufferWindowId: string,
-): Promise<{ conversationId: string; conversationKey: string } | null> {
+): Promise<{ conversationId: string; conversationKey: string; organizationId: string } | null> {
   const res = await getDb().execute(
-    sql`SELECT conversation_id, conversation_key FROM buffer_windows
+    sql`SELECT conversation_id, conversation_key, organization_id FROM buffer_windows
         WHERE id = ${bufferWindowId} AND state = 'open' LIMIT 1`,
   );
-  const r = res.rows[0] as { conversation_id: string; conversation_key: string } | undefined;
-  return r ? { conversationId: r.conversation_id, conversationKey: r.conversation_key } : null;
+  const r = res.rows[0] as
+    | { conversation_id: string; conversation_key: string; organization_id: string }
+    | undefined;
+  return r
+    ? {
+        conversationId: r.conversation_id,
+        conversationKey: r.conversation_key,
+        organizationId: r.organization_id,
+      }
+    : null;
 }
 
 /**

@@ -18,6 +18,7 @@
  * (paridade com a nota de handoffConversationOnTimeout).
  */
 import { releaseGuardAndPromote } from "@/modules/orchestration/guard.js";
+import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 import { errors } from "@/shared/errors.js";
 import {
   clearPipelineLease,
@@ -41,6 +42,18 @@ async function loaded(id: string): Promise<OpsExecutionRow> {
   const row = await findExecutionForAction(id);
   if (!row) throw errors.notFound("Execution", id);
   return row;
+}
+
+/**
+ * The AI does not run for a suspended or disabled organization: an action
+ * that would dispatch to the harness or give a conversation back to the AI
+ * is refused before it changes anything (and so before its ledger).
+ */
+async function requireOrganizationForAi(organizationId: string): Promise<void> {
+  const status = await getOrganizationStatus(organizationId);
+  if (status === "suspended" || status === "disabled") {
+    throw errors.organizationNotActive(organizationId, status);
+  }
 }
 
 /**
@@ -70,6 +83,7 @@ async function ledger(
 
 export async function replay(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
+  await requireOrganizationForAi(row.organization_id);
   if (!["error", "dead_letter"].includes(row.status)) {
     throw errors.conflict("Execution cannot be replayed", { execution_id: id, status: row.status });
   }
@@ -80,6 +94,7 @@ export async function replay(id: string, reason: string, actorStaffId: string) {
 
 export async function deadLetterReplay(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
+  await requireOrganizationForAi(row.organization_id);
   if (row.status !== "dead_letter") {
     throw errors.conflict("Execution is not a dead letter", {
       execution_id: id,
@@ -114,6 +129,7 @@ const REPLACED_BY_OVERRIDE_AI = ["dispatching", "processing", "waiting_approval"
 // points it at the new execution.
 export async function overrideAi(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
+  await requireOrganizationForAi(row.organization_id);
   if (REPLACED_BY_OVERRIDE_AI.includes(row.status)) {
     await guardedSetStatus(id, REPLACED_BY_OVERRIDE_AI, "cancelled", CANCELLED);
   }
@@ -156,6 +172,7 @@ export async function unlock(id: string, reason: string, actorStaffId: string) {
 export async function returnToAi(conversationId: string, reason: string, actorStaffId: string) {
   const conversation = await findConversationForAction(conversationId);
   if (!conversation) throw errors.notFound("Conversation", conversationId);
+  await requireOrganizationForAi(conversation.organization_id);
   if (conversation.current_owner_type === "ai") {
     throw errors.conflict("Conversation is already owned by the AI", {
       conversation_id: conversationId,

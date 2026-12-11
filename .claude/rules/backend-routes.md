@@ -77,15 +77,49 @@ fastify.post('/customers', {
 - Recusas que não dizem o motivo, de propósito. Não acrescentar detalhe a elas, nem em `details`, nem em log:
   - chave ausente, malformada, desconhecida, revogada ou de parceiro desligado: o mesmo 401 com a mesma mensagem (`PARTNER_AUTH_REFUSAL`). Prefixo desconhecido ainda compara um hash, para custar o mesmo tempo;
   - segredo de serviço ausente, errado ou não configurado: o mesmo 401 (`EMBED_SERVICE_REFUSAL`);
-  - organização que não existe, é de outro parceiro ou não está ativa: o mesmo 404;
-  - troca: código desconhecido, vencido ou já usado, origem que não cabe no modo de entrega, parceiro desligado, organização que deixou de ser do parceiro ou não está ativa: o mesmo 400 `EMBED_GRANT_INVALID`, sem `details`. Um código recusado depois de reivindicado fica gasto;
+  - organização que não existe, é de outro parceiro ou está desligada (`disabled`): o mesmo 404. Suspensa (`suspended`) é aceita: as pessoas continuam trabalhando;
+  - troca: código desconhecido, vencido ou já usado, origem que não cabe no modo de entrega, parceiro desligado, organização que deixou de ser do parceiro ou está desligada: o mesmo 400 `EMBED_GRANT_INVALID`, sem `details`. Um código recusado depois de reivindicado fica gasto;
   - origens de um parceiro desconhecido, fora do formato ou desligado: lista vazia, nunca 404;
   - token de acesso vencido, adulterado ou malformado: o mesmo 401 (`EMBED_ACCESS_REFUSAL`).
 - A chave só aparece na linha de comando que a emite, o código só na resposta do pedido, o token só na resposta da troca. Nenhum log leva nenhum deles, nem o prefixo da chave.
 
 ## Ator de organização (`requireOrganizationActor()`)
 
-- Aceita o login da Bevox ou o token de acesso embutido e preenche `req.orgActor`. Vem antes de `requireOrganizationScope()`, que lê a organização de `req.orgActor` primeiro.
-- **Entra rota por rota.** Hoje: `GET /api/v1/organizations/:organization_id` e `GET /api/v1/realtime`. Toda outra rota de organização continua com `requireClerkAuth()`, porque várias leem o id de login de quem chama para registrar quem agiu.
+- Aceita três tipos de autor e preenche `req.orgActor`: o login da Bevox (`bevox_user`), o token de acesso embutido (`partner_person`) e a chave do parceiro (`partner`). Vem antes de `requireOrganizationScope()`, que lê a organização de `req.orgActor` primeiro.
+- **A chave do parceiro** é reconhecida pelo prefixo do valor (um JWT nunca começa assim), conferida pelo mesmo miolo de `requirePartner()` (`authenticatePartner`), e passa pelo limite por credencial. A organização do caminho tem de ser do parceiro: senão 404, a mesma resposta para alheia, sem parceiro, `deleted` e inexistente. Numa rota sem `:organization_id` a chave é recusada com 401. O autor `partner` não tem papel de organização.
+- **Entra rota por rota.** Hoje: os dados da organização (`GET` e `PATCH /api/v1/organizations/:organization_id`), os ajustes (`GET` e `PATCH …/settings`), o onboarding (`GET …/onboarding`, `POST …/onboarding/advance`) e `GET /api/v1/realtime`. Nas rotas de escrita e nas de ajustes e onboarding entram o login e a chave; a pessoa embutida fica só com a leitura dos dados e com o tempo real (403 no resto). Toda outra rota de organização continua com `requireClerkAuth()`, porque várias leem o id de login de quem chama para registrar quem agiu.
+- As escritas passam o autor ao serviço (`authorOf(req)`), que grava a trilha de auditoria. A resposta dos dados da organização não leva `partner_id`, `external_id` nem os campos de quem mudou o estado (`toOrganizationView`).
 - Para trocar uma rota: o handler e o que ele chama deixam de ler `req.auth` e `req.user` (a pessoa de um parceiro não tem nenhum dos dois); usam `req.orgActor` (`actor_id` para a auditoria); a rota ganha a conferência de papel de que precisar (nenhuma rota de organização confere papel hoje); o OpenAPI ganha `embedAccess` no `security` da rota.
-- A chave do parceiro não abre rota de organização.
+- A chave do parceiro abre só as rotas listadas acima. As outras áreas abrem uma a uma, cada qual com o seu módulo.
+
+## Organizações do parceiro (`/api/v1/partner/organizations`)
+
+- Rotas em `src/modules/partners/organizations.routes.ts`; corpos e respostas em `organizations.schemas.ts` (corpo estrito), declarados no OpenAPI (`PartnerOrganization*`, `OrganizationStatusChangeRequest`). Não dependem do embutido estar ligado.
+
+| Rota | Resposta |
+|---|---|
+| `POST /api/v1/partner/organizations` | 201 `{ organization, created: true }`; 200 `{ organization, created: false }` quando o parceiro já tem uma com aquele `external_id`; 409 `PARTNER_ORGANIZATION_LIMIT` |
+| `GET /api/v1/partner/organizations` | página (`data`, `pagination`), só as do parceiro, sem as `deleted`; filtros `status` e `external_id` |
+| `GET /api/v1/partner/organizations/:organization_id` | a organização, inclusive desligada; 404 |
+| `POST …/:organization_id/suspend`, `POST …/:organization_id/reactivate` | a organização; corpo `{ reason }`; 403 `ORGANIZATION_STATUS_FORBIDDEN`; 404 |
+
+- Guardas, nesta ordem: limite por endereço de rede, a chave (`requirePartner()`), limite por credencial (`partnerRateLimits`, `src/modules/partners/rate-limits.ts`). O limite por credencial é um só para estas rotas, a de acesso embutido e as rotas da organização.
+- Estas rotas não passam por `requireOrganizationScope()`: o parceiro lê uma organização desligada aqui, e é recusado nela pelas rotas da organização (403 `ORGANIZATION_DISABLED`).
+- A organização devolvida nunca leva `partner_id`.
+
+## Staff: organizações e parceiros (`/api/v1/staff/organizations`, `/api/v1/staff/partners`)
+
+- Rotas em `src/modules/organizations/staff.routes.ts` e `src/modules/partners/staff.routes.ts`. Toda escrita leva `{ reason }` no corpo e monta o autor a partir do token (`req.staff`), nunca do corpo.
+- Papéis: os três leem; `bevox_support` suspende e reativa organização (reativar só a partir de suspensa: quem decide é o serviço, 403 `ORGANIZATION_STATUS_FORBIDDEN`); todo o resto é de `bevox_admin`.
+- `POST /api/v1/staff/partners/:partner_id/credentials` é a única resposta do backend que leva uma chave: uma vez, com `cache-control: no-store`. Nenhuma outra rota, linha de tabela, registro de histórico ou log a leva; só o prefixo.
+- Credencial e endereço são indicados pelo id e conferidos contra o parceiro do caminho: de outro parceiro é 404.
+- As leituras de staff funcionam para organização desligada: não passam pelo guarda de escopo.
+
+## Estado da organização nas rotas
+
+- `requireOrganizationScope()` lê o estado (sem cache) depois de conferir que quem chama alcança a organização, e recusa a desligada com 403 `ORGANIZATION_DISABLED`. Vale para toda rota por organização, para o login, a pessoa embutida e a chave.
+- As ações de staff que fazem a IA rodar (`replay`, `deadLetterReplay`, `overrideAi`, `returnToAi`) respondem 409 `ORGANIZATION_NOT_ACTIVE` fora de `active`. Começar uma personificação é recusado só na desligada.
+
+## Idempotência
+
+- O registro de um `Idempotency-Key` fica sob um resumo da organização, do método e do caminho (`src/plugins/idempotency.ts`): a mesma chave em outro pedido, de outra organização ou de outra rota, não repete a resposta do primeiro. `requireIdempotency()` vem depois do guarda de escopo.

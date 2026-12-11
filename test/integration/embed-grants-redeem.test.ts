@@ -36,6 +36,8 @@ import type * as Keys from "@/modules/partners/keys.js";
 import type * as Service from "@/modules/partners/service.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
+// The author of the partner changes these tests make (recorded in its history).
+const CLI = { kind: "cli" } as const;
 const PG_DB = "bevox_backend_test";
 const PG_USER = "bevox";
 const PG_PASSWORD = "bevox_test_password";
@@ -145,6 +147,7 @@ afterEach(async () => {
   await pool.query(`DELETE FROM partner_people`);
   await pool.query(`DELETE FROM partner_credentials`);
   await pool.query(`DELETE FROM partner_origins`);
+  await pool.query(`DELETE FROM partner_changes`);
   await pool.query(`DELETE FROM partners`);
   await flushRedis();
   setEmbedEnv();
@@ -201,10 +204,10 @@ interface PartnerSetup {
 
 /** A partner with one key and one origin (`https://app.example.com`), linked to the organizations. */
 async function partnerWith(...organizationIds: string[]): Promise<PartnerSetup> {
-  const partner = await svc.createPartner("Example Partner");
-  const issued = await svc.issueCredential(partner.id, "test key");
-  await svc.addOrigin(partner.id, ORIGIN);
-  for (const id of organizationIds) await svc.linkOrganization(partner.id, id);
+  const partner = await svc.createPartner("Example Partner", CLI);
+  const issued = await svc.issueCredential(partner.id, "test key", CLI);
+  await svc.addOrigin(partner.id, ORIGIN, CLI);
+  for (const id of organizationIds) await svc.linkOrganization(partner.id, id, CLI);
   return { partnerId: partner.id, publicId: partner.public_id, key: issued.key };
 }
 
@@ -412,17 +415,26 @@ describe("POST /api/v1/embed/grants/redeem — refusals", () => {
   it("refuses a code of a partner disabled since, and the code is spent", async () => {
     const p = await partnerWith(orgA);
     const code = await grantFor(p);
-    await svc.setPartnerStatus(p.partnerId, "disabled");
+    await svc.setPartnerStatus(p.partnerId, "disabled", CLI);
     expectInvalid(await redeem({ code, origin: ORIGIN }), "disabled partner");
-    await svc.setPartnerStatus(p.partnerId, "active");
+    await svc.setPartnerStatus(p.partnerId, "active", CLI);
     expectInvalid(await redeem({ code, origin: ORIGIN }), "partner enabled again");
   });
 
-  it("refuses a code of an organization suspended since, and the code is spent", async () => {
+  it("redeems a code of an organization suspended since: only its AI is quiet", async () => {
     const p = await partnerWith(orgB);
     const code = await grantFor(p, { organizationId: orgB });
     await pool.query(`UPDATE organizations SET status = 'suspended' WHERE id = $1`, [orgB]);
-    expectInvalid(await redeem({ code, origin: ORIGIN }), "suspended organization");
+    const res = await redeem({ code, origin: ORIGIN });
+    expect(res.statusCode, res.body).toBe(200);
+    expect((res.json() as AccessBody).organization.id).toBe(orgB);
+  });
+
+  it("refuses a code of an organization disabled since, and the code is spent", async () => {
+    const p = await partnerWith(orgB);
+    const code = await grantFor(p, { organizationId: orgB });
+    await pool.query(`UPDATE organizations SET status = 'disabled' WHERE id = $1`, [orgB]);
+    expectInvalid(await redeem({ code, origin: ORIGIN }), "disabled organization");
     await pool.query(`UPDATE organizations SET status = 'active' WHERE id = $1`, [orgB]);
     expectInvalid(await redeem({ code, origin: ORIGIN }), "organization active again");
   });
@@ -430,7 +442,7 @@ describe("POST /api/v1/embed/grants/redeem — refusals", () => {
   it("refuses a code of an organization unlinked from the partner since", async () => {
     const p = await partnerWith(orgA);
     const code = await grantFor(p);
-    await svc.unlinkOrganization(orgA);
+    await svc.unlinkOrganization(orgA, CLI);
     expectInvalid(await redeem({ code, origin: ORIGIN }), "unlinked organization");
   });
 
@@ -500,8 +512,8 @@ describe("POST /api/v1/embed/grants/redeem — service secret", () => {
 describe("GET /api/v1/embed/partners/{public_id}/origins", () => {
   it("lists the partner's origins in the order they were added", async () => {
     const p = await partnerWith();
-    await svc.addOrigin(p.partnerId, "https://b.example.com");
-    await svc.addOrigin(p.partnerId, "http://localhost:3000");
+    await svc.addOrigin(p.partnerId, "https://b.example.com", CLI);
+    await svc.addOrigin(p.partnerId, "http://localhost:3000", CLI);
     const res = await origins(p.publicId);
     expect(res.statusCode, res.body).toBe(200);
     expect(res.json()).toEqual({
@@ -511,7 +523,7 @@ describe("GET /api/v1/embed/partners/{public_id}/origins", () => {
 
   it("answers an empty list for an unknown, a malformed and a disabled partner", async () => {
     const disabled = await partnerWith();
-    await svc.setPartnerStatus(disabled.partnerId, "disabled");
+    await svc.setPartnerStatus(disabled.partnerId, "disabled", CLI);
     for (const [label, publicId] of [
       ["unknown", keys.newPublicId()],
       ["malformed", "not-a-public-id"],

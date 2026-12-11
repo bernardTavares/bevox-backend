@@ -63,7 +63,9 @@ export const messagesReceivedTotal = new Counter({
 export const metaapiInboundEventsTotal = new Counter({
   name: "bevox_backend_metaapi_inbound_events_total",
   help: "Total de eventos recebidos do bevox-meta-api gateway por event_type/status",
-  labelNames: ["event_type", "status"], // status: accepted | rejected_hmac | rejected_payload | replayed
+  // status: accepted | rejected_hmac | rejected_payload | replayed |
+  //   discarded_organization_disabled
+  labelNames: ["event_type", "status"],
   registers: [registry],
 });
 
@@ -89,7 +91,8 @@ export const metaapiOutboundMessagesTotal = new Counter({
   help: "Total de mensagens outbound por channel/status",
   labelNames: ["channel", "status"],
   // status ∈ sent | failed_retryable_exhausted | failed_rejected |
-  //   skipped_empty_text | skipped_missing_recipient | skipped_missing_tenant
+  //   skipped_empty_text | skipped_missing_recipient | skipped_missing_tenant |
+  //   skipped_organization_disabled
   registers: [registry],
 });
 

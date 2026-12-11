@@ -12,6 +12,7 @@ const HANDED = "The AI assistant handed the conversation to the human team.";
 const FAILED =
   "The AI assistant could not answer and the conversation was handed to the human team.";
 const RETURNED = "The human team returned the conversation to the AI assistant.";
+const TO_TEAM = "The conversation was handed to the human team.";
 
 function message(
   content: string,
@@ -36,6 +37,8 @@ describe("ownerEventText", () => {
     expect(ownerEventText("conversation.handoff_dispatch_failed")).toBe(FAILED);
     expect(ownerEventText("conversation.handoff_timeout")).toBe(FAILED);
     expect(ownerEventText("conversation.returned_to_ai")).toBe(RETURNED);
+    // The organization was suspended or disabled: the AI did not answer.
+    expect(ownerEventText("conversation.handoff_organization_suspended")).toBe(TO_TEAM);
   });
 
   it("knows no other action", () => {
@@ -43,10 +46,11 @@ describe("ownerEventText", () => {
     expect(ownerEventText("staff.replay")).toBeNull();
   });
 
-  it("lists the audit actions to read, which are the five above", () => {
+  it("lists the audit actions to read, which are the six above", () => {
     expect([...OWNER_EVENT_ACTIONS].sort()).toEqual([
       "conversation.handoff_dispatch_failed",
       "conversation.handoff_execution_failed",
+      "conversation.handoff_organization_suspended",
       "conversation.handoff_request_human",
       "conversation.handoff_timeout",
       "conversation.returned_to_ai",

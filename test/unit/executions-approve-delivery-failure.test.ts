@@ -47,6 +47,7 @@ const mocks = vi.hoisted(() => ({
   handoffAiConversationToQueue: vi.fn(async () => true),
   publishRealtime: vi.fn(async () => undefined),
   releaseGuardAndPromote: vi.fn(async () => true),
+  getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(async () => "active"),
 }));
 vi.mock("@/modules/executions/seams.js", async () => {
   // Preserve isDeliveryFailure helper (regra centralizada) — única função que NÃO mockamos.
@@ -81,6 +82,9 @@ vi.mock("@/shared/logger.js", () => ({
 }));
 vi.mock("@/modules/orchestration/guard.js", () => ({
   releaseGuardAndPromote: mocks.releaseGuardAndPromote,
+}));
+vi.mock("@/modules/organizations/repository.js", () => ({
+  getOrganizationStatus: mocks.getOrganizationStatus,
 }));
 
 import { approve, edit } from "@/modules/executions/service.js";
@@ -132,6 +136,7 @@ function firstCallOrder(
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.getOrganizationStatus.mockResolvedValue("active");
   mocks.findApprovable.mockResolvedValue({
     status: "waiting_approval",
     conversation_id: "conv-1",
@@ -527,4 +532,89 @@ describe("a delivery failure in autonomous mode hands the conversation to the qu
       });
     },
   );
+});
+
+describe("an answer of an organization that is not active is not sent", () => {
+  function complete() {
+    return resolveComplete({
+      organizationId: "org-1",
+      executionId: "ex-1",
+      executionMode: "autonomous_supervised",
+      strategy: "react",
+      responseText: "hello",
+      proposals: [],
+    });
+  }
+
+  it.each(["suspended", "disabled"])(
+    "%s: nothing runs or is sent, conversation to the queue, execution 'error'",
+    async (status) => {
+      mocks.getOrganizationStatus.mockResolvedValueOnce(status);
+
+      const outcome = await complete();
+
+      expect(mocks.getOrganizationStatus).toHaveBeenCalledWith("org-1");
+      expect(mocks.executeProposals).not.toHaveBeenCalled();
+      expect(mocks.deliverToChannel).not.toHaveBeenCalled();
+      expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledWith({
+        organizationId: "org-1",
+        conversationId: "conv-1",
+        executionId: "ex-1",
+        action: "conversation.handoff_organization_suspended",
+        reason: `organization_${status}`,
+      });
+      expect(mocks.handoffConversationToQueue).not.toHaveBeenCalled();
+      expect(outcome).toEqual({
+        finalStatus: "error",
+        suggestionType: "reply",
+        resultPayloadExtra: {
+          suggestion_type: "reply",
+          escalated: "organization_not_active",
+          failure_reason: "organization_not_active",
+          organization_status: status,
+        },
+        releaseConversationGuard: true,
+      });
+    },
+  );
+
+  it("a conversation the AI no longer owns stays where it is and is not claimed as escalated", async () => {
+    mocks.getOrganizationStatus.mockResolvedValueOnce("suspended");
+    mocks.handoffAiConversationToQueue.mockResolvedValueOnce(false);
+
+    const outcome = await complete();
+
+    expect(outcome.finalStatus).toBe("error");
+    expect(outcome.resultPayloadExtra).toMatchObject({
+      escalated: "skipped_owner",
+      failure_reason: "organization_not_active",
+    });
+    expect(mocks.deliverToChannel).not.toHaveBeenCalled();
+  });
+
+  it("an active organization's answer is sent as before", async () => {
+    mocks.deliverToChannel.mockResolvedValueOnce(SENT);
+
+    const outcome = await complete();
+
+    expect(outcome.finalStatus).toBe("done");
+    expect(mocks.deliverToChannel).toHaveBeenCalledTimes(1);
+    expect(mocks.handoffAiConversationToQueue).not.toHaveBeenCalled();
+  });
+
+  it("an answer that waits for approval is not touched: a person decides", async () => {
+    mocks.getOrganizationStatus.mockResolvedValue("suspended");
+
+    const outcome = await resolveComplete({
+      organizationId: "org-1",
+      executionId: "ex-1",
+      executionMode: "manual_assisted",
+      strategy: "react",
+      responseText: "hello",
+      proposals: [],
+    });
+
+    expect(outcome.finalStatus).toBe("waiting_approval");
+    expect(mocks.handoffAiConversationToQueue).not.toHaveBeenCalled();
+  });
 });

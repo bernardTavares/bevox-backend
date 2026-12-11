@@ -81,7 +81,13 @@ export const professionalRoleTypeEnum = pgEnum("professional_role_type", [
 
 export const customerStatusEnum = pgEnum("customer_status", ["active", "archived", "blocked"]);
 
-export const auditActorTypeEnum = pgEnum("audit_actor_type", ["user", "ai", "system", "webhook"]);
+export const auditActorTypeEnum = pgEnum("audit_actor_type", [
+  "user",
+  "ai",
+  "system",
+  "webhook",
+  "partner",
+]);
 
 export const staffRoleEnum = pgEnum("staff_role", [
   "bevox_admin",
