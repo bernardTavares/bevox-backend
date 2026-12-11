@@ -5,6 +5,7 @@
 
 import { z } from "zod";
 
+import { errors } from "@/shared/errors.js";
 import { isCurrencyCode, isLocaleTag, isTimeZone } from "@/shared/locale-data.js";
 
 export const organizationIdParamSchema = z.object({
@@ -44,21 +45,37 @@ export const organizationPatchSchema = z
 const notBlank = (s: string) => s.trim().length > 0;
 
 /**
+ * The fields of a creation, one definition for every way in (the creation
+ * below and the partner's own body, `modules/partners/organizations.schemas.ts`).
+ */
+export const organizationCreateFields = {
+  name: nameField.refine(notBlank, { message: "must not be blank" }),
+  niche: nicheField.refine(notBlank, { message: "must not be blank" }),
+  timezone: timezoneField,
+  currency: currencyField,
+  locale: localeField,
+  businessName: nameField.refine(notBlank, { message: "must not be blank" }),
+  legalName: legalNameField,
+  // The partner's own identifier for the organization.
+  externalId: z.string().trim().min(1).max(200),
+};
+
+/**
  * The creation of an organization (`createOrganization`). Every field the
  * table needs is required: nothing has a hidden default. The business name
  * takes the name when it is not given; the partner's identifier is trimmed.
  */
 export const organizationCreateSchema = z
   .object({
-    name: nameField.refine(notBlank, { message: "must not be blank" }),
-    niche: nicheField.refine(notBlank, { message: "must not be blank" }),
-    timezone: timezoneField,
-    currency: currencyField,
-    locale: localeField,
-    businessName: nameField.refine(notBlank, { message: "must not be blank" }).optional(),
-    legalName: legalNameField.optional(),
+    name: organizationCreateFields.name,
+    niche: organizationCreateFields.niche,
+    timezone: organizationCreateFields.timezone,
+    currency: organizationCreateFields.currency,
+    locale: organizationCreateFields.locale,
+    businessName: organizationCreateFields.businessName.optional(),
+    legalName: organizationCreateFields.legalName.optional(),
     partnerId: z.string().uuid().optional(),
-    externalId: z.string().trim().min(1).max(200).optional(),
+    externalId: organizationCreateFields.externalId.optional(),
   })
   .strict();
 
@@ -93,3 +110,45 @@ export const onboardingAdvanceSchema = z
 
 export type OrganizationPatch = z.infer<typeof organizationPatchSchema>;
 export type SettingsPatch = z.infer<typeof settingsPatchSchema>;
+
+/**
+ * The organization as its own routes answer it (`GET` and `PATCH
+ * /api/v1/organizations/{organization_id}`), to every caller: the shape it had
+ * before partners. The partner's fields (`partner_id`, `external_id`) and the
+ * status change's author, time and reason are not in it: a reason written by
+ * staff is not for the organization's users. The partner reads them on its
+ * own routes.
+ */
+export const organizationViewSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  business_name: z.string(),
+  legal_name: z.string().nullable(),
+  niche: z.string(),
+  timezone: z.string(),
+  currency: z.string(),
+  locale: z.string(),
+  onboarding_stage: z.string(),
+  ai_mode: z.string(),
+  status: z.string(),
+});
+export type OrganizationView = z.infer<typeof organizationViewSchema>;
+
+/** Only the declared fields leave; anything else in the row is dropped. */
+export function toOrganizationView(row: OrganizationView): OrganizationView {
+  const result = organizationViewSchema.safeParse({
+    id: row.id,
+    name: row.name,
+    business_name: row.business_name,
+    legal_name: row.legal_name,
+    niche: row.niche,
+    timezone: row.timezone,
+    currency: row.currency,
+    locale: row.locale,
+    onboarding_stage: row.onboarding_stage,
+    ai_mode: row.ai_mode,
+    status: row.status,
+  });
+  if (!result.success) throw errors.internal("organizations: unexpected organization shape");
+  return result.data;
+}

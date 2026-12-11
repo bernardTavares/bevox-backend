@@ -123,6 +123,102 @@ export async function getOrganizationStatus(organizationId: string): Promise<str
   return row ? row.status : null;
 }
 
+/** Who owns an organization and its status: what the partner path of the actor guard needs. */
+export interface OrganizationOwnerRow {
+  partner_id: string | null;
+  status: string;
+}
+
+/**
+ * The organization's partner and status, or null when there is no such
+ * organization (an id that is not a UUID included). One primary-key lookup,
+ * uncached.
+ */
+export async function getOrganizationOwner(
+  organizationId: string,
+): Promise<OrganizationOwnerRow | null> {
+  if (typeof organizationId !== "string" || !UUID.test(organizationId)) return null;
+  const res = await getDb().execute(
+    sql`SELECT partner_id, status FROM organizations WHERE id = ${organizationId}`,
+  );
+  const row = res.rows[0] as Raw | undefined;
+  if (!row) return null;
+  return { partner_id: textOrNull(row["partner_id"]), status: String(row["status"]) };
+}
+
+/** An organization with its creation and last change times (the partner's reads). */
+export interface TimedOrganizationRow extends OrganizationRow {
+  created_at: Date;
+  updated_at: Date;
+}
+
+const TIMED_ORG_SELECT = sql`${ORG_SELECT}, created_at, updated_at`;
+
+function toTimedOrganizationRow(row: unknown): TimedOrganizationRow | null {
+  const base = toOrganizationRow(row);
+  if (!base) return null;
+  const r = row as Raw;
+  const createdAt = asDateOrNull(r["created_at"]);
+  const updatedAt = asDateOrNull(r["updated_at"]);
+  if (!createdAt || !updatedAt) throw errors.internal("organizations: missing timestamp");
+  return { ...base, created_at: createdAt, updated_at: updatedAt };
+}
+
+/**
+ * The partner's organization with this id, uncached, whatever its status but
+ * deleted. Null when there is no such organization, it is another partner's
+ * or has none, or it is deleted.
+ */
+export async function readPartnerOrganization(
+  db: OrganizationDbOrTx,
+  partnerId: string,
+  organizationId: string,
+): Promise<TimedOrganizationRow | null> {
+  if (typeof organizationId !== "string" || !UUID.test(organizationId)) return null;
+  const res = await db.execute(
+    sql`SELECT ${TIMED_ORG_SELECT} FROM organizations
+         WHERE id = ${organizationId}
+           AND partner_id = ${partnerId}
+           AND status <> 'deleted'`,
+  );
+  return toTimedOrganizationRow(res.rows[0]);
+}
+
+export interface PartnerOrganizationFilters {
+  status?: "active" | "suspended" | "disabled";
+  externalId?: string;
+}
+
+/**
+ * A page of the partner's organizations that are not deleted, newest first,
+ * and how many there are in all with the same filters.
+ */
+export async function listPartnerOrganizationsPage(
+  db: OrganizationDbOrTx,
+  partnerId: string,
+  filters: PartnerOrganizationFilters,
+  page: { limit: number; offset: number },
+): Promise<{ rows: TimedOrganizationRow[]; total: number }> {
+  const conditions = [sql`partner_id = ${partnerId}`, sql`status <> 'deleted'`];
+  if (filters.status !== undefined) conditions.push(sql`status = ${filters.status}`);
+  if (filters.externalId !== undefined) conditions.push(sql`external_id = ${filters.externalId}`);
+  const where = sql.join(conditions, sql` AND `);
+
+  const res = await db.execute(
+    sql`SELECT ${TIMED_ORG_SELECT} FROM organizations
+         WHERE ${where}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ${page.limit} OFFSET ${page.offset}`,
+  );
+  const counted = await db.execute(
+    sql`SELECT count(*)::int AS n FROM organizations WHERE ${where}`,
+  );
+  const rows = res.rows
+    .map(toTimedOrganizationRow)
+    .filter((row): row is TimedOrganizationRow => row !== null);
+  return { rows, total: Number((counted.rows[0] as { n: number } | undefined)?.n ?? 0) };
+}
+
 /**
  * The organization read from the database, uncached. With `forUpdate`, the row
  * is locked until the caller's transaction ends.

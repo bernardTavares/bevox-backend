@@ -2,28 +2,45 @@
  * Plugin Fastify — the organization actor: who is acting inside an
  * organization, whatever the way in.
  *
- * `app.requireOrganizationActor()` is a preHandler that accepts two kinds of
- * caller and sets `req.orgActor` for both:
+ * `app.requireOrganizationActor()` is a preHandler that accepts three kinds
+ * of caller and sets `req.orgActor` for each. The path is chosen by the
+ * shape of the bearer value, before anything is trusted:
  *
- *   1. A person presented by a partner, with an embed access token in
- *      `Authorization: Bearer`. The token's payload is decoded WITHOUT being
- *      trusted, only to choose the path: when its `aud` is exactly the embed
- *      audience, it goes to `verifyEmbedAccessToken`, which accepts only
- *      HS256 with the embed secret. Any failure there is a 401. `req.auth`
- *      and `req.user` are NOT set for this kind: other code reads
- *      `req.auth.clerk_user_id` as a real login id.
- *   2. A user with a Bevox login: exactly what `requireClerkAuth()` does
+ *   1. A partner's server, with its partner key (a value that starts with
+ *      the key's head, `bvxp_`). Never tried as a JWT. The key goes through
+ *      the partner guard's own core (`authenticatePartner`: any failure is
+ *      its one 401), then the per-key rate limit the partner routes use
+ *      (`partnerRateLimits`), then the organization in the path
+ *      (`:organization_id`): it must be a UUID, belong to this partner and
+ *      not be deleted. Otherwise the same 404 "not found", whether it is
+ *      another partner's, has no partner or does not exist. A route without
+ *      `:organization_id` refuses the key with the same 401, before any
+ *      lookup. Sets `req.partner` too; `req.auth` and `req.user` are NOT set.
+ *   2. A person presented by a partner, with an embed access token. The
+ *      token's payload is decoded WITHOUT being trusted, only to choose the
+ *      path: when its `aud` is exactly the embed audience, it goes to
+ *      `verifyEmbedAccessToken`, which accepts only HS256 with the embed
+ *      secret. Any failure there is a 401. `req.auth` and `req.user` are NOT
+ *      set for this kind: other code reads `req.auth.clerk_user_id` as a real
+ *      login id.
+ *   3. A user with a Bevox login: exactly what `requireClerkAuth()` does
  *      (the shared core `authenticateClerkLogin`, test seam included), RS256
  *      only, plus `req.orgActor`.
  *
- * Neither path accepts the other's algorithm. A token that cannot be decoded
- * goes to the login path, which refuses it. When the embedded access is off
+ * No path accepts another's credential. A token that cannot be decoded goes
+ * to the login path, which refuses it. When the embedded access is off
  * (`embedEnabled()` false), the embed path is never tried: an embed token
- * falls through to the login path and is refused there.
+ * falls through to the login path and is refused there. The partner path
+ * does not depend on the embedded access.
  *
  * Routes switch to this guard one by one; every other route keeps
  * `requireClerkAuth()`. `requireOrganizationScope()` reads the organization
- * from `req.orgActor` first.
+ * from `req.orgActor` first. Which kinds a route serves is the route's own
+ * check, after this guard.
+ *
+ * The credential lookup, its touch and the organization's owner are options
+ * so that unit tests run without a database; the server registers the plugin
+ * with the defaults.
  */
 
 import fp from "fastify-plugin";
@@ -31,28 +48,59 @@ import { decodeJwt } from "jose";
 import type {
   FastifyInstance,
   FastifyPluginAsync,
+  FastifyReply,
   FastifyRequest,
   preHandlerHookHandler,
 } from "fastify";
 
 import { embedEnabled } from "@/config/env.js";
 import { EMBED_AUDIENCE, verifyEmbedAccessToken } from "@/modules/embed/access-token.js";
+import { getOrganizationOwner } from "@/modules/organizations/repository.js";
+import { looksLikePartnerKey } from "@/modules/partners/keys.js";
+import { partnerRateLimits, type PartnerRateLimit } from "@/modules/partners/rate-limits.js";
 import { authenticateClerkLogin } from "@/plugins/clerk-auth.js";
+import {
+  authenticatePartner,
+  partnerAuthDeps,
+  type PartnerAuthDeps,
+  type PartnerAuthOptions,
+  refusePartnerKey,
+} from "@/plugins/partner-auth.js";
 import { errors } from "@/shared/errors.js";
 
 /** What a route may read after `requireOrganizationActor()`. */
 export interface OrgActor {
-  kind: "bevox_user" | "partner_person";
+  kind: "bevox_user" | "partner_person" | "partner";
   organization_id: string;
-  /** The organization role. */
+  /** The organization role. Empty for a partner: it is not a person of the organization. */
   role: string;
-  /** `users.id` or `partner_people.id`: what an audit row stores. Null for a login with no local user yet. */
+  /**
+   * `users.id`, `partner_people.id` or `partners.id`: what an audit row
+   * stores. Null for a login with no local user yet.
+   */
   actor_id: string | null;
-  /** partner_person only. */
+  /** partner_person and partner only. */
   partner_id?: string;
   /** partner_person only. */
   modules?: string[];
+  /** partner only: the prefix of the key the request came with. */
+  credential_prefix?: string;
 }
+
+/** An organization's partner and status (`getOrganizationOwner`). */
+export interface OrganizationOwner {
+  partner_id: string | null;
+  status: string;
+}
+
+export interface OrganizationActorOptions {
+  /** The partner key's lookup and touch. Default: the partners repository. */
+  partnerAuth?: PartnerAuthOptions;
+  /** Reads an organization's partner and status. Default: the organizations repository. */
+  readOrganizationOwner?: (organizationId: string) => Promise<OrganizationOwner | null>;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function bearerToken(req: FastifyRequest): string | null {
   const header = req.headers.authorization;
@@ -73,8 +121,56 @@ function claimsEmbedAudience(token: string): boolean {
   }
 }
 
-async function authenticate(req: FastifyRequest): Promise<void> {
+function pathOrganizationId(req: FastifyRequest): string | undefined {
+  const params = req.params as Record<string, unknown> | undefined;
+  const value = params?.["organization_id"];
+  return typeof value === "string" ? value : undefined;
+}
+
+interface PartnerPath {
+  deps: PartnerAuthDeps;
+  perCredential: PartnerRateLimit;
+  readOwner: (organizationId: string) => Promise<OrganizationOwner | null>;
+}
+
+/** The partner path: the key, its rate limit, then an organization of its own. */
+async function authenticatePartnerActor(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  path: PartnerPath,
+): Promise<void> {
+  const organizationId = pathOrganizationId(req);
+  // The key opens only routes that name the organization.
+  if (organizationId === undefined) throw refusePartnerKey();
+
+  const partner = await authenticatePartner(req, path.deps);
+  await path.perCredential(req, reply);
+
+  const owner = UUID.test(organizationId) ? await path.readOwner(organizationId) : null;
+  if (!owner || owner.partner_id !== partner.id || owner.status === "deleted") {
+    throw errors.notFound("Organization", organizationId);
+  }
+  req.orgActor = {
+    kind: "partner",
+    organization_id: organizationId,
+    role: "",
+    actor_id: partner.id,
+    partner_id: partner.id,
+    credential_prefix: partner.credential_prefix,
+  };
+}
+
+async function authenticate(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  partnerPath: PartnerPath,
+): Promise<void> {
   const token = bearerToken(req);
+  if (token !== null && looksLikePartnerKey(token)) {
+    await authenticatePartnerActor(req, reply, partnerPath);
+    return;
+  }
+
   if (token !== null && claimsEmbedAudience(token) && embedEnabled()) {
     const claims = await verifyEmbedAccessToken(token);
     req.orgActor = {
@@ -100,12 +196,21 @@ async function authenticate(req: FastifyRequest): Promise<void> {
   };
 }
 
-const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
+const plugin: FastifyPluginAsync<OrganizationActorOptions> = async (
+  app: FastifyInstance,
+  opts: OrganizationActorOptions,
+) => {
+  const partnerPath: PartnerPath = {
+    deps: partnerAuthDeps(opts.partnerAuth),
+    perCredential: partnerRateLimits(app).perCredential,
+    readOwner: opts.readOrganizationOwner ?? getOrganizationOwner,
+  };
+
   app.decorateRequest("orgActor", undefined);
 
   app.decorate("requireOrganizationActor", (): preHandlerHookHandler => {
-    return async (req) => {
-      await authenticate(req);
+    return async (req, reply) => {
+      await authenticate(req, reply, partnerPath);
     };
   });
 };

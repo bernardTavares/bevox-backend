@@ -70,6 +70,16 @@ export function parsePartnerKey(key: string): { prefix: string } | null {
   return match ? { prefix: match[1]! } : null;
 }
 
+/**
+ * Whether a bearer value is meant as a partner key: it starts with the key's
+ * head (`bvxp_`). Used only to choose the path of a guard that accepts more
+ * than one kind of credential; whether the key is well formed and valid is
+ * decided on that path. A JWT never starts this way.
+ */
+export function looksLikePartnerKey(value: string): boolean {
+  return typeof value === "string" && value.startsWith(`${KEY_HEAD}_`);
+}
+
 /** SHA-256 of the whole key, in hex. */
 export function hashPartnerKey(key: string): string {
   return createHash("sha256").update(key, "utf8").digest("hex");

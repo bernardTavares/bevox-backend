@@ -62,6 +62,7 @@ import { staffOpsRealtimeRoutes } from "@/modules/staff-ops/realtime.routes.js";
 import { staffOpsActionsRoutes } from "@/modules/staff-ops/actions.routes.js";
 import { alertRoutes } from "@/modules/alerts/routes.js";
 import { partnerEmbedRoutes } from "@/modules/embed/partner.routes.js";
+import { partnerOrganizationsRoutes } from "@/modules/partners/organizations.routes.js";
 import { embedServiceRoutes } from "@/modules/embed/service.routes.js";
 import { calendarRoutes } from "@/modules/calendar/routes.js";
 import { waitlistRoutes } from "@/modules/calendar/waitlist/routes.js";
@@ -230,6 +231,8 @@ export async function buildServer(): Promise<FastifyInstance> {
   await app.register(alertRoutes);
   // Embedded access: a partner's server asks for a one-time grant (partner key).
   await app.register(partnerEmbedRoutes);
+  // A partner's server creates and manages its own organizations (partner key).
+  await app.register(partnerOrganizationsRoutes);
   // Embedded access: Bevox's own embed server redeems a grant and reads a
   // partner's origins (embed service secret).
   await app.register(embedServiceRoutes);
