@@ -6,7 +6,19 @@
  * Bevox NÃO é uma organization (ver `staff.ts`).
  */
 
-import { boolean, index, integer, jsonb, pgTable, text, uuid } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import {
+  boolean,
+  check,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+} from "drizzle-orm/pg-core";
 
 import { partners } from "./partners.js";
 import {
@@ -35,11 +47,25 @@ export const organizations = pgTable(
     // The integration partner this organization is reached through, if any.
     // `partners.ts` must not import this file.
     partnerId: uuid("partner_id").references(() => partners.id),
+    // The organization's identifier in its partner's own system.
+    externalId: text("external_id"),
+    // Who changed `status` last (staff | partner); null while nobody has.
+    statusChangedBy: text("status_changed_by"),
+    statusChangedAt: timestamp("status_changed_at", { withTimezone: true, mode: "date" }),
+    statusReason: text("status_reason"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
   (t) => ({
+    statusChangedByCk: check(
+      "organizations_status_changed_by_check",
+      sql`${t.statusChangedBy} IN ('staff','partner')`,
+    ),
     partnerIdx: index("organizations_partner_idx").on(t.partnerId),
+    // A partner's identifier names at most one of its organizations.
+    partnerExternalUniq: uniqueIndex("organizations_partner_external_uniq")
+      .on(t.partnerId, t.externalId)
+      .where(sql`partner_id IS NOT NULL AND external_id IS NOT NULL`),
   }),
 );
 
