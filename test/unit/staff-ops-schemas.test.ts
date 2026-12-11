@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
 import { describe, expect, it } from "vitest";
 import {
   paginationSchema,
@@ -7,6 +10,7 @@ import {
   listQuerySchema,
   windowQuerySchema,
 } from "@/modules/staff-ops/schemas.js";
+import { auditActorTypeEnum } from "@db/schema/_shared.js";
 
 describe("staff-ops schemas", () => {
   it("paginationSchema clampa page≥1 perPage 1..100 default 1/20", () => {
@@ -39,6 +43,30 @@ describe("staff-ops schemas", () => {
     expect(auditQuerySchema.safeParse({ date_from: "2026-12-07T07:00:00-03:00" }).success).toBe(
       true,
     );
+  });
+
+  it("the audit filter accepts every author the audit trail can record, and the contract says the same", () => {
+    // The trail's own list. A new author added there must be a filter too.
+    for (const actor of auditActorTypeEnum.enumValues) {
+      expect([actor, auditQuerySchema.safeParse({ actor_type: actor }).success]).toEqual([
+        actor,
+        true,
+      ]);
+    }
+    expect(auditActorTypeEnum.enumValues).toContain("partner");
+
+    const yaml = readFileSync(
+      fileURLToPath(new URL("../../openapi/bevox-backend-v1.yaml", import.meta.url)),
+      "utf8",
+    );
+    const filters = [
+      ...yaml.matchAll(/- name: actor_type\n(?:.*\n){1,5}?\s+enum: \[([^\]]*)\]/g),
+    ].map((match) => (match[1] ?? "").split(",").map((value) => value.trim()));
+    // The list and the export.
+    expect(filters).toHaveLength(2);
+    for (const values of filters) {
+      expect([...values].sort()).toEqual([...auditActorTypeEnum.enumValues].sort());
+    }
   });
 
   it("listQuerySchema validates the organization and the dates", () => {

@@ -943,7 +943,7 @@ export interface paths {
                     entity_type?: string;
                     entity_id?: string;
                     actor_id?: string;
-                    actor_type?: "user" | "ai" | "system" | "webhook";
+                    actor_type?: "user" | "ai" | "system" | "webhook" | "partner";
                     action?: string;
                     /** @description Event created at or after this instant. */
                     date_from?: string;
@@ -1011,7 +1011,7 @@ export interface paths {
                     entity_type?: string;
                     entity_id?: string;
                     actor_id?: string;
-                    actor_type?: "user" | "ai" | "system" | "webhook";
+                    actor_type?: "user" | "ai" | "system" | "webhook" | "partner";
                     action?: string;
                     /** @description Event created at or after this instant. */
                     date_from?: string;

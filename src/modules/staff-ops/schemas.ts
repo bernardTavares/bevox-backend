@@ -1,4 +1,7 @@
 import { z } from "zod";
+
+import { auditActorTypeEnum } from "@db/schema/_shared.js";
+
 import { DASHBOARD_WINDOWS } from "./read.schemas.js";
 
 /**
@@ -49,7 +52,8 @@ export const auditQuerySchema = z.object({
   entity_type: z.string().max(80).optional(),
   entity_id: uuidFilter,
   actor_id: uuidFilter,
-  actor_type: z.enum(["user", "ai", "system", "webhook"]).optional(),
+  // The trail's own list of authors, so a new one is a filter as soon as it exists.
+  actor_type: z.enum(auditActorTypeEnum.enumValues).optional(),
   action: z.string().max(120).optional(),
   date_from: dateFilter,
   date_to: dateFilter,

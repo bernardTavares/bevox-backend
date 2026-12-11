@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.17.0
+  version: 1.17.1
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -2664,7 +2664,7 @@ paths:
           required: false
           schema:
             type: string
-            enum: [user, ai, system, webhook]
+            enum: [user, ai, system, webhook, partner]
         - name: action
           in: query
           required: false
@@ -2765,7 +2765,7 @@ paths:
           required: false
           schema:
             type: string
-            enum: [user, ai, system, webhook]
+            enum: [user, ai, system, webhook, partner]
         - name: action
           in: query
           required: false
