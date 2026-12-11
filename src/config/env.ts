@@ -45,6 +45,22 @@ const optionalHttpUrl = z
   .pipe(z.url({ protocol: /^https?$/ }).optional())
   .optional();
 
+// A secret of at least 32 characters, or undefined when empty or absent.
+const optionalSecret32 = z
+  .string()
+  .transform((v) => v.trim())
+  .transform((v) => (v.length === 0 ? undefined : v))
+  .pipe(z.string().min(32, "must have at least 32 characters").optional())
+  .optional();
+
+// An integer within [min, max]; empty or absent gives the default.
+function boundedInt(min: number, max: number, fallback: number) {
+  return z.preprocess(
+    (v) => (typeof v === "string" && v.trim().length === 0 ? undefined : v),
+    z.coerce.number().int().min(min).max(max).default(fallback),
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Schema principal
 // ---------------------------------------------------------------------------
@@ -106,6 +122,19 @@ const baseSchema = z.object({
   ALERT_CONSOLE_BASE_URL: optionalHttpUrl,
   // Language of the alert text sent to Telegram (the webhook body is not translated).
   ALERT_LANGUAGE: z.enum(["en", "pt-BR"]).default("en"),
+
+  // Embedded access (src/modules/embed): partners ask for one-time codes that
+  // open an organization's screens inside their own product. Off unless both
+  // secrets are set (`embedEnabled()`); they come together or not at all, and
+  // neither is required in production, so an installation that does not use
+  // the feature still starts. Secrets: never logged, never in a response.
+  EMBED_JWT_SECRET: optionalSecret32,
+  EMBED_SERVICE_SECRET: optionalSecret32,
+  // Lifetime of a grant code, and of the access token it is redeemed for.
+  EMBED_CODE_TTL_SECONDS: boundedInt(10, 600, 60),
+  EMBED_ACCESS_TTL_SECONDS: boundedInt(30, 3600, 900),
+  // Requests per minute per partner key on the partner routes.
+  PARTNER_RATE_LIMIT_PER_MINUTE: boundedInt(1, 10_000, 120),
 
   // Google Calendar (C2 — integração calendar provider).
   GOOGLE_CLIENT_ID: optionalString,
@@ -218,6 +247,8 @@ const envSchema = baseSchema.superRefine((val, ctx) => {
   const pairs: Array<[keyof typeof val, keyof typeof val]> = [
     ["ALERT_TELEGRAM_BOT_TOKEN", "ALERT_TELEGRAM_CHAT_ID"],
     ["ALERT_WEBHOOK_URL", "ALERT_WEBHOOK_SECRET"],
+    // Embedded access: both secrets or neither.
+    ["EMBED_JWT_SECRET", "EMBED_SERVICE_SECRET"],
   ];
   for (const [a, b] of pairs) {
     if (val[a] && !val[b]) {
@@ -325,6 +356,15 @@ export function env(): Env {
     cached = loadEnv();
   }
   return cached;
+}
+
+/**
+ * Whether the embedded access is on: both embed secrets are configured.
+ * Without them the partner and embed routes answer 501.
+ */
+export function embedEnabled(): boolean {
+  const cfg = env();
+  return Boolean(cfg.EMBED_JWT_SECRET && cfg.EMBED_SERVICE_SECRET);
 }
 
 /**

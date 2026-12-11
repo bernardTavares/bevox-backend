@@ -12,6 +12,7 @@
  */
 
 export * from "./_shared.js";
+export * from "./partners.js";
 export * from "./tenancy.js";
 export * from "./identity.js";
 export * from "./catalog.js";
@@ -34,3 +35,4 @@ export * from "./agent_profiles.js";
 export * from "./channel-subscriptions.js";
 export * from "./organization-meta-api-tenant.js";
 export * from "./alerts.js";
+export * from "./embed.js";

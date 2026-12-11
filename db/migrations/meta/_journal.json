@@ -190,6 +190,13 @@
       "when": 1796840336424,
       "tag": "0026_alerts",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1796852426039,
+      "tag": "0027_partners_embed",
+      "breakpoints": true
     }
   ]
 }

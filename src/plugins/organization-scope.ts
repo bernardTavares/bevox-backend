@@ -9,6 +9,8 @@
  * `organization_id`/`organizations` é a identidade canônica de tenant.
  * O guard:
  *   1. Extrai o `organization_id` do principal autenticado:
+ *      - Organization actor (a Bevox login or a partner's person):
+ *        `request.orgActor.organization_id`, when set.
  *      - Clerk: `request.auth.organization_id`.
  *      - Staff impersonando: `request.staff.impersonation_id`.
  *      - (test seam) header `x-test-claim-organization`, honrado APENAS
@@ -49,6 +51,10 @@ function isTestAuthBypassEnabled(): boolean {
 }
 
 function claimOrganizationId(req: FastifyRequest): string | undefined {
+  // 0. Organization actor (organization-actor plugin): a Bevox login or a
+  //    partner's person, on the routes that use requireOrganizationActor().
+  if (req.orgActor?.organization_id) return req.orgActor.organization_id;
+
   // 1. Clerk-authenticated product user.
   if (req.auth?.organization_id) return req.auth.organization_id;
 

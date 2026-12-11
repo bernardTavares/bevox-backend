@@ -1626,6 +1626,174 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/partner/embed-grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask for a one-time embed grant for a person of an organization
+         * @description Records the person (created on first sight, updated after: name,
+         *     email, role) and returns a one-time code that the embedded screens
+         *     redeem for a short access token. The code is in this answer only.
+         *
+         *     Checks, in order: the feature is configured (else 501); at most 300
+         *     requests per minute per network address; the partner key (401); at
+         *     most PARTNER_RATE_LIMIT_PER_MINUTE requests per minute per key (429);
+         *     the body (400); the organization (404).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["PartnerEmbedGrantRequest"];
+                };
+            };
+            responses: {
+                /** @description The grant */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PartnerEmbedGrant"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                404: components["responses"]["NotFound"];
+                429: components["responses"]["TooManyRequests"];
+                501: components["responses"]["NotImplemented"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/embed/grants/redeem": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Redeem a one-time embed grant code for a short access token
+         * @description For Bevox's own embed server only. A code redeems once: of concurrent
+         *     calls with one code, exactly one succeeds. Checks, in order: the
+         *     feature is configured (else 501); the embed service secret (401); the
+         *     body (400 `INVALID_INPUT`); the code is known, not used and not
+         *     expired; the origin fits the code's delivery (`frame`: one of the
+         *     partner's origins; `direct`: no origin); the partner is active; the
+         *     organization is still the partner's and active. Every refusal after
+         *     the body is the same 400 `EMBED_GRANT_INVALID`, with one message that
+         *     does not say which check failed; a code refused after it was claimed
+         *     stays spent.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["EmbedGrantRedeemRequest"];
+                };
+            };
+            responses: {
+                /** @description The access token and what the embedded screens show */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["EmbedAccess"];
+                    };
+                };
+                /**
+                 * @description Invalid body (`INVALID_INPUT`), or a code that cannot be redeemed
+                 *     (`EMBED_GRANT_INVALID`, no details)
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                501: components["responses"]["NotImplemented"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/embed/partners/{public_id}/origins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The origins of a partner
+         * @description For Bevox's own embed server only. The origins of an active partner,
+         *     in the order they were added. An unknown public id, one without the
+         *     partner public id format and a disabled partner all answer an empty
+         *     list: this route never says whether a partner exists.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description The partner's public id (`ptn_` and 20 characters). */
+                    public_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The origins */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["EmbedPartnerOrigins"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                501: components["responses"]["NotImplemented"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/webhooks/clerk": {
         parameters: {
             query?: never;
@@ -5093,6 +5261,7 @@ export interface components {
                  * @example NOT_FOUND
                  * @example FORBIDDEN
                  * @example INVALID_INPUT
+                 * @example EMBED_GRANT_INVALID
                  */
                 code: string;
                 message: string;
@@ -5665,6 +5834,90 @@ export interface components {
             /** @description One per channel of the rule, telegram then webhook. */
             deliveries: components["schemas"]["StaffAlertDelivery"][];
         };
+        /**
+         * @description A one-time grant for a person of the partner, in an organization linked
+         *     to the partner, to open the listed modules.
+         */
+        PartnerEmbedGrantRequest: {
+            /**
+             * Format: uuid
+             * @description An active organization linked to the calling partner. Any other
+             *     (unknown, of another partner, not active) answers the same 404.
+             */
+            organization_id: string;
+            person: {
+                /** @description The partner's own identifier for the person (trimmed). */
+                external_id: string;
+                /** @description Trimmed. */
+                name: string;
+                /** Format: email */
+                email?: string;
+                /** @enum {string} */
+                role: "owner" | "admin" | "operator" | "professional_viewer";
+            };
+            modules: string[];
+            /**
+             * @description `frame` (when absent): the code is redeemed for a page of the
+             *     partner, from one of its origins. `direct`: redeemed with no host
+             *     page and no origin. A code redeems only in its own mode.
+             * @enum {string}
+             */
+            delivery?: "frame" | "direct";
+        };
+        PartnerEmbedGrant: {
+            /** @description One-time code, returned here only; the server keeps its SHA-256. */
+            code: string;
+            /**
+             * Format: date-time
+             * @description When the code stops being redeemable (EMBED_CODE_TTL_SECONDS ahead).
+             */
+            expires_at: string;
+        };
+        EmbedGrantRedeemRequest: {
+            /** @description The one-time code a partner obtained for the person. */
+            code: string;
+            /**
+             * @description The origin of the page that hosts the frame, for a `frame` code:
+             *     it must normalize to one of the partner's origins. Absent or null
+             *     for a `direct` code.
+             */
+            origin?: string | null;
+        };
+        EmbedAccess: {
+            /**
+             * @description Short access token (JWT HS256, audience `bevox-embed`) for the
+             *     person in the organization. Returned here only.
+             */
+            access_token: string;
+            /**
+             * Format: date-time
+             * @description When the access token expires (EMBED_ACCESS_TTL_SECONDS ahead).
+             */
+            expires_at: string;
+            organization: {
+                /** Format: uuid */
+                id: string;
+                name: string;
+            };
+            person: {
+                /** Format: uuid */
+                id: string;
+                external_id: string;
+                name: string;
+                /** @enum {string} */
+                role: "owner" | "admin" | "operator" | "professional_viewer";
+            };
+            partner: {
+                /** Format: uuid */
+                id: string;
+                public_id: string;
+            };
+            modules: string[];
+        };
+        EmbedPartnerOrigins: {
+            /** @description The partner's origins, in the order they were added. */
+            origins: string[];
+        };
         MetaApiEventEnvelope: {
             /**
              * Format: uuid
@@ -5870,6 +6123,25 @@ export interface components {
         };
         /** @description Conflito (idempotência / corrida de estado) */
         Conflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description Rate limit exceeded (`RATE_LIMITED`); `Retry-After` says when to try again */
+        TooManyRequests: {
+            headers: {
+                "Retry-After"?: number;
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description The feature is not configured on this server (`NOT_IMPLEMENTED`) */
+        NotImplemented: {
             headers: {
                 [name: string]: unknown;
             };

@@ -294,3 +294,76 @@ pode mudar.
 - **Tempo real:** `alert.opened` e `alert.resolved` saem no canal
   `realtime:staff`, que só o SSE de staff assina.
 - **Rotas de staff e registro das mudanças:** regra `backend-routes`.
+
+## 13. Parceiros e acesso embutido
+
+Um parceiro (`partners`) fica acima das organizações: um integrador que
+embute telas da Bevox no próprio produto, ou quem opera a plataforma para
+si. Uma organização pertence a no máximo um parceiro
+(`organizations.partner_id`); organização sem parceiro é da própria
+plataforma. O escopo continua sendo a organização (regra
+`backend-tenancy`). Tabelas: `partners`, `partner_credentials` e
+`partner_origins` (`db/schema/partners.ts`); `partner_people` e
+`embed_grants` (`db/schema/embed.ts`).
+
+- **Linha de comando** (`pnpm partners`, `scripts/partners.ts`; uso em
+  `PARTNERS_USAGE`, `src/modules/partners/cli.ts`): `create`, `issue-key`,
+  `revoke-key`, `add-origin`, `remove-origin`, `link-org`, `unlink-org`,
+  `disable`, `enable`, `show`. O parceiro é indicado pelo id (UUID) ou
+  pelo id público (`ptn_...`). `issue-key` mostra a chave uma vez; com
+  `--out <arquivo>` grava a chave num arquivo novo, só do dono (arquivo
+  que já existe é recusado), e não a mostra. Nada além disso mostra uma
+  chave: `show` lista só o prefixo. Saída: 0 sucesso, 1 falha, 2 erro de
+  uso.
+- **Caminho de um acesso embutido** (`src/modules/embed/`):
+  1. o servidor do parceiro chama `POST /api/v1/partner/embed-grants` com
+     a chave, para uma pessoa de uma organização sua; a pessoa é criada ou
+     atualizada em `partner_people` e volta um código de uso único, de vida
+     curta (`EMBED_CODE_TTL_SECONDS`);
+  2. o servidor de embutido da própria plataforma troca o código, uma vez,
+     em `POST /api/v1/embed/grants/redeem`, com o segredo de serviço;
+  3. recebe um token de acesso de vida curta (JWT HS256, audiência
+     `bevox-embed`, `EMBED_ACCESS_TTL_SECONDS`) com a pessoa, o parceiro,
+     a organização, o papel e os módulos;
+  4. o token abre as rotas da organização que usam
+     `requireOrganizationActor()`.
+- **Modos de entrega** (`delivery` no pedido): `frame` (padrão), tela
+  dentro de uma página do parceiro, em que a troca exige a origem dessa
+  página, e ela tem de ser uma das que o parceiro registrou
+  (`add-origin`); `direct`, sem página hospedeira, em que a troca exige
+  que não venha origem. Um código pedido num modo não troca no outro.
+- **Ator de organização** (`src/plugins/organization-actor.ts`):
+  `requireOrganizationActor()` aceita o login da Bevox (o mesmo miolo de
+  `requireClerkAuth()`, `authenticateClerkLogin`) ou o token de acesso
+  embutido, e preenche `req.orgActor`. Para a pessoa de um parceiro,
+  `req.auth` e `req.user` não são preenchidos.
+- **O guarda entra rota por rota.** Hoje só em
+  `GET /api/v1/organizations/:organization_id` e `GET /api/v1/realtime`.
+  As demais rotas de organização continuam com `requireClerkAuth()`:
+  várias leem o id de login de quem chama (`req.auth.clerk_user_id`) para
+  registrar quem agiu. Antes de trocar o guarda de uma rota, o módulo
+  deixa de ler `req.auth` no handler e no que ele chama, passa a usar
+  `req.orgActor` (`actor_id` é o que a auditoria grava) e acrescenta a
+  conferência de papel que a rota precisar.
+- **Papel e módulos:** o token leva o papel na organização, mas nenhuma
+  rota da organização confere papel ainda. O backend não confere os
+  `modules` do token: quem limita as rotas por módulo é o servidor de
+  embutido.
+- **Segredos:** a chave do parceiro, o código, o token de acesso e os dois
+  segredos do embutido nunca vão para log, mensagem de erro, linha de
+  banco (só o SHA-256 da chave e do código) nem resposta, fora a única que
+  entrega cada um. Toda recusa da chave é o mesmo 401, e toda recusa de
+  uma troca é o mesmo `EMBED_GRANT_INVALID`, de propósito: não acrescentar
+  detalhe a elas.
+- **Ligado só com os dois segredos** (`EMBED_JWT_SECRET` e
+  `EMBED_SERVICE_SECRET`, os dois ou nenhum; `embedEnabled()` em
+  `src/config/env.ts`). Sem eles, as três rotas respondem 501 e o guarda
+  aceita só o login. Não são obrigatórios em produção. Variáveis em
+  `.env.example`.
+- **Limites conhecidos:** token emitido não tem revogação imediata (vale
+  até vencer), e o tempo real aberto com ele não é cortado quando vence;
+  `embed_grants` cresce sem limpeza; `partner_people` guarda nome e e-mail
+  sem política de retenção; não há tela nem API de administração de
+  parceiros (só a linha de comando); a chave do parceiro sozinha não abre
+  as rotas da organização.
+- **Rotas, ordem dos guardas e recusas:** regra `backend-routes`.

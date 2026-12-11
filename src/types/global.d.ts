@@ -1,7 +1,8 @@
 /**
  * Module augmentation for Fastify request decoration + cross-cutting
  * plugin decorators (Task 3: clerk-auth, staff-auth, execution-token,
- * organization-scope, idempotency, rate-limit).
+ * organization-scope, idempotency, rate-limit; later: partner-auth,
+ * embed-service-auth).
  *
  * Tenant identity = organizationId (canon _shared/ADR-021, accepted,
  * supersedes hub-ADR-003). The harness is organization_id-native
@@ -15,6 +16,7 @@ import "fastify";
 import type { preHandlerHookHandler } from "fastify";
 
 import type { LocalUserRow } from "@/modules/auth/repository.js";
+import type { OrgActor } from "@/plugins/organization-actor.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -35,11 +37,24 @@ declare module "fastify" {
      * and add `requireRole(roles)` middleware.
      */
     user?: LocalUserRow | null;
+    /**
+     * Who acts inside the organization (organization-actor plugin): a Bevox
+     * login or a partner's person. Set only on routes that run
+     * `requireOrganizationActor`. For a partner's person, `auth` and `user`
+     * stay unset.
+     */
+    orgActor?: OrgActor;
     /** Bevox staff principal (staff-auth plugin). */
     staff?: {
       staff_id: string;
       role: "bevox_admin" | "bevox_support" | "bevox_observer";
       impersonation_id?: string;
+    };
+    /** Integration partner authenticated by its partner key (partner-auth plugin). */
+    partner?: {
+      id: string;
+      public_id: string;
+      credential_id: string;
     };
     /** Canonical tenant scope (organization-scope plugin). */
     organizationId?: string;
@@ -52,6 +67,11 @@ declare module "fastify" {
   interface FastifyInstance {
     /** Clerk client-final auth preHandler (401 if missing/invalid). */
     requireClerkAuth: () => preHandlerHookHandler;
+    /**
+     * A Bevox login or a partner's person with an embed access token (401 if
+     * neither); sets `req.orgActor`. Used route by route.
+     */
+    requireOrganizationActor: () => preHandlerHookHandler;
     /** Staff HS256 auth preHandler enforcing global roles. */
     requireStaff: (opts?: {
       roles?: Array<"bevox_admin" | "bevox_support" | "bevox_observer">;
@@ -63,6 +83,13 @@ declare module "fastify" {
     requireExecutionToken: (
       resolve?: (token: string) => Promise<{ execution_id: string }>,
     ) => preHandlerHookHandler;
+    /** Partner key preHandler (the same 401 for every refusal); sets `req.partner`. */
+    requirePartner: () => preHandlerHookHandler;
+    /**
+     * Embed service secret preHandler, for Bevox's own embed server (the same
+     * 401 for every refusal). Sets nothing on the request.
+     */
+    requireEmbedService: () => preHandlerHookHandler;
     /** Organization tenancy guard preHandler (403 on scope mismatch). */
     requireOrganizationScope: () => preHandlerHookHandler;
     /** Idempotency preHandler for POST/PATCH mutation routes (ADR-015). */
