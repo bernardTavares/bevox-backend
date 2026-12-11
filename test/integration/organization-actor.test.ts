@@ -42,6 +42,8 @@ import type * as Service from "@/modules/partners/service.js";
 import type * as Publish from "@/modules/realtime/publish.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
+// The author of the partner changes these tests make (recorded in its history).
+const CLI = { kind: "cli" } as const;
 const PG_DB = "bevox_backend_test";
 const PG_USER = "bevox";
 const PG_PASSWORD = "bevox_test_password";
@@ -141,6 +143,7 @@ afterEach(async () => {
   await pool.query(`DELETE FROM partner_people`);
   await pool.query(`DELETE FROM partner_credentials`);
   await pool.query(`DELETE FROM partner_origins`);
+  await pool.query(`DELETE FROM partner_changes`);
   await pool.query(`DELETE FROM partners`);
   await flushRedis();
   setEmbedEnv();
@@ -184,10 +187,10 @@ async function seedOrganization(name: string): Promise<string> {
  * path: a partner with a key and an origin, a grant, then the redeem route.
  */
 async function embedTokenForOrgA(): Promise<string> {
-  const partner = await svc.createPartner("Example Partner");
-  await svc.issueCredential(partner.id, "test key");
-  await svc.addOrigin(partner.id, ORIGIN);
-  await svc.linkOrganization(partner.id, orgA);
+  const partner = await svc.createPartner("Example Partner", CLI);
+  await svc.issueCredential(partner.id, "test key", CLI);
+  await svc.addOrigin(partner.id, ORIGIN, CLI);
+  await svc.linkOrganization(partner.id, orgA, CLI);
   const body = schemas.embedGrantRequestSchema.parse({
     organization_id: orgA,
     person: { external_id: "u_123", name: "Test Person", role: "operator" },

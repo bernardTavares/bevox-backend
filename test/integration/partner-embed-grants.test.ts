@@ -32,6 +32,8 @@ import type * as Keys from "@/modules/partners/keys.js";
 import type * as Service from "@/modules/partners/service.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
+// The author of the partner changes these tests make (recorded in its history).
+const CLI = { kind: "cli" } as const;
 const PG_DB = "bevox_backend_test";
 const PG_USER = "bevox";
 const PG_PASSWORD = "bevox_test_password";
@@ -128,6 +130,7 @@ afterEach(async () => {
   await pool.query(`DELETE FROM partner_people`);
   await pool.query(`DELETE FROM partner_credentials`);
   await pool.query(`DELETE FROM partner_origins`);
+  await pool.query(`DELETE FROM partner_changes`);
   await pool.query(`DELETE FROM partners`);
   await flushRedis();
   setEmbedEnv();
@@ -188,9 +191,9 @@ interface PartnerSetup {
 
 /** A partner with one key, linked to the given organizations. */
 async function partnerWith(...organizationIds: string[]): Promise<PartnerSetup> {
-  const partner = await svc.createPartner("Example Partner");
-  const issued = await svc.issueCredential(partner.id, "test key");
-  for (const id of organizationIds) await svc.linkOrganization(partner.id, id);
+  const partner = await svc.createPartner("Example Partner", CLI);
+  const issued = await svc.issueCredential(partner.id, "test key", CLI);
+  for (const id of organizationIds) await svc.linkOrganization(partner.id, id, CLI);
   return {
     partnerId: partner.id,
     key: issued.key,
@@ -411,9 +414,9 @@ describe("POST /api/v1/partner/embed-grants — refusals", () => {
   it("answers the same 401 for every key that is not a valid, active one", async () => {
     const p = await partnerWith(orgActive);
     const revoked = await partnerWith();
-    await svc.revokeCredential(revoked.prefix);
+    await svc.revokeCredential(revoked.prefix, CLI);
     const disabled = await partnerWith();
-    await svc.setPartnerStatus(disabled.partnerId, "disabled");
+    await svc.setPartnerStatus(disabled.partnerId, "disabled", CLI);
     const unknown = keys.issuePartnerKey();
     const wrongSecret = `bvxp_${p.prefix}_${unknown.key.slice(-43)}`;
 
@@ -528,7 +531,7 @@ describe("POST /api/v1/partner/embed-grants — secrets stay out", () => {
   it("puts no key and no other code in a response body, and none in the logs", async () => {
     const p = await partnerWith(orgActive);
     const revoked = await partnerWith();
-    await svc.revokeCredential(revoked.prefix);
+    await svc.revokeCredential(revoked.prefix, CLI);
 
     const ok = await post(bearer(p.key), body());
     expect(ok.statusCode, ok.body).toBe(201);

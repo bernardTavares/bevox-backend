@@ -32,9 +32,14 @@ const PARTNER_TABLES = [
   "partners",
   "partner_credentials",
   "partner_origins",
+  "partner_changes",
   "partner_people",
   "embed_grants",
 ] as const;
+
+// The author of the changes made here (recorded in the partner's history,
+// which test/integration/partner-changes.test.ts checks).
+const CLI = { kind: "cli" } as const;
 
 let pgContainer: StartedTestContainer;
 let pool: pg.Pool;
@@ -73,11 +78,13 @@ beforeAll(async () => {
 }, 180_000);
 
 afterEach(async () => {
-  await pool.query(`UPDATE organizations SET partner_id = NULL`);
+  await pool.query(`UPDATE organizations SET partner_id = NULL, external_id = NULL`);
+  await pool.query(`DELETE FROM audit_events`);
   await pool.query(`DELETE FROM embed_grants`);
   await pool.query(`DELETE FROM partner_people`);
   await pool.query(`DELETE FROM partner_credentials`);
   await pool.query(`DELETE FROM partner_origins`);
+  await pool.query(`DELETE FROM partner_changes`);
   await pool.query(`DELETE FROM partners`);
 });
 
@@ -136,22 +143,23 @@ async function organizationPartner(organizationId: string): Promise<string | nul
 
 describe("createPartner", () => {
   it("creates an active partner with a public id in the format", async () => {
-    const p = await svc.createPartner("  Example Partner  ");
+    const p = await svc.createPartner("  Example Partner  ", CLI);
     expect(p.public_id).toMatch(/^ptn_[a-z0-9]{20}$/);
     expect(p.name).toBe("Example Partner");
     expect(p.status).toBe("active");
+    expect(p.max_organizations).toBe(50);
   });
 
   it("refuses an empty or too long name", async () => {
-    await rejectsWith(svc.createPartner("   "), "INVALID_INPUT");
-    await rejectsWith(svc.createPartner("x".repeat(201)), "INVALID_INPUT");
+    await rejectsWith(svc.createPartner("   ", CLI), "INVALID_INPUT");
+    await rejectsWith(svc.createPartner("x".repeat(201), CLI), "INVALID_INPUT");
   });
 });
 
 describe("issueCredential", () => {
   it("stores the prefix and the hash of the key, and the key in no column", async () => {
-    const p = await svc.createPartner("Example Partner");
-    const issued = await svc.issueCredential(p.public_id, "production");
+    const p = await svc.createPartner("Example Partner", CLI);
+    const issued = await svc.issueCredential(p.public_id, "production", CLI);
     expect(keys.parsePartnerKey(issued.key)).toEqual({ prefix: issued.prefix });
 
     const res = await pool.query<{ key_prefix: string; key_hash: string; label: string }>(
@@ -167,16 +175,16 @@ describe("issueCredential", () => {
   });
 
   it("refuses an unknown partner", async () => {
-    await rejectsWith(svc.issueCredential(newId()), "NOT_FOUND");
-    await rejectsWith(svc.issueCredential(`ptn_${"0".repeat(20)}`), "NOT_FOUND");
+    await rejectsWith(svc.issueCredential(newId(), undefined, CLI), "NOT_FOUND");
+    await rejectsWith(svc.issueCredential(`ptn_${"0".repeat(20)}`, undefined, CLI), "NOT_FOUND");
   });
 });
 
 describe("findActiveCredentialByPrefix and revokeCredential", () => {
   it("finds the credential, then reports its revocation", async () => {
     const { getDb } = await import("@/db/client.js");
-    const p = await svc.createPartner("Example Partner");
-    const issued = await svc.issueCredential(p.id);
+    const p = await svc.createPartner("Example Partner", CLI);
+    const issued = await svc.issueCredential(p.id, undefined, CLI);
 
     const found = await svc.findActiveCredentialByPrefix(getDb(), issued.prefix);
     expect(found).toMatchObject({
@@ -188,12 +196,12 @@ describe("findActiveCredentialByPrefix and revokeCredential", () => {
     });
     expect(keys.sameHash(found!.key_hash, keys.hashPartnerKey(issued.key))).toBe(true);
 
-    const revoked = await svc.revokeCredential(issued.prefix);
+    const revoked = await svc.revokeCredential(issued.prefix, CLI);
     expect(revoked.revoked_at).toBeInstanceOf(Date);
     const after = await svc.findActiveCredentialByPrefix(getDb(), issued.prefix);
     expect(after!.revoked_at).toBeInstanceOf(Date);
 
-    const again = await svc.revokeCredential(issued.prefix);
+    const again = await svc.revokeCredential(issued.prefix, CLI);
     expect(again.revoked_at!.getTime()).toBe(revoked.revoked_at!.getTime());
   });
 
@@ -201,68 +209,68 @@ describe("findActiveCredentialByPrefix and revokeCredential", () => {
     const { getDb } = await import("@/db/client.js");
     const unknown = keys.issuePartnerKey().prefix;
     expect(await svc.findActiveCredentialByPrefix(getDb(), unknown)).toBeNull();
-    await rejectsWith(svc.revokeCredential(unknown), "NOT_FOUND");
+    await rejectsWith(svc.revokeCredential(unknown, CLI), "NOT_FOUND");
   });
 });
 
 describe("origins", () => {
   it("adds a normalized origin, refuses a duplicate and removes it", async () => {
-    const p = await svc.createPartner("Example Partner");
-    const added = await svc.addOrigin(p.public_id, "https://App.Example.com/");
+    const p = await svc.createPartner("Example Partner", CLI);
+    const added = await svc.addOrigin(p.public_id, "https://App.Example.com/", CLI);
     expect(added.origin).toBe("https://app.example.com");
 
-    await rejectsWith(svc.addOrigin(p.id, "https://app.example.com"), "CONFLICT");
+    await rejectsWith(svc.addOrigin(p.id, "https://app.example.com", CLI), "CONFLICT");
 
-    await svc.removeOrigin(p.id, "https://app.example.com");
+    await svc.removeOrigin(p.id, "https://app.example.com", CLI);
     const res = await pool.query(`SELECT origin FROM partner_origins WHERE partner_id = $1`, [
       p.id,
     ]);
     expect(res.rows).toEqual([]);
-    await rejectsWith(svc.removeOrigin(p.id, "https://app.example.com"), "NOT_FOUND");
+    await rejectsWith(svc.removeOrigin(p.id, "https://app.example.com", CLI), "NOT_FOUND");
   });
 
   it("refuses an invalid origin", async () => {
-    const p = await svc.createPartner("Example Partner");
-    await rejectsWith(svc.addOrigin(p.id, "https://app.example.com/embed"), "INVALID_INPUT");
-    await rejectsWith(svc.addOrigin(p.id, "http://app.example.com"), "INVALID_INPUT");
-    await rejectsWith(svc.addOrigin(p.id, "https://*.example.com"), "INVALID_INPUT");
+    const p = await svc.createPartner("Example Partner", CLI);
+    await rejectsWith(svc.addOrigin(p.id, "https://app.example.com/embed", CLI), "INVALID_INPUT");
+    await rejectsWith(svc.addOrigin(p.id, "http://app.example.com", CLI), "INVALID_INPUT");
+    await rejectsWith(svc.addOrigin(p.id, "https://*.example.com", CLI), "INVALID_INPUT");
   });
 
   it("lets two partners register the same origin", async () => {
-    const a = await svc.createPartner("Example Partner");
-    const b = await svc.createPartner("Another Example Partner");
-    await svc.addOrigin(a.id, "http://localhost:3000");
-    await svc.addOrigin(b.id, "http://localhost:3000");
+    const a = await svc.createPartner("Example Partner", CLI);
+    const b = await svc.createPartner("Another Example Partner", CLI);
+    await svc.addOrigin(a.id, "http://localhost:3000", CLI);
+    await svc.addOrigin(b.id, "http://localhost:3000", CLI);
   });
 });
 
 describe("organization links", () => {
   it("links, links again to the same partner, and unlinks", async () => {
-    const p = await svc.createPartner("Example Partner");
-    await svc.linkOrganization(p.public_id, orgA);
+    const p = await svc.createPartner("Example Partner", CLI);
+    await svc.linkOrganization(p.public_id, orgA, CLI);
     expect(await organizationPartner(orgA)).toBe(p.id);
 
-    await svc.linkOrganization(p.id, orgA);
+    await svc.linkOrganization(p.id, orgA, CLI);
     expect(await organizationPartner(orgA)).toBe(p.id);
 
-    await svc.unlinkOrganization(orgA);
+    await svc.unlinkOrganization(orgA, CLI);
     expect(await organizationPartner(orgA)).toBeNull();
-    await svc.unlinkOrganization(orgA);
+    await svc.unlinkOrganization(orgA, CLI);
   });
 
   it("refuses an organization linked to another partner", async () => {
-    const a = await svc.createPartner("Example Partner");
-    const b = await svc.createPartner("Another Example Partner");
-    await svc.linkOrganization(a.id, orgB);
-    await rejectsWith(svc.linkOrganization(b.id, orgB), "CONFLICT");
+    const a = await svc.createPartner("Example Partner", CLI);
+    const b = await svc.createPartner("Another Example Partner", CLI);
+    await svc.linkOrganization(a.id, orgB, CLI);
+    await rejectsWith(svc.linkOrganization(b.id, orgB, CLI), "CONFLICT");
     expect(await organizationPartner(orgB)).toBe(a.id);
   });
 
   it("refuses an unknown organization or partner", async () => {
-    const p = await svc.createPartner("Example Partner");
-    await rejectsWith(svc.linkOrganization(p.id, newId()), "NOT_FOUND");
-    await rejectsWith(svc.linkOrganization(newId(), orgA), "NOT_FOUND");
-    await rejectsWith(svc.unlinkOrganization(newId()), "NOT_FOUND");
+    const p = await svc.createPartner("Example Partner", CLI);
+    await rejectsWith(svc.linkOrganization(p.id, newId(), CLI), "NOT_FOUND");
+    await rejectsWith(svc.linkOrganization(newId(), orgA, CLI), "NOT_FOUND");
+    await rejectsWith(svc.unlinkOrganization(newId(), CLI), "NOT_FOUND");
     expect(await organizationPartner(orgA)).toBeNull();
   });
 });
@@ -270,28 +278,28 @@ describe("organization links", () => {
 describe("setPartnerStatus", () => {
   it("disables and enables a partner", async () => {
     const { getDb } = await import("@/db/client.js");
-    const p = await svc.createPartner("Example Partner");
-    const issued = await svc.issueCredential(p.id);
+    const p = await svc.createPartner("Example Partner", CLI);
+    const issued = await svc.issueCredential(p.id, undefined, CLI);
 
-    const disabled = await svc.setPartnerStatus(p.public_id, "disabled");
+    const disabled = await svc.setPartnerStatus(p.public_id, "disabled", CLI);
     expect(disabled.status).toBe("disabled");
     const lookup = await svc.findActiveCredentialByPrefix(getDb(), issued.prefix);
     expect(lookup!.partner_status).toBe("disabled");
 
-    const enabled = await svc.setPartnerStatus(p.id, "active");
+    const enabled = await svc.setPartnerStatus(p.id, "active", CLI);
     expect(enabled.status).toBe("active");
   });
 });
 
 describe("describePartner", () => {
   it("returns origins, organizations and key prefixes, by id and by public id, without key or hash", async () => {
-    const p = await svc.createPartner("Example Partner");
-    const first = await svc.issueCredential(p.id, "first");
-    const second = await svc.issueCredential(p.id);
-    await svc.revokeCredential(first.prefix);
-    await svc.addOrigin(p.id, "https://app.example.com");
-    await svc.addOrigin(p.id, "http://localhost:3000");
-    await svc.linkOrganization(p.id, orgA);
+    const p = await svc.createPartner("Example Partner", CLI);
+    const first = await svc.issueCredential(p.id, "first", CLI);
+    const second = await svc.issueCredential(p.id, undefined, CLI);
+    await svc.revokeCredential(first.prefix, CLI);
+    await svc.addOrigin(p.id, "https://app.example.com", CLI);
+    await svc.addOrigin(p.id, "http://localhost:3000", CLI);
+    await svc.linkOrganization(p.id, orgA, CLI);
 
     const byId = await svc.describePartner(p.id);
     const byPublicId = await svc.describePartner(p.public_id);
@@ -303,6 +311,8 @@ describe("describePartner", () => {
       "http://localhost:3000",
     ]);
     expect(byId.organizations).toEqual([{ id: orgA, name: "Org Alpha" }]);
+    expect(byId.organization_count).toBe(1);
+    expect(byId.partner.max_organizations).toBe(50);
     expect(byId.credentials.map((c) => c.prefix)).toEqual([first.prefix, second.prefix]);
     expect(byId.credentials[0]!.label).toBe("first");
     expect(byId.credentials[0]!.revoked_at).toBeInstanceOf(Date);

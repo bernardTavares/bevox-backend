@@ -1,6 +1,7 @@
 /**
  * Repository — partners module (tables `partners`, `partner_credentials`,
- * `partner_origins`, and `organizations.partner_id`). Parameterized SQL with
+ * `partner_origins`, `partner_changes`, and `organizations.partner_id` and
+ * `organizations.external_id`). Parameterized SQL with
  * explicit columns; every function takes the database or a transaction handle
  * first. No static `@db` import (flat-dist alias gate, R3).
  *
@@ -14,22 +15,28 @@ import { sql } from "drizzle-orm";
 import type { getDb } from "@/db/client.js";
 import { errors } from "@/shared/errors.js";
 
+import { PARTNER_PUBLIC_ID_FORMAT } from "./keys.js";
+
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type PartnerDbOrTx = Db | Tx;
 
 export type PartnerStatus = "active" | "disabled";
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export interface PartnerRow {
   id: string;
   public_id: string;
   name: string;
   status: PartnerStatus;
+  /** How many organizations the partner may create with its key. */
+  max_organizations: number;
   created_at: Date;
   updated_at: Date;
 }
 
-const PARTNER_COLUMNS = sql`id, public_id, name, status, created_at, updated_at`;
+const PARTNER_COLUMNS = sql`id, public_id, name, status, max_organizations, created_at, updated_at`;
 
 /** A credential as people see it: no hash. */
 export interface PartnerCredentialSummaryRow {
@@ -64,9 +71,34 @@ export interface PartnerOrganizationRow {
   name: string;
 }
 
-export interface OrganizationPartnerRow {
+/** An organization as a link sees it: its partner and the partner's identifier for it. */
+export interface OrganizationLinkRow {
   id: string;
   partner_id: string | null;
+  external_id: string | null;
+}
+
+/** A `partner_changes` row as it is written. */
+export interface PartnerChangeInsert {
+  partner_id: string;
+  action: string;
+  actor_type: "staff" | "cli";
+  actor_staff_id: string | null;
+  reason: string | null;
+  before_json: Record<string, unknown> | null;
+  after_json: Record<string, unknown> | null;
+}
+
+/** A `partner_changes` row as it is read. */
+export interface PartnerChangeRow {
+  id: string;
+  action: string;
+  actor_type: "staff" | "cli";
+  actor_staff_id: string | null;
+  reason: string | null;
+  before_json: unknown;
+  after_json: unknown;
+  created_at: Date;
 }
 
 // ---------------------------------------------------------------------------
@@ -97,8 +129,51 @@ function toPartnerRow(row: unknown): PartnerRow | null {
     public_id: String(r["public_id"]),
     name: String(r["name"]),
     status: r["status"] as PartnerStatus,
+    max_organizations: Number(r["max_organizations"]),
     created_at: asDate(r["created_at"]),
     updated_at: asDate(r["updated_at"]),
+  };
+}
+
+function textOrNull(value: unknown): string | null {
+  return value === null || value === undefined ? null : String(value);
+}
+
+/** A jsonb column comes back parsed; a text one (from a cast) is parsed here. */
+function jsonOrNull(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    try {
+      return JSON.parse(value) as unknown;
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
+function toPartnerChangeRow(row: unknown): PartnerChangeRow | null {
+  if (!row) return null;
+  const r = row as Raw;
+  return {
+    id: String(r["id"]),
+    action: String(r["action"]),
+    actor_type: r["actor_type"] as PartnerChangeRow["actor_type"],
+    actor_staff_id: textOrNull(r["actor_staff_id"]),
+    reason: textOrNull(r["reason"]),
+    before_json: jsonOrNull(r["before_json"]),
+    after_json: jsonOrNull(r["after_json"]),
+    created_at: asDate(r["created_at"]),
+  };
+}
+
+function toOrganizationLinkRow(row: unknown): OrganizationLinkRow | null {
+  if (!row) return null;
+  const r = row as Raw;
+  return {
+    id: String(r["id"]),
+    partner_id: textOrNull(r["partner_id"]),
+    external_id: textOrNull(r["external_id"]),
   };
 }
 
@@ -143,17 +218,70 @@ export async function insertPartner(
   return toPartnerRow(res.rows[0]);
 }
 
-export async function getPartnerById(db: PartnerDbOrTx, id: string): Promise<PartnerRow | null> {
-  const res = await db.execute(sql`SELECT ${PARTNER_COLUMNS} FROM partners WHERE id = ${id}`);
+export async function getPartnerById(
+  db: PartnerDbOrTx,
+  id: string,
+  opts: { forUpdate?: boolean } = {},
+): Promise<PartnerRow | null> {
+  const lock = opts.forUpdate ? sql` FOR UPDATE` : sql``;
+  const res = await db.execute(
+    sql`SELECT ${PARTNER_COLUMNS} FROM partners WHERE id = ${id}${lock}`,
+  );
   return toPartnerRow(res.rows[0]);
 }
 
 export async function getPartnerByPublicId(
   db: PartnerDbOrTx,
   publicId: string,
+  opts: { forUpdate?: boolean } = {},
+): Promise<PartnerRow | null> {
+  const lock = opts.forUpdate ? sql` FOR UPDATE` : sql``;
+  const res = await db.execute(
+    sql`SELECT ${PARTNER_COLUMNS} FROM partners WHERE public_id = ${publicId}${lock}`,
+  );
+  return toPartnerRow(res.rows[0]);
+}
+
+/**
+ * The partner of this reference: its id (UUID) or its public id. Null when
+ * there is no such partner or the reference is neither. With `forUpdate`, the
+ * row is locked until the caller's transaction ends.
+ */
+export async function findPartnerByRef(
+  db: PartnerDbOrTx,
+  ref: string,
+  opts: { forUpdate?: boolean } = {},
+): Promise<PartnerRow | null> {
+  if (typeof ref !== "string") return null;
+  if (UUID.test(ref)) return getPartnerById(db, ref, opts);
+  if (PARTNER_PUBLIC_ID_FORMAT.test(ref)) return getPartnerByPublicId(db, ref, opts);
+  return null;
+}
+
+/** Sets the partner's name. Returns the row, or null when there is no such partner. */
+export async function updatePartnerName(
+  db: PartnerDbOrTx,
+  id: string,
+  name: string,
 ): Promise<PartnerRow | null> {
   const res = await db.execute(
-    sql`SELECT ${PARTNER_COLUMNS} FROM partners WHERE public_id = ${publicId}`,
+    sql`UPDATE partners SET name = ${name}, updated_at = now()
+         WHERE id = ${id}
+     RETURNING ${PARTNER_COLUMNS}`,
+  );
+  return toPartnerRow(res.rows[0]);
+}
+
+/** Sets how many organizations the partner may create. Null when there is no such partner. */
+export async function updatePartnerLimit(
+  db: PartnerDbOrTx,
+  id: string,
+  maxOrganizations: number,
+): Promise<PartnerRow | null> {
+  const res = await db.execute(
+    sql`UPDATE partners SET max_organizations = ${maxOrganizations}, updated_at = now()
+         WHERE id = ${id}
+     RETURNING ${PARTNER_COLUMNS}`,
   );
   return toPartnerRow(res.rows[0]);
 }
@@ -207,6 +335,25 @@ export async function revokeCredentialByPrefix(
      RETURNING ${CREDENTIAL_SUMMARY_COLUMNS}`,
   );
   return toCredentialSummaryRow(res.rows[0]);
+}
+
+/**
+ * The credential of this prefix (no hash) and its partner's id, locked until
+ * the caller's transaction ends. Null when there is no such prefix.
+ */
+export async function lockCredentialByPrefix(
+  db: PartnerDbOrTx,
+  prefix: string,
+): Promise<(PartnerCredentialSummaryRow & { partner_id: string }) | null> {
+  const res = await db.execute(
+    sql`SELECT ${CREDENTIAL_SUMMARY_COLUMNS}, partner_id
+          FROM partner_credentials
+         WHERE key_prefix = ${prefix}
+           FOR UPDATE`,
+  );
+  const row = toCredentialSummaryRow(res.rows[0]);
+  if (!row) return null;
+  return { ...row, partner_id: String((res.rows[0] as Raw)["partner_id"]) };
 }
 
 /**
@@ -319,51 +466,67 @@ export async function listOrigins(
 // Organizations
 // ---------------------------------------------------------------------------
 
-/** The organization's id and partner, or null when there is no such organization. */
-export async function getOrganizationPartner(
+/**
+ * The organization's partner and external id, locked until the caller's
+ * transaction ends. Null when there is no such organization.
+ */
+export async function lockOrganizationLink(
   db: PartnerDbOrTx,
   organizationId: string,
-): Promise<OrganizationPartnerRow | null> {
+): Promise<OrganizationLinkRow | null> {
   const res = await db.execute(
-    sql`SELECT id, partner_id FROM organizations WHERE id = ${organizationId}`,
+    sql`SELECT id, partner_id, external_id FROM organizations
+         WHERE id = ${organizationId}
+           FOR UPDATE`,
   );
-  return (res.rows[0] as unknown as OrganizationPartnerRow | undefined) ?? null;
+  return toOrganizationLinkRow(res.rows[0]);
+}
+
+/** The id of the partner's organization with this external id, or null. */
+export async function findPartnerOrganizationByExternalId(
+  db: PartnerDbOrTx,
+  partnerId: string,
+  externalId: string,
+): Promise<string | null> {
+  const res = await db.execute(
+    sql`SELECT id FROM organizations
+         WHERE partner_id = ${partnerId} AND external_id = ${externalId}`,
+  );
+  const row = res.rows[0] as Raw | undefined;
+  return row ? String(row["id"]) : null;
 }
 
 /**
- * Links the organization to the partner when it has no partner or already has
- * this one. Returns false when the organization does not exist or belongs to
- * another partner (the caller tells the two apart).
+ * Sets the organization's partner and the partner's identifier for it. The
+ * caller has locked the row and decided the values.
  */
-export async function setOrganizationPartner(
+export async function updateOrganizationLink(
   db: PartnerDbOrTx,
   organizationId: string,
-  partnerId: string,
-): Promise<boolean> {
+  partnerId: string | null,
+  externalId: string | null,
+): Promise<OrganizationLinkRow | null> {
   const res = await db.execute(
     sql`UPDATE organizations
            SET partner_id = ${partnerId},
-               updated_at = CASE WHEN partner_id IS NULL THEN now() ELSE updated_at END
+               external_id = ${externalId},
+               updated_at = now()
          WHERE id = ${organizationId}
-           AND (partner_id IS NULL OR partner_id = ${partnerId})
-     RETURNING id`,
+     RETURNING id, partner_id, external_id`,
   );
-  return res.rows.length > 0;
+  return toOrganizationLinkRow(res.rows[0]);
 }
 
-/** Clears the organization's partner. Returns false when there is no such organization. */
-export async function clearOrganizationPartner(
+/** How many of the partner's organizations are not deleted: the count its ceiling applies to. */
+export async function countLivePartnerOrganizations(
   db: PartnerDbOrTx,
-  organizationId: string,
-): Promise<boolean> {
+  partnerId: string,
+): Promise<number> {
   const res = await db.execute(
-    sql`UPDATE organizations
-           SET partner_id = NULL,
-               updated_at = CASE WHEN partner_id IS NULL THEN updated_at ELSE now() END
-         WHERE id = ${organizationId}
-     RETURNING id`,
+    sql`SELECT count(*)::int AS n FROM organizations
+         WHERE partner_id = ${partnerId} AND status <> 'deleted'`,
   );
-  return res.rows.length > 0;
+  return Number((res.rows[0] as { n: number } | undefined)?.n ?? 0);
 }
 
 /** The organizations linked to the partner, by name. */
@@ -378,4 +541,47 @@ export async function listPartnerOrganizations(
          ORDER BY name, id`,
   );
   return res.rows as unknown as PartnerOrganizationRow[];
+}
+
+// ---------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------
+
+/** Writes one row of the partner's history. Never a key: at most its prefix and label. */
+export async function insertPartnerChange(
+  db: PartnerDbOrTx,
+  id: string,
+  row: PartnerChangeInsert,
+): Promise<void> {
+  const json = (value: Record<string, unknown> | null) =>
+    value === null ? null : JSON.stringify(value);
+  await db.execute(
+    sql`INSERT INTO partner_changes
+          (id, partner_id, action, actor_type, actor_staff_id, reason, before_json, after_json)
+        VALUES (${id}, ${row.partner_id}, ${row.action}, ${row.actor_type},
+                ${row.actor_staff_id}, ${row.reason},
+                ${json(row.before_json)}::jsonb, ${json(row.after_json)}::jsonb)`,
+  );
+}
+
+/** A page of the partner's history, newest first, and how many rows it has in all. */
+export async function listPartnerChangeRows(
+  db: PartnerDbOrTx,
+  partnerId: string,
+  page: { limit: number; offset: number },
+): Promise<{ rows: PartnerChangeRow[]; total: number }> {
+  const res = await db.execute(
+    sql`SELECT id, action, actor_type, actor_staff_id, reason, before_json, after_json, created_at
+          FROM partner_changes
+         WHERE partner_id = ${partnerId}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ${page.limit} OFFSET ${page.offset}`,
+  );
+  const counted = await db.execute(
+    sql`SELECT count(*)::int AS n FROM partner_changes WHERE partner_id = ${partnerId}`,
+  );
+  return {
+    rows: present(res.rows.map(toPartnerChangeRow)),
+    total: Number((counted.rows[0] as { n: number } | undefined)?.n ?? 0),
+  };
 }

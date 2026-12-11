@@ -44,6 +44,8 @@ import type * as Lifecycle from "@/modules/organizations/lifecycle.js";
 import type * as Service from "@/modules/partners/service.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
+// The author of the partner changes these tests make (recorded in its history).
+const CLI = { kind: "cli" } as const;
 const PG_DB = "bevox_backend_test";
 const PG_USER = "bevox";
 const PG_PASSWORD = "bevox_test_password";
@@ -253,8 +255,8 @@ interface PartnerSetup {
 
 /** A partner with one key. */
 async function newPartner(): Promise<PartnerSetup> {
-  const partner = await svc.createPartner("Example Partner");
-  const issued = await svc.issueCredential(partner.id, "test key");
+  const partner = await svc.createPartner("Example Partner", CLI);
+  const issued = await svc.issueCredential(partner.id, "test key", CLI);
   return { partnerId: partner.id, key: issued.key, prefix: issued.prefix };
 }
 
@@ -892,11 +894,11 @@ describe("a revoked key and a disabled partner's key", () => {
   it("answer the same 401 on every route", async () => {
     const p = await newPartner();
     const org = await createVia(p, "ext-001");
-    const revoked = await svc.issueCredential(p.partnerId, "revoked key");
-    await svc.revokeCredential(revoked.prefix);
+    const revoked = await svc.issueCredential(p.partnerId, "revoked key", CLI);
+    await svc.revokeCredential(revoked.prefix, CLI);
     const disabled = await newPartner();
     const disabledOrg = await createVia(disabled, "ext-001");
-    await svc.setPartnerStatus(disabled.partnerId, "disabled");
+    await svc.setPartnerStatus(disabled.partnerId, "disabled", CLI);
 
     const errors: Array<ReturnType<typeof errorOf>> = [];
     for (const [key, id] of [
@@ -936,10 +938,10 @@ describe("no key in a log line or a response", () => {
   it("logs no key and no key prefix, whatever the outcome", async () => {
     const p = await newPartner();
     const other = await newPartner();
-    const revoked = await svc.issueCredential(p.partnerId, "revoked key");
-    await svc.revokeCredential(revoked.prefix);
+    const revoked = await svc.issueCredential(p.partnerId, "revoked key", CLI);
+    await svc.revokeCredential(revoked.prefix, CLI);
     const disabled = await newPartner();
-    await svc.setPartnerStatus(disabled.partnerId, "disabled");
+    await svc.setPartnerStatus(disabled.partnerId, "disabled", CLI);
 
     const org = await createVia(p, "ext-001");
     const othersOrg = await createVia(other, "ext-001");

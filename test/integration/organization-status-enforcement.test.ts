@@ -35,6 +35,8 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import type * as Seams from "@/modules/executions/seams.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
+// The author of the partner changes these tests make (recorded in its history).
+const CLI = { kind: "cli" } as const;
 const PG_DB = "bevox_backend_test";
 const PG_USER = "bevox";
 const PG_PASSWORD = "bevox_test_password";
@@ -642,10 +644,10 @@ describe("the organization's routes", () => {
 describe("embedded access", () => {
   async function partnerOf(organizationId: string): Promise<{ id: string; key: string }> {
     const svc = await import("@/modules/partners/service.js");
-    const partner = await svc.createPartner("Example Partner");
-    const issued = await svc.issueCredential(partner.id, "test key");
-    await svc.addOrigin(partner.id, ORIGIN);
-    await svc.linkOrganization(partner.id, organizationId);
+    const partner = await svc.createPartner("Example Partner", CLI);
+    const issued = await svc.issueCredential(partner.id, "test key", CLI);
+    await svc.addOrigin(partner.id, ORIGIN, CLI);
+    await svc.linkOrganization(partner.id, organizationId, CLI);
     return { id: partner.id, key: issued.key };
   }
 
