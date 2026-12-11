@@ -14,6 +14,7 @@ import { sql } from "drizzle-orm";
 
 import type { getDb } from "@/db/client.js";
 import { errors } from "@/shared/errors.js";
+import { containsPattern } from "@/shared/like.js";
 
 import { PARTNER_PUBLIC_ID_FORMAT } from "./keys.js";
 
@@ -71,6 +72,26 @@ export interface PartnerOrganizationRow {
   name: string;
 }
 
+/** A partner as the staff lists it: with how many of its organizations are not deleted. */
+export interface StaffPartnerRow extends PartnerRow {
+  organization_count: number;
+}
+
+/** One of the partner's organizations, in the partner's detail. */
+export interface PartnerOrganizationSummaryRow {
+  id: string;
+  name: string;
+  status: string;
+  external_id: string | null;
+}
+
+/** The partner's detail for the staff: its credentials (no hash), origins and organizations. */
+export interface StaffPartnerDetailRow extends StaffPartnerRow {
+  credentials: PartnerCredentialSummaryRow[];
+  origins: PartnerOriginRow[];
+  organizations: PartnerOrganizationSummaryRow[];
+}
+
 /** An organization as a link sees it: its partner and the partner's identifier for it. */
 export interface OrganizationLinkRow {
   id: string;
@@ -95,6 +116,8 @@ export interface PartnerChangeRow {
   action: string;
   actor_type: "staff" | "cli";
   actor_staff_id: string | null;
+  /** The staff account's full name; null for the command line. */
+  actor_name: string | null;
   reason: string | null;
   before_json: unknown;
   after_json: unknown;
@@ -160,6 +183,7 @@ function toPartnerChangeRow(row: unknown): PartnerChangeRow | null {
     action: String(r["action"]),
     actor_type: r["actor_type"] as PartnerChangeRow["actor_type"],
     actor_staff_id: textOrNull(r["actor_staff_id"]),
+    actor_name: textOrNull(r["actor_name"]),
     reason: textOrNull(r["reason"]),
     before_json: jsonOrNull(r["before_json"]),
     after_json: jsonOrNull(r["after_json"]),
@@ -564,17 +588,22 @@ export async function insertPartnerChange(
   );
 }
 
-/** A page of the partner's history, newest first, and how many rows it has in all. */
+/**
+ * A page of the partner's history, newest first, with the name of the staff
+ * account that made each change, and how many rows it has in all.
+ */
 export async function listPartnerChangeRows(
   db: PartnerDbOrTx,
   partnerId: string,
   page: { limit: number; offset: number },
 ): Promise<{ rows: PartnerChangeRow[]; total: number }> {
   const res = await db.execute(
-    sql`SELECT id, action, actor_type, actor_staff_id, reason, before_json, after_json, created_at
-          FROM partner_changes
-         WHERE partner_id = ${partnerId}
-         ORDER BY created_at DESC, id DESC
+    sql`SELECT c.id, c.action, c.actor_type, c.actor_staff_id, s.full_name AS actor_name,
+               c.reason, c.before_json, c.after_json, c.created_at
+          FROM partner_changes c
+          LEFT JOIN staff_accounts s ON s.id = c.actor_staff_id
+         WHERE c.partner_id = ${partnerId}
+         ORDER BY c.created_at DESC, c.id DESC
          LIMIT ${page.limit} OFFSET ${page.offset}`,
   );
   const counted = await db.execute(
@@ -584,4 +613,120 @@ export async function listPartnerChangeRows(
     rows: present(res.rows.map(toPartnerChangeRow)),
     total: Number((counted.rows[0] as { n: number } | undefined)?.n ?? 0),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Staff reads
+// ---------------------------------------------------------------------------
+
+export interface StaffPartnerFilters {
+  status?: PartnerStatus;
+  /** Part of the name, case-insensitive; `%` and `_` are taken literally. */
+  nameContains?: string;
+}
+
+function toStaffPartnerRow(row: unknown): StaffPartnerRow | null {
+  const base = toPartnerRow(row);
+  if (!base) return null;
+  return { ...base, organization_count: Number((row as Raw)["organization_count"] ?? 0) };
+}
+
+/**
+ * A page of the partners, newest first, each with how many of its
+ * organizations are not deleted, and how many partners there are in all with
+ * the same filters.
+ */
+export async function listStaffPartnersPage(
+  db: PartnerDbOrTx,
+  filters: StaffPartnerFilters,
+  page: { limit: number; offset: number },
+): Promise<{ rows: StaffPartnerRow[]; total: number }> {
+  const conditions = [sql`TRUE`];
+  if (filters.status !== undefined) conditions.push(sql`p.status = ${filters.status}`);
+  if (filters.nameContains !== undefined) {
+    conditions.push(sql`p.name ILIKE ${containsPattern(filters.nameContains)} ESCAPE '\\'`);
+  }
+  const where = sql.join(conditions, sql` AND `);
+
+  const res = await db.execute(
+    sql`SELECT p.id, p.public_id, p.name, p.status, p.max_organizations, p.created_at,
+               p.updated_at,
+               (SELECT count(*)::int FROM organizations o
+                 WHERE o.partner_id = p.id AND o.status <> 'deleted') AS organization_count
+          FROM partners p
+         WHERE ${where}
+         ORDER BY p.created_at DESC, p.id DESC
+         LIMIT ${page.limit} OFFSET ${page.offset}`,
+  );
+  const counted = await db.execute(sql`SELECT count(*)::int AS n FROM partners p WHERE ${where}`);
+  return {
+    rows: present(res.rows.map(toStaffPartnerRow)),
+    total: Number((counted.rows[0] as { n: number } | undefined)?.n ?? 0),
+  };
+}
+
+/** The partner's credential with this id, without its hash; null when it is not the partner's. */
+export async function findPartnerCredentialById(
+  db: PartnerDbOrTx,
+  partnerId: string,
+  credentialId: string,
+): Promise<PartnerCredentialSummaryRow | null> {
+  if (typeof credentialId !== "string" || !UUID.test(credentialId)) return null;
+  const res = await db.execute(
+    sql`SELECT ${CREDENTIAL_SUMMARY_COLUMNS}
+          FROM partner_credentials
+         WHERE id = ${credentialId} AND partner_id = ${partnerId}`,
+  );
+  return toCredentialSummaryRow(res.rows[0]);
+}
+
+/** The partner's origin with this id; null when it is not the partner's. */
+export async function findPartnerOriginById(
+  db: PartnerDbOrTx,
+  partnerId: string,
+  originId: string,
+): Promise<PartnerOriginRow | null> {
+  if (typeof originId !== "string" || !UUID.test(originId)) return null;
+  const res = await db.execute(
+    sql`SELECT id, origin, created_at
+          FROM partner_origins
+         WHERE id = ${originId} AND partner_id = ${partnerId}`,
+  );
+  return toOriginRow(res.rows[0]);
+}
+
+/** The partner's origin with this (normalized) value; null when the partner does not have it. */
+export async function findPartnerOriginByValue(
+  db: PartnerDbOrTx,
+  partnerId: string,
+  origin: string,
+): Promise<PartnerOriginRow | null> {
+  const res = await db.execute(
+    sql`SELECT id, origin, created_at
+          FROM partner_origins
+         WHERE partner_id = ${partnerId} AND origin = ${origin}`,
+  );
+  return toOriginRow(res.rows[0]);
+}
+
+/** The partner's organizations that are not deleted, by name. */
+export async function listPartnerOrganizationSummaries(
+  db: PartnerDbOrTx,
+  partnerId: string,
+): Promise<PartnerOrganizationSummaryRow[]> {
+  const res = await db.execute(
+    sql`SELECT id, name, status, external_id
+          FROM organizations
+         WHERE partner_id = ${partnerId} AND status <> 'deleted'
+         ORDER BY name, id`,
+  );
+  return res.rows.map((row) => {
+    const r = row as Raw;
+    return {
+      id: String(r["id"]),
+      name: String(r["name"]),
+      status: String(r["status"]),
+      external_id: textOrNull(r["external_id"]),
+    };
+  });
 }

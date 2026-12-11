@@ -6,7 +6,9 @@
  * (`organization.updated`, `organization.settings_updated`,
  * `organization.onboarding_advanced`), with the fields before and after only
  * for what changed; an edit that changes nothing writes nothing. Without one
- * they behave as before and write no event. Creating an organization and
+ * they behave as before and write no event. An edit of the organization may
+ * also take a reason, recorded in its event (the staff routes give one).
+ * Creating an organization and
  * changing its status are in `lifecycle.ts`.
  */
 
@@ -44,8 +46,9 @@ export async function patchOrganization(
   id: string,
   patch: OrganizationPatch,
   author?: OrganizationAuthor,
+  reason?: string,
 ): Promise<OrganizationRow> {
-  if (author) return patchOrganizationAudited(id, patch, author);
+  if (author) return patchOrganizationAudited(id, patch, author, reason);
   const existing = await getOrganization(id);
   if (!existing) throw errors.notFound("Organization", id);
   const updated = await updateOrganization(id, patch);
@@ -104,7 +107,9 @@ async function patchOrganizationAudited(
   id: string,
   patch: OrganizationPatch,
   author: OrganizationAuthor,
+  reason?: string,
 ): Promise<OrganizationRow> {
+  const reasonText = typeof reason === "string" && reason.trim().length > 0 ? reason.trim() : null;
   const outcome = await getDb().transaction(async (tx) => {
     const current = await readOrganization(tx, id, { forUpdate: true });
     if (!current) throw errors.notFound("Organization", id);
@@ -117,6 +122,7 @@ async function patchOrganizationAudited(
       {
         organizationId: id,
         action: "organization.updated",
+        reason: reasonText,
         before: diff.before,
         after: diff.after,
       },

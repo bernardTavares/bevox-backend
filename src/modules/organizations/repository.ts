@@ -13,6 +13,7 @@ import { sql } from "drizzle-orm";
 import { getDb } from "@/db/client.js";
 import { cacheAside, cacheInvalidate } from "@/lib/cache.js";
 import { errors } from "@/shared/errors.js";
+import { containsPattern } from "@/shared/like.js";
 
 import type { OrganizationPatch, SettingsPatch } from "./schemas.js";
 
@@ -216,6 +217,98 @@ export async function listPartnerOrganizationsPage(
   const rows = res.rows
     .map(toTimedOrganizationRow)
     .filter((row): row is TimedOrganizationRow => row !== null);
+  return { rows, total: Number((counted.rows[0] as { n: number } | undefined)?.n ?? 0) };
+}
+
+/** The partner an organization belongs to, as staff sees it next to the organization. */
+export interface StaffOrganizationPartnerRef {
+  id: string;
+  public_id: string;
+  name: string;
+}
+
+/** An organization as staff reads it: its times and its partner, if any. */
+export interface StaffOrganizationRow extends TimedOrganizationRow {
+  partner: StaffOrganizationPartnerRef | null;
+}
+
+// Qualified: the partner's table is joined, and its columns share names.
+const STAFF_ORG_SELECT = sql`o.id, o.name, o.business_name, o.legal_name, o.niche, o.timezone,
+                             o.currency, o.locale, o.onboarding_stage, o.ai_mode, o.status,
+                             o.partner_id, o.external_id, o.status_changed_by,
+                             o.status_changed_at, o.status_reason, o.created_at, o.updated_at,
+                             p.public_id AS partner_public_id, p.name AS partner_name`;
+
+function toStaffOrganizationRow(row: unknown): StaffOrganizationRow | null {
+  const base = toTimedOrganizationRow(row);
+  if (!base) return null;
+  const r = row as Raw;
+  const publicId = textOrNull(r["partner_public_id"]);
+  const partner =
+    base.partner_id !== null && publicId !== null
+      ? { id: base.partner_id, public_id: publicId, name: String(r["partner_name"]) }
+      : null;
+  return { ...base, partner };
+}
+
+/**
+ * The organization with this id and its partner, uncached, whatever its status
+ * but deleted. Null when there is no such organization (an id that is not a
+ * UUID included) or it is deleted.
+ */
+export async function readStaffOrganization(
+  db: OrganizationDbOrTx,
+  organizationId: string,
+): Promise<StaffOrganizationRow | null> {
+  if (typeof organizationId !== "string" || !UUID.test(organizationId)) return null;
+  const res = await db.execute(
+    sql`SELECT ${STAFF_ORG_SELECT}
+          FROM organizations o
+          LEFT JOIN partners p ON p.id = o.partner_id
+         WHERE o.id = ${organizationId}
+           AND o.status <> 'deleted'`,
+  );
+  return toStaffOrganizationRow(res.rows[0]);
+}
+
+export interface StaffOrganizationFilters {
+  status?: "active" | "suspended" | "disabled";
+  partnerId?: string;
+  /** Part of the name, case-insensitive; `%` and `_` are taken literally. */
+  nameContains?: string;
+}
+
+/**
+ * A page of the organizations that are not deleted, with their partners,
+ * newest first, and how many there are in all with the same filters.
+ */
+export async function listStaffOrganizationsPage(
+  db: OrganizationDbOrTx,
+  filters: StaffOrganizationFilters,
+  page: { limit: number; offset: number },
+): Promise<{ rows: StaffOrganizationRow[]; total: number }> {
+  const conditions = [sql`o.status <> 'deleted'`];
+  if (filters.status !== undefined) conditions.push(sql`o.status = ${filters.status}`);
+  if (filters.partnerId !== undefined) conditions.push(sql`o.partner_id = ${filters.partnerId}`);
+  if (filters.nameContains !== undefined) {
+    conditions.push(sql`o.name ILIKE ${containsPattern(filters.nameContains)} ESCAPE '\\'`);
+  }
+  const where = sql.join(conditions, sql` AND `);
+
+  const res = await db.execute(
+    sql`SELECT ${STAFF_ORG_SELECT}
+          FROM organizations o
+          LEFT JOIN partners p ON p.id = o.partner_id
+         WHERE ${where}
+         ORDER BY o.created_at DESC, o.id DESC
+         LIMIT ${page.limit} OFFSET ${page.offset}`,
+  );
+  const counted = await db.execute(
+    sql`SELECT count(*)::int AS n FROM organizations o WHERE ${where}`,
+  );
+  const rows = res.rows
+    .map(toStaffOrganizationRow)
+    .filter((row): row is StaffOrganizationRow => row !== null);
   return { rows, total: Number((counted.rows[0] as { n: number } | undefined)?.n ?? 0) };
 }
 

@@ -63,6 +63,8 @@ import { staffOpsActionsRoutes } from "@/modules/staff-ops/actions.routes.js";
 import { alertRoutes } from "@/modules/alerts/routes.js";
 import { partnerEmbedRoutes } from "@/modules/embed/partner.routes.js";
 import { partnerOrganizationsRoutes } from "@/modules/partners/organizations.routes.js";
+import { staffOrganizationsRoutes } from "@/modules/organizations/staff.routes.js";
+import { staffPartnersRoutes } from "@/modules/partners/staff.routes.js";
 import { embedServiceRoutes } from "@/modules/embed/service.routes.js";
 import { calendarRoutes } from "@/modules/calendar/routes.js";
 import { waitlistRoutes } from "@/modules/calendar/waitlist/routes.js";
@@ -229,6 +231,10 @@ export async function buildServer(): Promise<FastifyInstance> {
   await app.register(staffOpsActionsRoutes);
   // Platform alerts: the list, the rules, a rule edit and a test notice.
   await app.register(alertRoutes);
+  // Organizations and partners for the staff: reads, and the admin's (and
+  // support's, for a status) changes, each with a reason.
+  await app.register(staffOrganizationsRoutes);
+  await app.register(staffPartnersRoutes);
   // Embedded access: a partner's server asks for a one-time grant (partner key).
   await app.register(partnerEmbedRoutes);
   // A partner's server creates and manages its own organizations (partner key).

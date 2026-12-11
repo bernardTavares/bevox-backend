@@ -496,16 +496,24 @@ export async function linkOrganization(
  * `organization.partner_unlinked` in the organization's trail, with the
  * external id it had. An organization with no partner is not an error, and
  * records nothing.
+ *
+ * With `options.partnerId`, the organization must be linked to that partner,
+ * checked on the locked row: otherwise it is not found (the staff routes,
+ * where the partner is in the path).
  */
 export async function unlinkOrganization(
   organizationId: string,
   author: PartnerChangeAuthor,
   reason?: string,
+  options: { partnerId?: string } = {},
 ): Promise<OrganizationLink> {
   checkOrganizationId(organizationId);
   return getDb().transaction(async (tx) => {
     const org = await lockOrganizationLink(tx, organizationId);
     if (!org) throw errors.notFound("organization", organizationId);
+    if (options.partnerId !== undefined && org.partner_id !== options.partnerId) {
+      throw errors.notFound("organization", organizationId);
+    }
     if (org.partner_id === null) {
       return { organization_id: organizationId, partner_id: null, external_id: org.external_id };
     }
