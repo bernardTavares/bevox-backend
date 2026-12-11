@@ -13,6 +13,7 @@ import type { Job } from "bullmq";
 import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
 import { dispatchExecution } from "@/integration/harness-dispatcher.js";
 import { resolveExecutionMode } from "@/modules/autonomy/resolver.js";
+import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 
 import { AgentProfilesError, getAgentDispatchConfig } from "./agent-profiles.js";
 import { CUTOFF_CLAIM_LEASE_MS } from "./constants.js";
@@ -37,6 +38,26 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
 
   const win = await getPromotableWindow(buffer_window_id);
   if (!win) return; // debounce: window extended/closed → newer job owns it
+
+  // A suspended or disabled organization gets no AI reply, whoever owns the
+  // conversation. One the AI owns goes to the human queue (one a person owns
+  // stays with that person); the window is closed without an execution.
+  const organizationStatus = await getOrganizationStatus(win.organizationId);
+  if (organizationStatus === "suspended" || organizationStatus === "disabled") {
+    await handoffAiConversationToQueue({
+      organizationId: win.organizationId,
+      conversationId: conversation_id,
+      executionId: null,
+      action: "conversation.handoff_organization_suspended",
+      reason: `organization_${organizationStatus}`,
+    });
+    await closeBufferWindow({
+      bufferWindowId: buffer_window_id,
+      executionId: null,
+      status: "skipped_organization",
+    });
+    return;
+  }
 
   // Only a conversation owned by the AI is dispatched. When a person or the
   // human queue owns it, the messages stay in message_records and this

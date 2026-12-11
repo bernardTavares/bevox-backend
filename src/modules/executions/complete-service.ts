@@ -10,6 +10,7 @@ import {
   handoffConversationToQueue,
   type QueueHandoffAction,
 } from "@/integration/harness-callbacks.repository.js";
+import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 
 import { deliverToChannel, executeProposals, isDeliveryFailure, type Proposal } from "./seams.js";
 
@@ -60,7 +61,9 @@ const FAILURE_STRATEGIES = new Set(["failed", "aborted_timeout", "aborted_cost"]
  *    Nothing is delivered: a run with no answer never reaches the customer.
  *  - autonomous_supervised & reply        → seams (proposals + delivery),
  *    'done'. When the delivery fails: 'error' and conversation to the queue,
- *    the same rule as a failed run.
+ *    the same rule as a failed run. When the organization is suspended or
+ *    disabled: nothing runs or is sent, 'error' and conversation to the
+ *    queue.
  *  - otherwise                            → 'waiting_approval'.
  */
 export async function resolveComplete(input: {
@@ -122,6 +125,35 @@ export async function resolveComplete(input: {
   const suggestionType = inferSuggestionType(input.strategy, input.proposals) ?? "reply";
 
   if (input.executionMode === "autonomous_supervised" && suggestionType === "reply") {
+    // The organization was suspended or disabled while the harness worked:
+    // the AI's answer is not sent and its proposals do not run. A person
+    // takes the conversation, as after a failed delivery.
+    const organizationStatus = await getOrganizationStatus(input.organizationId);
+    if (organizationStatus === "suspended" || organizationStatus === "disabled") {
+      let escalated = "skipped_no_conversation";
+      if (conversationId) {
+        const handedOff = await handoffAiConversationToQueue({
+          organizationId: input.organizationId,
+          conversationId,
+          executionId: input.executionId,
+          action: "conversation.handoff_organization_suspended",
+          reason: `organization_${organizationStatus}`,
+        });
+        escalated = handedOff ? "organization_not_active" : "skipped_owner";
+      }
+      return {
+        finalStatus: "error",
+        suggestionType,
+        resultPayloadExtra: {
+          suggestion_type: suggestionType,
+          escalated,
+          failure_reason: "organization_not_active",
+          organization_status: organizationStatus,
+        },
+        releaseConversationGuard: true,
+      };
+    }
+
     const proposalExecution = await executeProposals({
       organizationId: input.organizationId,
       executionId: input.executionId,

@@ -14,6 +14,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 
 import { deliverToChannel } from "@/modules/executions/seams.js";
 import * as repo from "@/modules/channels/metaapi/repository.js";
+import * as organizations from "@/modules/organizations/repository.js";
 
 const ORG_ID = "0193e45a-c5e4-7000-9000-0000000000a0";
 const EXEC_ID = "0193e45a-c5e4-7000-9000-0000000000a1";
@@ -26,6 +27,8 @@ beforeAll(() => {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  // The organization's status is read without a database: an active one.
+  vi.spyOn(organizations, "getOrganizationStatus").mockResolvedValue("active");
 });
 
 afterEach(() => {

@@ -418,11 +418,20 @@ describe("POST /api/v1/embed/grants/redeem — refusals", () => {
     expectInvalid(await redeem({ code, origin: ORIGIN }), "partner enabled again");
   });
 
-  it("refuses a code of an organization suspended since, and the code is spent", async () => {
+  it("redeems a code of an organization suspended since: only its AI is quiet", async () => {
     const p = await partnerWith(orgB);
     const code = await grantFor(p, { organizationId: orgB });
     await pool.query(`UPDATE organizations SET status = 'suspended' WHERE id = $1`, [orgB]);
-    expectInvalid(await redeem({ code, origin: ORIGIN }), "suspended organization");
+    const res = await redeem({ code, origin: ORIGIN });
+    expect(res.statusCode, res.body).toBe(200);
+    expect((res.json() as AccessBody).organization.id).toBe(orgB);
+  });
+
+  it("refuses a code of an organization disabled since, and the code is spent", async () => {
+    const p = await partnerWith(orgB);
+    const code = await grantFor(p, { organizationId: orgB });
+    await pool.query(`UPDATE organizations SET status = 'disabled' WHERE id = $1`, [orgB]);
+    expectInvalid(await redeem({ code, origin: ORIGIN }), "disabled organization");
     await pool.query(`UPDATE organizations SET status = 'active' WHERE id = $1`, [orgB]);
     expectInvalid(await redeem({ code, origin: ORIGIN }), "organization active again");
   });

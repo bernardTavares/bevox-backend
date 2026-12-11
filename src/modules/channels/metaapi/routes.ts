@@ -8,7 +8,9 @@
  *       (a) {verification_challenge: string} → 200 {challenge: echo}, NO HMAC.
  *       (b) {event_id, event_type, tenant_id, occurred_at, data} → HMAC
  *           validate + dedupe Redis SETNX 24h + normalize + persist em
- *           received_events + audit_events.
+ *           received_events + audit_events. An event of a disabled
+ *           organization is answered 200 {status: discarded} and stored
+ *           nowhere.
  *
  *   GET /api/v1/health/metaapi
  *     Staff-auth only (qualquer role). Verifica:
@@ -31,6 +33,7 @@ import { getDb } from "@/db/client.js";
 import { INGESTION_EVENT_QUEUE, getIngestionEventQueue } from "@/lib/queues.js";
 import { getRedis } from "@/lib/redis.js";
 import { upsertChannelConnection } from "@/modules/channels/repository.js";
+import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 import { errors } from "@/shared/errors.js";
 import { logger } from "@/shared/logger.js";
 import {
@@ -188,6 +191,21 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
           status: "rejected_payload",
         });
         throw errors.notFound("tenant not mapped to any organization");
+      }
+
+      // A disabled organization takes nothing in. The gateway gets 200 so it
+      // does not retry; nothing is stored or queued; the log line carries no
+      // content of the event.
+      if ((await getOrganizationStatus(organizationId)) === "disabled") {
+        logger().info(
+          { organization_id: organizationId, event_type: envelope.event_type },
+          "metaapi.inbound.organization_disabled_discarded",
+        );
+        metaapiInboundEventsTotal.inc({
+          event_type: envelope.event_type,
+          status: "discarded_organization_disabled",
+        });
+        return reply.status(200).send({ status: "discarded", event_id: envelope.event_id });
       }
     }
 

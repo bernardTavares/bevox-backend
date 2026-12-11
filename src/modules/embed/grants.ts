@@ -39,6 +39,16 @@ import {
 
 const CODE_BYTES = 32;
 
+/**
+ * Whether embedded access is open for an organization with this status. A
+ * suspended organization stays open: only its AI goes quiet, people keep
+ * working. A disabled or deleted one is closed. The same rule is written in
+ * the SQL of `findActivePartnerOrganization`.
+ */
+export function organizationOpenToEmbed(status: string): boolean {
+  return status === "active" || status === "suspended";
+}
+
 /** A new grant code: 32 random bytes, base64url without padding. */
 export function newGrantCode(): string {
   return randomBytes(CODE_BYTES).toString("base64url");
@@ -52,9 +62,9 @@ export function hashGrantCode(code: string): string {
 /**
  * Creates a grant for the person of the request, in the partner's
  * organization:
- *  1. the organization must be linked to the partner and active; otherwise
- *     the same 404 whether it does not exist, is another partner's or is not
- *     active;
+ *  1. the organization must be linked to the partner and open to embedded
+ *     access (active or suspended); otherwise the same 404 whether it does
+ *     not exist, is another partner's or is disabled or deleted;
  *  2. the person is created, or updated (name, email, role, last seen);
  *  3. the grant is stored with the code's hash, the delivery, the modules and
  *     an expiry `EMBED_CODE_TTL_SECONDS` after `now`.
@@ -124,7 +134,7 @@ async function originFits(
  *  2. with the claimed grant, in this order: the origin fits the delivery
  *     (`frame`: one of the partner's origins after normalization; `direct`:
  *     no origin); the partner is active; the organization is still the
- *     partner's and active;
+ *     partner's and open to embedded access (active or suspended);
  *  3. an access token is signed for the person, with the person's current
  *     role, the partner, the organization and the grant's modules.
  * Every refusal of 1 and 2 is the same `EMBED_GRANT_INVALID`. A refusal in 2
@@ -156,7 +166,7 @@ export async function redeemGrant(
   if (
     !organization ||
     organization.partner_id !== partner.id ||
-    organization.status !== "active" ||
+    !organizationOpenToEmbed(organization.status) ||
     !person
   ) {
     throw errors.embedGrantInvalid();

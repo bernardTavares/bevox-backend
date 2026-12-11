@@ -7,8 +7,8 @@
  * ephemeral ports and drives the real HTTP module through `app.inject`.
  * Partners, keys and organization links are made through the partners
  * service, with keys issued at run time: no partner key is written in this
- * file. The two embed secrets are obviously fake values. Four organizations
- * are seeded once (one suspended); each case removes every partner row,
+ * file. The two embed secrets are obviously fake values. Five organizations
+ * are seeded once (one suspended, one disabled); each case removes every partner row,
  * every link and every rate-limit counter, and restores the environment.
  *
  * Logs: the app's logger is pointed at an in-memory stream (pino's stream
@@ -72,6 +72,7 @@ let orgActive = "";
 let orgOther = "";
 let orgFree = "";
 let orgSuspended = "";
+let orgDisabled = "";
 
 const logLines: string[] = [];
 
@@ -118,6 +119,7 @@ beforeAll(async () => {
   orgOther = await seedOrganization("Org Beta", "active");
   orgFree = await seedOrganization("Org Gamma", "active");
   orgSuspended = await seedOrganization("Org Delta", "suspended");
+  orgDisabled = await seedOrganization("Org Epsilon", "disabled");
 }, 180_000);
 
 afterEach(async () => {
@@ -164,7 +166,10 @@ function captureLogs(instance: FastifyInstance): void {
   (instance.log as unknown as Record<symbol, unknown>)[pino.symbols.streamSym] = capture;
 }
 
-async function seedOrganization(name: string, status: "active" | "suspended"): Promise<string> {
+async function seedOrganization(
+  name: string,
+  status: "active" | "suspended" | "disabled",
+): Promise<string> {
   const id = newId();
   await pool.query(
     `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale, status)
@@ -302,6 +307,13 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // ----- Cases -----
 
 describe("POST /api/v1/partner/embed-grants — grant", () => {
+  it("answers 201 for a suspended organization of the partner: only its AI is quiet", async () => {
+    const p = await partnerWith(orgSuspended);
+    const res = await post(bearer(p.key), body({ organization_id: orgSuspended }));
+    expect(res.statusCode, res.body).toBe(201);
+    expect(await grantRows()).toHaveLength(1);
+  });
+
   it("answers 201 with a code and an expiry about 60 s ahead, and stores only the hash", async () => {
     const p = await partnerWith(orgActive);
     const before = Date.now();
@@ -425,8 +437,8 @@ describe("POST /api/v1/partner/embed-grants — refusals", () => {
     expect(await count("partner_people")).toBe(0);
   });
 
-  it("answers the same 404 for an organization that is not an active one of the partner", async () => {
-    const p = await partnerWith(orgActive, orgSuspended);
+  it("answers the same 404 for an organization that is not an open one of the partner", async () => {
+    const p = await partnerWith(orgActive, orgDisabled);
     await partnerWith(orgOther);
     const missing = newId();
 
@@ -434,7 +446,7 @@ describe("POST /api/v1/partner/embed-grants — refusals", () => {
       ["another partner's", orgOther],
       ["no partner", orgFree],
       ["does not exist", missing],
-      ["suspended", orgSuspended],
+      ["disabled", orgDisabled],
     ] as const) {
       const res = await post(bearer(p.key), body({ organization_id: id }));
       expect(res.statusCode, label).toBe(404);
