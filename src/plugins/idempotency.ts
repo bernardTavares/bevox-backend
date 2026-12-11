@@ -4,14 +4,21 @@
  * Para rotas de mutação (POST/PATCH) que opt-in via
  * `app.requireIdempotency()`:
  *   1. Exige header `Idempotency-Key`.
- *   2. `GET idempotency:{key}` no Redis.
+ *   2. `GET idempotency:{request}:{key}` no Redis.
  *      - hit  → devolve o response cacheado SEM re-rodar o handler.
  *      - miss → roda o handler e então
- *               `SET idempotency:{key} {status,body} EX 86400`.
+ *               `SET idempotency:{request}:{key} {status,body} EX 86400`.
+ *
+ * `{request}` is a digest of the organization, the method and the path: a
+ * key belongs to one request. The caller chooses the key, so two callers may
+ * choose the same one; without the request in the record's key, the second
+ * would get the first one's answer and its own request would not run.
  *
  * Redis vem de `@/lib/redis.ts getRedis()`. Para testes, o plugin honra um
  * override app-level: `app.decorate('__idempotencyRedis', fakeRedis)`.
  */
+
+import { createHash } from "node:crypto";
 
 import fp from "fastify-plugin";
 import type {
@@ -44,6 +51,19 @@ interface CachedResponse {
 export const IDEMPOTENCY_TTL_SECONDS = 86400; // 24h (ADR-015)
 const MUTATION_METHODS = new Set(["POST", "PATCH"]);
 const KEY_PATTERN = /^[A-Za-z0-9._\-:/=+]{1,128}$/;
+
+/**
+ * The record's key for this request: the caller's key under a digest of the
+ * organization (set by the scope guard, when the route has one), the method
+ * and the path without its query string.
+ */
+function recordKey(req: FastifyRequest, key: string): string {
+  const path = req.url.split("?")[0] ?? "";
+  const request = createHash("sha256")
+    .update(`${req.organizationId ?? ""}\n${req.method}\n${path}`)
+    .digest("hex");
+  return `idempotency:${request}:${key}`;
+}
 
 function redisFor(app: FastifyInstance): IdempotencyRedis {
   // Test seam: an injected fake Redis takes precedence over the real one.
@@ -82,7 +102,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         );
       }
 
-      const redisKey = `idempotency:${key}`;
+      const redisKey = recordKey(req, key);
       const redis = redisFor(app);
       const cached = await redis.get(redisKey);
 
