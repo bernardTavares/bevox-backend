@@ -358,6 +358,89 @@ export async function insertFaqVersion(
   );
 }
 
+/** Rows per statement of a bulk insert: well under the driver's parameter limit. */
+const BULK_INSERT_CHUNK = 250;
+
+function chunks<T>(rows: readonly T[]): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < rows.length; i += BULK_INSERT_CHUNK) {
+    out.push(rows.slice(i, i + BULK_INSERT_CHUNK));
+  }
+  return out;
+}
+
+/**
+ * Inserts many items at once (an import), a few hundred per statement. Each
+ * starts at revision 1, as one created alone.
+ */
+export async function insertFaqItems(
+  db: FaqDbOrTx,
+  organizationId: string,
+  rows: ReadonlyArray<{ id: string; source: FaqSource; createdBy: FaqAuthorRef }>,
+): Promise<void> {
+  for (const chunk of chunks(rows)) {
+    const values = chunk.map(
+      (r) => sql`(${r.id}, ${organizationId}, ${r.source}, ${r.createdBy.type}, ${r.createdBy.id})`,
+    );
+    await db.execute(
+      sql`INSERT INTO faq_items (id, organization_id, source, created_by_type, created_by_id)
+          VALUES ${sql.join(values, sql`, `)}`,
+    );
+  }
+}
+
+/** Inserts many versions at once (an import), all drafts, a few hundred per statement. */
+export async function insertFaqVersions(
+  db: FaqDbOrTx,
+  organizationId: string,
+  rows: ReadonlyArray<{
+    id: string;
+    itemId: string;
+    number: number;
+    state: "draft";
+    fields: FaqVersionFields;
+    createdBy: FaqAuthorRef;
+  }>,
+): Promise<void> {
+  for (const chunk of chunks(rows)) {
+    const values = chunk.map((v) => {
+      const f = v.fields;
+      return sql`(${v.id}, ${v.itemId}, ${organizationId}, ${v.number}, ${v.state},
+                  ${f.question}, ${f.questionKey}, ${f.answer}, ${f.category},
+                  ${textArray(f.keywords)}, ${f.sensitive}, ${v.createdBy.type}, ${v.createdBy.id})`;
+    });
+    await db.execute(
+      sql`INSERT INTO faq_item_versions
+            (id, item_id, organization_id, number, state, question, question_key, answer,
+             category, keywords, sensitive, created_by_type, created_by_id)
+          VALUES ${sql.join(values, sql`, `)}`,
+    );
+  }
+}
+
+/**
+ * Which of `keys` (normalized questions) are already the `question_key` of
+ * a `draft`, `in_review` or `published` version of an item of the
+ * organization that is not archived.
+ */
+export async function findLiveFaqQuestionKeys(
+  db: FaqDbOrTx,
+  organizationId: string,
+  keys: readonly string[],
+): Promise<Set<string>> {
+  if (keys.length === 0) return new Set();
+  const res = await db.execute(
+    sql`SELECT DISTINCT v.question_key
+          FROM faq_item_versions v
+          JOIN faq_items i ON i.id = v.item_id AND i.organization_id = v.organization_id
+         WHERE v.organization_id = ${organizationId}
+           AND i.archived_at IS NULL
+           AND v.state IN ('draft', 'in_review', 'published')
+           AND v.question_key = ANY(${textArray(keys)})`,
+  );
+  return new Set(res.rows.map((row) => String((row as Raw)["question_key"])));
+}
+
 /** Sets the fields of a version that is still a draft. Returns whether one was updated. */
 export async function updateFaqDraftVersion(
   db: FaqDbOrTx,

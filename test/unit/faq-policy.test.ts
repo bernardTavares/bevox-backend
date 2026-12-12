@@ -353,10 +353,11 @@ describe("planAction", () => {
 });
 
 describe("FAQ_MINIMUM", () => {
-  it("reading and the editing actions need an operator; publishing and archiving an admin", () => {
+  it("reading, importing and the editing actions need an operator; publishing and archiving an admin", () => {
     expect(FAQ_MINIMUM).toEqual({
       read: "operator",
       create: "operator",
+      import: "operator",
       save: "operator",
       submit: "operator",
       return_to_draft: "operator",

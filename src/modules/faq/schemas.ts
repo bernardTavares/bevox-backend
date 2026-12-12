@@ -12,6 +12,10 @@
  *  - `faqBaseRevisionSchema`: the body of a transition, `{ base_revision }`.
  *  - `faqListQuerySchema`: the list's filters (not strict: `page` and
  *    `per_page` sit next to them and go through the pagination schema).
+ *  - `faqImportSchema`: an import, a CSV text or a list of items (each
+ *    line is judged in `import.ts` with `faqItemCreateSchema`).
+ *  - `faqBulkSchema`: a bulk action, 1 to 500 items with their
+ *    `base_revision`, no item twice.
  *
  * Every text is trimmed before it is measured and stored, and a text that is
  * empty after trimming is refused.
@@ -26,6 +30,7 @@ import { z } from "zod";
 import { paginated } from "@/modules/staff-ops/schemas.js";
 import { errors } from "@/shared/errors.js";
 
+import type { FaqImportLine } from "./import.js";
 import { headVersionId, itemStatus, type FaqItemState } from "./policy.js";
 import type {
   FaqItemSummaryRow,
@@ -104,6 +109,36 @@ export const faqListQuerySchema = z.object({
   q: text(FAQ_QUERY_MAX).optional(),
 });
 export type FaqListFilters = z.infer<typeof faqListQuerySchema>;
+
+/**
+ * The body of an import: a CSV text (`content`, the first record is the
+ * header) or a list of items (`items`, each judged as one creation). Each
+ * line is judged in `import.ts`; this only checks the envelope.
+ */
+export const faqImportSchema = z.discriminatedUnion("format", [
+  z.strictObject({ format: z.literal("csv"), content: z.string().min(1) }),
+  z.strictObject({ format: z.literal("json"), items: z.array(z.unknown()).min(1) }),
+]);
+export type FaqImportBody = z.infer<typeof faqImportSchema>;
+
+/** The transitions a bulk action may apply. */
+export const FAQ_BULK_ACTIONS = ["submit", "publish", "archive"] as const;
+export type FaqBulkAction = (typeof FAQ_BULK_ACTIONS)[number];
+/** How many items one bulk action may name. */
+export const FAQ_BULK_MAX = 500;
+
+/** A bulk action: the action, and each item with the revision the caller read. */
+export const faqBulkSchema = z.strictObject({
+  action: z.enum(FAQ_BULK_ACTIONS),
+  items: z
+    .array(z.strictObject({ item_id: z.string().uuid(), base_revision: baseRevisionField }))
+    .min(1)
+    .max(FAQ_BULK_MAX)
+    .refine((items) => new Set(items.map((i) => i.item_id.toLowerCase())).size === items.length, {
+      message: "must not repeat an item_id",
+    }),
+});
+export type FaqBulkRequest = z.infer<typeof faqBulkSchema>;
 
 /**
  * Parses `value`, or throws `INVALID_INPUT` naming the first field at fault
@@ -200,6 +235,33 @@ export const FaqSummarySchema = z.strictObject({
   pending_in_review: z.number().int(),
 });
 export type FaqSummary = z.infer<typeof FaqSummarySchema>;
+
+export const FaqImportResultSchema = z.strictObject({
+  created: z.number().int().min(0),
+  skipped: z.number().int().min(0),
+  rejected: z.number().int().min(0),
+  lines: z.array(
+    z.strictObject({
+      line: z.number().int().min(1),
+      outcome: z.enum(["created", "skipped_duplicate", "rejected"]),
+      item_id: z.string().uuid().nullable(),
+      error: z.string().nullable(),
+    }),
+  ),
+});
+export type FaqImportResult = z.infer<typeof FaqImportResultSchema>;
+
+export const FaqBulkResultSchema = z.strictObject({
+  results: z.array(
+    z.strictObject({
+      item_id: z.string().uuid(),
+      ok: z.boolean(),
+      error_code: z.string().nullable(),
+      revision: z.number().int().nullable(),
+    }),
+  ),
+});
+export type FaqBulkResult = z.infer<typeof FaqBulkResultSchema>;
 
 /**
  * A date as an ISO string, from a `Date` or the driver's text. Anything that
@@ -318,6 +380,51 @@ export function toFaqVersionList(rows: readonly FaqVersionRow[]): FaqVersionList
 
 export function toFaqCategories(categories: readonly string[]): FaqCategories {
   return parseOrFault(FaqCategoriesSchema, { categories: [...categories] }, "categories");
+}
+
+export function toFaqImportResult(result: {
+  created: number;
+  skipped: number;
+  rejected: number;
+  lines: readonly FaqImportLine[];
+}): FaqImportResult {
+  return parseOrFault(
+    FaqImportResultSchema,
+    {
+      created: result.created,
+      skipped: result.skipped,
+      rejected: result.rejected,
+      lines: result.lines.map((l) => ({
+        line: l.line,
+        outcome: l.outcome,
+        item_id: l.item_id,
+        error: l.error,
+      })),
+    },
+    "import result",
+  );
+}
+
+export function toFaqBulkResult(result: {
+  results: ReadonlyArray<{
+    item_id: string;
+    ok: boolean;
+    error_code: string | null;
+    revision: number | null;
+  }>;
+}): FaqBulkResult {
+  return parseOrFault(
+    FaqBulkResultSchema,
+    {
+      results: result.results.map((r) => ({
+        item_id: r.item_id,
+        ok: r.ok,
+        error_code: r.error_code,
+        revision: r.revision,
+      })),
+    },
+    "bulk result",
+  );
 }
 
 export function toFaqSummary(counts: FaqSummaryCounts): FaqSummary {

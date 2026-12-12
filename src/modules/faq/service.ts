@@ -31,12 +31,13 @@ import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 import {
-  FAQ_MINIMUM,
   FAQ_SOURCES,
   faqAuthorRef,
+  faqCallerReason,
   itemStatus,
   normalizeQuestion,
   planAction,
+  requireFaqMinimum,
   type FaqAction,
   type FaqCaller,
   type FaqSource,
@@ -107,15 +108,6 @@ const PER_PAGE_MAX = 100;
 
 // ----- Helpers -----
 
-function requireMinimum(caller: FaqCaller, what: keyof typeof FAQ_MINIMUM): void {
-  const minimum = FAQ_MINIMUM[what];
-  if (!caller.atLeast(minimum)) {
-    throw errors.forbidden(`This needs the organization role ${minimum} or above`, {
-      required_role: minimum,
-    });
-  }
-}
-
 /** An organization id that is not a UUID names no organization (and would not cast). */
 function checkOrganizationId(organizationId: string): void {
   if (!isFaqId(organizationId)) throw errors.notFound("Organization", organizationId);
@@ -123,11 +115,6 @@ function checkOrganizationId(organizationId: string): void {
 
 function itemNotFound(itemId: string) {
   return errors.notFound("FAQ item", itemId);
-}
-
-function reasonOf(caller: FaqCaller): string | null {
-  const reason = typeof caller.reason === "string" ? caller.reason.trim() : "";
-  return reason.length > 0 ? reason : null;
 }
 
 /** The fields a version stores, with the question's key. */
@@ -216,7 +203,7 @@ export async function listItems(
   perPage: number,
   caller: FaqCaller,
 ): Promise<{ rows: FaqItemSummaryRow[]; total: number }> {
-  requireMinimum(caller, "read");
+  requireFaqMinimum(caller, "read");
   checkOrganizationId(organizationId);
   const checked = checkFaqInput(faqListQuerySchema, filters);
   if (!Number.isInteger(page) || page < 1) {
@@ -239,7 +226,7 @@ export async function getItem(
   itemId: string,
   caller: FaqCaller,
 ): Promise<FaqItemView> {
-  requireMinimum(caller, "read");
+  requireFaqMinimum(caller, "read");
   const view = await readFaqItem(getDb(), organizationId, itemId);
   if (!view) throw itemNotFound(itemId);
   return view;
@@ -251,7 +238,7 @@ export async function listVersions(
   itemId: string,
   caller: FaqCaller,
 ): Promise<FaqVersionRow[]> {
-  requireMinimum(caller, "read");
+  requireFaqMinimum(caller, "read");
   const db = getDb();
   const view = await readFaqItem(db, organizationId, itemId);
   if (!view) throw itemNotFound(itemId);
@@ -260,14 +247,14 @@ export async function listVersions(
 
 /** The categories in use on the head versions of items not archived, alphabetically. */
 export async function listCategories(organizationId: string, caller: FaqCaller): Promise<string[]> {
-  requireMinimum(caller, "read");
+  requireFaqMinimum(caller, "read");
   checkOrganizationId(organizationId);
   return listFaqCategories(getDb(), organizationId);
 }
 
 /** How many items are in each status, with a pending change, and pending in review. */
 export async function summarize(organizationId: string, caller: FaqCaller): Promise<FaqSummary> {
-  requireMinimum(caller, "read");
+  requireFaqMinimum(caller, "read");
   checkOrganizationId(organizationId);
   return summarizeFaq(getDb(), organizationId);
 }
@@ -286,7 +273,7 @@ export async function createItem(
   source: FaqSource,
   caller: FaqCaller,
 ): Promise<FaqItemView> {
-  requireMinimum(caller, "create");
+  requireFaqMinimum(caller, "create");
   const v = checkFaqInput(faqItemCreateSchema, input);
   if (!FAQ_SOURCES.includes(source)) {
     throw errors.invalidInput("source: must be form, import, usage or preset", {
@@ -329,7 +316,7 @@ export async function createItem(
         entityType: "faq_item",
         entityId: itemId,
         action: "faq.item_created",
-        reason: reasonOf(caller),
+        reason: faqCallerReason(caller),
         before: null,
         after: {
           ...editableOf(fields),
@@ -360,7 +347,7 @@ export async function saveItem(
   patch: FaqItemPatch,
   caller: FaqCaller,
 ): Promise<FaqItemView> {
-  requireMinimum(caller, "save");
+  requireFaqMinimum(caller, "save");
   const body = checkFaqInput(faqItemPatchSchema, { ...patch, base_revision: baseRevision });
   const changes: Partial<ReturnType<typeof editableOf>> = {};
   if (body.question !== undefined) changes.question = body.question;
@@ -415,7 +402,7 @@ export async function saveItem(
         entityType: "faq_item",
         entityId: itemId,
         action: "faq.item_updated",
-        reason: reasonOf(caller),
+        reason: faqCallerReason(caller),
         before: { ...diff.before, version_id: head.id, revision: view.item.revision },
         after: { ...diff.after, version_id: versionId, revision: after.item.revision },
       },
@@ -444,7 +431,7 @@ export async function transitionItem(
       field: "action",
     });
   }
-  requireMinimum(caller, action);
+  requireFaqMinimum(caller, action);
   const { base_revision } = checkFaqInput(faqBaseRevisionSchema, {
     base_revision: baseRevision,
   });
@@ -515,7 +502,7 @@ export async function transitionItem(
         entityType: "faq_item",
         entityId: itemId,
         action: TRANSITION_AUDIT_ACTION[action],
-        reason: reasonOf(caller),
+        reason: faqCallerReason(caller),
         before: snapshot(view),
         after: snapshot(after),
       },

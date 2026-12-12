@@ -67,6 +67,12 @@ export interface FaqCaller {
   reason: string | null;
 }
 
+/** The caller's reason, trimmed; null when there is none. */
+export function faqCallerReason(caller: FaqCaller): string | null {
+  const reason = typeof caller.reason === "string" ? caller.reason.trim() : "";
+  return reason.length > 0 ? reason : null;
+}
+
 /** How an author is stored on an item or a version (`*_by_type`). */
 export type FaqAuthorType = "user" | "partner" | "partner_person" | "staff" | "system";
 export const FAQ_AUTHOR_TYPES: readonly FaqAuthorType[] = [
@@ -99,18 +105,33 @@ export function faqAuthorRef(author: AuditAuthor): { type: FaqAuthorType; id: st
 }
 
 /** The lowest organization role for each thing the module does. */
-export const FAQ_MINIMUM: Readonly<Record<"read" | "create" | FaqAction, "operator" | "admin">> =
-  Object.freeze({
-    read: "operator",
-    create: "operator",
-    save: "operator",
-    submit: "operator",
-    return_to_draft: "operator",
-    discard_change: "operator",
-    publish: "admin",
-    archive: "admin",
-    unarchive: "admin",
-  });
+export const FAQ_MINIMUM: Readonly<
+  Record<"read" | "create" | "import" | FaqAction, "operator" | "admin">
+> = Object.freeze({
+  read: "operator",
+  create: "operator",
+  import: "operator",
+  save: "operator",
+  submit: "operator",
+  return_to_draft: "operator",
+  discard_change: "operator",
+  publish: "admin",
+  archive: "admin",
+  unarchive: "admin",
+});
+
+/**
+ * Throws `FORBIDDEN` (`details: { required_role }`) when the caller does not
+ * reach the minimum for `what`.
+ */
+export function requireFaqMinimum(caller: FaqCaller, what: keyof typeof FAQ_MINIMUM): void {
+  const minimum = FAQ_MINIMUM[what];
+  if (!caller.atLeast(minimum)) {
+    throw errors.forbidden(`This needs the organization role ${minimum} or above`, {
+      required_role: minimum,
+    });
+  }
+}
 
 /** What the rules need to know about an item. */
 export interface FaqItemState {
