@@ -425,10 +425,11 @@ na porta.
 ## 15. FAQ
 
 A FAQ é o conteúdo de perguntas e respostas de uma organização
-(`src/modules/faq/`). O backend é o dono do conteúdo. Nada deste módulo
-fala com o harness: publicar muda o estado aqui. Tabelas: `faq_items` e
-`faq_item_versions` (`db/schema/faq.ts`, migrations `0029_faq_core.sql` e
-`0030_faq_item_revision.sql`).
+(`src/modules/faq/`). O backend é o dono do conteúdo; o harness guarda só
+uma cópia de busca dos itens publicados, mantida em dia por duas filas
+(ver "Cópia de busca" abaixo). Tabelas: `faq_items`, `faq_item_versions`
+e `faq_unanswered` (`db/schema/faq.ts`, migrations `0029_faq_core.sql`,
+`0030_faq_item_revision.sql` e `0031_faq_index_and_unanswered.sql`).
 
 - **Item e versões:** o item guarda a origem (`form`, `import`, `usage`,
   `preset`), a autoria, o arquivamento e a revisão. O texto fica nas
@@ -477,3 +478,81 @@ fala com o harness: publicar muda o estado aqui. Tabelas: `faq_items` e
   `test/unit/openapi-faq-contract.test.ts` lê `FAQ_ROUTES` e falha quando
   uma rota não está declarada nos dois prefixos ou quando um formato
   diverge do contrato.
+
+### Cópia de busca (filas de conhecimento, contrato do harness 1.3.0)
+
+O que é publicado precisa chegar à busca que a IA usa, e sair dela quando
+é arquivado. Código em `src/modules/faq/index-sync.ts` e
+`index-worker.ts`; mensagens em
+`src/integration/knowledge-messages.schema.ts`.
+
+- **Duas filas BullMQ**, no Redis da fila de execução. O backend põe
+  `KnowledgeRequest` (`index.upsert`, `index.delete`, `index.reconcile`)
+  em `bevox.knowledge.requests`; o harness responde com `KnowledgeResult`
+  em `bevox.knowledge.results`. Os nomes vêm de
+  `KNOWLEDGE_REQUESTS_QUEUE_NAME` e `KNOWLEDGE_RESULTS_QUEUE_NAME`.
+- **O item é a própria caixa de saída.** Na transação de publicar,
+  arquivar, desarquivar ou descartar a alteração que arquiva,
+  `markIndexPending` grava `index_state = 'pending'`, um id de pedido novo
+  e a hora. Depois do commit, `enqueueIndexRequest` põe o pedido na fila,
+  esperando no máximo 2 s: a rota responde mesmo com o Redis fora. O que
+  não entrou na fila é reenviado pela varredura.
+- **O que mandar se deduz do item** (`desiredIndexOp`): com versão
+  publicada e não arquivado, gravar; arquivado ou sem publicada, apagar
+  (quando a cópia pode ter algo); senão, nada.
+- **Cada pedido leva a `revision` do item.** O harness nunca anda para
+  trás: pedido com revisão menor que a da cópia não muda nada e responde
+  `done` com `applied: false`.
+- **A marcação de sincronização nunca mexe em `revision` nem em
+  `updated_at`:** não é escrita de conteúdo, e subir a revisão viraria
+  409 para quem está editando.
+- **Só vale a resposta do pedido atual** (`applyIndexResult`): a resposta
+  cujo `request_id` não é o `index_request_id` do item é ignorada.
+  Estados: `not_indexed`, `pending`, `indexed`, `failed`. Códigos de
+  `index_error`: `invalid_payload`, `embedding_failed`, `store_failed`,
+  `internal` (do harness), `timeout` (sem resposta no prazo) e
+  `superseded` (a cópia tinha revisão mais nova). `failed` com `timeout`
+  quer dizer "sem resposta", não "fora da cópia".
+- **Varredura** (`runFaqSweep`, a cada minuto, no processo de workers):
+  pedido pendente há mais de `FAQ_INDEX_RETRY_SECONDS` (120) é reenviado
+  com id novo, até `FAQ_INDEX_MAX_ATTEMPTS` (5); depois disso o item vira
+  `failed` com `timeout`. A mesma varredura apaga o texto das buscas sem
+  resposta vencidas.
+- **`resync`** (item, mínimo `admin`): manda de novo o que o item deveria
+  ter na cópia, sem mexer em conteúdo nem em revisão. **`resync-all`**
+  (só staff): manda um `index.reconcile` com a lista do que deve ficar e
+  o pedido de cada item; quando o harness confirma o `reconcile`, os
+  itens são mandados de novo (o contrato só garante o que é enviado
+  depois da confirmação).
+- **`FAQ_INDEX_ENABLED=false`** desliga tudo isso: publicar não marca nem
+  enfileira, e `resync` responde 409. Arquivar com a chave desligada
+  deixa o documento na cópia; ao religar, rodar `resync-all` por
+  organização.
+- **Auditoria pelo autor sistema:** `faq.item_indexed`,
+  `faq.item_unindexed`, `faq.item_index_failed` (`entity_type`
+  `faq_item`); `faq.index_reconciled`, `faq.index_reconcile_failed`
+  (`entity_type` `faq_index`, id da organização). Pedidos de pessoa:
+  `faq.item_resync_requested` e `faq.resync_all_requested`.
+- **Nada de conteúdo em log ou auditoria:** pergunta, resposta,
+  palavras-gatilho e categoria nunca entram em linha de log nem em evento
+  de sincronização. Só ids, versão, contagens e código.
+
+### Buscas sem resposta (`faq_unanswered`)
+
+O harness manda no `/complete` as buscas na base que não acharam nada
+(`knowledge_gaps`, até 5). `parseKnowledgeGaps` lê a lista sem nunca
+recusar o callback e `recordUnanswered` (`unanswered.ts`) grava uma linha
+por busca, com a conversa da execução. É melhor esforço: nunca muda a
+resposta do callback.
+
+- O texto é fala de cliente. Fica só em `faq_unanswered.query_text`:
+  nunca em `result_payload`, em auditoria ou em log (falha de gravação
+  loga só ids, contagem, classe do erro e SQLSTATE).
+- Depois de `FAQ_UNANSWERED_TEXT_HOURS` (24) a varredura apaga o texto e
+  marca a linha como `expired`, num `UPDATE` só. A linha some junto com a
+  execução (chave estrangeira com cascata).
+- A triagem dessas linhas ainda não existe: hoje elas só são gravadas,
+  contadas no resumo (`unanswered_waiting`) e apagadas no prazo.
+- `handoff_reason: "sensitive_topic"` no `/complete` é o harness dizendo
+  que uma busca achou um item marcado como sensível: resposta vazia e
+  conversa para a fila humana, como qualquer `request-human`.
