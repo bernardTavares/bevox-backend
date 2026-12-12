@@ -4,8 +4,12 @@
  *
  *  - `faq_items`: one row per question the organization keeps. It says where
  *    the item came from (`form`, `import`, `usage` or `preset`), who created
- *    it, and whether and by whom it was archived. The text lives in the
- *    versions.
+ *    it, whether and by whom it was archived, and its revision. The text
+ *    lives in the versions.
+ *  - `faq_items.revision`: starts at 1 and goes up by one on every write to
+ *    the item (a save that changes something, and every transition). It is
+ *    what a caller sends back to prove it saw the current state; any other
+ *    revision is a conflict.
  *  - `faq_item_versions`: the versions of an item, numbered from the item's
  *    first one. Each holds the question, its normalized key (trimmed, inner
  *    whitespace collapsed, lower-cased), the answer, an optional category,
@@ -55,6 +59,8 @@ export const faqItems = pgTable(
     archivedAt: timestamp("archived_at", { withTimezone: true, mode: "date" }),
     archivedByType: text("archived_by_type"),
     archivedById: uuidFk("archived_by_id"),
+    // Goes up by one on every write to the item: the concurrency token.
+    revision: integer("revision").notNull().default(1),
     // user | partner | partner_person | staff | system
     createdByType: text("created_by_type").notNull(),
     createdById: uuidFk("created_by_id"),
@@ -74,6 +80,7 @@ export const faqItems = pgTable(
       "faq_items_archived_by_type_check",
       sql`${t.archivedByType} IS NULL OR ${t.archivedByType} IN ('user','partner','partner_person','staff','system')`,
     ),
+    revisionCk: check("faq_items_revision_check", sql`${t.revision} >= 1`),
     orgArchivedIdx: index("faq_items_org_archived_idx").on(t.organizationId, t.archivedAt),
   }),
 );

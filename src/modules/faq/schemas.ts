@@ -7,9 +7,9 @@
  * naming the field):
  *
  *  - `faqItemCreateSchema`: a new item, the question required.
- *  - `faqItemPatchSchema`: a save, with `base_version_id` and at least one
+ *  - `faqItemPatchSchema`: a save, with `base_revision` and at least one
  *    field; `answer: null` and `category: null` clear the field.
- *  - `faqBaseVersionSchema`: the body of a transition, `{ base_version_id }`.
+ *  - `faqBaseRevisionSchema`: the body of a transition, `{ base_revision }`.
  *  - `faqListQuerySchema`: the list's filters (not strict: `page` and
  *    `per_page` sit next to them and go through the pagination schema).
  *
@@ -61,6 +61,8 @@ const keywordsField = z
     message: "must not repeat a keyword",
   });
 const sensitiveField = z.boolean();
+/** The item revision the caller read: every write to an existing item carries it. */
+const baseRevisionField = z.number().int().min(1);
 
 export const faqItemCreateSchema = z.strictObject({
   question: questionField,
@@ -76,7 +78,7 @@ const PATCH_FIELDS = ["question", "answer", "category", "keywords", "sensitive"]
 
 export const faqItemPatchSchema = z
   .strictObject({
-    base_version_id: z.string().uuid(),
+    base_revision: baseRevisionField,
     question: questionField.optional(),
     answer: answerField.nullable().optional(),
     category: categoryField.nullable().optional(),
@@ -88,10 +90,10 @@ export const faqItemPatchSchema = z
   });
 export type FaqItemPatchRequest = z.infer<typeof faqItemPatchSchema>;
 /** The fields of a save, without the base version. */
-export type FaqItemPatch = Omit<FaqItemPatchRequest, "base_version_id">;
+export type FaqItemPatch = Omit<FaqItemPatchRequest, "base_revision">;
 
-export const faqBaseVersionSchema = z.strictObject({ base_version_id: z.string().uuid() });
-export type FaqBaseVersionRequest = z.infer<typeof faqBaseVersionSchema>;
+export const faqBaseRevisionSchema = z.strictObject({ base_revision: baseRevisionField });
+export type FaqBaseRevisionRequest = z.infer<typeof faqBaseRevisionSchema>;
 
 /** Not strict: `page` and `per_page` sit next to the filters. */
 export const faqListQuerySchema = z.object({
@@ -148,6 +150,7 @@ export const FaqItemSchema = z.strictObject({
   has_pending_change: z.boolean(),
   pending_state: z.enum(PENDING_STATES).nullable(),
   head_version_id: z.string().uuid(),
+  revision: z.number().int(),
   published: FaqVersionSchema.nullable(),
   pending: FaqVersionSchema.nullable(),
   archived_at: isoDate.nullable(),
@@ -163,6 +166,7 @@ export const FaqItemSummarySchema = z.strictObject({
   pending_state: z.enum(PENDING_STATES).nullable(),
   source: z.enum(SOURCES),
   head_version_id: z.string().uuid(),
+  revision: z.number().int(),
   updated_at: isoDate,
   question: z.string(),
   category: z.string().nullable(),
@@ -225,6 +229,7 @@ export function faqItemStateOf(view: FaqItemView): FaqItemState {
         ? { id: pending.id, state: pending.state, answer: pending.answer }
         : null,
     latest: { id: view.latest.id },
+    revision: view.item.revision,
   };
 }
 
@@ -263,6 +268,7 @@ export function toFaqItem(view: FaqItemView): FaqItem {
       has_pending_change,
       pending_state,
       head_version_id: headVersionId(state),
+      revision: view.item.revision,
       published: view.published ? toFaqVersion(view.published) : null,
       pending: view.pending ? toFaqVersion(view.pending) : null,
       archived_at: iso(view.item.archived_at),
@@ -283,6 +289,7 @@ export function toFaqItemSummary(row: FaqItemSummaryRow): FaqItemSummary {
       pending_state: row.pending_state,
       source: row.source,
       head_version_id: row.head_version_id,
+      revision: row.revision,
       updated_at: iso(row.updated_at),
       question: row.question,
       category: row.category,

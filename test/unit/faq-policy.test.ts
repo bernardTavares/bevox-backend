@@ -22,7 +22,6 @@ const ITEM = "01890a5d-ac96-774b-bcce-b302099aa000";
 const V1 = "01890a5d-ac96-774b-bcce-b302099aa001";
 const V2 = "01890a5d-ac96-774b-bcce-b302099aa002";
 const V3 = "01890a5d-ac96-774b-bcce-b302099aa003";
-const OTHER = "01890a5d-ac96-774b-bcce-b302099aa0ff";
 const ANSWER = "We open at nine.";
 
 const DRAFT_ONLY: FaqItemState = {
@@ -31,6 +30,7 @@ const DRAFT_ONLY: FaqItemState = {
   published: null,
   pending: { id: V1, state: "draft", answer: ANSWER },
   latest: { id: V1 },
+  revision: 2,
 };
 const REVIEW_ONLY: FaqItemState = {
   itemId: ITEM,
@@ -38,6 +38,7 @@ const REVIEW_ONLY: FaqItemState = {
   published: null,
   pending: { id: V1, state: "in_review", answer: ANSWER },
   latest: { id: V1 },
+  revision: 3,
 };
 const PUBLISHED: FaqItemState = {
   itemId: ITEM,
@@ -45,6 +46,7 @@ const PUBLISHED: FaqItemState = {
   published: { id: V1 },
   pending: null,
   latest: { id: V1 },
+  revision: 5,
 };
 const PUBLISHED_DRAFT: FaqItemState = {
   itemId: ITEM,
@@ -52,6 +54,7 @@ const PUBLISHED_DRAFT: FaqItemState = {
   published: { id: V1 },
   pending: { id: V2, state: "draft", answer: ANSWER },
   latest: { id: V2 },
+  revision: 6,
 };
 const PUBLISHED_REVIEW: FaqItemState = {
   itemId: ITEM,
@@ -59,6 +62,7 @@ const PUBLISHED_REVIEW: FaqItemState = {
   published: { id: V1 },
   pending: { id: V2, state: "in_review", answer: ANSWER },
   latest: { id: V2 },
+  revision: 7,
 };
 const ARCHIVED: FaqItemState = {
   itemId: ITEM,
@@ -66,6 +70,7 @@ const ARCHIVED: FaqItemState = {
   published: null,
   pending: null,
   latest: { id: V3 },
+  revision: 9,
 };
 
 const STATES: Record<string, FaqItemState> = {
@@ -256,11 +261,11 @@ describe("planAction", () => {
       const expected = EXPECTED[name]![action];
       if (typeof expected === "string") {
         it(`${name}: ${action} is refused with ${expected}`, () => {
-          expect(codeOf(() => planAction(state, action, headVersionId(state)))).toBe(expected);
+          expect(codeOf(() => planAction(state, action, state.revision))).toBe(expected);
         });
       } else {
         it(`${name}: ${action} plans ${expected.kind}`, () => {
-          expect(planAction(state, action, headVersionId(state))).toEqual(expected);
+          expect(planAction(state, action, state.revision)).toEqual(expected);
         });
       }
     }
@@ -269,17 +274,41 @@ describe("planAction", () => {
   describe("the version conflict comes first, for every action in every state", () => {
     for (const [name, state] of Object.entries(STATES)) {
       for (const action of ACTIONS) {
-        it(`${name}: ${action} with a stale base`, () => {
-          expect(codeOf(() => planAction(state, action, OTHER))).toBe("FAQ_VERSION_CONFLICT");
+        it(`${name}: ${action} with a stale revision`, () => {
+          expect(codeOf(() => planAction(state, action, state.revision - 1))).toBe(
+            "FAQ_VERSION_CONFLICT",
+          );
         });
       }
     }
   });
 
-  it("a base that is a version of the item but not its head is a conflict", () => {
-    // V1 is the published version; the head is the pending V2.
-    expect(codeOf(() => planAction(PUBLISHED_DRAFT, "save", V1))).toBe("FAQ_VERSION_CONFLICT");
-    expect(codeOf(() => planAction(PUBLISHED_REVIEW, "publish", V1))).toBe("FAQ_VERSION_CONFLICT");
+  it("a revision behind or ahead of the item's is a conflict that names the current revision", () => {
+    for (const base of [1, 5, 8, 100]) {
+      try {
+        planAction(PUBLISHED_REVIEW, "publish", base);
+        expect.unreachable("a stale revision must be refused");
+      } catch (err) {
+        expect((err as { code?: string }).code).toBe("FAQ_VERSION_CONFLICT");
+        expect((err as { details?: unknown }).details).toEqual({
+          item_id: ITEM,
+          current_revision: 7,
+        });
+      }
+    }
+  });
+
+  it("a draft edited in place keeps its version id; only the revision tells the writes apart", () => {
+    // The same head, one write later: the base read before that write is stale.
+    const later: FaqItemState = { ...DRAFT_ONLY, revision: DRAFT_ONLY.revision + 1 };
+    expect(headVersionId(later)).toBe(headVersionId(DRAFT_ONLY));
+    expect(codeOf(() => planAction(later, "save", DRAFT_ONLY.revision))).toBe(
+      "FAQ_VERSION_CONFLICT",
+    );
+    expect(planAction(later, "save", later.revision)).toEqual({
+      kind: "update_draft",
+      versionId: V1,
+    });
   });
 
   it("publishing a pending version without an answer is FAQ_ANSWER_REQUIRED", () => {
@@ -291,8 +320,12 @@ describe("planAction", () => {
       ...PUBLISHED_REVIEW,
       pending: { id: V2, state: "in_review", answer: null },
     };
-    expect(codeOf(() => planAction(noAnswerDraft, "publish", V1))).toBe("FAQ_ANSWER_REQUIRED");
-    expect(codeOf(() => planAction(noAnswerReview, "publish", V2))).toBe("FAQ_ANSWER_REQUIRED");
+    expect(codeOf(() => planAction(noAnswerDraft, "publish", noAnswerDraft.revision))).toBe(
+      "FAQ_ANSWER_REQUIRED",
+    );
+    expect(codeOf(() => planAction(noAnswerReview, "publish", noAnswerReview.revision))).toBe(
+      "FAQ_ANSWER_REQUIRED",
+    );
   });
 
   it("a pending version without an answer can still be saved, submitted and discarded", () => {
@@ -300,14 +333,14 @@ describe("planAction", () => {
       ...DRAFT_ONLY,
       pending: { id: V1, state: "draft", answer: null },
     };
-    expect(planAction(noAnswer, "save", V1).kind).toBe("update_draft");
-    expect(planAction(noAnswer, "submit", V1).kind).toBe("set_pending_state");
-    expect(planAction(noAnswer, "discard_change", V1).kind).toBe("discard_pending");
+    expect(planAction(noAnswer, "save", noAnswer.revision).kind).toBe("update_draft");
+    expect(planAction(noAnswer, "submit", noAnswer.revision).kind).toBe("set_pending_state");
+    expect(planAction(noAnswer, "discard_change", noAnswer.revision).kind).toBe("discard_pending");
   });
 
   it("the refusal names the item, the action and the status", () => {
     try {
-      planAction(PUBLISHED_REVIEW, "save", V2);
+      planAction(PUBLISHED_REVIEW, "save", PUBLISHED_REVIEW.revision);
       expect.unreachable("save in review must be refused");
     } catch (err) {
       expect((err as { details?: unknown }).details).toEqual({

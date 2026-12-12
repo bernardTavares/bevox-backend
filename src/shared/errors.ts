@@ -205,11 +205,11 @@ export const errors = {
     }),
 
   /** The FAQ item changed since the caller read it: read it again. */
-  faqVersionConflict: (itemId: string) =>
+  faqVersionConflict: (itemId: string, currentRevision: number) =>
     new AppError({
       code: "FAQ_VERSION_CONFLICT",
       message: "The item changed since it was read",
-      details: { item_id: itemId },
+      details: { item_id: itemId, current_revision: currentRevision },
     }),
 
   /** The FAQ item's status does not allow this action. */

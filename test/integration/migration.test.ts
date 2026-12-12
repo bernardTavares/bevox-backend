@@ -690,6 +690,8 @@ describe("0029 FAQ items and versions", () => {
       { column_name: "created_by_type", data_type: "text", is_nullable: "NO" },
       { column_name: "id", data_type: "uuid", is_nullable: "NO" },
       { column_name: "organization_id", data_type: "uuid", is_nullable: "NO" },
+      // Added by 0030 (see below).
+      { column_name: "revision", data_type: "integer", is_nullable: "NO" },
       { column_name: "source", data_type: "text", is_nullable: "NO" },
       { column_name: "updated_at", data_type: "timestamp with time zone", is_nullable: "NO" },
     ]);
@@ -892,5 +894,57 @@ describe("0029 FAQ items and versions", () => {
     await newVersion(item, org, { number: 3, state: "superseded" });
     await newVersion(item, org, { number: 4, state: "discarded" });
     await newVersion(item, org, { number: 5, state: "discarded" });
+  });
+});
+
+describe("0030 FAQ item revision", () => {
+  const CHECK_VIOLATION = "23514";
+
+  async function newOrganization(): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+       VALUES (uuid_generate_v7(),'Org FAQ','Org FAQ','clinic','America/Sao_Paulo','BRL','pt-BR')
+       RETURNING id`,
+    );
+    return rows[0]!.id;
+  }
+
+  it("faq_items.revision is an integer, not null, 1 by default", async () => {
+    const { rows } = await pool.query(
+      `SELECT data_type, is_nullable, column_default FROM information_schema.columns
+        WHERE table_name = 'faq_items' AND column_name = 'revision'`,
+    );
+    expect(rows).toEqual([{ data_type: "integer", is_nullable: "NO", column_default: "1" }]);
+
+    const org = await newOrganization();
+    const { rows: inserted } = await pool.query<{ revision: number }>(
+      `INSERT INTO faq_items (id, organization_id, source, created_by_type)
+       VALUES (uuid_generate_v7(), $1, 'form', 'system')
+       RETURNING revision`,
+      [org],
+    );
+    expect(inserted).toEqual([{ revision: 1 }]);
+  });
+
+  it("the revision is never below 1, and cannot be null", async () => {
+    const { rows } = await pool.query<{ def: string }>(
+      `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
+        WHERE conname = 'faq_items_revision_check'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.def).toMatch(/revision >= 1/);
+
+    const org = await newOrganization();
+    const record = (revision: number | null) =>
+      pool.query(
+        `INSERT INTO faq_items (id, organization_id, source, created_by_type, revision)
+         VALUES (uuid_generate_v7(), $1, 'form', 'system', $2)`,
+        [org, revision],
+      );
+    await record(1);
+    await record(42);
+    await expect(record(0)).rejects.toMatchObject({ code: CHECK_VIOLATION });
+    await expect(record(-1)).rejects.toMatchObject({ code: CHECK_VIOLATION });
+    await expect(record(null)).rejects.toMatchObject({ code: "23502" });
   });
 });

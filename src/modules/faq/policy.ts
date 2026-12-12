@@ -10,9 +10,13 @@
  * published version stays in force until the change is published.
  *
  * The head of an item is its pending version; without one, its published
- * version; without one, its latest version. Every write to an existing item
- * carries the head the caller read (`base_version_id`); any other is a
- * version conflict, checked before anything else.
+ * version; without one, its latest version: what a save edits.
+ *
+ * Every item has a revision that goes up by one on every write to it. Every
+ * write to an existing item carries the revision the caller read
+ * (`base_revision`); any other is a version conflict, checked before
+ * anything else. A draft edited in place keeps its version id, so the
+ * revision, not the version id, is what tells two writers apart.
  */
 
 import type { AuditAuthor } from "@/shared/audit-trail.js";
@@ -116,6 +120,8 @@ export interface FaqItemState {
   pending: { id: string; state: "draft" | "in_review"; answer: string | null } | null;
   /** The version with the highest number. */
   latest: { id: string };
+  /** Goes up by one on every write to the item. */
+  revision: number;
 }
 
 /**
@@ -174,7 +180,7 @@ export type FaqPlan =
 
 /**
  * What `action` does to the item, or the refusal. Throws FAQ_VERSION_CONFLICT
- * when `baseVersionId` is not the head, FAQ_INVALID_STATE when the item's
+ * when `baseRevision` is not the item's revision, FAQ_INVALID_STATE when the item's
  * state does not allow the action, FAQ_ANSWER_REQUIRED on a publish without
  * an answer.
  *
@@ -190,8 +196,8 @@ export type FaqPlan =
  *
  * An archived item accepts only `unarchive`.
  */
-export function planAction(item: FaqItemState, action: FaqAction, baseVersionId: string): FaqPlan {
-  if (baseVersionId !== headVersionId(item)) throw errors.faqVersionConflict(item.itemId);
+export function planAction(item: FaqItemState, action: FaqAction, baseRevision: number): FaqPlan {
+  if (baseRevision !== item.revision) throw errors.faqVersionConflict(item.itemId, item.revision);
 
   const refuse = () => errors.faqInvalidState(item.itemId, action, itemStatus(item).status);
   if (item.archived) {

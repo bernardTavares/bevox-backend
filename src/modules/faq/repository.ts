@@ -37,6 +37,8 @@ export interface FaqItemRow {
   archived_at: Date | null;
   archived_by_type: FaqAuthorType | null;
   archived_by_id: string | null;
+  /** Goes up by one on every write to the item: the concurrency token. */
+  revision: number;
   created_by_type: FaqAuthorType;
   created_by_id: string | null;
   created_at: Date;
@@ -88,6 +90,7 @@ export interface FaqItemSummaryRow {
   question: string;
   category: string | null;
   sensitive: boolean;
+  revision: number;
   updated_at: Date;
 }
 
@@ -146,6 +149,7 @@ function toItemRow(row: unknown): FaqItemRow | null {
     archived_at: asDateOrNull(r["archived_at"]),
     archived_by_type: textOrNull(r["archived_by_type"]) as FaqAuthorType | null,
     archived_by_id: textOrNull(r["archived_by_id"]),
+    revision: Number(r["revision"]),
     created_by_type: String(r["created_by_type"]) as FaqAuthorType,
     created_by_id: textOrNull(r["created_by_id"]),
     created_at: asDate(r["created_at"]),
@@ -196,12 +200,13 @@ function toSummaryRow(row: unknown): FaqItemSummaryRow {
     question: String(r["question"]),
     category: textOrNull(r["category"]),
     sensitive: r["sensitive"] === true,
+    revision: Number(r["revision"]),
     updated_at: asDate(r["updated_at"]),
   };
 }
 
 const ITEM_SELECT = sql`id, organization_id, source, archived_at, archived_by_type, archived_by_id,
-                        created_by_type, created_by_id, created_at, updated_at`;
+                        revision, created_by_type, created_by_id, created_at, updated_at`;
 
 const VERSION_SELECT = sql`id, item_id, organization_id, number, state, question, question_key,
                            answer, category, keywords, sensitive, created_by_type, created_by_id,
@@ -435,14 +440,17 @@ export async function unarchiveFaqItemRow(
   );
 }
 
-/** Marks the item as changed now. */
+/**
+ * Marks the item as changed now and adds 1 to its revision. Called once per
+ * write that changes anything, in the write's transaction.
+ */
 export async function touchFaqItem(
   db: FaqDbOrTx,
   organizationId: string,
   itemId: string,
 ): Promise<void> {
   await db.execute(
-    sql`UPDATE faq_items SET updated_at = now()
+    sql`UPDATE faq_items SET updated_at = now(), revision = revision + 1
          WHERE organization_id = ${organizationId} AND id = ${itemId}`,
   );
 }
@@ -457,7 +465,7 @@ export async function touchFaqItem(
  * rows.
  */
 function itemStates(organizationId: string): SQL {
-  return sql`SELECT i.id, i.organization_id, i.source, i.updated_at,
+  return sql`SELECT i.id, i.organization_id, i.source, i.revision, i.updated_at,
                     CASE WHEN i.archived_at IS NOT NULL THEN 'archived'
                          WHEN pub.id IS NOT NULL THEN 'published'
                          WHEN pen.id IS NOT NULL THEN pen.state
@@ -517,7 +525,7 @@ export async function listFaqItemsPage(
   const res = await db.execute(
     sql`SELECT s.id, s.organization_id, s.source, s.status, s.has_pending_change,
                s.pending_state, s.head_version_id, s.question, s.category, s.sensitive,
-               s.updated_at
+               s.revision, s.updated_at
           FROM (${itemStates(organizationId)}) s
          WHERE ${where}
          ORDER BY s.updated_at DESC, s.id DESC

@@ -8,10 +8,13 @@
  *   is the module's own line.
  * - An item that does not exist and an item of another organization get the
  *   same `NOT_FOUND`.
- * - Every write runs in one transaction: lock the item row, decide with
- *   `planAction` (`policy.ts`), apply the plan, mark the item as changed,
- *   write one audit event (`entity_type` `faq_item`), and read the item
- *   back. Version numbers are assigned under that lock.
+ * - Every write to an existing item carries the item revision the caller
+ *   read (`base_revision`). Every write runs in one transaction: lock the
+ *   item row, decide with `planAction` (`policy.ts`, which refuses a stale
+ *   revision with `FAQ_VERSION_CONFLICT` first), apply the plan, mark the
+ *   item as changed and add 1 to its revision, read the item back, and write
+ *   one audit event (`entity_type` `faq_item`) with the revision before and
+ *   after. Version numbers are assigned under that lock.
  * - A creation and an unarchive count the organization's items that are not
  *   archived under the organization's FAQ lock, and refuse with
  *   `FAQ_ITEM_LIMIT` at `FAQ_MAX_ITEMS_PER_ORGANIZATION`.
@@ -64,7 +67,7 @@ import {
 } from "./repository.js";
 import {
   checkFaqInput,
-  faqBaseVersionSchema,
+  faqBaseRevisionSchema,
   faqItemCreateSchema,
   faqItemPatchSchema,
   faqItemStateOf,
@@ -167,10 +170,11 @@ function headVersion(view: FaqItemView): FaqVersionRow {
   return view.pending ?? view.published ?? view.latest;
 }
 
-/** Status and version ids: what a transition's audit event records before and after. */
+/** Status, version ids and revision: what a transition's audit event records before and after. */
 function snapshot(view: FaqItemView): Json {
   return {
     status: itemStatus(faqItemStateOf(view)).status,
+    revision: view.item.revision,
     published_version_id: view.published?.id ?? null,
     pending_version_id: view.pending?.id ?? null,
   };
@@ -317,6 +321,7 @@ export async function createItem(
       createdBy: author,
     });
 
+    const created = await mustRead(tx, organizationId, itemId);
     await writeAuditEvent(
       tx,
       {
@@ -326,11 +331,17 @@ export async function createItem(
         action: "faq.item_created",
         reason: reasonOf(caller),
         before: null,
-        after: { ...editableOf(fields), source, status: "draft", version_id: versionId },
+        after: {
+          ...editableOf(fields),
+          source,
+          status: "draft",
+          version_id: versionId,
+          revision: created.item.revision,
+        },
       },
       caller.author,
     );
-    return mustRead(tx, organizationId, itemId);
+    return created;
   });
 }
 
@@ -338,18 +349,19 @@ export async function createItem(
  * Saves a change to the item's head version. A pending draft is updated in
  * place; a published item without a pending version gets one, in `draft`, a
  * copy of the published version with the new fields. The published version
- * stays in force. A patch that changes nothing compared with the head
- * version writes nothing and returns the item as it is.
+ * stays in force. The revision is checked first; then a patch that changes
+ * nothing compared with the head version writes nothing (the revision does
+ * not move) and returns the item as it is.
  */
 export async function saveItem(
   organizationId: string,
   itemId: string,
-  baseVersionId: string,
+  baseRevision: number,
   patch: FaqItemPatch,
   caller: FaqCaller,
 ): Promise<FaqItemView> {
   requireMinimum(caller, "save");
-  const body = checkFaqInput(faqItemPatchSchema, { ...patch, base_version_id: baseVersionId });
+  const body = checkFaqInput(faqItemPatchSchema, { ...patch, base_revision: baseRevision });
   const changes: Partial<ReturnType<typeof editableOf>> = {};
   if (body.question !== undefined) changes.question = body.question;
   if (body.answer !== undefined) changes.answer = body.answer;
@@ -361,7 +373,7 @@ export async function saveItem(
   return getDb().transaction(async (tx) => {
     const view = await readFaqItem(tx, organizationId, itemId, { forUpdate: true });
     if (!view) throw itemNotFound(itemId);
-    const plan = planAction(faqItemStateOf(view), "save", body.base_version_id);
+    const plan = planAction(faqItemStateOf(view), "save", body.base_revision);
 
     const head = headVersion(view);
     const current = editableOf(head);
@@ -395,6 +407,7 @@ export async function saveItem(
     }
     await touchFaqItem(tx, organizationId, itemId);
 
+    const after = await mustRead(tx, organizationId, itemId);
     await writeAuditEvent(
       tx,
       {
@@ -403,12 +416,12 @@ export async function saveItem(
         entityId: itemId,
         action: "faq.item_updated",
         reason: reasonOf(caller),
-        before: { ...diff.before, version_id: head.id },
-        after: { ...diff.after, version_id: versionId },
+        before: { ...diff.before, version_id: head.id, revision: view.item.revision },
+        after: { ...diff.after, version_id: versionId, revision: after.item.revision },
       },
       caller.author,
     );
-    return mustRead(tx, organizationId, itemId);
+    return after;
   });
 }
 
@@ -423,7 +436,7 @@ export async function transitionItem(
   organizationId: string,
   itemId: string,
   action: Exclude<FaqAction, "save">,
-  baseVersionId: string,
+  baseRevision: number,
   caller: FaqCaller,
 ): Promise<FaqItemView> {
   if (!TRANSITIONS.includes(action)) {
@@ -432,8 +445,8 @@ export async function transitionItem(
     });
   }
   requireMinimum(caller, action);
-  const { base_version_id } = checkFaqInput(faqBaseVersionSchema, {
-    base_version_id: baseVersionId,
+  const { base_revision } = checkFaqInput(faqBaseRevisionSchema, {
+    base_revision: baseRevision,
   });
   const author = faqAuthorRef(caller.author);
 
@@ -442,7 +455,7 @@ export async function transitionItem(
     if (action === "unarchive") await lockFaqOrganization(tx, organizationId);
     const view = await readFaqItem(tx, organizationId, itemId, { forUpdate: true });
     if (!view) throw itemNotFound(itemId);
-    const plan = planAction(faqItemStateOf(view), action, base_version_id);
+    const plan = planAction(faqItemStateOf(view), action, base_revision);
 
     switch (plan.kind) {
       case "set_pending_state":

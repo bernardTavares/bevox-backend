@@ -16,7 +16,7 @@ import type {
 } from "@/modules/faq/repository.js";
 import {
   checkFaqInput,
-  faqBaseVersionSchema,
+  faqBaseRevisionSchema,
   faqItemCreateSchema,
   faqItemPatchSchema,
   faqItemStateOf,
@@ -170,60 +170,70 @@ describe("faqItemCreateSchema", () => {
 });
 
 describe("faqItemPatchSchema", () => {
-  it("needs base_version_id and at least one field", () => {
-    expect(parses(faqItemPatchSchema, { base_version_id: V1, answer: ANSWER })).toBe(true);
-    expect(parses(faqItemPatchSchema, { base_version_id: V1 })).toBe(false);
+  it("needs base_revision and at least one field", () => {
+    expect(parses(faqItemPatchSchema, { base_revision: 3, answer: ANSWER })).toBe(true);
+    expect(parses(faqItemPatchSchema, { base_revision: 3 })).toBe(false);
     expect(parses(faqItemPatchSchema, { answer: ANSWER })).toBe(false);
   });
 
-  it("base_version_id must be a uuid", () => {
-    expect(parses(faqItemPatchSchema, { base_version_id: "v1", answer: ANSWER })).toBe(false);
+  it("base_revision must be an integer of at least 1", () => {
+    expect(parses(faqItemPatchSchema, { base_revision: 1, answer: ANSWER })).toBe(true);
+    expect(parses(faqItemPatchSchema, { base_revision: 0, answer: ANSWER })).toBe(false);
+    expect(parses(faqItemPatchSchema, { base_revision: 1.5, answer: ANSWER })).toBe(false);
+    expect(parses(faqItemPatchSchema, { base_revision: "3", answer: ANSWER })).toBe(false);
+    // The old token is an unknown key now.
+    expect(parses(faqItemPatchSchema, { base_version_id: V1, answer: ANSWER })).toBe(false);
   });
 
   it("null clears the answer and the category", () => {
-    expect(faqItemPatchSchema.parse({ base_version_id: V1, answer: null, category: null })).toEqual(
-      { base_version_id: V1, answer: null, category: null },
-    );
+    expect(faqItemPatchSchema.parse({ base_revision: 3, answer: null, category: null })).toEqual({
+      base_revision: 3,
+      answer: null,
+      category: null,
+    });
   });
 
   it("the question cannot be null", () => {
-    expect(parses(faqItemPatchSchema, { base_version_id: V1, question: null })).toBe(false);
+    expect(parses(faqItemPatchSchema, { base_revision: 3, question: null })).toBe(false);
   });
 
   it("keywords and sensitive cannot be null", () => {
-    expect(parses(faqItemPatchSchema, { base_version_id: V1, keywords: null })).toBe(false);
-    expect(parses(faqItemPatchSchema, { base_version_id: V1, sensitive: null })).toBe(false);
+    expect(parses(faqItemPatchSchema, { base_revision: 3, keywords: null })).toBe(false);
+    expect(parses(faqItemPatchSchema, { base_revision: 3, sensitive: null })).toBe(false);
   });
 
   it("refuses an unknown key", () => {
-    expect(parses(faqItemPatchSchema, { base_version_id: V1, answer: ANSWER, state: "x" })).toBe(
+    expect(parses(faqItemPatchSchema, { base_revision: 3, answer: ANSWER, state: "x" })).toBe(
       false,
     );
   });
 
   it("applies the field rules: trimmed, limits, duplicates", () => {
-    expect(faqItemPatchSchema.parse({ base_version_id: V1, question: ` ${QUESTION} ` })).toEqual({
-      base_version_id: V1,
+    expect(faqItemPatchSchema.parse({ base_revision: 3, question: ` ${QUESTION} ` })).toEqual({
+      base_revision: 3,
       question: QUESTION,
     });
-    expect(parses(faqItemPatchSchema, { base_version_id: V1, question: "a".repeat(501) })).toBe(
-      false,
-    );
-    expect(parses(faqItemPatchSchema, { base_version_id: V1, answer: "  " })).toBe(false);
-    expect(parses(faqItemPatchSchema, { base_version_id: V1, keywords: ["A", "a"] })).toBe(false);
+    expect(parses(faqItemPatchSchema, { base_revision: 3, question: "a".repeat(501) })).toBe(false);
+    expect(parses(faqItemPatchSchema, { base_revision: 3, answer: "  " })).toBe(false);
+    expect(parses(faqItemPatchSchema, { base_revision: 3, keywords: ["A", "a"] })).toBe(false);
   });
 
   it("sensitive: false alone is a field to change", () => {
-    expect(parses(faqItemPatchSchema, { base_version_id: V1, sensitive: false })).toBe(true);
+    expect(parses(faqItemPatchSchema, { base_revision: 3, sensitive: false })).toBe(true);
   });
 });
 
-describe("faqBaseVersionSchema", () => {
-  it("takes base_version_id only", () => {
-    expect(faqBaseVersionSchema.parse({ base_version_id: V1 })).toEqual({ base_version_id: V1 });
-    expect(parses(faqBaseVersionSchema, {})).toBe(false);
-    expect(parses(faqBaseVersionSchema, { base_version_id: V1, reason: "x" })).toBe(false);
-    expect(parses(faqBaseVersionSchema, { base_version_id: "not-a-uuid" })).toBe(false);
+describe("faqBaseRevisionSchema", () => {
+  it("takes base_revision only, an integer of at least 1", () => {
+    expect(faqBaseRevisionSchema.parse({ base_revision: 1 })).toEqual({ base_revision: 1 });
+    expect(faqBaseRevisionSchema.parse({ base_revision: 42 })).toEqual({ base_revision: 42 });
+    expect(parses(faqBaseRevisionSchema, {})).toBe(false);
+    expect(parses(faqBaseRevisionSchema, { base_revision: 1, reason: "x" })).toBe(false);
+    expect(parses(faqBaseRevisionSchema, { base_revision: 0 })).toBe(false);
+    expect(parses(faqBaseRevisionSchema, { base_revision: -1 })).toBe(false);
+    expect(parses(faqBaseRevisionSchema, { base_revision: 2.5 })).toBe(false);
+    expect(parses(faqBaseRevisionSchema, { base_revision: "1" })).toBe(false);
+    expect(parses(faqBaseRevisionSchema, { base_version_id: V1 })).toBe(false);
   });
 });
 
@@ -317,6 +327,7 @@ function itemRow(overrides: Partial<FaqItemRow> = {}): FaqItemRow {
     archived_at: null,
     archived_by_type: null,
     archived_by_id: null,
+    revision: 4,
     created_by_type: "user",
     created_by_id: USER_ID,
     created_at: new Date(ISO),
@@ -398,6 +409,7 @@ describe("faqItemStateOf and toFaqItem", () => {
       published: { id: V1 },
       pending: { id: V2, state: "in_review", answer: null },
       latest: { id: V2 },
+      revision: 4,
     });
   });
 
@@ -411,6 +423,7 @@ describe("faqItemStateOf and toFaqItem", () => {
       has_pending_change: true,
       pending_state: "in_review",
       head_version_id: V2,
+      revision: 4,
       archived_at: null,
       created_at: ISO,
       updated_at: ISO,
@@ -455,6 +468,8 @@ describe("faqItemStateOf and toFaqItem", () => {
       item: itemRow({ source: "email" as FaqItemRow["source"] }),
     };
     expect(thrown(() => toFaqItem(bad))?.code).toBe("INTERNAL");
+    const badRevision: FaqItemView = { ...view, item: itemRow({ revision: Number.NaN }) };
+    expect(thrown(() => toFaqItem(badRevision))?.code).toBe("INTERNAL");
   });
 });
 
@@ -470,6 +485,7 @@ describe("toFaqItemSummary and toFaqItemPage", () => {
     question: QUESTION,
     category: null,
     sensitive: true,
+    revision: 2,
     updated_at: new Date(ISO),
   };
 
@@ -481,6 +497,7 @@ describe("toFaqItemSummary and toFaqItemPage", () => {
       pending_state: "draft",
       source: "import",
       head_version_id: V1,
+      revision: 2,
       updated_at: ISO,
       question: QUESTION,
       category: null,
