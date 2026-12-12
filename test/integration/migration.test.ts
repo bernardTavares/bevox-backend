@@ -582,3 +582,315 @@ describe("0028 organizations, partner limit and partner history", () => {
     await expect(record("created", "partner")).rejects.toMatchObject({ code: CHECK_VIOLATION });
   });
 });
+
+describe("0029 FAQ items and versions", () => {
+  const CHECK_VIOLATION = "23514";
+  const UNIQUE_VIOLATION = "23505";
+
+  async function newOrganization(): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+       VALUES (uuid_generate_v7(),'Org FAQ','Org FAQ','clinic','America/Sao_Paulo','BRL','pt-BR')
+       RETURNING id`,
+    );
+    return rows[0]!.id;
+  }
+
+  async function newItem(organizationId: string): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_items (id, organization_id, source, created_by_type)
+       VALUES (uuid_generate_v7(), $1, 'form', 'system')
+       RETURNING id`,
+      [organizationId],
+    );
+    return rows[0]!.id;
+  }
+
+  type VersionFields = {
+    number?: number;
+    state?: string;
+    question?: string;
+    answer?: string | null;
+    category?: string | null;
+    createdByType?: string;
+    submittedByType?: string | null;
+    publishedByType?: string | null;
+  };
+
+  function newVersion(itemId: string, organizationId: string, fields: VersionFields = {}) {
+    const question = fields.question ?? "What are your opening hours?";
+    return pool.query(
+      `INSERT INTO faq_item_versions
+         (id, item_id, organization_id, number, state, question, question_key, answer, category,
+          created_by_type, submitted_by_type, published_by_type)
+       VALUES (uuid_generate_v7(), $1, $2, $3, $4, $5, lower($5), $6, $7, $8, $9, $10)`,
+      [
+        itemId,
+        organizationId,
+        fields.number ?? 1,
+        fields.state ?? "draft",
+        question,
+        fields.answer === undefined ? "From 9 to 18, Monday to Friday." : fields.answer,
+        fields.category ?? null,
+        fields.createdByType ?? "user",
+        fields.submittedByType ?? null,
+        fields.publishedByType ?? null,
+      ],
+    );
+  }
+
+  type ColumnRow = { column_name: string; data_type: string; is_nullable: string };
+
+  async function columnsOf(table: string): Promise<ColumnRow[]> {
+    const { rows } = await pool.query<ColumnRow>(
+      `SELECT column_name, data_type, is_nullable FROM information_schema.columns
+        WHERE table_name = $1
+        ORDER BY column_name`,
+      [table],
+    );
+    return rows;
+  }
+
+  async function foreignKeysOf(table: string) {
+    const { rows } = await pool.query<{ column: string; target: string; on_delete: string }>(
+      `SELECT kcu.column_name AS column, ccu.table_name AS target, rc.delete_rule AS on_delete
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name
+         JOIN information_schema.constraint_column_usage ccu
+           ON ccu.constraint_name = tc.constraint_name
+         JOIN information_schema.referential_constraints rc
+           ON rc.constraint_name = tc.constraint_name
+        WHERE tc.table_name = $1 AND tc.constraint_type = 'FOREIGN KEY'
+        ORDER BY kcu.column_name`,
+      [table],
+    );
+    return rows;
+  }
+
+  async function indexDef(name: string) {
+    const { rows } = await pool.query<{ indexdef: string; indisunique: boolean }>(
+      `SELECT i.indexdef, x.indisunique
+         FROM pg_indexes i
+         JOIN pg_class c ON c.relname = i.indexname
+         JOIN pg_index x ON x.indexrelid = c.oid
+        WHERE i.indexname = $1`,
+      [name],
+    );
+    expect(rows, `index ${name}`).toHaveLength(1);
+    return rows[0]!;
+  }
+
+  it("faq_items has its columns", async () => {
+    expect(await columnsOf("faq_items")).toEqual([
+      { column_name: "archived_at", data_type: "timestamp with time zone", is_nullable: "YES" },
+      { column_name: "archived_by_id", data_type: "uuid", is_nullable: "YES" },
+      { column_name: "archived_by_type", data_type: "text", is_nullable: "YES" },
+      { column_name: "created_at", data_type: "timestamp with time zone", is_nullable: "NO" },
+      { column_name: "created_by_id", data_type: "uuid", is_nullable: "YES" },
+      { column_name: "created_by_type", data_type: "text", is_nullable: "NO" },
+      { column_name: "id", data_type: "uuid", is_nullable: "NO" },
+      { column_name: "organization_id", data_type: "uuid", is_nullable: "NO" },
+      { column_name: "source", data_type: "text", is_nullable: "NO" },
+      { column_name: "updated_at", data_type: "timestamp with time zone", is_nullable: "NO" },
+    ]);
+  });
+
+  it("faq_item_versions has its columns, with keywords empty and sensitive false by default", async () => {
+    expect(await columnsOf("faq_item_versions")).toEqual([
+      { column_name: "answer", data_type: "text", is_nullable: "YES" },
+      { column_name: "category", data_type: "text", is_nullable: "YES" },
+      { column_name: "created_at", data_type: "timestamp with time zone", is_nullable: "NO" },
+      { column_name: "created_by_id", data_type: "uuid", is_nullable: "YES" },
+      { column_name: "created_by_type", data_type: "text", is_nullable: "NO" },
+      { column_name: "id", data_type: "uuid", is_nullable: "NO" },
+      { column_name: "item_id", data_type: "uuid", is_nullable: "NO" },
+      { column_name: "keywords", data_type: "ARRAY", is_nullable: "NO" },
+      { column_name: "number", data_type: "integer", is_nullable: "NO" },
+      { column_name: "organization_id", data_type: "uuid", is_nullable: "NO" },
+      { column_name: "published_at", data_type: "timestamp with time zone", is_nullable: "YES" },
+      { column_name: "published_by_id", data_type: "uuid", is_nullable: "YES" },
+      { column_name: "published_by_type", data_type: "text", is_nullable: "YES" },
+      { column_name: "question", data_type: "text", is_nullable: "NO" },
+      { column_name: "question_key", data_type: "text", is_nullable: "NO" },
+      { column_name: "sensitive", data_type: "boolean", is_nullable: "NO" },
+      { column_name: "state", data_type: "text", is_nullable: "NO" },
+      { column_name: "submitted_at", data_type: "timestamp with time zone", is_nullable: "YES" },
+      { column_name: "submitted_by_id", data_type: "uuid", is_nullable: "YES" },
+      { column_name: "submitted_by_type", data_type: "text", is_nullable: "YES" },
+      { column_name: "updated_at", data_type: "timestamp with time zone", is_nullable: "NO" },
+    ]);
+
+    const { rows: keywords } = await pool.query(
+      `SELECT udt_name, column_default FROM information_schema.columns
+        WHERE table_name = 'faq_item_versions' AND column_name = 'keywords'`,
+    );
+    expect(keywords).toEqual([{ udt_name: "_text", column_default: "'{}'::text[]" }]);
+
+    const { rows: sensitive } = await pool.query(
+      `SELECT column_default FROM information_schema.columns
+        WHERE table_name = 'faq_item_versions' AND column_name = 'sensitive'`,
+    );
+    expect(sensitive).toEqual([{ column_default: "false" }]);
+
+    const org = await newOrganization();
+    const item = await newItem(org);
+    await newVersion(item, org);
+    const { rows } = await pool.query(
+      `SELECT keywords, sensitive FROM faq_item_versions WHERE item_id = $1`,
+      [item],
+    );
+    expect(rows).toEqual([{ keywords: [], sensitive: false }]);
+  });
+
+  it("an item belongs to its organization; a version to its item and its organization", async () => {
+    expect(await foreignKeysOf("faq_items")).toEqual([
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+    ]);
+    expect(await foreignKeysOf("faq_item_versions")).toEqual([
+      { column: "item_id", target: "faq_items", on_delete: "CASCADE" },
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+    ]);
+  });
+
+  it("has the indexes, the two partial unique ones with their predicates", async () => {
+    const number = await indexDef("faq_item_versions_item_number_uniq");
+    expect(number.indisunique).toBe(true);
+    expect(number.indexdef).toMatch(/\(item_id, number\)/);
+
+    const published = await indexDef("faq_item_versions_one_published_uniq");
+    expect(published.indisunique).toBe(true);
+    expect(published.indexdef).toMatch(/\(item_id\)/);
+    expect(published.indexdef).toMatch(/WHERE \(?state = 'published'/i);
+
+    const pending = await indexDef("faq_item_versions_one_pending_uniq");
+    expect(pending.indisunique).toBe(true);
+    expect(pending.indexdef).toMatch(/\(item_id\)/);
+    expect(pending.indexdef).toMatch(/WHERE .*state.*'draft'.*'in_review'/i);
+
+    expect((await indexDef("faq_items_org_archived_idx")).indexdef).toMatch(
+      /\(organization_id, archived_at\)/,
+    );
+    expect((await indexDef("faq_item_versions_org_state_idx")).indexdef).toMatch(
+      /\(organization_id, state\)/,
+    );
+    expect((await indexDef("faq_item_versions_org_question_key_idx")).indexdef).toMatch(
+      /\(organization_id, question_key\)/,
+    );
+  });
+
+  it("the question has a trigram gin index", async () => {
+    const trgm = await indexDef("faq_item_versions_question_trgm_idx");
+    expect(trgm.indisunique).toBe(false);
+    expect(trgm.indexdef).toMatch(/USING gin \(question gin_trgm_ops\)/);
+  });
+
+  it("faq_items accepts only the listed sources and author types", async () => {
+    const org = await newOrganization();
+    const record = (source: string, createdByType: string, archivedByType: string | null) =>
+      pool.query(
+        `INSERT INTO faq_items (id, organization_id, source, created_by_type, archived_by_type)
+         VALUES (uuid_generate_v7(), $1, $2, $3, $4)`,
+        [org, source, createdByType, archivedByType],
+      );
+
+    for (const source of ["form", "import", "usage", "preset"]) {
+      await record(source, "user", null);
+    }
+    for (const author of ["user", "partner", "partner_person", "staff", "system"]) {
+      await record("form", author, author);
+    }
+
+    await expect(record("chat", "user", null)).rejects.toMatchObject({ code: CHECK_VIOLATION });
+    await expect(record("form", "customer", null)).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+    });
+    await expect(record("form", "user", "customer")).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+    });
+  });
+
+  it("faq_item_versions refuses an unknown state or author type", async () => {
+    const org = await newOrganization();
+    const item = await newItem(org);
+    let number = 0;
+    const next = (fields: VersionFields) => newVersion(item, org, { number: ++number, ...fields });
+
+    for (const state of ["superseded", "discarded", "published", "in_review"]) {
+      await next({ state });
+    }
+    await next({ state: "superseded", submittedByType: "staff", publishedByType: "partner" });
+
+    await expect(next({ state: "archived" })).rejects.toMatchObject({ code: CHECK_VIOLATION });
+    await expect(next({ state: "superseded", createdByType: "customer" })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+    });
+    await expect(next({ state: "superseded", submittedByType: "customer" })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+    });
+    await expect(next({ state: "superseded", publishedByType: "customer" })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+    });
+  });
+
+  it("faq_item_versions refuses a question, answer or category out of its length", async () => {
+    const org = await newOrganization();
+    const item = await newItem(org);
+    let number = 0;
+    const next = (fields: VersionFields) =>
+      newVersion(item, org, { number: ++number, state: "superseded", ...fields });
+
+    await next({ question: "q".repeat(500), answer: "a".repeat(4000), category: "c".repeat(80) });
+    await next({ answer: null, category: null });
+
+    for (const fields of [
+      { question: "" },
+      { question: "q".repeat(501) },
+      { answer: "" },
+      { answer: "a".repeat(4001) },
+      { category: "" },
+      { category: "c".repeat(81) },
+    ]) {
+      await expect(next(fields), JSON.stringify(Object.keys(fields))).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+      });
+    }
+  });
+
+  it("an item has one version per number", async () => {
+    const org = await newOrganization();
+    const item = await newItem(org);
+    await newVersion(item, org, { number: 1, state: "superseded" });
+    await expect(newVersion(item, org, { number: 1, state: "discarded" })).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+    });
+  });
+
+  it("an item has at most one published version", async () => {
+    const org = await newOrganization();
+    const item = await newItem(org);
+    await newVersion(item, org, { number: 1, state: "published" });
+    await expect(newVersion(item, org, { number: 2, state: "published" })).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+    });
+    // Another item can have its own published version.
+    const other = await newItem(org);
+    await newVersion(other, org, { number: 1, state: "published" });
+  });
+
+  it("an item has at most one pending version, next to its published one", async () => {
+    const org = await newOrganization();
+    const item = await newItem(org);
+    await newVersion(item, org, { number: 1, state: "published" });
+    await newVersion(item, org, { number: 2, state: "in_review" });
+    await expect(newVersion(item, org, { number: 3, state: "draft" })).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+    });
+    await expect(newVersion(item, org, { number: 3, state: "in_review" })).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+    });
+    // Versions that are no longer current do not count.
+    await newVersion(item, org, { number: 3, state: "superseded" });
+    await newVersion(item, org, { number: 4, state: "discarded" });
+    await newVersion(item, org, { number: 5, state: "discarded" });
+  });
+});

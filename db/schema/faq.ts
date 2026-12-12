@@ -1,0 +1,170 @@
+/**
+ * Schema of an organization's FAQ: its questions and answers, with versions.
+ * UUIDv7 PKs (ADR-001).
+ *
+ *  - `faq_items`: one row per question the organization keeps. It says where
+ *    the item came from (`form`, `import`, `usage` or `preset`), who created
+ *    it, and whether and by whom it was archived. The text lives in the
+ *    versions.
+ *  - `faq_item_versions`: the versions of an item, numbered from the item's
+ *    first one. Each holds the question, its normalized key (trimmed, inner
+ *    whitespace collapsed, lower-cased), the answer, an optional category,
+ *    keywords, whether the content is sensitive, and its state: `draft`,
+ *    `in_review`, `published`, `superseded` or `discarded`. Who created,
+ *    submitted and published the version is recorded with the time.
+ *
+ * The AI only ever uses the version whose state is `published`. An item has
+ * at most one `published` version and at most one pending version (`draft`
+ * or `in_review`); the two partial unique indexes
+ * (`faq_item_versions_one_published_uniq` and
+ * `faq_item_versions_one_pending_uniq`) are what guarantees it in the
+ * database.
+ *
+ * Author ids (`*_by_id`) have no foreign key: depending on the author type
+ * (`user`, `partner`, `partner_person`, `staff`, `system`) they point at
+ * different tables, and `system` points at none.
+ *
+ * These tables hold an organization's own content, never a customer's
+ * message.
+ */
+
+import { sql } from "drizzle-orm";
+import {
+  boolean,
+  check,
+  index,
+  integer,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
+
+import { organizations } from "./tenancy.js";
+import { createdAt, organizationIdFk, updatedAt, uuidFk, uuidv7PrimaryKey } from "./_shared.js";
+
+export const faqItems = pgTable(
+  "faq_items",
+  {
+    id: uuidv7PrimaryKey(),
+    organizationId: organizationIdFk()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    // form | import | usage | preset
+    source: text("source").notNull(),
+    archivedAt: timestamp("archived_at", { withTimezone: true, mode: "date" }),
+    archivedByType: text("archived_by_type"),
+    archivedById: uuidFk("archived_by_id"),
+    // user | partner | partner_person | staff | system
+    createdByType: text("created_by_type").notNull(),
+    createdById: uuidFk("created_by_id"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => ({
+    sourceCk: check(
+      "faq_items_source_check",
+      sql`${t.source} IN ('form','import','usage','preset')`,
+    ),
+    createdByCk: check(
+      "faq_items_created_by_type_check",
+      sql`${t.createdByType} IN ('user','partner','partner_person','staff','system')`,
+    ),
+    archivedByCk: check(
+      "faq_items_archived_by_type_check",
+      sql`${t.archivedByType} IS NULL OR ${t.archivedByType} IN ('user','partner','partner_person','staff','system')`,
+    ),
+    orgArchivedIdx: index("faq_items_org_archived_idx").on(t.organizationId, t.archivedAt),
+  }),
+);
+
+export const faqItemVersions = pgTable(
+  "faq_item_versions",
+  {
+    id: uuidv7PrimaryKey(),
+    itemId: uuidFk("item_id")
+      .notNull()
+      .references(() => faqItems.id, { onDelete: "cascade" }),
+    organizationId: organizationIdFk()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    number: integer("number").notNull(),
+    // draft | in_review | published | superseded | discarded
+    state: text("state").notNull(),
+    question: text("question").notNull(),
+    // The question trimmed, inner whitespace collapsed, lower-cased.
+    questionKey: text("question_key").notNull(),
+    answer: text("answer"),
+    category: text("category"),
+    keywords: text("keywords")
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    sensitive: boolean("sensitive").notNull().default(false),
+    // user | partner | partner_person | staff | system
+    createdByType: text("created_by_type").notNull(),
+    createdById: uuidFk("created_by_id"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+    submittedAt: timestamp("submitted_at", { withTimezone: true, mode: "date" }),
+    submittedByType: text("submitted_by_type"),
+    submittedById: uuidFk("submitted_by_id"),
+    publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }),
+    publishedByType: text("published_by_type"),
+    publishedById: uuidFk("published_by_id"),
+  },
+  (t) => ({
+    stateCk: check(
+      "faq_item_versions_state_check",
+      sql`${t.state} IN ('draft','in_review','published','superseded','discarded')`,
+    ),
+    questionCk: check(
+      "faq_item_versions_question_check",
+      sql`char_length(${t.question}) BETWEEN 1 AND 500`,
+    ),
+    answerCk: check(
+      "faq_item_versions_answer_check",
+      sql`${t.answer} IS NULL OR char_length(${t.answer}) BETWEEN 1 AND 4000`,
+    ),
+    categoryCk: check(
+      "faq_item_versions_category_check",
+      sql`${t.category} IS NULL OR char_length(${t.category}) BETWEEN 1 AND 80`,
+    ),
+    createdByCk: check(
+      "faq_item_versions_created_by_type_check",
+      sql`${t.createdByType} IN ('user','partner','partner_person','staff','system')`,
+    ),
+    submittedByCk: check(
+      "faq_item_versions_submitted_by_type_check",
+      sql`${t.submittedByType} IS NULL OR ${t.submittedByType} IN ('user','partner','partner_person','staff','system')`,
+    ),
+    publishedByCk: check(
+      "faq_item_versions_published_by_type_check",
+      sql`${t.publishedByType} IS NULL OR ${t.publishedByType} IN ('user','partner','partner_person','staff','system')`,
+    ),
+    // Also serves as the index of the item FK.
+    numberUniq: uniqueIndex("faq_item_versions_item_number_uniq").on(t.itemId, t.number),
+    // At most one published version per item.
+    onePublished: uniqueIndex("faq_item_versions_one_published_uniq")
+      .on(t.itemId)
+      .where(sql`state = 'published'`),
+    // At most one pending version (draft or in review) per item.
+    onePending: uniqueIndex("faq_item_versions_one_pending_uniq")
+      .on(t.itemId)
+      .where(sql`state IN ('draft','in_review')`),
+    orgStateIdx: index("faq_item_versions_org_state_idx").on(t.organizationId, t.state),
+    orgQuestionKeyIdx: index("faq_item_versions_org_question_key_idx").on(
+      t.organizationId,
+      t.questionKey,
+    ),
+    questionTrgmIdx: index("faq_item_versions_question_trgm_idx").using(
+      "gin",
+      t.question.op("gin_trgm_ops"),
+    ),
+  }),
+);
+
+export type FaqItem = typeof faqItems.$inferSelect;
+export type NewFaqItem = typeof faqItems.$inferInsert;
+export type FaqItemVersion = typeof faqItemVersions.$inferSelect;
+export type NewFaqItemVersion = typeof faqItemVersions.$inferInsert;
