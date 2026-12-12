@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   paginationSchema,
   actionBodySchema,
+  AUDIT_ACTOR_TYPES,
   auditQuerySchema,
   auditExportQuerySchema,
   listQuerySchema,
@@ -54,6 +55,8 @@ describe("staff-ops schemas", () => {
       ]);
     }
     expect(auditActorTypeEnum.enumValues).toContain("partner");
+    // The filter's list is the trail's list: neither has an author the other lacks.
+    expect([...AUDIT_ACTOR_TYPES].sort()).toEqual([...auditActorTypeEnum.enumValues].sort());
 
     const yaml = readFileSync(
       fileURLToPath(new URL("../../openapi/bevox-backend-v1.yaml", import.meta.url)),
