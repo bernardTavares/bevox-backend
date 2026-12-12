@@ -7512,6 +7512,13 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "413":
+          description: |
+            The body is over this route's limit of 4 MiB (`INVALID_INPUT`); nothing is created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "429": { $ref: "#/components/responses/TooManyRequests" }
   /api/v1/organizations/{organization_id}/faq/items/bulk:
     post:
@@ -8299,6 +8306,13 @@ paths:
           description: |
             FAQ_ITEM_LIMIT: the items not archived plus the new ones would pass the
             organization's limit; nothing is created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: |
+            The body is over this route's limit of 4 MiB (`INVALID_INPUT`); nothing is created
           content:
             application/json:
               schema:

@@ -7853,6 +7853,15 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
+                /** @description The body is over this route's limit of 4 MiB (`INVALID_INPUT`); nothing is created */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 429: components["responses"]["TooManyRequests"];
             };
         };
@@ -9073,6 +9082,15 @@ export interface paths {
                  *     organization's limit; nothing is created
                  */
                 409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The body is over this route's limit of 4 MiB (`INVALID_INPUT`); nothing is created */
+                413: {
                     headers: {
                         [name: string]: unknown;
                     };

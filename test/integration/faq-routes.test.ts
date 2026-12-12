@@ -827,6 +827,31 @@ describe("import and bulk", () => {
     expect(res.json()).toMatchObject({ created: 350, rejected: 0 });
   });
 
+  it("refuses an import body over 4 MiB with 413 and creates nothing", async () => {
+    const org = await seedOrganization();
+    await seedLogin(org, "operator");
+    const body = { format: "csv", content: `question\n${"a".repeat(4_300_000)}` };
+    expect(Buffer.byteLength(JSON.stringify(body))).toBeGreaterThan(4_194_304);
+    const res = await write("POST", faqUrl(org, "/items/import"), login(org), body);
+    expect(res.statusCode, res.body.slice(0, 500)).toBe(413);
+    expect(errorOf(res).code).toBe("INVALID_INPUT");
+    const list = await app.inject({
+      method: "GET",
+      url: faqUrl(org, "/items"),
+      headers: login(org),
+    });
+    expect(list.json().pagination.total).toBe(0);
+  });
+
+  it("a create over the default 1 MiB limit is 413, not an internal error", async () => {
+    const org = await seedOrganization();
+    await seedLogin(org, "operator");
+    const body = { question: QUESTION, answer: "a".repeat(1_100_000) };
+    const res = await write("POST", faqUrl(org, "/items"), login(org), body);
+    expect(res.statusCode, res.body.slice(0, 500)).toBe(413);
+    expect(errorOf(res).code).toBe("INVALID_INPUT");
+  });
+
   it("bulk: an operator submits several items, and is refused a bulk publish", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "operator");

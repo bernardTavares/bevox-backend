@@ -278,7 +278,8 @@ describe("writes", () => {
   it("the observer gets 403 on every write", async () => {
     const org = await seedOrganization();
     const writes = routes.filter((r) => r.write);
-    expect(writes).toHaveLength(11);
+    // Fifteen routes: five reads and ten writes.
+    expect(writes).toHaveLength(10);
     for (const route of writes) {
       const { url, body } = sample(route, org);
       const res = await call(route.method, url, "observer", body);
