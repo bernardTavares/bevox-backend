@@ -6,7 +6,8 @@
  *   - AppError                  → usa code/httpStatus/details do próprio
  *   - ZodError                  → INVALID_INPUT com lista de issues
  *   - FST_ERR_VALIDATION        → INVALID_INPUT (Fastify schema validator)
- *   - FastifyError com statusCode 4xx → mantém código próximo do canônico
+ *   - FST_ERR_CTP_* e JSON inválido → INVALID_INPUT com o status 4xx do
+ *     framework (413, 415, 400), sem repetir o corpo na resposta nem no log
  *   - resto                     → INTERNAL (oculta stack para o cliente)
  */
 
@@ -36,6 +37,43 @@ function isFastifyValidationError(err: unknown): err is FastifyError {
     typeof (err as { code: unknown }).code === "string" &&
     (err as { code: string }).code.startsWith("FST_ERR_VALIDATION")
   );
+}
+
+/**
+ * A request the framework refused before any handler ran: a body over the
+ * route's limit, an empty JSON body, a media type with no parser (Fastify
+ * names these `FST_ERR_CTP_*` and gives them a 4xx status), or a body that
+ * is not valid JSON (a `SyntaxError` with status 400 and no code).
+ */
+function isRefusedRequest(err: unknown): err is Error & { statusCode: number } {
+  if (!(err instanceof Error)) return false;
+  const status = (err as { statusCode?: unknown }).statusCode;
+  if (typeof status !== "number" || status < 400 || status > 499) return false;
+  const code = (err as { code?: unknown }).code;
+  return (
+    (typeof code === "string" && code.startsWith("FST_ERR_CTP_")) || err instanceof SyntaxError
+  );
+}
+
+/**
+ * The caller's mistake, answered with the framework's own status. The message
+ * is fixed by the status: the framework's text may quote the body, which is
+ * never repeated back.
+ */
+function fromRefusedRequest(
+  err: { statusCode: number },
+  requestId: string,
+): { status: number; body: ErrorPayload } {
+  const message =
+    err.statusCode === 413
+      ? "Request body is too large"
+      : err.statusCode === 415
+        ? "Unsupported media type"
+        : "Request body could not be read";
+  return {
+    status: err.statusCode,
+    body: { error: { code: "INVALID_INPUT", message, request_id: requestId } },
+  };
 }
 
 function fromZod(err: ZodError, requestId: string): { status: number; body: ErrorPayload } {
@@ -109,6 +147,8 @@ export async function errorHandler(
         },
       },
     };
+  } else if (isRefusedRequest(err)) {
+    mapped = fromRefusedRequest(err, requestId);
   } else {
     mapped = fromUnknown(err, requestId);
   }
@@ -116,9 +156,14 @@ export async function errorHandler(
   // Log: 5xx ou forceLogError em nível error; 4xx em warn.
   const isError = mapped.status >= 500 || (isAppError(err) && err.forceLogError);
   const logFn = isError ? request.log.error.bind(request.log) : request.log.warn.bind(request.log);
+  // A refused request is logged by its kind only: the framework's error text
+  // may quote the body.
+  const cause = isRefusedRequest(err)
+    ? { refused: (err as { code?: string }).code ?? err.name }
+    : { err };
   logFn(
     {
-      err,
+      ...cause,
       code: mapped.body.error.code,
       status: mapped.status,
     },

@@ -308,3 +308,27 @@ export async function findUserByClerkUserId(clerkUserId: string): Promise<LocalU
   );
   return (res.rows[0] as LocalUserRow | undefined) ?? null;
 }
+
+/**
+ * A login's place in its organization: the organization, the role there and
+ * whether the account is active. Read by the organization role guard
+ * (`src/plugins/organization-role.ts`), never cached, so a role or status
+ * change counts on the next request. Null when the login has no row.
+ */
+export interface LoginAccessRow {
+  organization_id: string;
+  role: "owner" | "admin" | "operator" | "professional_viewer";
+  status: "active" | "invited" | "disabled";
+}
+
+export async function findLoginAccessByClerkUserId(
+  clerkUserId: string,
+): Promise<LoginAccessRow | null> {
+  const res = await getDb().execute(
+    sql`SELECT organization_id, role, status
+          FROM users
+         WHERE clerk_user_id = ${clerkUserId}
+         LIMIT 1`,
+  );
+  return (res.rows[0] as LoginAccessRow | undefined) ?? null;
+}

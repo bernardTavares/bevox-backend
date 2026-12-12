@@ -6758,6 +6758,2541 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/organizations/{organization_id}/faq/items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the FAQ items (paginated)
+         * @description The organization's items, most recently changed first, each with its status and the
+         *     fields of its head version (the pending version; without one, the published one).
+         *     Without `status`, archived items are left out.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Only the items in this status. */
+                    status?: "draft" | "in_review" | "published" | "archived";
+                    /** @description Only the items whose pending version is in this state. */
+                    pending_state?: "draft" | "in_review";
+                    /** @description Only the items whose head version has this category. */
+                    category?: string;
+                    source?: "form" | "import" | "usage" | "preset";
+                    /** @description Part of the question or the answer of the head version, case-insensitive. */
+                    q?: string;
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of items */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItemPage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        /**
+         * Create a FAQ item
+         * @description Creates the item (source `form`) and its version 1 in `draft`, with the caller as its
+         *     author. Recorded in the audit trail as `faq.item_created`.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqItemCreate"];
+                };
+            };
+            responses: {
+                /** @description The item created */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_ITEM_LIMIT: the organization already holds as many items that are not archived
+                 *     as it may
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/items/{item_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a FAQ item
+         * @description The item with its published version and its pending version.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The item */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The item is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Save a change to a FAQ item
+         * @description Saves the fields sent to the item's head version: a pending draft is edited in place; a
+         *     published item without a pending change gets a new pending draft, and the published
+         *     version stays in force until the change is published. `base_revision` is the item's
+         *     `revision` the caller read. A save that changes nothing writes nothing and answers the
+         *     item as it is. Recorded as `faq.item_updated`.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqItemPatch"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The item is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow a
+                 *     save (an item in review or archived)
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/items/{item_id}/submit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Submit a FAQ item's pending draft for review
+         * @description Moves the pending draft to `in_review`. `base_revision` is the item's `revision` the
+         *     caller read. Recorded as `faq.item_submitted`.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqBaseRevision"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The item is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+                 *     action
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/items/{item_id}/return-to-draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Return a FAQ item in review to draft
+         * @description Moves the pending version in review back to `draft`. `base_revision` is the item's
+         *     `revision` the caller read. Recorded as `faq.item_returned_to_draft`.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqBaseRevision"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The item is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+                 *     action
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/items/{item_id}/discard-change": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Discard a FAQ item's pending change
+         * @description Discards the pending version. An item that was never published is archived with it.
+         *     `base_revision` is the item's `revision` the caller read. Recorded as
+         *     `faq.change_discarded`.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqBaseRevision"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The item is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+                 *     action
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/items/{item_id}/publish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Publish a FAQ item's pending version
+         * @description Publishes the pending version; the version published before is superseded. The AI uses
+         *     only the published version. `base_revision` is the item's `revision` the caller read.
+         *     Recorded as `faq.item_published`.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq` module;
+         *     and the partner with its key, which reaches every FAQ route. With the partner key, the
+         *     organization must be one of the partner's and not deleted (404 otherwise, the same for
+         *     another partner's, one with no partner and one that does not exist), and the request
+         *     counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqBaseRevision"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The item is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+                 *     action; FAQ_ANSWER_REQUIRED: the pending version has no answer
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/items/{item_id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Archive a FAQ item
+         * @description Archives the item: its published version is superseded and its pending version
+         *     discarded. `base_revision` is the item's `revision` the caller read. Recorded as
+         *     `faq.item_archived`.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq` module;
+         *     and the partner with its key, which reaches every FAQ route. With the partner key, the
+         *     organization must be one of the partner's and not deleted (404 otherwise, the same for
+         *     another partner's, one with no partner and one that does not exist), and the request
+         *     counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqBaseRevision"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The item is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+                 *     action
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/items/{item_id}/unarchive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Unarchive a FAQ item
+         * @description Brings the item back with a new draft that copies the last version ever published
+         *     (without one, the latest). `base_revision` is the item's `revision` the caller read.
+         *     Recorded as `faq.item_unarchived`.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq` module;
+         *     and the partner with its key, which reaches every FAQ route. With the partner key, the
+         *     organization must be one of the partner's and not deleted (404 otherwise, the same for
+         *     another partner's, one with no partner and one that does not exist), and the request
+         *     counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqBaseRevision"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The item is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+                 *     action; FAQ_ITEM_LIMIT: the organization already holds as many items that are not
+                 *     archived as it may
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/items/{item_id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List a FAQ item's versions
+         * @description The item's published and superseded versions and its pending one, newest first.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The versions */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqVersionList"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The item is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/items/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import FAQ items
+         * @description Imports a CSV text or a list of items (at most `FAQ_IMPORT_MAX_ITEMS` lines, 500 by
+         *     default; this route takes a body of up to 4 MiB). Each line is judged alone with the
+         *     rules of a creation: a line that fails is rejected with the field and the rule, and does
+         *     not stop the others. A line whose question is already the question of a live item, or of
+         *     an earlier line, is skipped as a duplicate. The rest are created (source `import`,
+         *     version 1 in `draft`) in one transaction. A CSV header with an unknown or repeated
+         *     column or without `question`, no line at all and too many lines refuse the whole request
+         *     (400). Recorded once per import that created anything, as `faq.items_imported`.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqImportRequest"];
+                };
+            };
+            responses: {
+                /** @description The counts and the outcome of every line, in order */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqImportResult"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_ITEM_LIMIT: the items not archived plus the new ones would pass the
+                 *     organization's limit; nothing is created
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The body is over this route's limit of 4 MiB (`INVALID_INPUT`); nothing is created */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/items/bulk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply one action to several FAQ items
+         * @description Applies `submit`, `publish` or `archive` to 1 to 500 items, each with the revision the
+         *     caller read, in the order given, each in its own transaction and with its own audit
+         *     event. An item's refusal (`FAQ_VERSION_CONFLICT`, `FAQ_INVALID_STATE`,
+         *     `FAQ_ANSWER_REQUIRED`, `NOT_FOUND`) becomes that item's result and the others go on.
+         *     `publish` and `archive` need the role `admin` or above.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqBulkRequest"];
+                };
+            };
+            responses: {
+                /** @description Each item's result, in the order given */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqBulkResult"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`). Also `FORBIDDEN` for `publish` or `archive` with
+                 *     a role below `admin`.
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/categories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the FAQ categories in use
+         * @description The categories on the head versions of the items that are not archived, alphabetically.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The categories */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqCategories"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Count the FAQ items
+         * @description How many items are in each status, how many have a pending change, and how many pending
+         *     changes are in review.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The counts */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqSummary"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the FAQ items (paginated)
+         * @description The organization's items, most recently changed first, each with its status and the
+         *     fields of its head version (the pending version; without one, the published one).
+         *     Without `status`, archived items are left out.
+         *     Who may call: any staff role. An organization that does not exist or is deleted answers
+         *     404; a disabled organization is read as any other.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Only the items in this status. */
+                    status?: "draft" | "in_review" | "published" | "archived";
+                    /** @description Only the items whose pending version is in this state. */
+                    pending_state?: "draft" | "in_review";
+                    /** @description Only the items whose head version has this category. */
+                    category?: string;
+                    source?: "form" | "import" | "usage" | "preset";
+                    /** @description Part of the question or the answer of the head version, case-insensitive. */
+                    q?: string;
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of items */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItemPage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /**
+         * Create a FAQ item (bevox_admin, bevox_support)
+         * @description Creates the item (source `form`) and its version 1 in `draft`, with the caller as its
+         *     author. Recorded in the audit trail as `faq.item_created`.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` next to the route's own fields; the reason is required and
+         *     recorded with the change in the organization's audit trail, with the action prefixed
+         *     `staff.` and the staff account. An organization that does not exist or is deleted
+         *     answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffItemCreate"];
+                };
+            };
+            responses: {
+                /** @description The item created */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_ITEM_LIMIT: the organization already holds as many items that are not archived
+                 *     as it may
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a FAQ item
+         * @description The item with its published version and its pending version.
+         *     Who may call: any staff role. An organization that does not exist or is deleted answers
+         *     404; a disabled organization is read as any other.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The item */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The organization does not exist or is deleted, or the item is not the organization's
+                 *     (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Save a change to a FAQ item (bevox_admin, bevox_support)
+         * @description Saves the fields sent to the item's head version: a pending draft is edited in place; a
+         *     published item without a pending change gets a new pending draft, and the published
+         *     version stays in force until the change is published. `base_revision` is the item's
+         *     `revision` the caller read. A save that changes nothing writes nothing and answers the
+         *     item as it is. Recorded as `faq.item_updated`.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` next to the route's own fields; the reason is required and
+         *     recorded with the change in the organization's audit trail, with the action prefixed
+         *     `staff.` and the staff account. An organization that does not exist or is deleted
+         *     answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffItemPatch"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the item is not the organization's
+                 *     (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow a
+                 *     save (an item in review or archived)
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/submit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Submit a FAQ item's pending draft for review (bevox_admin, bevox_support)
+         * @description Moves the pending draft to `in_review`. `base_revision` is the item's `revision` the
+         *     caller read. Recorded as `faq.item_submitted`.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` next to the route's own fields; the reason is required and
+         *     recorded with the change in the organization's audit trail, with the action prefixed
+         *     `staff.` and the staff account. An organization that does not exist or is deleted
+         *     answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffBaseRevision"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the item is not the organization's
+                 *     (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+                 *     action
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/return-to-draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Return a FAQ item in review to draft (bevox_admin, bevox_support)
+         * @description Moves the pending version in review back to `draft`. `base_revision` is the item's
+         *     `revision` the caller read. Recorded as `faq.item_returned_to_draft`.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` next to the route's own fields; the reason is required and
+         *     recorded with the change in the organization's audit trail, with the action prefixed
+         *     `staff.` and the staff account. An organization that does not exist or is deleted
+         *     answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffBaseRevision"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the item is not the organization's
+                 *     (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+                 *     action
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/discard-change": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Discard a FAQ item's pending change (bevox_admin, bevox_support)
+         * @description Discards the pending version. An item that was never published is archived with it.
+         *     `base_revision` is the item's `revision` the caller read. Recorded as
+         *     `faq.change_discarded`.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` next to the route's own fields; the reason is required and
+         *     recorded with the change in the organization's audit trail, with the action prefixed
+         *     `staff.` and the staff account. An organization that does not exist or is deleted
+         *     answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffBaseRevision"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the item is not the organization's
+                 *     (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+                 *     action
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/publish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Publish a FAQ item's pending version (bevox_admin, bevox_support)
+         * @description Publishes the pending version; the version published before is superseded. The AI uses
+         *     only the published version. `base_revision` is the item's `revision` the caller read.
+         *     Recorded as `faq.item_published`.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` next to the route's own fields; the reason is required and
+         *     recorded with the change in the organization's audit trail, with the action prefixed
+         *     `staff.` and the staff account. An organization that does not exist or is deleted
+         *     answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffBaseRevision"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the item is not the organization's
+                 *     (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+                 *     action; FAQ_ANSWER_REQUIRED: the pending version has no answer
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Archive a FAQ item (bevox_admin, bevox_support)
+         * @description Archives the item: its published version is superseded and its pending version
+         *     discarded. `base_revision` is the item's `revision` the caller read. Recorded as
+         *     `faq.item_archived`.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` next to the route's own fields; the reason is required and
+         *     recorded with the change in the organization's audit trail, with the action prefixed
+         *     `staff.` and the staff account. An organization that does not exist or is deleted
+         *     answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffBaseRevision"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the item is not the organization's
+                 *     (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+                 *     action
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/unarchive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Unarchive a FAQ item (bevox_admin, bevox_support)
+         * @description Brings the item back with a new draft that copies the last version ever published
+         *     (without one, the latest). `base_revision` is the item's `revision` the caller read.
+         *     Recorded as `faq.item_unarchived`.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` next to the route's own fields; the reason is required and
+         *     recorded with the change in the organization's audit trail, with the action prefixed
+         *     `staff.` and the staff account. An organization that does not exist or is deleted
+         *     answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffBaseRevision"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the item is not the organization's
+                 *     (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+                 *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+                 *     action; FAQ_ITEM_LIMIT: the organization already holds as many items that are not
+                 *     archived as it may
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List a FAQ item's versions
+         * @description The item's published and superseded versions and its pending one, newest first.
+         *     Who may call: any staff role. An organization that does not exist or is deleted answers
+         *     404; a disabled organization is read as any other.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The versions */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqVersionList"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The organization does not exist or is deleted, or the item is not the organization's
+                 *     (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/items/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import FAQ items (bevox_admin, bevox_support)
+         * @description Imports a CSV text or a list of items (at most `FAQ_IMPORT_MAX_ITEMS` lines, 500 by
+         *     default; this route takes a body of up to 4 MiB). Each line is judged alone with the
+         *     rules of a creation: a line that fails is rejected with the field and the rule, and does
+         *     not stop the others. A line whose question is already the question of a live item, or of
+         *     an earlier line, is skipped as a duplicate. The rest are created (source `import`,
+         *     version 1 in `draft`) in one transaction. A CSV header with an unknown or repeated
+         *     column or without `question`, no line at all and too many lines refuse the whole request
+         *     (400). Recorded once per import that created anything, as `faq.items_imported`.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` next to the route's own fields; the reason is required and
+         *     recorded with the change in the organization's audit trail, with the action prefixed
+         *     `staff.` and the staff account. An organization that does not exist or is deleted
+         *     answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffImportRequest"];
+                };
+            };
+            responses: {
+                /** @description The counts and the outcome of every line, in order */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqImportResult"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_ITEM_LIMIT: the items not archived plus the new ones would pass the
+                 *     organization's limit; nothing is created
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The body is over this route's limit of 4 MiB (`INVALID_INPUT`); nothing is created */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/items/bulk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply one action to several FAQ items (bevox_admin, bevox_support)
+         * @description Applies `submit`, `publish` or `archive` to 1 to 500 items, each with the revision the
+         *     caller read, in the order given, each in its own transaction and with its own audit
+         *     event. An item's refusal (`FAQ_VERSION_CONFLICT`, `FAQ_INVALID_STATE`,
+         *     `FAQ_ANSWER_REQUIRED`, `NOT_FOUND`) becomes that item's result and the others go on.
+         *     `publish` and `archive` need the role `admin` or above.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` next to the route's own fields; the reason is required and
+         *     recorded with the change in the organization's audit trail, with the action prefixed
+         *     `staff.` and the staff account. An organization that does not exist or is deleted
+         *     answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffBulkRequest"];
+                };
+            };
+            responses: {
+                /** @description Each item's result, in the order given */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqBulkResult"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/categories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the FAQ categories in use
+         * @description The categories on the head versions of the items that are not archived, alphabetically.
+         *     Who may call: any staff role. An organization that does not exist or is deleted answers
+         *     404; a disabled organization is read as any other.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The categories */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqCategories"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Count the FAQ items
+         * @description How many items are in each status, how many have a pending change, and how many pending
+         *     changes are in review.
+         *     Who may call: any staff role. An organization that does not exist or is deleted answers
+         *     404; a disabled organization is read as any other.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The counts */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqSummary"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -6772,6 +9307,10 @@ export interface components {
                  * @example ORGANIZATION_DISABLED
                  * @example ORGANIZATION_STATUS_FORBIDDEN
                  * @example PARTNER_ORGANIZATION_LIMIT
+                 * @example FAQ_VERSION_CONFLICT
+                 * @example FAQ_INVALID_STATE
+                 * @example FAQ_ANSWER_REQUIRED
+                 * @example FAQ_ITEM_LIMIT
                  */
                 code: string;
                 message: string;
@@ -7935,6 +10474,269 @@ export interface components {
             /** @enum {string} */
             status: "rejected";
         };
+        /**
+         * @description One version of a FAQ item. The AI uses only the `published` one; a
+         *     change to a published item is a pending version (`draft`, then
+         *     `in_review`) until it is published.
+         */
+        FaqVersion: {
+            /** Format: uuid */
+            id: string;
+            /** @description 1 for the item's first version, then one more for each new one. */
+            number: number;
+            /** @enum {string} */
+            state: "draft" | "in_review" | "published" | "superseded" | "discarded";
+            question: string;
+            answer: string | null;
+            category: string | null;
+            keywords: string[];
+            sensitive: boolean;
+            /** @description Who created the version. The command line is `system`, with no id. */
+            created_by: {
+                /** @enum {string} */
+                type: "user" | "partner" | "partner_person" | "staff" | "system";
+                /** Format: uuid */
+                id: string | null;
+            };
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: date-time */
+            submitted_at: string | null;
+            /** Format: date-time */
+            published_at: string | null;
+        };
+        /**
+         * @description A FAQ item with its published version and its pending version.
+         *     `status` is what the screen shows: `draft` or `in_review` for an item
+         *     never published (its pending version's state), `published` once it
+         *     has a published version (`has_pending_change` and `pending_state`
+         *     tell whether a change waits), `archived`. `head_version_id` is the
+         *     pending version; without one, the published one; without one, the
+         *     latest. `revision` goes up by one on every write to the item: a write
+         *     sends it back as `base_revision`.
+         */
+        FaqItem: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            organization_id: string;
+            /** @enum {string} */
+            source: "form" | "import" | "usage" | "preset";
+            /** @enum {string} */
+            status: "draft" | "in_review" | "published" | "archived";
+            has_pending_change: boolean;
+            /** @enum {string|null} */
+            pending_state: "draft" | "in_review" | null;
+            /** Format: uuid */
+            head_version_id: string;
+            revision: number;
+            /** @description The version the AI uses; null when there is none. */
+            published: components["schemas"]["FaqVersion"] | null;
+            /** @description The change waiting to be published; null when there is none. */
+            pending: components["schemas"]["FaqVersion"] | null;
+            /** Format: date-time */
+            archived_at: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @description One line of the FAQ list, with the fields of the item's head version. */
+        FaqItemSummary: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            status: "draft" | "in_review" | "published" | "archived";
+            has_pending_change: boolean;
+            /** @enum {string|null} */
+            pending_state: "draft" | "in_review" | null;
+            /** @enum {string} */
+            source: "form" | "import" | "usage" | "preset";
+            /** Format: uuid */
+            head_version_id: string;
+            revision: number;
+            /** Format: date-time */
+            updated_at: string;
+            question: string;
+            category: string | null;
+            sensitive: boolean;
+        };
+        FaqItemPage: {
+            data: components["schemas"]["FaqItemSummary"][];
+            pagination: {
+                page: number;
+                per_page: number;
+                total: number;
+                total_pages: number;
+            };
+        };
+        FaqVersionList: {
+            /** @description The published and superseded versions and the pending one, newest first. */
+            versions: components["schemas"]["FaqVersion"][];
+        };
+        FaqCategories: {
+            /** @description Alphabetically. */
+            categories: string[];
+        };
+        /**
+         * @description How many items are in each status, how many published items have a
+         *     pending change, and how many pending changes are in review.
+         */
+        FaqSummary: {
+            draft: number;
+            in_review: number;
+            published: number;
+            archived: number;
+            with_pending_change: number;
+            pending_in_review: number;
+        };
+        /**
+         * @description A new FAQ item. Every text is trimmed before it is measured and
+         *     stored; a text that is blank after trimming is refused. `answer` and
+         *     `category` null are the same as leaving them out.
+         */
+        FaqItemCreate: {
+            question: string;
+            answer?: string | null;
+            category?: string | null;
+            /** @description No keyword twice, case-insensitive. */
+            keywords?: string[];
+            sensitive?: boolean;
+        };
+        /**
+         * @description A save: the item's revision the caller read and at least one field to
+         *     change. `answer: null` and `category: null` clear the field. Texts are
+         *     trimmed as in a creation.
+         */
+        FaqItemPatch: {
+            base_revision: number;
+            question?: string;
+            answer?: string | null;
+            category?: string | null;
+            /** @description No keyword twice, case-insensitive. */
+            keywords?: string[];
+            sensitive?: boolean;
+        };
+        /** @description The body of a transition, the item's revision the caller read. */
+        FaqBaseRevision: {
+            base_revision: number;
+        };
+        /**
+         * @description An import, in one of two formats.
+         *     `csv`: `content` is the text; its first record is the header, with
+         *     the columns `question` (required), `answer`, `category`, `keywords`
+         *     (separated by `;`) and `sensitive` (`true`, `false` or empty), in any
+         *     order and any case. `json`: `items` is a list of creations. Each line
+         *     or entry is judged alone: one that does not fit `FaqItemCreate` is
+         *     rejected in the result, not the whole request.
+         */
+        FaqImportRequest: {
+            /** @enum {string} */
+            format: "csv";
+            content: string;
+        } | {
+            /** @enum {string} */
+            format: "json";
+            items: components["schemas"]["FaqItemCreate"][];
+        };
+        FaqImportResult: {
+            created: number;
+            skipped: number;
+            rejected: number;
+            /** @description Every line, in order. */
+            lines: {
+                /** @description The line of the CSV text where the record starts, or the position in `items`. */
+                line: number;
+                /** @enum {string} */
+                outcome: "created" | "skipped_duplicate" | "rejected";
+                /**
+                 * Format: uuid
+                 * @description The item created; null otherwise.
+                 */
+                item_id: string | null;
+                /** @description Why the line was rejected, the field and the rule; null otherwise. */
+                error: string | null;
+            }[];
+        };
+        /** @description One action for 1 to 500 items, each with the revision the caller read; no item twice. */
+        FaqBulkRequest: {
+            /** @enum {string} */
+            action: "submit" | "publish" | "archive";
+            items: {
+                /** Format: uuid */
+                item_id: string;
+                base_revision: number;
+            }[];
+        };
+        FaqBulkResult: {
+            /** @description One per item, in the order given. */
+            results: {
+                /** Format: uuid */
+                item_id: string;
+                ok: boolean;
+                /** @description The error's code when the item was not changed; null otherwise. */
+                error_code: string | null;
+                /** @description The item's new revision when it was changed; null otherwise. */
+                revision: number | null;
+            }[];
+        };
+        /** @description `FaqItemCreate`, with the staff member's reason. */
+        FaqStaffItemCreate: {
+            question: string;
+            answer?: string | null;
+            category?: string | null;
+            /** @description No keyword twice, case-insensitive. */
+            keywords?: string[];
+            sensitive?: boolean;
+            /** @description Why. Trimmed; blank is refused. Recorded with the change. */
+            reason: string;
+        };
+        /** @description `FaqItemPatch`, with the staff member's reason: the revision, the reason and at least one field. */
+        FaqStaffItemPatch: {
+            base_revision: number;
+            question?: string;
+            answer?: string | null;
+            category?: string | null;
+            /** @description No keyword twice, case-insensitive. */
+            keywords?: string[];
+            sensitive?: boolean;
+            /** @description Why. Trimmed; blank is refused. Recorded with the change. */
+            reason: string;
+        };
+        /** @description `FaqBaseRevision`, with the staff member's reason. */
+        FaqStaffBaseRevision: {
+            base_revision: number;
+            /** @description Why. Trimmed; blank is refused. Recorded with the change. */
+            reason: string;
+        };
+        /** @description `FaqImportRequest`, with the staff member's reason, in either format. */
+        FaqStaffImportRequest: {
+            /** @enum {string} */
+            format: "csv";
+            content: string;
+            /** @description Why. Trimmed; blank is refused. Recorded with the import. */
+            reason: string;
+        } | {
+            /** @enum {string} */
+            format: "json";
+            items: components["schemas"]["FaqItemCreate"][];
+            /** @description Why. Trimmed; blank is refused. Recorded with the import. */
+            reason: string;
+        };
+        /** @description `FaqBulkRequest`, with the staff member's reason, recorded with each item's change. */
+        FaqStaffBulkRequest: {
+            /** @enum {string} */
+            action: "submit" | "publish" | "archive";
+            items: {
+                /** Format: uuid */
+                item_id: string;
+                base_revision: number;
+            }[];
+            /** @description Why. Trimmed; blank is refused. Recorded with each item's change. */
+            reason: string;
+        };
     };
     responses: {
         /** @description Input inválido */
@@ -8014,6 +10816,8 @@ export interface components {
         ResourceId: string;
         /** @description Chave de idempotência obrigatória em toda mutação. */
         IdempotencyKey: string;
+        /** @description The FAQ item's id (UUID). */
+        FaqItemId: string;
     };
     requestBodies: never;
     headers: never;

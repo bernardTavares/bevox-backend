@@ -36,3 +36,4 @@ export * from "./channel-subscriptions.js";
 export * from "./organization-meta-api-tenant.js";
 export * from "./alerts.js";
 export * from "./embed.js";
+export * from "./faq.js";

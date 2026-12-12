@@ -89,8 +89,8 @@ fastify.post('/customers', {
 - **A chave do parceiro** é reconhecida pelo prefixo do valor (um JWT nunca começa assim), conferida pelo mesmo miolo de `requirePartner()` (`authenticatePartner`), e passa pelo limite por credencial. A organização do caminho tem de ser do parceiro: senão 404, a mesma resposta para alheia, sem parceiro, `deleted` e inexistente. Numa rota sem `:organization_id` a chave é recusada com 401. O autor `partner` não tem papel de organização.
 - **Entra rota por rota.** Hoje: os dados da organização (`GET` e `PATCH /api/v1/organizations/:organization_id`), os ajustes (`GET` e `PATCH …/settings`), o onboarding (`GET …/onboarding`, `POST …/onboarding/advance`) e `GET /api/v1/realtime`. Nas rotas de escrita e nas de ajustes e onboarding entram o login e a chave; a pessoa embutida fica só com a leitura dos dados e com o tempo real (403 no resto). Toda outra rota de organização continua com `requireClerkAuth()`, porque várias leem o id de login de quem chama para registrar quem agiu.
 - As escritas passam o autor ao serviço (`authorOf(req)`), que grava a trilha de auditoria. A resposta dos dados da organização não leva `partner_id`, `external_id` nem os campos de quem mudou o estado (`toOrganizationView`).
-- Para trocar uma rota: o handler e o que ele chama deixam de ler `req.auth` e `req.user` (a pessoa de um parceiro não tem nenhum dos dois); usam `req.orgActor` (`actor_id` para a auditoria); a rota ganha a conferência de papel de que precisar (nenhuma rota de organização confere papel hoje); o OpenAPI ganha `embedAccess` no `security` da rota.
-- A chave do parceiro abre só as rotas listadas acima. As outras áreas abrem uma a uma, cada qual com o seu módulo.
+- Para trocar uma rota: o handler e o que ele chama deixam de ler `req.auth` e `req.user` (a pessoa de um parceiro não tem nenhum dos dois); usam `req.orgActor` (`actor_id` para a auditoria); a rota ganha a conferência de papel de que precisar (`requireOrganizationRole()`, seção "Guarda de papel"); o OpenAPI ganha `embedAccess` no `security` da rota.
+- A chave do parceiro abre só as rotas listadas acima e as da FAQ (seção "FAQ"). As outras áreas abrem uma a uma, cada qual com o seu módulo.
 
 ## Organizações do parceiro (`/api/v1/partner/organizations`)
 
@@ -123,3 +123,36 @@ fastify.post('/customers', {
 ## Idempotência
 
 - O registro de um `Idempotency-Key` fica sob um resumo da organização, do método e do caminho (`src/plugins/idempotency.ts`): a mesma chave em outro pedido, de outra organização ou de outra rota, não repete a resposta do primeiro. `requireIdempotency()` vem depois do guarda de escopo.
+
+## Guarda de papel (`requireOrganizationRole()`)
+
+- `app.requireOrganizationRole({ minimum, module })` (`src/plugins/organization-role.ts`) vem depois de `requireOrganizationActor()` e de `requireOrganizationScope()`, e antes de `requireIdempotency()`. Preenche `req.orgRole`.
+- De onde vem o papel de cada autor:
+  - chave do parceiro: passa em todo mínimo (`req.orgRole = "partner"`);
+  - pessoa de um parceiro: o papel do token de acesso, e o módulo da rota tem de estar em `modules` (senão 403, com `details.module`);
+  - login da Bevox: o cadastro em `users` (papel, organização e estado), lido a cada pedido. O papel do token de login não é o da organização e não é usado. Sem cadastro, de outra organização ou não ativo: 403.
+- Abaixo do mínimo: 403 `FORBIDDEN`, com `details.required_role`.
+- A ordem é `professional_viewer < operator < admin < owner` (`roleAtLeast`). Não escrever outra ordenação de papéis.
+- Só as rotas da FAQ usam o guarda. As rotas antigas não conferem papel.
+
+## FAQ (`/api/v1/organizations/:organization_id/faq`, `/api/v1/staff/organizations/:organization_id/faq`)
+
+- As rotas são declaradas uma vez em `src/modules/faq/route-table.ts` (`FAQ_ROUTES`) e montadas duas vezes. Cada rota confere parâmetros, consulta e corpo com `schemas.ts`, chama o serviço e responde com a função `to*`. O mínimo de cada rota vem de `FAQ_MINIMUM` (`policy.ts`).
+
+| Rota (depois de `/faq`) | Mínimo |
+|---|---|
+| `GET /items`, `GET /items/:item_id`, `GET /items/:item_id/versions`, `GET /categories`, `GET /summary` | `operator` |
+| `POST /items`, `PATCH /items/:item_id`, `POST /items/:item_id/submit`, `…/return-to-draft`, `…/discard-change` | `operator` |
+| `POST /items/:item_id/publish`, `…/archive`, `…/unarchive` | `admin` |
+| `POST /items/import` (corpo de até 4 MiB) | `operator` |
+| `POST /items/bulk` | `operator`; `publish` e `archive` em lote pedem `admin` |
+
+- **Montador da organização** (`routes.ts`), nesta ordem: `requireOrganizationActor()`, `requireOrganizationScope()`, `requireOrganizationRole({ minimum, module: "faq" })` e, nas escritas, `requireIdempotency()`. Entram o login, a pessoa de um parceiro e a chave do parceiro.
+- **Montador de staff** (`staff.routes.ts`): os três papéis leem; `bevox_admin` e `bevox_support` escrevem, com `reason` no corpo ao lado dos campos da rota. O motivo é tirado do corpo antes de a rota conferi-lo. Organização inexistente, `deleted` ou fora do formato: 404. Escrita em organização desligada: 403 `ORGANIZATION_DISABLED`; a leitura funciona. Sem guarda de idempotência, como as outras rotas de staff.
+- Toda escrita num item existente leva `base_revision`. Revisão que não é a atual: 409 `FAQ_VERSION_CONFLICT`, com `current_revision`.
+- Outras recusas: 409 `FAQ_INVALID_STATE` (o estado do item não permite a ação), 409 `FAQ_ANSWER_REQUIRED` (publicar sem resposta), 409 `FAQ_ITEM_LIMIT` (teto de itens). Item de outra organização ou inexistente: o mesmo 404.
+- Corpos e respostas são componentes `Faq*` no OpenAPI, fechados. Os corpos de staff são componentes próprios (`FaqStaff*`), com `reason`. `test/unit/openapi-faq-contract.test.ts` lê `FAQ_ROUTES`: rota nova que não está nos dois prefixos do contrato, ou formato que diverge, falha o teste ou o `pnpm typecheck`.
+
+## Pedido recusado antes do handler
+
+- Corpo acima do limite da rota (413), JSON inválido ou vazio (400) e tipo de mídia sem leitor (415) respondem `INVALID_INPUT` com o status do framework e uma frase fixa (`src/bootstrap/error-handler.ts`). O log leva só o tipo da recusa: o texto do erro do framework pode citar o corpo.

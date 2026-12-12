@@ -347,10 +347,11 @@ plataforma. O escopo continua sendo a organização (regra
   deixa de ler `req.auth` no handler e no que ele chama, passa a usar
   `req.orgActor` (`actor_id` é o que a auditoria grava) e acrescenta a
   conferência de papel que a rota precisar.
-- **Papel e módulos:** o token leva o papel na organização, mas nenhuma
-  rota da organização confere papel ainda. O backend não confere os
-  `modules` do token: quem limita as rotas por módulo é o servidor de
-  embutido.
+- **Papel e módulos:** o token leva o papel na organização e os módulos
+  que o parceiro liberou para a pessoa. As rotas com
+  `requireOrganizationRole()` conferem os dois (hoje, as da FAQ, seção
+  15). Nas demais rotas o backend não confere papel nem módulo: quem
+  limita as rotas por módulo é o servidor de embutido.
 - **Segredos:** a chave do parceiro, o código, o token de acesso e os dois
   segredos do embutido nunca vão para log, mensagem de erro, linha de
   banco (só o SHA-256 da chave e do código) nem resposta, fora a única que
@@ -420,3 +421,59 @@ na porta.
   resumo da organização, do método e do caminho. A mesma chave em outro
   pedido não repete a resposta do primeiro.
 - **Rotas e recusas:** regra `backend-routes`.
+
+## 15. FAQ
+
+A FAQ é o conteúdo de perguntas e respostas de uma organização
+(`src/modules/faq/`). O backend é o dono do conteúdo. Nada deste módulo
+fala com o harness: publicar muda o estado aqui. Tabelas: `faq_items` e
+`faq_item_versions` (`db/schema/faq.ts`, migrations `0029_faq_core.sql` e
+`0030_faq_item_revision.sql`).
+
+- **Item e versões:** o item guarda a origem (`form`, `import`, `usage`,
+  `preset`), a autoria, o arquivamento e a revisão. O texto fica nas
+  versões: pergunta, resposta, categoria, palavras-gatilho e a marca de
+  assunto sensível. Estados de uma versão: `draft`, `in_review`,
+  `published`, `superseded`, `discarded`. Um item tem no máximo uma versão
+  `published` e uma pendente (`draft` ou `in_review`); dois índices únicos
+  parciais garantem isso no banco.
+- **Estado do item** (`status` nas respostas): `draft`, `in_review`,
+  `published` (com `has_pending_change` quando há alteração pendente) e
+  `archived`. As regras são funções puras em `policy.ts` (`itemStatus`,
+  `planAction`); o serviço as aplica numa transação que trava o item.
+- **Editar um item publicado** cria a versão pendente. A publicada vale
+  até a pendente ser publicada. Arquivar encerra a publicada
+  (`superseded`) e descarta a pendente; desarquivar devolve um rascunho
+  com o último texto publicado.
+- **Revisão:** `faq_items.revision` sobe um a cada escrita. Toda escrita
+  num item existente leva `base_revision`; se não for a atual, 409
+  `FAQ_VERSION_CONFLICT` com `current_revision`. É o que impede uma pessoa
+  de sobrescrever a outra, inclusive no rascunho, que é salvo no lugar.
+- **Papéis** (`FAQ_MINIMUM`, em `policy.ts`): ler, criar, salvar, mandar
+  para revisão, devolver para rascunho, descartar a alteração e importar
+  pedem `operator`; publicar, arquivar e desarquivar pedem `admin`. O
+  serviço confere de novo o que a rota já conferiu.
+- **Rotas:** declaradas uma vez em `route-table.ts` (`FAQ_ROUTES`) e
+  montadas duas vezes, por `routes.ts` (organização) e `staff.routes.ts`
+  (staff). Rota nova entra na tabela, nunca num montador só. Detalhe na
+  regra `backend-routes`.
+- **Importação** (`import.ts`, `csv.ts`): CSV ou JSON, até
+  `FAQ_IMPORT_MAX_ITEMS` linhas, com corpo de até 4 MiB só nessa rota.
+  Cada linha é julgada sozinha com as regras da criação. Pergunta
+  repetida (a mesma `question_key` de um item não arquivado ou de uma
+  linha anterior) é pulada. O leitor de CSV é do próprio módulo.
+- **Lote** (`bulk.ts`): `submit`, `publish` ou `archive` em até 500
+  itens, cada um na própria transação. A resposta traz o resultado de
+  cada item.
+- **Teto:** `FAQ_MAX_ITEMS_PER_ORGANIZATION` itens não arquivados (409
+  `FAQ_ITEM_LIMIT`), conferido sob uma trava por organização.
+- **Auditoria:** toda escrita grava um evento por `writeAuditEvent`
+  (`src/shared/audit-trail.ts`), com `entity_type` `faq_item`. A
+  importação grava um evento só, `faq.items_imported`, com `entity_type`
+  `faq_import`. Autores: usuário; parceiro, com o prefixo da chave; pessoa
+  de parceiro, gravada como `partner` com `partner_person_id`; staff, com
+  `staff.` na frente da ação, o id do staff e o motivo; sistema.
+- **Contrato:** componentes `Faq*` no OpenAPI. O teste
+  `test/unit/openapi-faq-contract.test.ts` lê `FAQ_ROUTES` e falha quando
+  uma rota não está declarada nos dois prefixos ou quando um formato
+  diverge do contrato.

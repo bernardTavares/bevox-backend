@@ -1,0 +1,544 @@
+/**
+ * Unit — the FAQ's wire formats (src/modules/faq/schemas.ts): the rules of
+ * every input (limits at both edges, trimming, unknown keys, the patch's
+ * base version and fields, clearing with null, duplicate keywords) and the
+ * `to*` functions that build the answers from repository rows (a date as
+ * text or as a Date leaves as the same ISO string; a row that does not fit
+ * is an error). No database.
+ */
+import { describe, expect, it } from "vitest";
+
+import type {
+  FaqItemRow,
+  FaqItemSummaryRow,
+  FaqItemView,
+  FaqVersionRow,
+} from "@/modules/faq/repository.js";
+import {
+  checkFaqInput,
+  faqBaseRevisionSchema,
+  faqItemCreateSchema,
+  faqItemPatchSchema,
+  faqItemStateOf,
+  faqListQuerySchema,
+  toFaqCategories,
+  toFaqItem,
+  toFaqItemPage,
+  toFaqItemSummary,
+  toFaqSummary,
+  toFaqVersion,
+  toFaqVersionList,
+} from "@/modules/faq/schemas.js";
+
+const ORG = "01890a5d-ac96-774b-bcce-b302099ab000";
+const ITEM = "01890a5d-ac96-774b-bcce-b302099ab001";
+const V1 = "01890a5d-ac96-774b-bcce-b302099ab002";
+const V2 = "01890a5d-ac96-774b-bcce-b302099ab003";
+const USER_ID = "01890a5d-ac96-774b-bcce-b302099ab004";
+
+const QUESTION = "What are your opening hours?";
+const ANSWER = "We open at nine.";
+
+const ISO = "2026-03-01T12:30:45.123Z";
+const PG_TEXT = "2026-03-01 12:30:45.123+00";
+
+function parses(schema: { safeParse: (v: unknown) => { success: boolean } }, value: unknown) {
+  return schema.safeParse(value).success;
+}
+
+/** The error `fn` throws, or null. */
+function thrown(fn: () => unknown): { name?: string; code?: string; details?: unknown } | null {
+  try {
+    fn();
+  } catch (err) {
+    return err as { name?: string; code?: string; details?: unknown };
+  }
+  return null;
+}
+
+// ----- Inputs -----
+
+describe("faqItemCreateSchema", () => {
+  it("needs only the question", () => {
+    expect(faqItemCreateSchema.parse({ question: QUESTION })).toEqual({ question: QUESTION });
+  });
+
+  it("takes every field", () => {
+    const value = {
+      question: QUESTION,
+      answer: ANSWER,
+      category: "Hours",
+      keywords: ["hours", "open"],
+      sensitive: true,
+    };
+    expect(faqItemCreateSchema.parse(value)).toEqual(value);
+  });
+
+  it("refuses a missing question", () => {
+    expect(parses(faqItemCreateSchema, { answer: ANSWER })).toBe(false);
+  });
+
+  it("refuses an unknown key", () => {
+    expect(parses(faqItemCreateSchema, { question: QUESTION, status: "published" })).toBe(false);
+  });
+
+  it("trims every text, and stores the trimmed text", () => {
+    expect(
+      faqItemCreateSchema.parse({
+        question: `  ${QUESTION}\n`,
+        answer: "\t" + ANSWER + " ",
+        category: " Hours ",
+        keywords: [" hours ", "open\t"],
+      }),
+    ).toEqual({
+      question: QUESTION,
+      answer: ANSWER,
+      category: "Hours",
+      keywords: ["hours", "open"],
+    });
+  });
+
+  it("refuses a text that is empty after trimming", () => {
+    expect(parses(faqItemCreateSchema, { question: "   " })).toBe(false);
+    expect(parses(faqItemCreateSchema, { question: QUESTION, answer: " \n " })).toBe(false);
+    expect(parses(faqItemCreateSchema, { question: QUESTION, category: "\t" })).toBe(false);
+    expect(parses(faqItemCreateSchema, { question: QUESTION, keywords: [" "] })).toBe(false);
+  });
+
+  it("question: 1 to 500 characters, measured after trimming", () => {
+    expect(parses(faqItemCreateSchema, { question: "a" })).toBe(true);
+    expect(parses(faqItemCreateSchema, { question: "a".repeat(500) })).toBe(true);
+    expect(parses(faqItemCreateSchema, { question: `  ${"a".repeat(500)}  ` })).toBe(true);
+    expect(parses(faqItemCreateSchema, { question: "a".repeat(501) })).toBe(false);
+    expect(parses(faqItemCreateSchema, { question: "" })).toBe(false);
+  });
+
+  it("answer: 1 to 4000 characters", () => {
+    expect(parses(faqItemCreateSchema, { question: QUESTION, answer: "a" })).toBe(true);
+    expect(parses(faqItemCreateSchema, { question: QUESTION, answer: "a".repeat(4000) })).toBe(
+      true,
+    );
+    expect(parses(faqItemCreateSchema, { question: QUESTION, answer: "a".repeat(4001) })).toBe(
+      false,
+    );
+    expect(parses(faqItemCreateSchema, { question: QUESTION, answer: "" })).toBe(false);
+  });
+
+  it("category: 1 to 80 characters", () => {
+    expect(parses(faqItemCreateSchema, { question: QUESTION, category: "a" })).toBe(true);
+    expect(parses(faqItemCreateSchema, { question: QUESTION, category: "a".repeat(80) })).toBe(
+      true,
+    );
+    expect(parses(faqItemCreateSchema, { question: QUESTION, category: "a".repeat(81) })).toBe(
+      false,
+    );
+  });
+
+  it("keywords: up to 20, each 1 to 60 characters", () => {
+    const twenty = Array.from({ length: 20 }, (_, i) => `keyword${i}`);
+    expect(parses(faqItemCreateSchema, { question: QUESTION, keywords: [] })).toBe(true);
+    expect(parses(faqItemCreateSchema, { question: QUESTION, keywords: twenty })).toBe(true);
+    expect(
+      parses(faqItemCreateSchema, { question: QUESTION, keywords: [...twenty, "keyword20"] }),
+    ).toBe(false);
+    expect(parses(faqItemCreateSchema, { question: QUESTION, keywords: ["a".repeat(60)] })).toBe(
+      true,
+    );
+    expect(parses(faqItemCreateSchema, { question: QUESTION, keywords: ["a".repeat(61)] })).toBe(
+      false,
+    );
+    expect(parses(faqItemCreateSchema, { question: QUESTION, keywords: [""] })).toBe(false);
+  });
+
+  it("keywords: no duplicates, compared trimmed and case-insensitively", () => {
+    expect(parses(faqItemCreateSchema, { question: QUESTION, keywords: ["hours", "Hours "] })).toBe(
+      false,
+    );
+    expect(parses(faqItemCreateSchema, { question: QUESTION, keywords: ["hours", "open"] })).toBe(
+      true,
+    );
+  });
+
+  it("sensitive: a boolean only", () => {
+    expect(parses(faqItemCreateSchema, { question: QUESTION, sensitive: false })).toBe(true);
+    expect(parses(faqItemCreateSchema, { question: QUESTION, sensitive: "yes" })).toBe(false);
+  });
+
+  it("the question cannot be null", () => {
+    expect(parses(faqItemCreateSchema, { question: null })).toBe(false);
+  });
+});
+
+describe("faqItemPatchSchema", () => {
+  it("needs base_revision and at least one field", () => {
+    expect(parses(faqItemPatchSchema, { base_revision: 3, answer: ANSWER })).toBe(true);
+    expect(parses(faqItemPatchSchema, { base_revision: 3 })).toBe(false);
+    expect(parses(faqItemPatchSchema, { answer: ANSWER })).toBe(false);
+  });
+
+  it("base_revision must be an integer of at least 1", () => {
+    expect(parses(faqItemPatchSchema, { base_revision: 1, answer: ANSWER })).toBe(true);
+    expect(parses(faqItemPatchSchema, { base_revision: 0, answer: ANSWER })).toBe(false);
+    expect(parses(faqItemPatchSchema, { base_revision: 1.5, answer: ANSWER })).toBe(false);
+    expect(parses(faqItemPatchSchema, { base_revision: "3", answer: ANSWER })).toBe(false);
+    // The old token is an unknown key now.
+    expect(parses(faqItemPatchSchema, { base_version_id: V1, answer: ANSWER })).toBe(false);
+  });
+
+  it("null clears the answer and the category", () => {
+    expect(faqItemPatchSchema.parse({ base_revision: 3, answer: null, category: null })).toEqual({
+      base_revision: 3,
+      answer: null,
+      category: null,
+    });
+  });
+
+  it("the question cannot be null", () => {
+    expect(parses(faqItemPatchSchema, { base_revision: 3, question: null })).toBe(false);
+  });
+
+  it("keywords and sensitive cannot be null", () => {
+    expect(parses(faqItemPatchSchema, { base_revision: 3, keywords: null })).toBe(false);
+    expect(parses(faqItemPatchSchema, { base_revision: 3, sensitive: null })).toBe(false);
+  });
+
+  it("refuses an unknown key", () => {
+    expect(parses(faqItemPatchSchema, { base_revision: 3, answer: ANSWER, state: "x" })).toBe(
+      false,
+    );
+  });
+
+  it("applies the field rules: trimmed, limits, duplicates", () => {
+    expect(faqItemPatchSchema.parse({ base_revision: 3, question: ` ${QUESTION} ` })).toEqual({
+      base_revision: 3,
+      question: QUESTION,
+    });
+    expect(parses(faqItemPatchSchema, { base_revision: 3, question: "a".repeat(501) })).toBe(false);
+    expect(parses(faqItemPatchSchema, { base_revision: 3, answer: "  " })).toBe(false);
+    expect(parses(faqItemPatchSchema, { base_revision: 3, keywords: ["A", "a"] })).toBe(false);
+  });
+
+  it("sensitive: false alone is a field to change", () => {
+    expect(parses(faqItemPatchSchema, { base_revision: 3, sensitive: false })).toBe(true);
+  });
+});
+
+describe("faqBaseRevisionSchema", () => {
+  it("takes base_revision only, an integer of at least 1", () => {
+    expect(faqBaseRevisionSchema.parse({ base_revision: 1 })).toEqual({ base_revision: 1 });
+    expect(faqBaseRevisionSchema.parse({ base_revision: 42 })).toEqual({ base_revision: 42 });
+    expect(parses(faqBaseRevisionSchema, {})).toBe(false);
+    expect(parses(faqBaseRevisionSchema, { base_revision: 1, reason: "x" })).toBe(false);
+    expect(parses(faqBaseRevisionSchema, { base_revision: 0 })).toBe(false);
+    expect(parses(faqBaseRevisionSchema, { base_revision: -1 })).toBe(false);
+    expect(parses(faqBaseRevisionSchema, { base_revision: 2.5 })).toBe(false);
+    expect(parses(faqBaseRevisionSchema, { base_revision: "1" })).toBe(false);
+    expect(parses(faqBaseRevisionSchema, { base_version_id: V1 })).toBe(false);
+  });
+});
+
+describe("faqListQuerySchema", () => {
+  it("every filter is optional", () => {
+    expect(faqListQuerySchema.parse({})).toEqual({});
+  });
+
+  it("takes the known values of status, pending_state and source", () => {
+    expect(
+      faqListQuerySchema.parse({
+        status: "archived",
+        pending_state: "in_review",
+        source: "import",
+        category: "Hours",
+        q: "hours",
+      }),
+    ).toEqual({
+      status: "archived",
+      pending_state: "in_review",
+      source: "import",
+      category: "Hours",
+      q: "hours",
+    });
+    expect(parses(faqListQuerySchema, { status: "superseded" })).toBe(false);
+    expect(parses(faqListQuerySchema, { pending_state: "published" })).toBe(false);
+    expect(parses(faqListQuerySchema, { source: "email" })).toBe(false);
+  });
+
+  it("q: 1 to 200 characters, trimmed", () => {
+    expect(parses(faqListQuerySchema, { q: "a".repeat(200) })).toBe(true);
+    expect(parses(faqListQuerySchema, { q: "a".repeat(201) })).toBe(false);
+    expect(parses(faqListQuerySchema, { q: "  " })).toBe(false);
+    expect(faqListQuerySchema.parse({ q: " 50% " })).toEqual({ q: "50%" });
+  });
+
+  it("leaves page and per_page to the pagination schema", () => {
+    expect(faqListQuerySchema.parse({ page: "2", per_page: "10" })).toEqual({});
+  });
+});
+
+describe("checkFaqInput", () => {
+  it("returns the parsed value", () => {
+    expect(checkFaqInput(faqItemCreateSchema, { question: ` ${QUESTION}` })).toEqual({
+      question: QUESTION,
+    });
+  });
+
+  it("throws INVALID_INPUT naming the field at fault", () => {
+    const err = thrown(() => checkFaqInput(faqItemCreateSchema, { question: "" }));
+    expect(err?.name).toBe("AppError");
+    expect(err?.code).toBe("INVALID_INPUT");
+    expect(err?.details).toEqual({ field: "question" });
+  });
+});
+
+// ----- Answers -----
+
+function version(overrides: Partial<FaqVersionRow> = {}): FaqVersionRow {
+  return {
+    id: V1,
+    item_id: ITEM,
+    organization_id: ORG,
+    number: 1,
+    state: "published",
+    question: QUESTION,
+    question_key: "what are your opening hours?",
+    answer: ANSWER,
+    category: "Hours",
+    keywords: ["hours"],
+    sensitive: false,
+    created_by_type: "user",
+    created_by_id: USER_ID,
+    created_at: new Date(ISO),
+    updated_at: new Date(ISO),
+    submitted_at: null,
+    submitted_by_type: null,
+    submitted_by_id: null,
+    published_at: new Date(ISO),
+    published_by_type: "user",
+    published_by_id: USER_ID,
+    ...overrides,
+  };
+}
+
+function itemRow(overrides: Partial<FaqItemRow> = {}): FaqItemRow {
+  return {
+    id: ITEM,
+    organization_id: ORG,
+    source: "form",
+    archived_at: null,
+    archived_by_type: null,
+    archived_by_id: null,
+    revision: 4,
+    created_by_type: "user",
+    created_by_id: USER_ID,
+    created_at: new Date(ISO),
+    updated_at: new Date(ISO),
+    ...overrides,
+  };
+}
+
+/** A row as the driver could hand it: dates as text. */
+function asText<T extends object>(row: T): T {
+  const out: Record<string, unknown> = { ...(row as unknown as Record<string, unknown>) };
+  for (const [key, value] of Object.entries(out)) {
+    if (value instanceof Date) out[key] = PG_TEXT;
+  }
+  return out as unknown as T;
+}
+
+describe("toFaqVersion", () => {
+  it("leaves only the declared fields, dates as ISO strings", () => {
+    expect(toFaqVersion(version())).toEqual({
+      id: V1,
+      number: 1,
+      state: "published",
+      question: QUESTION,
+      answer: ANSWER,
+      category: "Hours",
+      keywords: ["hours"],
+      sensitive: false,
+      created_by: { type: "user", id: USER_ID },
+      created_at: ISO,
+      updated_at: ISO,
+      submitted_at: null,
+      published_at: ISO,
+    });
+  });
+
+  it("a date given as the driver's text leaves as the same ISO string as a Date", () => {
+    expect(toFaqVersion(asText(version()))).toEqual(toFaqVersion(version()));
+    expect(toFaqVersion(asText(version())).created_at).toBe(ISO);
+  });
+
+  it("a system author has no id", () => {
+    expect(
+      toFaqVersion(version({ created_by_type: "system", created_by_id: null })).created_by,
+    ).toEqual({ type: "system", id: null });
+  });
+
+  it("a row that does not fit is an error, not a silent pass", () => {
+    const bad = version({ state: "bogus" as FaqVersionRow["state"] });
+    const err = thrown(() => toFaqVersion(bad));
+    expect(err?.code).toBe("INTERNAL");
+    const badDate = version({ created_at: "not a date" as unknown as Date });
+    expect(thrown(() => toFaqVersion(badDate))?.code).toBe("INTERNAL");
+    const badAuthor = version({ created_by_type: "cli" as FaqVersionRow["created_by_type"] });
+    expect(thrown(() => toFaqVersion(badAuthor))?.code).toBe("INTERNAL");
+  });
+});
+
+describe("faqItemStateOf and toFaqItem", () => {
+  const published = version();
+  const pending = version({
+    id: V2,
+    number: 2,
+    state: "in_review",
+    answer: null,
+    published_at: null,
+    published_by_type: null,
+    published_by_id: null,
+    submitted_at: new Date(ISO),
+    submitted_by_type: "user",
+    submitted_by_id: USER_ID,
+  });
+  const view: FaqItemView = { item: itemRow(), published, pending, latest: pending };
+
+  it("builds what the rules need from a view", () => {
+    expect(faqItemStateOf(view)).toEqual({
+      itemId: ITEM,
+      archived: false,
+      published: { id: V1 },
+      pending: { id: V2, state: "in_review", answer: null },
+      latest: { id: V2 },
+      revision: 4,
+    });
+  });
+
+  it("builds the item with its status, head, published and pending versions", () => {
+    const item = toFaqItem(view);
+    expect(item).toMatchObject({
+      id: ITEM,
+      organization_id: ORG,
+      source: "form",
+      status: "published",
+      has_pending_change: true,
+      pending_state: "in_review",
+      head_version_id: V2,
+      revision: 4,
+      archived_at: null,
+      created_at: ISO,
+      updated_at: ISO,
+    });
+    expect(item.published?.id).toBe(V1);
+    expect(item.pending?.id).toBe(V2);
+    expect(item.pending?.submitted_at).toBe(ISO);
+  });
+
+  it("an archived item: archived, its head the latest version", () => {
+    const latest = version({ state: "superseded" });
+    const archived: FaqItemView = {
+      item: itemRow({ archived_at: new Date(ISO), archived_by_type: "user" }),
+      published: null,
+      pending: null,
+      latest,
+    };
+    expect(toFaqItem(archived)).toMatchObject({
+      status: "archived",
+      has_pending_change: false,
+      pending_state: null,
+      head_version_id: V1,
+      published: null,
+      pending: null,
+      archived_at: ISO,
+    });
+  });
+
+  it("dates as text give the same answer", () => {
+    const textView: FaqItemView = {
+      item: asText(itemRow()),
+      published: asText(published),
+      pending: asText(pending),
+      latest: asText(pending),
+    };
+    expect(toFaqItem(textView)).toEqual(toFaqItem(view));
+  });
+
+  it("an item row that does not fit is an error", () => {
+    const bad: FaqItemView = {
+      ...view,
+      item: itemRow({ source: "email" as FaqItemRow["source"] }),
+    };
+    expect(thrown(() => toFaqItem(bad))?.code).toBe("INTERNAL");
+    const badRevision: FaqItemView = { ...view, item: itemRow({ revision: Number.NaN }) };
+    expect(thrown(() => toFaqItem(badRevision))?.code).toBe("INTERNAL");
+  });
+});
+
+describe("toFaqItemSummary and toFaqItemPage", () => {
+  const row: FaqItemSummaryRow = {
+    id: ITEM,
+    organization_id: ORG,
+    source: "import",
+    status: "draft",
+    has_pending_change: false,
+    pending_state: "draft",
+    head_version_id: V1,
+    question: QUESTION,
+    category: null,
+    sensitive: true,
+    revision: 2,
+    updated_at: new Date(ISO),
+  };
+
+  it("leaves the declared fields only", () => {
+    expect(toFaqItemSummary(row)).toEqual({
+      id: ITEM,
+      status: "draft",
+      has_pending_change: false,
+      pending_state: "draft",
+      source: "import",
+      head_version_id: V1,
+      revision: 2,
+      updated_at: ISO,
+      question: QUESTION,
+      category: null,
+      sensitive: true,
+    });
+    expect(toFaqItemSummary(asText(row))).toEqual(toFaqItemSummary(row));
+  });
+
+  it("wraps the page in the paginated envelope", () => {
+    expect(toFaqItemPage([row], 2, 10, 11)).toEqual({
+      data: [toFaqItemSummary(row)],
+      pagination: { page: 2, per_page: 10, total: 11, total_pages: 2 },
+    });
+    expect(toFaqItemPage([], 1, 20, 0).pagination.total_pages).toBe(1);
+  });
+
+  it("a summary row that does not fit is an error", () => {
+    const bad = { ...row, status: "superseded" } as unknown as FaqItemSummaryRow;
+    expect(thrown(() => toFaqItemSummary(bad))?.code).toBe("INTERNAL");
+  });
+});
+
+describe("toFaqVersionList, toFaqCategories, toFaqSummary", () => {
+  it("lists the versions", () => {
+    expect(toFaqVersionList([version()])).toEqual({ versions: [toFaqVersion(version())] });
+  });
+
+  it("lists the categories", () => {
+    expect(toFaqCategories(["Billing", "Hours"])).toEqual({ categories: ["Billing", "Hours"] });
+  });
+
+  it("counts, as integers", () => {
+    const counts = {
+      draft: 1,
+      in_review: 2,
+      published: 3,
+      archived: 4,
+      with_pending_change: 1,
+      pending_in_review: 2,
+    };
+    expect(toFaqSummary(counts)).toEqual(counts);
+    expect(thrown(() => toFaqSummary({ ...counts, draft: 1.5 }))?.code).toBe("INTERNAL");
+  });
+});

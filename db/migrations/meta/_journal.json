@@ -204,6 +204,20 @@
       "when": 1796996548824,
       "tag": "0028_partners_organizations",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1797079685677,
+      "tag": "0029_faq_core",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1797082234395,
+      "tag": "0030_faq_item_revision",
+      "breakpoints": true
     }
   ]
 }
