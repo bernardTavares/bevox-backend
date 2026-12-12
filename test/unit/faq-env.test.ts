@@ -3,8 +3,9 @@ import { describe, expect, it } from "vitest";
 import { EnvValidationError, loadEnv } from "@/config/env.js";
 
 /**
- * The FAQ limits: how many non-archived items an organization may hold, and
- * how many items one import may carry. Integers with bounds and defaults.
+ * The FAQ limits: how many non-archived items an organization may hold, how
+ * many items one import may carry, and for how many hours the text of an
+ * unanswered search is kept. Integers with bounds and defaults.
  */
 
 const base = {
@@ -57,6 +58,21 @@ describe("env schema — FAQ limits", () => {
     }
     for (const value of ["0", "5001", "2.5", "many"]) {
       expect(issuePaths({ FAQ_IMPORT_MAX_ITEMS: value }), value).toContain("FAQ_IMPORT_MAX_ITEMS");
+    }
+  });
+
+  it("the text of an unanswered search is kept 24 hours by default", () => {
+    expect(load({}).FAQ_UNANSWERED_TEXT_HOURS).toBe(24);
+    expect(load({ FAQ_UNANSWERED_TEXT_HOURS: " " }).FAQ_UNANSWERED_TEXT_HOURS).toBe(24);
+  });
+
+  it("the hours go from 1 to 168 (one week), whole", () => {
+    expect(load({ FAQ_UNANSWERED_TEXT_HOURS: "1" }).FAQ_UNANSWERED_TEXT_HOURS).toBe(1);
+    expect(load({ FAQ_UNANSWERED_TEXT_HOURS: "168" }).FAQ_UNANSWERED_TEXT_HOURS).toBe(168);
+    for (const value of ["0", "169", "-1", "1.5", "a day"]) {
+      expect(issuePaths({ FAQ_UNANSWERED_TEXT_HOURS: value }), value).toContain(
+        "FAQ_UNANSWERED_TEXT_HOURS",
+      );
     }
   });
 });

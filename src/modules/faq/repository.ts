@@ -121,6 +121,20 @@ export interface FaqVersionFields {
   sensitive: boolean;
 }
 
+/**
+ * One search of the knowledge base that found nothing, as the waiting line
+ * (`faq_unanswered`) stores it. `queryText` is customer speech.
+ */
+export interface FaqUnansweredInsert {
+  id: string;
+  organizationId: string;
+  executionId: string;
+  conversationId: string | null;
+  mode: "auto" | "tool";
+  queryText: string;
+  bestScore: number | null;
+}
+
 // ----- Row conversion -----
 
 function asDate(value: unknown): Date {
@@ -680,4 +694,32 @@ export async function summarizeFaq(
     with_pending_change: Number(r["with_pending_change"] ?? 0),
     pending_in_review: Number(r["pending_in_review"] ?? 0),
   };
+}
+
+// ----- Unanswered searches -----
+
+/**
+ * Puts searches that found nothing in the waiting line, one `waiting` row
+ * each, in one statement. An empty list sends nothing to the database.
+ *
+ * The text of a search is customer speech and travels as a query parameter:
+ * a caller that logs a failure of this write logs its SQLSTATE, never the
+ * error itself.
+ */
+export async function insertFaqUnanswered(
+  db: FaqDbOrTx,
+  rows: readonly FaqUnansweredInsert[],
+): Promise<void> {
+  if (rows.length === 0) return;
+  const values = rows.map(
+    (r) =>
+      sql`(${r.id}, ${r.organizationId}, ${r.executionId}, ${r.conversationId}, ${r.mode},
+           ${r.queryText}, ${r.bestScore}, 'waiting')`,
+  );
+  await db.execute(
+    sql`INSERT INTO faq_unanswered
+          (id, organization_id, execution_id, conversation_id, mode, query_text, best_score,
+           status)
+        VALUES ${sql.join(values, sql`, `)}`,
+  );
 }

@@ -109,6 +109,64 @@ export const ProposalSchema = z.object({
   idempotency_key: z.string().min(1),
 });
 
+export const KNOWLEDGE_GAP_MODES = ["auto", "tool"] as const;
+
+/** Most searches without a result one `/complete` carries, and one execution stores. */
+export const MAX_KNOWLEDGE_GAPS = 5;
+
+export const KNOWLEDGE_GAP_QUERY_MAX_LENGTH = 1000;
+
+/**
+ * One search of the knowledge base that found nothing during the execution:
+ * an item of `CompletePayload.knowledge_gaps` (harness contract 1.3.0).
+ * `mode` says where the search came from (`auto`: the automatic lookup of an
+ * agent profile; `tool`: a call of the `search-faq` tool) and `best_score` is
+ * the best similarity the search saw, or null when it saw none.
+ *
+ * `query` is customer speech. It is stored in the FAQ's waiting line
+ * (`faq_unanswered`) and nowhere else: never in a log line, an audit event,
+ * an error or the execution's stored result.
+ *
+ * A key the contract does not declare is dropped, not refused, so a newer
+ * harness does not break. test/unit/harness-contract-types.test.ts keeps the
+ * type equal to the contract.
+ */
+export const KnowledgeGapSchema = z.object({
+  mode: z.enum(KNOWLEDGE_GAP_MODES),
+  query: z.string().min(1).max(KNOWLEDGE_GAP_QUERY_MAX_LENGTH),
+  best_score: z.number().nullable(),
+});
+
+export type KnowledgeGap = z.infer<typeof KnowledgeGapSchema>;
+
+/**
+ * Reads `knowledge_gaps` of a `/complete` body (harness contract 1.3.0)
+ * without ever refusing it. It never throws:
+ *
+ *  - anything that is not a list gives no gap;
+ *  - each item is judged on its own with `KnowledgeGapSchema`, and one that
+ *    fails is dropped while the others are kept. A `query` over 1000
+ *    characters is dropped, not cut: a cut text would no longer be what the
+ *    customer asked;
+ *  - an item whose `query` carries a NUL character is dropped too: Postgres
+ *    refuses it in text, and it would fail the insert of the others;
+ *  - the first five valid items are kept, in the order received.
+ */
+export function parseKnowledgeGaps(raw: unknown): KnowledgeGap[] {
+  const gaps: KnowledgeGap[] = [];
+  if (!Array.isArray(raw)) return gaps;
+  try {
+    for (const item of raw) {
+      if (gaps.length >= MAX_KNOWLEDGE_GAPS) break;
+      const parsed = KnowledgeGapSchema.safeParse(item);
+      if (parsed.success && !parsed.data.query.includes("\u0000")) gaps.push(parsed.data);
+    }
+  } catch {
+    // A value that cannot be read gives the gaps read before it.
+  }
+  return gaps;
+}
+
 /**
  * `/complete` body (PRD §10.4). The tenant field is `organization_id`
  * (ADR-019); `.passthrough()` keeps it available and the route reads it
@@ -141,6 +199,11 @@ export const CompleteCallbackSchema = z
       completion_tokens: z.number().int().nonnegative(),
     }),
     proposals: z.array(ProposalSchema).optional(),
+    // Searches of the knowledge base that found nothing (contract 1.3.0).
+    // `unknown` on purpose: whatever this field holds, it never makes the
+    // callback fail. The route reads it with `parseKnowledgeGaps`, which
+    // judges each item on its own.
+    knowledge_gaps: z.unknown().optional(),
   })
   .passthrough();
 

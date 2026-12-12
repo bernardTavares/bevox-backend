@@ -140,6 +140,9 @@ const baseSchema = z.object({
   // items one import may carry.
   FAQ_MAX_ITEMS_PER_ORGANIZATION: boundedInt(1, 100_000, 2000),
   FAQ_IMPORT_MAX_ITEMS: boundedInt(1, 5000, 500),
+  // How many hours the text of a search that found nothing is kept in the
+  // FAQ's waiting line (`faq_unanswered`). The text is customer speech.
+  FAQ_UNANSWERED_TEXT_HOURS: boundedInt(1, 168, 24),
 
   // Google Calendar (C2 — integração calendar provider).
   GOOGLE_CLIENT_ID: optionalString,
