@@ -1,7 +1,8 @@
 /**
- * The organization's audit trail: one place that turns an author into an
- * `audit_events` row with `entity_type` `organization` and `entity_id` the
- * organization, written in the caller's transaction.
+ * The organization's audit trail: an `audit_events` row with `entity_type`
+ * `organization` and `entity_id` the organization, written in the caller's
+ * transaction. How each author is recorded is the shared audit author's rule
+ * (`src/shared/audit-trail.ts`):
  *
  * | Author  | actor_type | actor_id         | added to after_json   |
  * |---------|------------|------------------|-----------------------|
@@ -18,9 +19,7 @@
  * prefix is ever recorded: never a key, a token or a secret.
  */
 
-import { sql } from "drizzle-orm";
-
-import { uuidv7 } from "@/shared/uuid.js";
+import { toAuditRow, writeAuditEvent, type AuditEventInput } from "@/shared/audit-trail.js";
 
 import type { OrganizationAuthor } from "./policy.js";
 import type { OrganizationDbOrTx } from "./repository.js";
@@ -48,32 +47,17 @@ export interface OrganizationAuditRow {
   after_json: Json | null;
 }
 
-function actorOf(author: OrganizationAuthor): {
-  actor_type: OrganizationAuditRow["actor_type"];
-  actor_id: string | null;
-  actionPrefix: string;
-  data: Json;
-} {
-  switch (author.kind) {
-    case "partner":
-      return {
-        actor_type: "partner",
-        actor_id: author.partnerId,
-        actionPrefix: "",
-        data: { credential_prefix: author.credentialPrefix },
-      };
-    case "user":
-      return { actor_type: "user", actor_id: author.userId, actionPrefix: "", data: {} };
-    case "staff":
-      return {
-        actor_type: "user",
-        actor_id: null,
-        actionPrefix: "staff.",
-        data: { actor_staff_id: author.staffId },
-      };
-    case "cli":
-      return { actor_type: "system", actor_id: null, actionPrefix: "", data: { via: "cli" } };
-  }
+/** The shared event of an organization's own change. */
+function organizationEvent(event: OrganizationAuditEvent): AuditEventInput {
+  return {
+    organizationId: event.organizationId,
+    entityType: "organization",
+    entityId: event.organizationId,
+    action: event.action,
+    reason: event.reason,
+    before: event.before,
+    after: event.after,
+  };
 }
 
 /** Pure: the audit row of this event by this author. */
@@ -81,20 +65,8 @@ export function toOrganizationAuditRow(
   event: OrganizationAuditEvent,
   author: OrganizationAuthor,
 ): OrganizationAuditRow {
-  const actor = actorOf(author);
-  const after =
-    event.after || Object.keys(actor.data).length > 0 ? { ...event.after, ...actor.data } : null;
-  return {
-    organization_id: event.organizationId,
-    entity_type: "organization",
-    entity_id: event.organizationId,
-    action: `${actor.actionPrefix}${event.action}`,
-    actor_type: actor.actor_type,
-    actor_id: actor.actor_id,
-    reason_text: event.reason ?? null,
-    before_json: event.before ?? null,
-    after_json: after,
-  };
+  const row = toAuditRow(organizationEvent(event), author);
+  return { ...row, entity_type: "organization", entity_id: event.organizationId };
 }
 
 /** Writes the event in the given transaction (or database handle). */
@@ -103,16 +75,7 @@ export async function writeOrganizationAudit(
   event: OrganizationAuditEvent,
   author: OrganizationAuthor,
 ): Promise<void> {
-  const row = toOrganizationAuditRow(event, author);
-  const json = (value: Json | null) => (value === null ? null : JSON.stringify(value));
-  await db.execute(
-    sql`INSERT INTO audit_events
-          (id, organization_id, entity_type, entity_id, action, actor_type,
-           actor_id, reason_text, before_json, after_json)
-        VALUES (${uuidv7()}, ${row.organization_id}, ${row.entity_type}, ${row.entity_id},
-                ${row.action}, ${row.actor_type}, ${row.actor_id}, ${row.reason_text},
-                ${json(row.before_json)}::jsonb, ${json(row.after_json)}::jsonb)`,
-  );
+  await writeAuditEvent(db, organizationEvent(event), author);
 }
 
 /**

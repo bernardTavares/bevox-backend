@@ -185,6 +185,10 @@ components:
                 - ORGANIZATION_DISABLED
                 - ORGANIZATION_STATUS_FORBIDDEN
                 - PARTNER_ORGANIZATION_LIMIT
+                - FAQ_VERSION_CONFLICT
+                - FAQ_INVALID_STATE
+                - FAQ_ANSWER_REQUIRED
+                - FAQ_ITEM_LIMIT
             message:
               type: string
             details:

@@ -136,6 +136,11 @@ const baseSchema = z.object({
   // Requests per minute per partner key on the partner routes.
   PARTNER_RATE_LIMIT_PER_MINUTE: boundedInt(1, 10_000, 120),
 
+  // FAQ: how many non-archived items an organization may hold, and how many
+  // items one import may carry.
+  FAQ_MAX_ITEMS_PER_ORGANIZATION: boundedInt(1, 100_000, 2000),
+  FAQ_IMPORT_MAX_ITEMS: boundedInt(1, 5000, 500),
+
   // Google Calendar (C2 — integração calendar provider).
   GOOGLE_CLIENT_ID: optionalString,
   GOOGLE_CLIENT_SECRET: optionalString,

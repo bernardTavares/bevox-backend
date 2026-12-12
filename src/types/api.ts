@@ -6772,6 +6772,10 @@ export interface components {
                  * @example ORGANIZATION_DISABLED
                  * @example ORGANIZATION_STATUS_FORBIDDEN
                  * @example PARTNER_ORGANIZATION_LIMIT
+                 * @example FAQ_VERSION_CONFLICT
+                 * @example FAQ_INVALID_STATE
+                 * @example FAQ_ANSWER_REQUIRED
+                 * @example FAQ_ITEM_LIMIT
                  */
                 code: string;
                 message: string;

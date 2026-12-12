@@ -35,6 +35,7 @@ import executionToken, {
 } from "@/plugins/execution-token.js";
 import idempotency from "@/plugins/idempotency.js";
 import organizationActor from "@/plugins/organization-actor.js";
+import organizationRole from "@/plugins/organization-role.js";
 import partnerAuth from "@/plugins/partner-auth.js";
 import rateLimit from "@/plugins/rate-limit.js";
 import staffAuth from "@/plugins/staff-auth.js";
@@ -151,6 +152,8 @@ export async function buildServer(): Promise<FastifyInstance> {
   await app.register(embedServiceAuth);
   await app.register(executionToken);
   await app.register(organizationScope);
+  // After the actor and scope guards it follows in a route's preHandler list.
+  await app.register(organizationRole);
   await app.register(idempotency);
 
   // Task 6: wire the execution-token plugin DB seam — token hash →

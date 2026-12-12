@@ -25,6 +25,10 @@ export const ERROR_CODES = [
   "PARTNER_ORGANIZATION_LIMIT",
   "ORGANIZATION_DISABLED",
   "ORGANIZATION_NOT_ACTIVE",
+  "FAQ_VERSION_CONFLICT",
+  "FAQ_INVALID_STATE",
+  "FAQ_ANSWER_REQUIRED",
+  "FAQ_ITEM_LIMIT",
   "INTERNAL",
 ] as const;
 
@@ -49,6 +53,10 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   PARTNER_ORGANIZATION_LIMIT: 409,
   ORGANIZATION_DISABLED: 403,
   ORGANIZATION_NOT_ACTIVE: 409,
+  FAQ_VERSION_CONFLICT: 409,
+  FAQ_INVALID_STATE: 409,
+  FAQ_ANSWER_REQUIRED: 409,
+  FAQ_ITEM_LIMIT: 409,
   INTERNAL: 500,
 };
 
@@ -194,6 +202,38 @@ export const errors = {
       code: "ORGANIZATION_NOT_ACTIVE",
       message: `The organization is ${status}, not active`,
       details: { organization_id: organizationId, status },
+    }),
+
+  /** The FAQ item changed since the caller read it: read it again. */
+  faqVersionConflict: (itemId: string) =>
+    new AppError({
+      code: "FAQ_VERSION_CONFLICT",
+      message: "The item changed since it was read",
+      details: { item_id: itemId },
+    }),
+
+  /** The FAQ item's status does not allow this action. */
+  faqInvalidState: (itemId: string, action: string, status: string) =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: `The action ${action} is not allowed on an item that is ${status}`,
+      details: { item_id: itemId, action, status },
+    }),
+
+  /** The FAQ item has no answer, and this action needs one. */
+  faqAnswerRequired: (itemId: string) =>
+    new AppError({
+      code: "FAQ_ANSWER_REQUIRED",
+      message: "The item needs an answer first",
+      details: { item_id: itemId },
+    }),
+
+  /** The organization already holds as many FAQ items as it may. */
+  faqItemLimit: (limit: number) =>
+    new AppError({
+      code: "FAQ_ITEM_LIMIT",
+      message: `The organization has reached its limit of ${limit} FAQ items`,
+      details: { limit },
     }),
 
   internal: (message: string, cause?: unknown) =>
