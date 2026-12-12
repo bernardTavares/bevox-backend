@@ -1,4 +1,5 @@
 import { z } from "zod";
+
 import { DASHBOARD_WINDOWS } from "./read.schemas.js";
 
 /**
@@ -44,12 +45,20 @@ const uuidFilter = z.string().uuid().optional();
 // ISO 8601 with a UTC offset or "Z".
 const dateFilter = z.string().datetime({ offset: true }).optional();
 
+/**
+ * Every author the audit trail records (`audit_actor_type` in the database).
+ * The build of `src` does not reach the schema, so the list is repeated here;
+ * a test compares it with the schema's and with the contract's two enums, so a
+ * new author cannot be recorded without being a filter too.
+ */
+export const AUDIT_ACTOR_TYPES = ["user", "ai", "system", "webhook", "partner"] as const;
+
 export const auditQuerySchema = z.object({
   organization_id: uuidFilter,
   entity_type: z.string().max(80).optional(),
   entity_id: uuidFilter,
   actor_id: uuidFilter,
-  actor_type: z.enum(["user", "ai", "system", "webhook"]).optional(),
+  actor_type: z.enum(AUDIT_ACTOR_TYPES).optional(),
   action: z.string().max(120).optional(),
   date_from: dateFilter,
   date_to: dateFilter,
