@@ -1,0 +1,388 @@
+/**
+ * Unit — the FAQ route table (src/modules/faq/route-table.ts): the fifteen
+ * routes, each once; each route's minimum taken from `FAQ_MINIMUM` for what
+ * it does; writes are POST or PATCH, reads GET; only the import has its own
+ * body limit. Then what each `handle` does with its params, query and body:
+ * parsed with the module's schemas (a bad one throws the Zod error the error
+ * handler turns into a 400, before the service runs), the service called
+ * with the caller, the answer built by the `to*` builder.
+ *
+ * The service, the import and the bulk action are replaced here; the real
+ * ones run in the integration tests.
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ZodError } from "zod";
+
+const svc = vi.hoisted(() => ({
+  listItems: vi.fn(),
+  getItem: vi.fn(),
+  listVersions: vi.fn(),
+  createItem: vi.fn(),
+  saveItem: vi.fn(),
+  transitionItem: vi.fn(),
+  listCategories: vi.fn(),
+  summarize: vi.fn(),
+  importItems: vi.fn(),
+  bulkTransition: vi.fn(),
+}));
+vi.mock("@/modules/faq/service.js", () => ({
+  listItems: svc.listItems,
+  getItem: svc.getItem,
+  listVersions: svc.listVersions,
+  createItem: svc.createItem,
+  saveItem: svc.saveItem,
+  transitionItem: svc.transitionItem,
+  listCategories: svc.listCategories,
+  summarize: svc.summarize,
+}));
+vi.mock("@/modules/faq/import.js", () => ({ importItems: svc.importItems }));
+vi.mock("@/modules/faq/bulk.js", () => ({ bulkTransition: svc.bulkTransition }));
+
+import { FAQ_MINIMUM, type FaqCaller } from "@/modules/faq/policy.js";
+import type { FaqItemView, FaqVersionRow } from "@/modules/faq/repository.js";
+import {
+  FAQ_IMPORT_BODY_LIMIT,
+  FAQ_ROUTES,
+  type FaqRoute,
+  type FaqRouteContext,
+} from "@/modules/faq/route-table.js";
+import { FAQ_BULK_ACTIONS, toFaqItem } from "@/modules/faq/schemas.js";
+
+const ORG = "01890a5d-ac96-774b-bcce-b302099ae000";
+const ITEM = "01890a5d-ac96-774b-bcce-b302099ae001";
+const V1 = "01890a5d-ac96-774b-bcce-b302099ae002";
+const USER_ID = "01890a5d-ac96-774b-bcce-b302099ae003";
+const ISO = "2026-01-02T03:04:05.000Z";
+
+const CALLER: FaqCaller = {
+  author: { kind: "user", userId: USER_ID },
+  atLeast: () => true,
+  reason: null,
+};
+
+/** What each route does, in `FAQ_MINIMUM`'s words; `bulk` is checked on its own. */
+const EXPECTED: ReadonlyArray<
+  readonly [FaqRoute["method"], string, keyof typeof FAQ_MINIMUM | "bulk"]
+> = [
+  ["GET", "/items", "read"],
+  ["POST", "/items", "create"],
+  ["GET", "/items/:item_id", "read"],
+  ["PATCH", "/items/:item_id", "save"],
+  ["POST", "/items/:item_id/submit", "submit"],
+  ["POST", "/items/:item_id/return-to-draft", "return_to_draft"],
+  ["POST", "/items/:item_id/discard-change", "discard_change"],
+  ["POST", "/items/:item_id/publish", "publish"],
+  ["POST", "/items/:item_id/archive", "archive"],
+  ["POST", "/items/:item_id/unarchive", "unarchive"],
+  ["GET", "/items/:item_id/versions", "read"],
+  ["POST", "/items/import", "import"],
+  ["POST", "/items/bulk", "bulk"],
+  ["GET", "/categories", "read"],
+  ["GET", "/summary", "read"],
+];
+
+const key = (r: { method: string; path: string }) => `${r.method} ${r.path}`;
+
+function route(method: FaqRoute["method"], path: string): FaqRoute {
+  const found = FAQ_ROUTES.find((r) => r.method === method && r.path === path);
+  if (!found) throw new Error(`no route ${method} ${path}`);
+  return found;
+}
+
+function ctx(over: Partial<FaqRouteContext> = {}): FaqRouteContext {
+  return { organizationId: ORG, params: {}, query: {}, body: undefined, caller: CALLER, ...over };
+}
+
+function versionRow(over: Partial<FaqVersionRow> = {}): FaqVersionRow {
+  return {
+    id: V1,
+    item_id: ITEM,
+    organization_id: ORG,
+    number: 1,
+    state: "draft",
+    question: "What are your opening hours?",
+    question_key: "what are your opening hours?",
+    answer: null,
+    category: null,
+    keywords: [],
+    sensitive: false,
+    created_by_type: "user",
+    created_by_id: USER_ID,
+    created_at: new Date(ISO),
+    updated_at: new Date(ISO),
+    submitted_at: null,
+    submitted_by_type: null,
+    submitted_by_id: null,
+    published_at: null,
+    published_by_type: null,
+    published_by_id: null,
+    ...over,
+  };
+}
+
+function view(): FaqItemView {
+  const draft = versionRow();
+  return {
+    item: {
+      id: ITEM,
+      organization_id: ORG,
+      source: "form",
+      archived_at: null,
+      archived_by_type: null,
+      archived_by_id: null,
+      revision: 1,
+      created_by_type: "user",
+      created_by_id: USER_ID,
+      created_at: new Date(ISO),
+      updated_at: new Date(ISO),
+    },
+    published: null,
+    pending: draft,
+    latest: draft,
+  };
+}
+
+async function thrown(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => {
+      throw new Error("expected a rejection");
+    },
+    (e: unknown) => e,
+  );
+}
+
+beforeEach(() => {
+  for (const fn of Object.values(svc)) fn.mockReset();
+});
+
+// ----- The table -----
+
+describe("FAQ_ROUTES", () => {
+  it("has exactly the fifteen routes", () => {
+    expect(FAQ_ROUTES.map(key).sort()).toEqual(EXPECTED.map(([m, p]) => `${m} ${p}`).sort());
+  });
+
+  it("repeats no method and path", () => {
+    const keys = FAQ_ROUTES.map(key);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it("takes each route's minimum from FAQ_MINIMUM, for what the route does", () => {
+    for (const [method, path, what] of EXPECTED) {
+      const expected =
+        what === "bulk"
+          ? // The lowest of the bulk actions' minimums: the service checks the action's own.
+            FAQ_BULK_ACTIONS.some((a) => FAQ_MINIMUM[a] === "operator")
+            ? "operator"
+            : "admin"
+          : FAQ_MINIMUM[what];
+      expect(route(method, path).minimum, `${method} ${path}`).toBe(expected);
+    }
+  });
+
+  it("makes every write a POST or a PATCH, and every read a GET", () => {
+    for (const r of FAQ_ROUTES) {
+      if (r.write) expect(["POST", "PATCH"], key(r)).toContain(r.method);
+      else expect(r.method, key(r)).toBe("GET");
+    }
+    const writes = EXPECTED.filter(([m]) => m !== "GET").map(([m, p]) => `${m} ${p}`);
+    expect(
+      FAQ_ROUTES.filter((r) => r.write)
+        .map(key)
+        .sort(),
+    ).toEqual(writes.sort());
+  });
+
+  it("gives only the import its own body limit, 4 MiB", () => {
+    expect(FAQ_IMPORT_BODY_LIMIT).toBe(4_194_304);
+    const limited = FAQ_ROUTES.filter((r) => r.bodyLimit !== undefined);
+    expect(limited.map(key)).toEqual(["POST /items/import"]);
+    expect(limited[0]!.bodyLimit).toBe(FAQ_IMPORT_BODY_LIMIT);
+  });
+
+  it("writes paths after /faq, with Fastify params", () => {
+    for (const r of FAQ_ROUTES) {
+      expect(r.path, key(r)).toMatch(/^\/[a-z-]+(\/(:item_id|[a-z-]+))*$/);
+    }
+  });
+});
+
+// ----- What each route does -----
+
+describe("the item routes", () => {
+  it("POST /items creates from the form and answers 201 with the item", async () => {
+    svc.createItem.mockResolvedValue(view());
+    const body = { question: "What are your opening hours?", answer: "We open at nine." };
+    const res = await route("POST", "/items").handle(ctx({ body }));
+    expect(svc.createItem).toHaveBeenCalledWith(ORG, body, "form", CALLER);
+    expect(res).toEqual({ status: 201, body: toFaqItem(view()) });
+  });
+
+  it("refuses a body with an unknown key before the service runs", async () => {
+    const err = await thrown(
+      route("POST", "/items").handle(ctx({ body: { question: "Q?", extra: 1 } })),
+    );
+    expect(err).toBeInstanceOf(ZodError);
+    expect(svc.createItem).not.toHaveBeenCalled();
+  });
+
+  it("refuses a missing body", async () => {
+    const err = await thrown(route("POST", "/items").handle(ctx({ body: undefined })));
+    expect(err).toBeInstanceOf(ZodError);
+  });
+
+  it("GET /items/:item_id reads the item", async () => {
+    svc.getItem.mockResolvedValue(view());
+    const res = await route("GET", "/items/:item_id").handle(ctx({ params: { item_id: ITEM } }));
+    expect(svc.getItem).toHaveBeenCalledWith(ORG, ITEM, CALLER);
+    expect(res).toEqual({ status: 200, body: toFaqItem(view()) });
+  });
+
+  it("refuses an item id that is not a UUID", async () => {
+    const err = await thrown(
+      route("GET", "/items/:item_id").handle(ctx({ params: { item_id: "not-a-uuid" } })),
+    );
+    expect(err).toBeInstanceOf(ZodError);
+    expect(svc.getItem).not.toHaveBeenCalled();
+  });
+
+  it("PATCH /items/:item_id passes the base revision apart from the fields", async () => {
+    svc.saveItem.mockResolvedValue(view());
+    const res = await route("PATCH", "/items/:item_id").handle(
+      ctx({ params: { item_id: ITEM }, body: { base_revision: 3, answer: "We open at nine." } }),
+    );
+    expect(svc.saveItem).toHaveBeenCalledWith(ORG, ITEM, 3, { answer: "We open at nine." }, CALLER);
+    expect(res.status).toBe(200);
+  });
+
+  it("PATCH refuses a body without a field to change", async () => {
+    const err = await thrown(
+      route("PATCH", "/items/:item_id").handle(
+        ctx({ params: { item_id: ITEM }, body: { base_revision: 3 } }),
+      ),
+    );
+    expect(err).toBeInstanceOf(ZodError);
+  });
+
+  for (const [segment, action] of [
+    ["submit", "submit"],
+    ["return-to-draft", "return_to_draft"],
+    ["discard-change", "discard_change"],
+    ["publish", "publish"],
+    ["archive", "archive"],
+    ["unarchive", "unarchive"],
+  ] as const) {
+    it(`POST /items/:item_id/${segment} is the transition ${action}`, async () => {
+      svc.transitionItem.mockResolvedValue(view());
+      const res = await route("POST", `/items/:item_id/${segment}`).handle(
+        ctx({ params: { item_id: ITEM }, body: { base_revision: 2 } }),
+      );
+      expect(svc.transitionItem).toHaveBeenCalledWith(ORG, ITEM, action, 2, CALLER);
+      expect(res).toEqual({ status: 200, body: toFaqItem(view()) });
+    });
+  }
+
+  it("a transition refuses a body with more than the base revision", async () => {
+    const err = await thrown(
+      route("POST", "/items/:item_id/publish").handle(
+        ctx({ params: { item_id: ITEM }, body: { base_revision: 2, reason: "x" } }),
+      ),
+    );
+    expect(err).toBeInstanceOf(ZodError);
+    expect(svc.transitionItem).not.toHaveBeenCalled();
+  });
+
+  it("GET /items/:item_id/versions lists the versions", async () => {
+    svc.listVersions.mockResolvedValue([versionRow()]);
+    const res = await route("GET", "/items/:item_id/versions").handle(
+      ctx({ params: { item_id: ITEM } }),
+    );
+    expect(svc.listVersions).toHaveBeenCalledWith(ORG, ITEM, CALLER);
+    expect(res.status).toBe(200);
+    expect((res.body as { versions: unknown[] }).versions).toHaveLength(1);
+  });
+});
+
+describe("the list", () => {
+  it("passes the filters and the page, and answers a page", async () => {
+    svc.listItems.mockResolvedValue({ rows: [], total: 0 });
+    const res = await route("GET", "/items").handle(
+      ctx({ query: { status: "draft", q: "hours", page: "2", per_page: "5", other: "x" } }),
+    );
+    expect(svc.listItems).toHaveBeenCalledWith(ORG, { status: "draft", q: "hours" }, 2, 5, CALLER);
+    expect(res).toEqual({
+      status: 200,
+      body: { data: [], pagination: { page: 2, per_page: 5, total: 0, total_pages: 1 } },
+    });
+  });
+
+  it("reads the page as the staff lists do: 1 and 20 by default, at most 100", async () => {
+    svc.listItems.mockResolvedValue({ rows: [], total: 0 });
+    await route("GET", "/items").handle(ctx({ query: {} }));
+    expect(svc.listItems).toHaveBeenLastCalledWith(ORG, {}, 1, 20, CALLER);
+    await route("GET", "/items").handle(ctx({ query: { per_page: "500" } }));
+    expect(svc.listItems).toHaveBeenLastCalledWith(ORG, {}, 1, 100, CALLER);
+  });
+
+  it("refuses a filter out of its list", async () => {
+    const err = await thrown(route("GET", "/items").handle(ctx({ query: { status: "gone" } })));
+    expect(err).toBeInstanceOf(ZodError);
+    expect(svc.listItems).not.toHaveBeenCalled();
+  });
+});
+
+describe("import, bulk, categories and summary", () => {
+  it("POST /items/import passes the parsed body and answers the result", async () => {
+    svc.importItems.mockResolvedValue({ created: 0, skipped: 0, rejected: 0, lines: [] });
+    const body = { format: "csv", content: "question\nWhat are your opening hours?\n" };
+    const res = await route("POST", "/items/import").handle(ctx({ body }));
+    expect(svc.importItems).toHaveBeenCalledWith(ORG, body, CALLER);
+    expect(res).toEqual({
+      status: 200,
+      body: { created: 0, skipped: 0, rejected: 0, lines: [] },
+    });
+  });
+
+  it("POST /items/import refuses an unknown format", async () => {
+    const err = await thrown(
+      route("POST", "/items/import").handle(ctx({ body: { format: "xml", content: "x" } })),
+    );
+    expect(err).toBeInstanceOf(ZodError);
+  });
+
+  it("POST /items/bulk passes the action and the items", async () => {
+    svc.bulkTransition.mockResolvedValue({
+      results: [{ item_id: ITEM, ok: true, error_code: null, revision: 3 }],
+    });
+    const items = [{ item_id: ITEM, base_revision: 2 }];
+    const res = await route("POST", "/items/bulk").handle(
+      ctx({ body: { action: "publish", items } }),
+    );
+    expect(svc.bulkTransition).toHaveBeenCalledWith(ORG, "publish", items, CALLER);
+    expect(res).toEqual({
+      status: 200,
+      body: { results: [{ item_id: ITEM, ok: true, error_code: null, revision: 3 }] },
+    });
+  });
+
+  it("GET /categories and GET /summary", async () => {
+    svc.listCategories.mockResolvedValue(["Hours"]);
+    svc.summarize.mockResolvedValue({
+      draft: 1,
+      in_review: 0,
+      published: 2,
+      archived: 0,
+      with_pending_change: 1,
+      pending_in_review: 0,
+    });
+    expect(await route("GET", "/categories").handle(ctx())).toEqual({
+      status: 200,
+      body: { categories: ["Hours"] },
+    });
+    expect(svc.listCategories).toHaveBeenCalledWith(ORG, CALLER);
+    const summary = await route("GET", "/summary").handle(ctx());
+    expect(summary.status).toBe(200);
+    expect(summary.body).toMatchObject({ draft: 1, published: 2 });
+    expect(svc.summarize).toHaveBeenCalledWith(ORG, CALLER);
+  });
+});

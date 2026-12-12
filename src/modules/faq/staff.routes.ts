@@ -1,0 +1,97 @@
+/**
+ * The FAQ routes of an organization, for the staff: every route of the table
+ * (`route-table.ts`) under `/api/v1/staff/organizations/:organization_id/faq`.
+ * Staff never comes through the organization's routes.
+ *
+ *  - Roles: reads, the three staff roles; writes, `bevox_admin` and
+ *    `bevox_support` (`bevox_observer` gets 403).
+ *  - The organization of the path must exist and not be `deleted`: 404
+ *    otherwise, the same for a value that is not a UUID. A write to a
+ *    `disabled` organization is 403 `ORGANIZATION_DISABLED`; reads work on
+ *    it. These routes do not go through `requireOrganizationScope()`.
+ *  - A write's body is a JSON object with `reason` (`staffReasonField`;
+ *    missing or invalid: 400). The reason is taken out, and the rest is the
+ *    route's body, so the route's strict schema never sees it.
+ *  - The caller: the staff member from the token (never from the body),
+ *    reaching every minimum, with the reason. The audit trail records the
+ *    action prefixed `staff.`, the staff member's id and the reason.
+ *  - No `Idempotency-Key`: staff routes have no idempotency guard.
+ */
+import type { FastifyInstance, FastifyPluginAsync, preHandlerHookHandler } from "fastify";
+import { z } from "zod";
+
+import { getOrganizationStatus } from "@/modules/organizations/repository.js";
+import { staffAuthor } from "@/modules/organizations/staff.js";
+import { staffReasonField } from "@/modules/organizations/staff.schemas.js";
+import { STAFF_ROLES, type StaffRole } from "@/plugins/staff-auth.js";
+import { errors } from "@/shared/errors.js";
+
+import type { FaqCaller } from "./policy.js";
+import { FAQ_ROUTES } from "./route-table.js";
+
+export const FAQ_STAFF_PREFIX = "/api/v1/staff/organizations/:organization_id/faq";
+
+const READ_ROLES: StaffRole[] = [...STAFF_ROLES];
+const WRITE_ROLES: StaffRole[] = ["bevox_admin", "bevox_support"];
+
+/** A staff write's body: an object with the reason, and the route's own fields. */
+const staffWriteSchema = z.looseObject({ reason: staffReasonField });
+
+/** The reason, trimmed, and the rest of the body. Throws the Zod error (400) without a valid reason. */
+export function splitStaffReason(body: unknown): { reason: string; body: Record<string, unknown> } {
+  const { reason, ...rest } = staffWriteSchema.parse(body);
+  return { reason, body: rest };
+}
+
+/** The caller of a staff route: the staff member from the token. */
+export function staffFaqCaller(
+  staff: { staff_id: string; role: StaffRole } | undefined,
+  reason: string | null,
+): FaqCaller {
+  return { author: staffAuthor(staff), atLeast: () => true, reason };
+}
+
+function organizationIdOf(params: unknown): string {
+  const value = (params as Record<string, unknown> | undefined)?.["organization_id"];
+  return typeof value === "string" ? value : "";
+}
+
+/** The organization of the path must exist and not be deleted; a write needs it not disabled. */
+function organizationGuard(write: boolean): preHandlerHookHandler {
+  return async (req) => {
+    const organizationId = organizationIdOf(req.params);
+    // Null for an unknown organization and for a value that is not a UUID.
+    const status = await getOrganizationStatus(organizationId);
+    if (status === null || status === "deleted") {
+      throw errors.notFound("Organization", organizationId);
+    }
+    if (write && status === "disabled") throw errors.organizationDisabled(organizationId);
+  };
+}
+
+const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
+  for (const route of FAQ_ROUTES) {
+    app.route({
+      method: route.method,
+      url: `${FAQ_STAFF_PREFIX}${route.path}`,
+      ...(route.bodyLimit !== undefined ? { bodyLimit: route.bodyLimit } : {}),
+      preHandler: [
+        app.requireStaff({ roles: route.write ? WRITE_ROLES : READ_ROLES }),
+        organizationGuard(route.write),
+      ],
+      handler: async (req, reply) => {
+        const write = route.write ? splitStaffReason(req.body) : null;
+        const { status, body } = await route.handle({
+          organizationId: organizationIdOf(req.params),
+          params: req.params as Record<string, string>,
+          query: req.query,
+          body: write ? write.body : req.body,
+          caller: staffFaqCaller(req.staff, write ? write.reason : null),
+        });
+        return reply.status(status).send(body);
+      },
+    });
+  }
+};
+
+export const staffFaqRoutes = plugin;

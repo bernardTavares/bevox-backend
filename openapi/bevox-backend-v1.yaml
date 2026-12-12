@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.17.1
+  version: 1.18.0
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -83,6 +83,13 @@ tags:
       secret: redeem a partner's one-time code for a short access token, and
       read a partner's origins. Not for partners, not for browsers. Off (501)
       unless the embedded access is configured on the server.
+  - name: faq
+    description: |
+      An organization's questions and answers, with versions. The same routes
+      are open to the organization (`/api/v1/organizations/{organization_id}/faq`:
+      a Bevox login, a partner's person, a partner key) and to the staff
+      (`/api/v1/staff/organizations/{organization_id}/faq`). Every write to an
+      existing item carries the item's `revision` as `base_revision`.
 
 components:
   securitySchemes:
@@ -166,6 +173,14 @@ components:
         type: string
         minLength: 1
         maxLength: 200
+    FaqItemId:
+      name: item_id
+      in: path
+      required: true
+      description: The FAQ item's id (UUID).
+      schema:
+        type: string
+        format: uuid
   schemas:
     Error:
       type: object
@@ -2010,6 +2025,445 @@ components:
         status:
           type: string
           enum: [rejected]
+    FaqVersion:
+      type: object
+      description: |
+        One version of a FAQ item. The AI uses only the `published` one; a
+        change to a published item is a pending version (`draft`, then
+        `in_review`) until it is published.
+      required:
+        - id
+        - number
+        - state
+        - question
+        - answer
+        - category
+        - keywords
+        - sensitive
+        - created_by
+        - created_at
+        - updated_at
+        - submitted_at
+        - published_at
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        number:
+          type: integer
+          description: 1 for the item's first version, then one more for each new one.
+        state:
+          type: string
+          enum: [draft, in_review, published, superseded, discarded]
+        question: { type: string }
+        answer: { type: [string, "null"] }
+        category: { type: [string, "null"] }
+        keywords:
+          type: array
+          items: { type: string }
+        sensitive: { type: boolean }
+        created_by:
+          type: object
+          description: Who created the version. The command line is `system`, with no id.
+          required: [type, id]
+          additionalProperties: false
+          properties:
+            type:
+              type: string
+              enum: [user, partner, partner_person, staff, system]
+            id: { type: [string, "null"], format: uuid }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        submitted_at: { type: [string, "null"], format: date-time }
+        published_at: { type: [string, "null"], format: date-time }
+    FaqItem:
+      type: object
+      description: |
+        A FAQ item with its published version and its pending version.
+        `status` is what the screen shows: `draft` or `in_review` for an item
+        never published (its pending version's state), `published` once it
+        has a published version (`has_pending_change` and `pending_state`
+        tell whether a change waits), `archived`. `head_version_id` is the
+        pending version; without one, the published one; without one, the
+        latest. `revision` goes up by one on every write to the item: a write
+        sends it back as `base_revision`.
+      required:
+        - id
+        - organization_id
+        - source
+        - status
+        - has_pending_change
+        - pending_state
+        - head_version_id
+        - revision
+        - published
+        - pending
+        - archived_at
+        - created_at
+        - updated_at
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        source:
+          type: string
+          enum: [form, import, usage, preset]
+        status:
+          type: string
+          enum: [draft, in_review, published, archived]
+        has_pending_change: { type: boolean }
+        pending_state:
+          type: [string, "null"]
+          enum: [draft, in_review, null]
+        head_version_id: { type: string, format: uuid }
+        revision: { type: integer }
+        published:
+          description: The version the AI uses; null when there is none.
+          oneOf:
+            - $ref: "#/components/schemas/FaqVersion"
+            - type: "null"
+        pending:
+          description: The change waiting to be published; null when there is none.
+          oneOf:
+            - $ref: "#/components/schemas/FaqVersion"
+            - type: "null"
+        archived_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    FaqItemSummary:
+      type: object
+      description: One line of the FAQ list, with the fields of the item's head version.
+      required:
+        - id
+        - status
+        - has_pending_change
+        - pending_state
+        - source
+        - head_version_id
+        - revision
+        - updated_at
+        - question
+        - category
+        - sensitive
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [draft, in_review, published, archived]
+        has_pending_change: { type: boolean }
+        pending_state:
+          type: [string, "null"]
+          enum: [draft, in_review, null]
+        source:
+          type: string
+          enum: [form, import, usage, preset]
+        head_version_id: { type: string, format: uuid }
+        revision: { type: integer }
+        updated_at: { type: string, format: date-time }
+        question: { type: string }
+        category: { type: [string, "null"] }
+        sensitive: { type: boolean }
+    FaqItemPage:
+      type: object
+      required: [data, pagination]
+      additionalProperties: false
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/FaqItemSummary"
+        pagination:
+          type: object
+          required: [page, per_page, total, total_pages]
+          additionalProperties: false
+          properties:
+            page: { type: integer, minimum: 1 }
+            per_page: { type: integer, minimum: 1, maximum: 100 }
+            total: { type: integer, minimum: 0 }
+            total_pages: { type: integer, minimum: 1 }
+    FaqVersionList:
+      type: object
+      required: [versions]
+      additionalProperties: false
+      properties:
+        versions:
+          type: array
+          description: The published and superseded versions and the pending one, newest first.
+          items:
+            $ref: "#/components/schemas/FaqVersion"
+    FaqCategories:
+      type: object
+      required: [categories]
+      additionalProperties: false
+      properties:
+        categories:
+          type: array
+          description: Alphabetically.
+          items: { type: string }
+    FaqSummary:
+      type: object
+      description: |
+        How many items are in each status, how many published items have a
+        pending change, and how many pending changes are in review.
+      required: [draft, in_review, published, archived, with_pending_change, pending_in_review]
+      additionalProperties: false
+      properties:
+        draft: { type: integer, minimum: 0 }
+        in_review: { type: integer, minimum: 0 }
+        published: { type: integer, minimum: 0 }
+        archived: { type: integer, minimum: 0 }
+        with_pending_change: { type: integer, minimum: 0 }
+        pending_in_review: { type: integer, minimum: 0 }
+    FaqItemCreate:
+      type: object
+      description: |
+        A new FAQ item. Every text is trimmed before it is measured and
+        stored; a text that is blank after trimming is refused. `answer` and
+        `category` null are the same as leaving them out.
+      required: [question]
+      additionalProperties: false
+      properties:
+        question: { type: string, minLength: 1, maxLength: 500 }
+        answer: { type: [string, "null"], minLength: 1, maxLength: 4000 }
+        category: { type: [string, "null"], minLength: 1, maxLength: 80 }
+        keywords:
+          type: array
+          maxItems: 20
+          description: No keyword twice, case-insensitive.
+          items: { type: string, minLength: 1, maxLength: 60 }
+        sensitive: { type: boolean }
+    FaqItemPatch:
+      type: object
+      description: |
+        A save: the item's revision the caller read and at least one field to
+        change. `answer: null` and `category: null` clear the field. Texts are
+        trimmed as in a creation.
+      required: [base_revision]
+      additionalProperties: false
+      minProperties: 2
+      properties:
+        base_revision: { type: integer, minimum: 1 }
+        question: { type: string, minLength: 1, maxLength: 500 }
+        answer: { type: [string, "null"], minLength: 1, maxLength: 4000 }
+        category: { type: [string, "null"], minLength: 1, maxLength: 80 }
+        keywords:
+          type: array
+          maxItems: 20
+          description: No keyword twice, case-insensitive.
+          items: { type: string, minLength: 1, maxLength: 60 }
+        sensitive: { type: boolean }
+    FaqBaseRevision:
+      type: object
+      description: The body of a transition, the item's revision the caller read.
+      required: [base_revision]
+      additionalProperties: false
+      properties:
+        base_revision: { type: integer, minimum: 1 }
+    FaqImportRequest:
+      description: |
+        An import, in one of two formats.
+        `csv`: `content` is the text; its first record is the header, with
+        the columns `question` (required), `answer`, `category`, `keywords`
+        (separated by `;`) and `sensitive` (`true`, `false` or empty), in any
+        order and any case. `json`: `items` is a list of creations. Each line
+        or entry is judged alone: one that does not fit `FaqItemCreate` is
+        rejected in the result, not the whole request.
+      oneOf:
+        - type: object
+          required: [format, content]
+          additionalProperties: false
+          properties:
+            format: { type: string, enum: [csv] }
+            content: { type: string, minLength: 1 }
+        - type: object
+          required: [format, items]
+          additionalProperties: false
+          properties:
+            format: { type: string, enum: [json] }
+            items:
+              type: array
+              minItems: 1
+              items:
+                $ref: "#/components/schemas/FaqItemCreate"
+    FaqImportResult:
+      type: object
+      required: [created, skipped, rejected, lines]
+      additionalProperties: false
+      properties:
+        created: { type: integer, minimum: 0 }
+        skipped: { type: integer, minimum: 0 }
+        rejected: { type: integer, minimum: 0 }
+        lines:
+          type: array
+          description: Every line, in order.
+          items:
+            type: object
+            required: [line, outcome, item_id, error]
+            additionalProperties: false
+            properties:
+              line:
+                type: integer
+                minimum: 1
+                description: The line of the CSV text where the record starts, or the position in `items`.
+              outcome:
+                type: string
+                enum: [created, skipped_duplicate, rejected]
+              item_id:
+                type: [string, "null"]
+                format: uuid
+                description: The item created; null otherwise.
+              error:
+                type: [string, "null"]
+                description: Why the line was rejected, the field and the rule; null otherwise.
+    FaqBulkRequest:
+      type: object
+      description: One action for 1 to 500 items, each with the revision the caller read; no item twice.
+      required: [action, items]
+      additionalProperties: false
+      properties:
+        action:
+          type: string
+          enum: [submit, publish, archive]
+        items:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            type: object
+            required: [item_id, base_revision]
+            additionalProperties: false
+            properties:
+              item_id: { type: string, format: uuid }
+              base_revision: { type: integer, minimum: 1 }
+    FaqBulkResult:
+      type: object
+      required: [results]
+      additionalProperties: false
+      properties:
+        results:
+          type: array
+          description: One per item, in the order given.
+          items:
+            type: object
+            required: [item_id, ok, error_code, revision]
+            additionalProperties: false
+            properties:
+              item_id: { type: string, format: uuid }
+              ok: { type: boolean }
+              error_code:
+                type: [string, "null"]
+                description: The error's code when the item was not changed; null otherwise.
+              revision:
+                type: [integer, "null"]
+                description: The item's new revision when it was changed; null otherwise.
+    FaqStaffItemCreate:
+      type: object
+      description: "`FaqItemCreate`, with the staff member's reason."
+      required: [question, reason]
+      additionalProperties: false
+      properties:
+        question: { type: string, minLength: 1, maxLength: 500 }
+        answer: { type: [string, "null"], minLength: 1, maxLength: 4000 }
+        category: { type: [string, "null"], minLength: 1, maxLength: 80 }
+        keywords:
+          type: array
+          maxItems: 20
+          description: No keyword twice, case-insensitive.
+          items: { type: string, minLength: 1, maxLength: 60 }
+        sensitive: { type: boolean }
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with the change.
+    FaqStaffItemPatch:
+      type: object
+      description: "`FaqItemPatch`, with the staff member's reason: the revision, the reason and at least one field."
+      required: [base_revision, reason]
+      additionalProperties: false
+      minProperties: 3
+      properties:
+        base_revision: { type: integer, minimum: 1 }
+        question: { type: string, minLength: 1, maxLength: 500 }
+        answer: { type: [string, "null"], minLength: 1, maxLength: 4000 }
+        category: { type: [string, "null"], minLength: 1, maxLength: 80 }
+        keywords:
+          type: array
+          maxItems: 20
+          description: No keyword twice, case-insensitive.
+          items: { type: string, minLength: 1, maxLength: 60 }
+        sensitive: { type: boolean }
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with the change.
+    FaqStaffBaseRevision:
+      type: object
+      description: "`FaqBaseRevision`, with the staff member's reason."
+      required: [base_revision, reason]
+      additionalProperties: false
+      properties:
+        base_revision: { type: integer, minimum: 1 }
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with the change.
+    FaqStaffImportRequest:
+      description: "`FaqImportRequest`, with the staff member's reason, in either format."
+      oneOf:
+        - type: object
+          required: [format, content, reason]
+          additionalProperties: false
+          properties:
+            format: { type: string, enum: [csv] }
+            content: { type: string, minLength: 1 }
+            reason:
+              type: string
+              minLength: 1
+              maxLength: 500
+              description: Why. Trimmed; blank is refused. Recorded with the import.
+        - type: object
+          required: [format, items, reason]
+          additionalProperties: false
+          properties:
+            format: { type: string, enum: [json] }
+            items:
+              type: array
+              minItems: 1
+              items:
+                $ref: "#/components/schemas/FaqItemCreate"
+            reason:
+              type: string
+              minLength: 1
+              maxLength: 500
+              description: Why. Trimmed; blank is refused. Recorded with the import.
+    FaqStaffBulkRequest:
+      type: object
+      description: "`FaqBulkRequest`, with the staff member's reason, recorded with each item's change."
+      required: [action, items, reason]
+      additionalProperties: false
+      properties:
+        action:
+          type: string
+          enum: [submit, publish, archive]
+        items:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            type: object
+            required: [item_id, base_revision]
+            additionalProperties: false
+            properties:
+              item_id: { type: string, format: uuid }
+              base_revision: { type: integer, minimum: 1 }
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with each item's change.
   responses:
     BadRequest:
       description: Input inválido
@@ -6310,3 +6764,1646 @@ paths:
             Location:
               schema: { type: string, format: uri }
         "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/organizations/{organization_id}/faq/items:
+    get:
+      tags: [faq]
+      summary: List the FAQ items (paginated)
+      description: |
+        The organization's items, most recently changed first, each with its status and the
+        fields of its head version (the pending version; without one, the published one).
+        Without `status`, archived items are left out.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - name: status
+          in: query
+          required: false
+          description: Only the items in this status.
+          schema:
+            type: string
+            enum: [draft, in_review, published, archived]
+        - name: pending_state
+          in: query
+          required: false
+          description: Only the items whose pending version is in this state.
+          schema:
+            type: string
+            enum: [draft, in_review]
+        - name: category
+          in: query
+          required: false
+          description: Only the items whose head version has this category.
+          schema: { type: string, minLength: 1, maxLength: 80 }
+        - name: source
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [form, import, usage, preset]
+        - name: q
+          in: query
+          required: false
+          description: Part of the question or the answer of the head version, case-insensitive.
+          schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: per_page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        "200":
+          description: A page of items
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItemPage"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    post:
+      tags: [faq]
+      summary: Create a FAQ item
+      description: |
+        Creates the item (source `form`) and its version 1 in `draft`, with the caller as its
+        author. Recorded in the audit trail as `faq.item_created`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqItemCreate"
+      responses:
+        "201":
+          description: The item created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_ITEM_LIMIT: the organization already holds as many items that are not archived
+            as it may
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/items/{item_id}:
+    get:
+      tags: [faq]
+      summary: Read a FAQ item
+      description: |
+        The item with its published version and its pending version.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+      responses:
+        "200":
+          description: The item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The item is not the organization's, or (partner key) the organization is not the
+            partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    patch:
+      tags: [faq]
+      summary: Save a change to a FAQ item
+      description: |
+        Saves the fields sent to the item's head version: a pending draft is edited in place; a
+        published item without a pending change gets a new pending draft, and the published
+        version stays in force until the change is published. `base_revision` is the item's
+        `revision` the caller read. A save that changes nothing writes nothing and answers the
+        item as it is. Recorded as `faq.item_updated`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqItemPatch"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The item is not the organization's, or (partner key) the organization is not the
+            partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow a
+            save (an item in review or archived)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/items/{item_id}/submit:
+    post:
+      tags: [faq]
+      summary: Submit a FAQ item's pending draft for review
+      description: |
+        Moves the pending draft to `in_review`. `base_revision` is the item's `revision` the
+        caller read. Recorded as `faq.item_submitted`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqBaseRevision"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The item is not the organization's, or (partner key) the organization is not the
+            partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+            action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/items/{item_id}/return-to-draft:
+    post:
+      tags: [faq]
+      summary: Return a FAQ item in review to draft
+      description: |
+        Moves the pending version in review back to `draft`. `base_revision` is the item's
+        `revision` the caller read. Recorded as `faq.item_returned_to_draft`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqBaseRevision"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The item is not the organization's, or (partner key) the organization is not the
+            partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+            action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/items/{item_id}/discard-change:
+    post:
+      tags: [faq]
+      summary: Discard a FAQ item's pending change
+      description: |
+        Discards the pending version. An item that was never published is archived with it.
+        `base_revision` is the item's `revision` the caller read. Recorded as
+        `faq.change_discarded`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqBaseRevision"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The item is not the organization's, or (partner key) the organization is not the
+            partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+            action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/items/{item_id}/publish:
+    post:
+      tags: [faq]
+      summary: Publish a FAQ item's pending version
+      description: |
+        Publishes the pending version; the version published before is superseded. The AI uses
+        only the published version. `base_revision` is the item's `revision` the caller read.
+        Recorded as `faq.item_published`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `faq` module;
+        and the partner with its key, which reaches every FAQ route. With the partner key, the
+        organization must be one of the partner's and not deleted (404 otherwise, the same for
+        another partner's, one with no partner and one that does not exist), and the request
+        counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqBaseRevision"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The item is not the organization's, or (partner key) the organization is not the
+            partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+            action; FAQ_ANSWER_REQUIRED: the pending version has no answer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/items/{item_id}/archive:
+    post:
+      tags: [faq]
+      summary: Archive a FAQ item
+      description: |
+        Archives the item: its published version is superseded and its pending version
+        discarded. `base_revision` is the item's `revision` the caller read. Recorded as
+        `faq.item_archived`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `faq` module;
+        and the partner with its key, which reaches every FAQ route. With the partner key, the
+        organization must be one of the partner's and not deleted (404 otherwise, the same for
+        another partner's, one with no partner and one that does not exist), and the request
+        counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqBaseRevision"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The item is not the organization's, or (partner key) the organization is not the
+            partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+            action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/items/{item_id}/unarchive:
+    post:
+      tags: [faq]
+      summary: Unarchive a FAQ item
+      description: |
+        Brings the item back with a new draft that copies the last version ever published
+        (without one, the latest). `base_revision` is the item's `revision` the caller read.
+        Recorded as `faq.item_unarchived`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `faq` module;
+        and the partner with its key, which reaches every FAQ route. With the partner key, the
+        organization must be one of the partner's and not deleted (404 otherwise, the same for
+        another partner's, one with no partner and one that does not exist), and the request
+        counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqBaseRevision"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The item is not the organization's, or (partner key) the organization is not the
+            partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+            action; FAQ_ITEM_LIMIT: the organization already holds as many items that are not
+            archived as it may
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/items/{item_id}/versions:
+    get:
+      tags: [faq]
+      summary: List a FAQ item's versions
+      description: |
+        The item's published and superseded versions and its pending one, newest first.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+      responses:
+        "200":
+          description: The versions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqVersionList"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The item is not the organization's, or (partner key) the organization is not the
+            partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/items/import:
+    post:
+      tags: [faq]
+      summary: Import FAQ items
+      description: |
+        Imports a CSV text or a list of items (at most `FAQ_IMPORT_MAX_ITEMS` lines, 500 by
+        default; this route takes a body of up to 4 MiB). Each line is judged alone with the
+        rules of a creation: a line that fails is rejected with the field and the rule, and does
+        not stop the others. A line whose question is already the question of a live item, or of
+        an earlier line, is skipped as a duplicate. The rest are created (source `import`,
+        version 1 in `draft`) in one transaction. A CSV header with an unknown or repeated
+        column or without `question`, no line at all and too many lines refuse the whole request
+        (400). Recorded once per import that created anything, as `faq.items_imported`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqImportRequest"
+      responses:
+        "200":
+          description: The counts and the outcome of every line, in order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqImportResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_ITEM_LIMIT: the items not archived plus the new ones would pass the
+            organization's limit; nothing is created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/items/bulk:
+    post:
+      tags: [faq]
+      summary: Apply one action to several FAQ items
+      description: |
+        Applies `submit`, `publish` or `archive` to 1 to 500 items, each with the revision the
+        caller read, in the order given, each in its own transaction and with its own audit
+        event. An item's refusal (`FAQ_VERSION_CONFLICT`, `FAQ_INVALID_STATE`,
+        `FAQ_ANSWER_REQUIRED`, `NOT_FOUND`) becomes that item's result and the others go on.
+        `publish` and `archive` need the role `admin` or above.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqBulkRequest"
+      responses:
+        "200":
+          description: Each item's result, in the order given
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqBulkResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`). Also `FORBIDDEN` for `publish` or `archive` with
+            a role below `admin`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/categories:
+    get:
+      tags: [faq]
+      summary: List the FAQ categories in use
+      description: |
+        The categories on the head versions of the items that are not archived, alphabetically.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      responses:
+        "200":
+          description: The categories
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqCategories"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/summary:
+    get:
+      tags: [faq]
+      summary: Count the FAQ items
+      description: |
+        How many items are in each status, how many have a pending change, and how many pending
+        changes are in review.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      responses:
+        "200":
+          description: The counts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqSummary"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/staff/organizations/{organization_id}/faq/items:
+    get:
+      tags: [faq]
+      summary: List the FAQ items (paginated)
+      description: |
+        The organization's items, most recently changed first, each with its status and the
+        fields of its head version (the pending version; without one, the published one).
+        Without `status`, archived items are left out.
+        Who may call: any staff role. An organization that does not exist or is deleted answers
+        404; a disabled organization is read as any other.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - name: status
+          in: query
+          required: false
+          description: Only the items in this status.
+          schema:
+            type: string
+            enum: [draft, in_review, published, archived]
+        - name: pending_state
+          in: query
+          required: false
+          description: Only the items whose pending version is in this state.
+          schema:
+            type: string
+            enum: [draft, in_review]
+        - name: category
+          in: query
+          required: false
+          description: Only the items whose head version has this category.
+          schema: { type: string, minLength: 1, maxLength: 80 }
+        - name: source
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [form, import, usage, preset]
+        - name: q
+          in: query
+          required: false
+          description: Part of the question or the answer of the head version, case-insensitive.
+          schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: per_page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        "200":
+          description: A page of items
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItemPage"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      tags: [faq]
+      summary: Create a FAQ item (bevox_admin, bevox_support)
+      description: |
+        Creates the item (source `form`) and its version 1 in `draft`, with the caller as its
+        author. Recorded in the audit trail as `faq.item_created`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+        body carries `reason` next to the route's own fields; the reason is required and
+        recorded with the change in the organization's audit trail, with the action prefixed
+        `staff.` and the staff account. An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffItemCreate"
+      responses:
+        "201":
+          description: The item created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_ITEM_LIMIT: the organization already holds as many items that are not archived
+            as it may
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/items/{item_id}:
+    get:
+      tags: [faq]
+      summary: Read a FAQ item
+      description: |
+        The item with its published version and its pending version.
+        Who may call: any staff role. An organization that does not exist or is deleted answers
+        404; a disabled organization is read as any other.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+      responses:
+        "200":
+          description: The item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the item is not the organization's
+            (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    patch:
+      tags: [faq]
+      summary: Save a change to a FAQ item (bevox_admin, bevox_support)
+      description: |
+        Saves the fields sent to the item's head version: a pending draft is edited in place; a
+        published item without a pending change gets a new pending draft, and the published
+        version stays in force until the change is published. `base_revision` is the item's
+        `revision` the caller read. A save that changes nothing writes nothing and answers the
+        item as it is. Recorded as `faq.item_updated`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+        body carries `reason` next to the route's own fields; the reason is required and
+        recorded with the change in the organization's audit trail, with the action prefixed
+        `staff.` and the staff account. An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffItemPatch"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the item is not the organization's
+            (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow a
+            save (an item in review or archived)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/submit:
+    post:
+      tags: [faq]
+      summary: Submit a FAQ item's pending draft for review (bevox_admin, bevox_support)
+      description: |
+        Moves the pending draft to `in_review`. `base_revision` is the item's `revision` the
+        caller read. Recorded as `faq.item_submitted`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+        body carries `reason` next to the route's own fields; the reason is required and
+        recorded with the change in the organization's audit trail, with the action prefixed
+        `staff.` and the staff account. An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffBaseRevision"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the item is not the organization's
+            (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+            action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/return-to-draft:
+    post:
+      tags: [faq]
+      summary: Return a FAQ item in review to draft (bevox_admin, bevox_support)
+      description: |
+        Moves the pending version in review back to `draft`. `base_revision` is the item's
+        `revision` the caller read. Recorded as `faq.item_returned_to_draft`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+        body carries `reason` next to the route's own fields; the reason is required and
+        recorded with the change in the organization's audit trail, with the action prefixed
+        `staff.` and the staff account. An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffBaseRevision"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the item is not the organization's
+            (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+            action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/discard-change:
+    post:
+      tags: [faq]
+      summary: Discard a FAQ item's pending change (bevox_admin, bevox_support)
+      description: |
+        Discards the pending version. An item that was never published is archived with it.
+        `base_revision` is the item's `revision` the caller read. Recorded as
+        `faq.change_discarded`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+        body carries `reason` next to the route's own fields; the reason is required and
+        recorded with the change in the organization's audit trail, with the action prefixed
+        `staff.` and the staff account. An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffBaseRevision"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the item is not the organization's
+            (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+            action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/publish:
+    post:
+      tags: [faq]
+      summary: Publish a FAQ item's pending version (bevox_admin, bevox_support)
+      description: |
+        Publishes the pending version; the version published before is superseded. The AI uses
+        only the published version. `base_revision` is the item's `revision` the caller read.
+        Recorded as `faq.item_published`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+        body carries `reason` next to the route's own fields; the reason is required and
+        recorded with the change in the organization's audit trail, with the action prefixed
+        `staff.` and the staff account. An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffBaseRevision"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the item is not the organization's
+            (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+            action; FAQ_ANSWER_REQUIRED: the pending version has no answer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/archive:
+    post:
+      tags: [faq]
+      summary: Archive a FAQ item (bevox_admin, bevox_support)
+      description: |
+        Archives the item: its published version is superseded and its pending version
+        discarded. `base_revision` is the item's `revision` the caller read. Recorded as
+        `faq.item_archived`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+        body carries `reason` next to the route's own fields; the reason is required and
+        recorded with the change in the organization's audit trail, with the action prefixed
+        `staff.` and the staff account. An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffBaseRevision"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the item is not the organization's
+            (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+            action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/unarchive:
+    post:
+      tags: [faq]
+      summary: Unarchive a FAQ item (bevox_admin, bevox_support)
+      description: |
+        Brings the item back with a new draft that copies the last version ever published
+        (without one, the latest). `base_revision` is the item's `revision` the caller read.
+        Recorded as `faq.item_unarchived`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+        body carries `reason` next to the route's own fields; the reason is required and
+        recorded with the change in the organization's audit trail, with the action prefixed
+        `staff.` and the staff account. An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffBaseRevision"
+      responses:
+        "200":
+          description: The item as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the item is not the organization's
+            (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
+            (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
+            action; FAQ_ITEM_LIMIT: the organization already holds as many items that are not
+            archived as it may
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/versions:
+    get:
+      tags: [faq]
+      summary: List a FAQ item's versions
+      description: |
+        The item's published and superseded versions and its pending one, newest first.
+        Who may call: any staff role. An organization that does not exist or is deleted answers
+        404; a disabled organization is read as any other.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+      responses:
+        "200":
+          description: The versions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqVersionList"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the item is not the organization's
+            (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/items/import:
+    post:
+      tags: [faq]
+      summary: Import FAQ items (bevox_admin, bevox_support)
+      description: |
+        Imports a CSV text or a list of items (at most `FAQ_IMPORT_MAX_ITEMS` lines, 500 by
+        default; this route takes a body of up to 4 MiB). Each line is judged alone with the
+        rules of a creation: a line that fails is rejected with the field and the rule, and does
+        not stop the others. A line whose question is already the question of a live item, or of
+        an earlier line, is skipped as a duplicate. The rest are created (source `import`,
+        version 1 in `draft`) in one transaction. A CSV header with an unknown or repeated
+        column or without `question`, no line at all and too many lines refuse the whole request
+        (400). Recorded once per import that created anything, as `faq.items_imported`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+        body carries `reason` next to the route's own fields; the reason is required and
+        recorded with the change in the organization's audit trail, with the action prefixed
+        `staff.` and the staff account. An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffImportRequest"
+      responses:
+        "200":
+          description: The counts and the outcome of every line, in order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqImportResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_ITEM_LIMIT: the items not archived plus the new ones would pass the
+            organization's limit; nothing is created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/items/bulk:
+    post:
+      tags: [faq]
+      summary: Apply one action to several FAQ items (bevox_admin, bevox_support)
+      description: |
+        Applies `submit`, `publish` or `archive` to 1 to 500 items, each with the revision the
+        caller read, in the order given, each in its own transaction and with its own audit
+        event. An item's refusal (`FAQ_VERSION_CONFLICT`, `FAQ_INVALID_STATE`,
+        `FAQ_ANSWER_REQUIRED`, `NOT_FOUND`) becomes that item's result and the others go on.
+        `publish` and `archive` need the role `admin` or above.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+        body carries `reason` next to the route's own fields; the reason is required and
+        recorded with the change in the organization's audit trail, with the action prefixed
+        `staff.` and the staff account. An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffBulkRequest"
+      responses:
+        "200":
+          description: Each item's result, in the order given
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqBulkResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/categories:
+    get:
+      tags: [faq]
+      summary: List the FAQ categories in use
+      description: |
+        The categories on the head versions of the items that are not archived, alphabetically.
+        Who may call: any staff role. An organization that does not exist or is deleted answers
+        404; a disabled organization is read as any other.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      responses:
+        "200":
+          description: The categories
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqCategories"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/summary:
+    get:
+      tags: [faq]
+      summary: Count the FAQ items
+      description: |
+        How many items are in each status, how many have a pending change, and how many pending
+        changes are in review.
+        Who may call: any staff role. An organization that does not exist or is deleted answers
+        404; a disabled organization is read as any other.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      responses:
+        "200":
+          description: The counts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqSummary"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"

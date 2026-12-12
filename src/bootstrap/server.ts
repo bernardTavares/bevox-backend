@@ -66,6 +66,8 @@ import { partnerEmbedRoutes } from "@/modules/embed/partner.routes.js";
 import { partnerOrganizationsRoutes } from "@/modules/partners/organizations.routes.js";
 import { staffOrganizationsRoutes } from "@/modules/organizations/staff.routes.js";
 import { staffPartnersRoutes } from "@/modules/partners/staff.routes.js";
+import { faqRoutes } from "@/modules/faq/routes.js";
+import { staffFaqRoutes } from "@/modules/faq/staff.routes.js";
 import { embedServiceRoutes } from "@/modules/embed/service.routes.js";
 import { calendarRoutes } from "@/modules/calendar/routes.js";
 import { waitlistRoutes } from "@/modules/calendar/waitlist/routes.js";
@@ -238,6 +240,10 @@ export async function buildServer(): Promise<FastifyInstance> {
   // support's, for a status) changes, each with a reason.
   await app.register(staffOrganizationsRoutes);
   await app.register(staffPartnersRoutes);
+  // An organization's FAQ: one route table, mounted for the organization (a
+  // Bevox login, a partner's person, a partner key) and for the staff.
+  await app.register(faqRoutes);
+  await app.register(staffFaqRoutes);
   // Embedded access: a partner's server asks for a one-time grant (partner key).
   await app.register(partnerEmbedRoutes);
   // A partner's server creates and manages its own organizations (partner key).
@@ -261,7 +267,7 @@ export async function buildServer(): Promise<FastifyInstance> {
   await app.register(stripePlatformWebhookRoutes);
 
   // Remaining §10.1 modules (calendar, channels, conversations,
-  // ai-pipeline, faq, rules, autonomy, ...) land in Marco 2+.
+  // ai-pipeline, rules, autonomy, ...) land in Marco 2+.
 
   // -------------------------------------------------------------------------
   // Marco 4 P1 — onReady hook: bevox-meta-api subscription bootstrap.
