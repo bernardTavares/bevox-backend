@@ -19,8 +19,14 @@
  *   archived under the organization's FAQ lock, and refuse with
  *   `FAQ_ITEM_LIMIT` at `FAQ_MAX_ITEMS_PER_ORGANIZATION`.
  *
- * Publishing only changes state in the database; nothing here talks to any
- * other service.
+ * A write that changes what is published (a publication, an archiving, a
+ * discarded change that archives the item, an unarchiving) also tells the
+ * search copy the harness keeps of the published items: inside the
+ * transaction, after the revision's step, the item is marked as waiting for
+ * the copy (`markIndexPending`), and after the commit the request goes on
+ * the queue (`enqueueIndexRequest`, which never fails the write). See
+ * `index-sync.ts`. A save, a submission and a return to draft change nothing
+ * that is published, and send nothing.
  */
 
 import { env } from "@/config/env.js";
@@ -30,6 +36,7 @@ import { writeAuditEvent } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
+import { enqueueIndexRequest, markIndexPending } from "./index-sync.js";
 import {
   FAQ_SOURCES,
   faqAuthorRef,
@@ -40,6 +47,7 @@ import {
   requireFaqMinimum,
   type FaqAction,
   type FaqCaller,
+  type FaqPlan,
   type FaqSource,
 } from "./policy.js";
 import {
@@ -180,6 +188,25 @@ async function mustRead(
   const view = await readFaqItem(tx, organizationId, itemId);
   if (!view) throw errors.internal("faq: the item vanished inside its transaction");
   return view;
+}
+
+/**
+ * Whether the plan changes what the item has published, and so what the
+ * search copy should hold: a publication, an archiving, a discarded change
+ * that archives the item, and an unarchiving (which matters when the copy
+ * still holds what an archiving could not delete).
+ */
+function changesWhatIsPublished(plan: FaqPlan): boolean {
+  switch (plan.kind) {
+    case "publish":
+    case "archive":
+    case "unarchive":
+      return true;
+    case "discard_pending":
+      return plan.archiveItem;
+    default:
+      return false;
+  }
 }
 
 /** Refuses when the organization already holds as many items as it may. */
@@ -418,6 +445,10 @@ export async function saveItem(
  * what each requires and does). `unarchive` also checks the item limit, and
  * creates a draft that copies the last version ever published (without one,
  * the latest), with the caller as its author.
+ *
+ * When the action changes what is published, the item is marked as waiting
+ * for the search copy in the same transaction and the request is put on the
+ * queue after the commit. The item returned shows that state.
  */
 export async function transitionItem(
   organizationId: string,
@@ -437,7 +468,7 @@ export async function transitionItem(
   });
   const author = faqAuthorRef(caller.author);
 
-  return getDb().transaction(async (tx) => {
+  const { view: changed, request } = await getDb().transaction(async (tx) => {
     // The organization's FAQ lock comes before the item's, as in a creation.
     if (action === "unarchive") await lockFaqOrganization(tx, organizationId);
     const view = await readFaqItem(tx, organizationId, itemId, { forUpdate: true });
@@ -493,6 +524,10 @@ export async function transitionItem(
         throw errors.internal(`faq: unexpected plan for ${action}: ${plan.kind}`);
     }
     await touchFaqItem(tx, organizationId, itemId);
+    // After the revision's step: the request carries the item's new revision.
+    const request = changesWhatIsPublished(plan)
+      ? await markIndexPending(tx, organizationId, itemId)
+      : null;
 
     const after = await mustRead(tx, organizationId, itemId);
     await writeAuditEvent(
@@ -508,6 +543,10 @@ export async function transitionItem(
       },
       caller.author,
     );
-    return after;
+    return { view: after, request };
   });
+
+  // The write is done; a queue that does not answer is left to the sweep.
+  if (request) await enqueueIndexRequest(request);
+  return changed;
 }

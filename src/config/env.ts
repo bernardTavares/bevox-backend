@@ -61,6 +61,39 @@ function boundedInt(min: number, max: number, fallback: number) {
   );
 }
 
+// A boolean that is `fallback` when empty or absent. `z.coerce.boolean()`
+// cannot be used: it turns any non-empty text, "false" included, into true.
+// Anything that is neither a true alias nor a false alias is refused, so a
+// typo never switches a feature silently.
+function booleanFlag(fallback: boolean) {
+  return z
+    .string()
+    .optional()
+    .transform((raw, ctx) => {
+      const v = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+      if (v.length === 0) return fallback;
+      if (v === "true" || v === "1" || v === "yes") return true;
+      if (v === "false" || v === "0" || v === "no") return false;
+      ctx.addIssue({ code: "custom", message: "must be true or false" });
+      return z.NEVER;
+    });
+}
+
+// The name of a BullMQ queue: `fallback` when empty or absent. The queue
+// library refuses a name with a colon.
+function queueName(fallback: string) {
+  return z.preprocess(
+    (v) => (typeof v === "string" && v.trim().length === 0 ? undefined : v),
+    z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .regex(/^[^:]+$/, "must not contain a colon")
+      .default(fallback),
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Schema principal
 // ---------------------------------------------------------------------------
@@ -143,6 +176,20 @@ const baseSchema = z.object({
   // How many hours the text of a search that found nothing is kept in the
   // FAQ's waiting line (`faq_unanswered`). The text is customer speech.
   FAQ_UNANSWERED_TEXT_HOURS: boundedInt(1, 168, 24),
+  // The search copy the harness keeps of the published FAQ items (harness
+  // contract 1.3.0). Off: publishing and archiving send nothing and the
+  // index state of an item stays as it is.
+  FAQ_INDEX_ENABLED: booleanFlag(true),
+  // How long a request waits for its result before it is sent again, and how
+  // many times it is sent, the first one included, before the item is marked
+  // failed.
+  FAQ_INDEX_RETRY_SECONDS: boundedInt(30, 3600, 120),
+  FAQ_INDEX_MAX_ATTEMPTS: boundedInt(1, 20, 5),
+  // The two knowledge queues, on the Redis of the execution queue. The
+  // defaults are the names of the harness contract; the harness must be
+  // given the same names.
+  KNOWLEDGE_REQUESTS_QUEUE_NAME: queueName("bevox.knowledge.requests"),
+  KNOWLEDGE_RESULTS_QUEUE_NAME: queueName("bevox.knowledge.results"),
 
   // Google Calendar (C2 — integração calendar provider).
   GOOGLE_CLIENT_ID: optionalString,
@@ -265,6 +312,16 @@ const envSchema = baseSchema.superRefine((val, ctx) => {
     if (val[b] && !val[a]) {
       ctx.addIssue({ code: "custom", path: [a], message: `${a} is required when ${b} is set` });
     }
+  }
+
+  // The backend produces one knowledge queue and consumes the other: with the
+  // same name it would consume its own requests.
+  if (val.KNOWLEDGE_REQUESTS_QUEUE_NAME === val.KNOWLEDGE_RESULTS_QUEUE_NAME) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["KNOWLEDGE_RESULTS_QUEUE_NAME"],
+      message: "KNOWLEDGE_RESULTS_QUEUE_NAME must differ from KNOWLEDGE_REQUESTS_QUEUE_NAME",
+    });
   }
 
   // Em produção, restrições adicionais.

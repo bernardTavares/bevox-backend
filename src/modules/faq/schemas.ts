@@ -16,6 +16,8 @@
  *    line is judged in `import.ts` with `faqItemCreateSchema`).
  *  - `faqBulkSchema`: a bulk action, 1 to 500 items with their
  *    `base_revision`, no item twice.
+ *  - `faqResyncSchema`: the body of a resync (of one item, or of the whole
+ *    organization): no field.
  *
  * Every text is trimmed before it is measured and stored, and a text that is
  * empty after trimming is refused.
@@ -50,6 +52,15 @@ const ITEM_STATUSES = ["draft", "in_review", "published", "archived"] as const;
 const PENDING_STATES = ["draft", "in_review"] as const;
 const SOURCES = ["form", "import", "usage", "preset"] as const;
 const VERSION_STATES = ["draft", "in_review", "published", "superseded", "discarded"] as const;
+const INDEX_STATES = ["not_indexed", "pending", "indexed", "failed"] as const;
+const INDEX_ERRORS = [
+  "invalid_payload",
+  "embedding_failed",
+  "store_failed",
+  "internal",
+  "timeout",
+  "superseded",
+] as const;
 
 // ----- Inputs -----
 
@@ -141,6 +152,13 @@ export const faqBulkSchema = z.strictObject({
 export type FaqBulkRequest = z.infer<typeof faqBulkSchema>;
 
 /**
+ * The body of a resync: no field. It carries no `base_revision`: sending an
+ * item to the search copy again is not a write to the item.
+ */
+export const faqResyncSchema = z.strictObject({});
+export type FaqResyncRequest = z.infer<typeof faqResyncSchema>;
+
+/**
  * Parses `value`, or throws `INVALID_INPUT` naming the first field at fault
  * (`details.field`), as the organizations module does.
  */
@@ -177,6 +195,19 @@ export const FaqVersionSchema = z.strictObject({
 });
 export type FaqVersion = z.infer<typeof FaqVersionSchema>;
 
+/**
+ * Where the item stands in the search copy the harness keeps of the
+ * published items: the state, the version the copy holds and since when, and
+ * why the last request failed.
+ */
+export const FaqItemIndexSchema = z.strictObject({
+  state: z.enum(INDEX_STATES),
+  indexed_version_id: z.string().uuid().nullable(),
+  indexed_at: isoDate.nullable(),
+  error: z.enum(INDEX_ERRORS).nullable(),
+});
+export type FaqItemIndex = z.infer<typeof FaqItemIndexSchema>;
+
 export const FaqItemSchema = z.strictObject({
   id: z.string().uuid(),
   organization_id: z.string().uuid(),
@@ -188,6 +219,7 @@ export const FaqItemSchema = z.strictObject({
   revision: z.number().int(),
   published: FaqVersionSchema.nullable(),
   pending: FaqVersionSchema.nullable(),
+  index: FaqItemIndexSchema,
   archived_at: isoDate.nullable(),
   created_at: isoDate,
   updated_at: isoDate,
@@ -206,6 +238,7 @@ export const FaqItemSummarySchema = z.strictObject({
   question: z.string(),
   category: z.string().nullable(),
   sensitive: z.boolean(),
+  index_state: z.enum(INDEX_STATES),
 });
 export type FaqItemSummary = z.infer<typeof FaqItemSummarySchema>;
 
@@ -233,8 +266,18 @@ export const FaqSummarySchema = z.strictObject({
   archived: z.number().int(),
   with_pending_change: z.number().int(),
   pending_in_review: z.number().int(),
+  index_pending: z.number().int(),
+  index_failed: z.number().int(),
+  unanswered_waiting: z.number().int(),
 });
 export type FaqSummary = z.infer<typeof FaqSummarySchema>;
+
+/** What a resync of the whole organization did. */
+export const FaqResyncAllResultSchema = z.strictObject({
+  requested: z.number().int().min(0),
+  reconciled: z.boolean(),
+});
+export type FaqResyncAllResult = z.infer<typeof FaqResyncAllResultSchema>;
 
 export const FaqImportResultSchema = z.strictObject({
   created: z.number().int().min(0),
@@ -333,6 +376,12 @@ export function toFaqItem(view: FaqItemView): FaqItem {
       revision: view.item.revision,
       published: view.published ? toFaqVersion(view.published) : null,
       pending: view.pending ? toFaqVersion(view.pending) : null,
+      index: {
+        state: view.item.index_state,
+        indexed_version_id: view.item.indexed_version_id,
+        indexed_at: iso(view.item.indexed_at),
+        error: view.item.index_error,
+      },
       archived_at: iso(view.item.archived_at),
       created_at: iso(view.item.created_at),
       updated_at: iso(view.item.updated_at),
@@ -356,6 +405,7 @@ export function toFaqItemSummary(row: FaqItemSummaryRow): FaqItemSummary {
       question: row.question,
       category: row.category,
       sensitive: row.sensitive,
+      index_state: row.index_state,
     },
     "item summary",
   );
@@ -437,7 +487,21 @@ export function toFaqSummary(counts: FaqSummaryCounts): FaqSummary {
       archived: counts.archived,
       with_pending_change: counts.with_pending_change,
       pending_in_review: counts.pending_in_review,
+      index_pending: counts.index_pending,
+      index_failed: counts.index_failed,
+      unanswered_waiting: counts.unanswered_waiting,
     },
     "summary",
+  );
+}
+
+export function toFaqResyncAllResult(result: {
+  requested: number;
+  reconciled: boolean;
+}): FaqResyncAllResult {
+  return parseOrFault(
+    FaqResyncAllResultSchema,
+    { requested: result.requested, reconciled: result.reconciled },
+    "resync result",
   );
 }

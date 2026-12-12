@@ -7685,6 +7685,110 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/organizations/{organization_id}/faq/items/{item_id}/resync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send a FAQ item to the search copy again
+         * @description Sends the item to the search copy the AI uses again: its published version when it has
+         *     one and is not archived, otherwise the removal of what the copy holds. The item becomes
+         *     `pending` in `index` and the answer arrives later. For an item whose last request failed
+         *     (`index.state` `failed`), or to send again one that is already there. It is not a write
+         *     to the item: no `base_revision`, and the item's `revision`, content and `updated_at` do
+         *     not change. The body has no field. Recorded as `faq.item_resync_requested`.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq` module;
+         *     and the partner with its key, which reaches every FAQ route. With the partner key, the
+         *     organization must be one of the partner's and not deleted (404 otherwise, the same for
+         *     another partner's, one with no partner and one that does not exist), and the request
+         *     counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["FaqResyncRequest"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now, `pending` in `index` */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The item is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with the reason in `details.reason`: `nothing_to_send`, the item
+                 *     has no published version and the search copy holds nothing of it (a draft never
+                 *     published); `index_disabled`, the synchronization of the search copy is turned off
+                 *     on this server
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/organizations/{organization_id}/faq/items/{item_id}/versions": {
         parameters: {
             query?: never;
@@ -8944,6 +9048,104 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/resync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send a FAQ item to the search copy again (bevox_admin, bevox_support)
+         * @description Sends the item to the search copy the AI uses again: its published version when it has
+         *     one and is not archived, otherwise the removal of what the copy holds. The item becomes
+         *     `pending` in `index` and the answer arrives later. For an item whose last request failed
+         *     (`index.state` `failed`), or to send again one that is already there. It is not a write
+         *     to the item: no `base_revision`, and the item's `revision`, content and `updated_at` do
+         *     not change. Recorded as `faq.item_resync_requested`.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` and nothing else; the reason is required and recorded with the
+         *     request in the organization's audit trail, with the action prefixed `staff.` and the
+         *     staff account. An organization that does not exist or is deleted answers 404; a
+         *     disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffResyncRequest"];
+                };
+            };
+            responses: {
+                /** @description The item as it is now, `pending` in `index` */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqItem"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the item is not the organization's
+                 *     (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with the reason in `details.reason`: `nothing_to_send`, the item
+                 *     has no published version and the search copy holds nothing of it (a draft never
+                 *     published); `index_disabled`, the synchronization of the search copy is turned off
+                 *     on this server
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/versions": {
         parameters: {
             query?: never;
@@ -9287,6 +9489,113 @@ export interface paths {
         };
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/resync-all": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send the organization's whole FAQ to the search copy again (bevox_admin, bevox_support)
+         * @description Makes the search copy the AI uses match the organization's FAQ again, for when the two
+         *     may have drifted apart (after a restore of the data, or a long outage of the harness).
+         *     First the copy is told which items to keep, the ones that are published and not
+         *     archived, so that every other document of the organization is removed from it; then
+         *     every item that has something to send is sent again (its published version, or the
+         *     removal of what the copy holds) and becomes `pending` in `index`. The answers arrive
+         *     later, item by item. With more than 2000 items to keep the first step is skipped
+         *     (`reconciled: false`) and the items are still sent. No item's `revision`, content or
+         *     `updated_at` changes. Recorded once, as `faq.resync_all_requested`, with the counts.
+         *     This route exists for the staff only.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` and nothing else; the reason is required and recorded with the
+         *     request in the organization's audit trail, with the action prefixed `staff.` and the
+         *     staff account. An organization that does not exist or is deleted answers 404; a
+         *     disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffResyncRequest"];
+                };
+            };
+            responses: {
+                /** @description How many items were sent, and whether the copy was told what to keep */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqResyncAllResult"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with `details.reason` `index_disabled`: the synchronization of
+                 *     the search copy is turned off on this server
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the queue of the search copy could not be reached; nothing
+                 *     was sent
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
         delete?: never;
         options?: never;
         head?: never;
@@ -10405,6 +10714,28 @@ export interface components {
                 completion_tokens: number;
             };
             proposals?: components["schemas"]["ExecutionProposal"][];
+            /**
+             * @description Optional (harness contract 1.3.0). The searches of the knowledge
+             *     base that found nothing during the execution, at most 5. Each
+             *     item is read on its own: one that does not fit is left out, and
+             *     only the first five that fit are kept. Whatever the field holds,
+             *     it never fails the callback. The searches are stored in the FAQ's
+             *     waiting line (what the AI could not answer) and nowhere else:
+             *     never in the execution's `result_payload`. The text of a search
+             *     is customer speech and is erased after a limited time.
+             */
+            knowledge_gaps?: {
+                /**
+                 * @description Where the search came from: `auto`, the automatic lookup of
+                 *     an agent profile, or `tool`, a call of the search tool.
+                 * @enum {string}
+                 */
+                mode: "auto" | "tool";
+                /** @description The text that was searched for. Customer speech. */
+                query: string;
+                /** @description The best similarity the search saw; null when it saw none. */
+                best_score: number | null;
+            }[];
         } & {
             [key: string]: unknown;
         };
@@ -10515,7 +10846,9 @@ export interface components {
          *     tell whether a change waits), `archived`. `head_version_id` is the
          *     pending version; without one, the published one; without one, the
          *     latest. `revision` goes up by one on every write to the item: a write
-         *     sends it back as `base_revision`.
+         *     sends it back as `base_revision`. `index` says where the item stands
+         *     in the search copy the AI uses; it changes without a change of
+         *     `revision` or of `updated_at`.
          */
         FaqItem: {
             /** Format: uuid */
@@ -10536,6 +10869,7 @@ export interface components {
             published: components["schemas"]["FaqVersion"] | null;
             /** @description The change waiting to be published; null when there is none. */
             pending: components["schemas"]["FaqVersion"] | null;
+            index: components["schemas"]["FaqItemIndex"];
             /** Format: date-time */
             archived_at: string | null;
             /** Format: date-time */
@@ -10543,7 +10877,49 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
-        /** @description One line of the FAQ list, with the fields of the item's head version. */
+        /**
+         * @description Where a FAQ item stands in the search copy the AI uses, which the
+         *     agent harness keeps of the published items.
+         *     `state`: `not_indexed` (the copy holds nothing of the item),
+         *     `pending` (the item was sent, or its removal was asked for, and the
+         *     answer has not come back), `indexed` (the copy holds
+         *     `indexed_version_id`) or `failed` (the last request failed, see
+         *     `error`). A published item that is `pending` or `failed` may not be
+         *     what the AI finds yet: `indexed_version_id` is the version the copy
+         *     was last known to hold, and it is the published one only when the two
+         *     ids are equal. An archived item is removed from the copy; while that
+         *     is `pending` or `failed` the copy may still hold it.
+         *     `error`, with `failed`: `invalid_payload`, `embedding_failed`,
+         *     `store_failed` and `internal` are the harness's reasons; `timeout`:
+         *     no answer came after every attempt; `superseded`: the copy holds a
+         *     newer revision of the item than the one sent, which happens after an
+         *     older state of the data was restored and is corrected by a resync of
+         *     the whole organization. `resync` sends a failed item again.
+         */
+        FaqItemIndex: {
+            /** @enum {string} */
+            state: "not_indexed" | "pending" | "indexed" | "failed";
+            /**
+             * Format: uuid
+             * @description The version the search copy was last known to hold; null when none.
+             */
+            indexed_version_id: string | null;
+            /**
+             * Format: date-time
+             * @description Since when the copy holds that version; null when none.
+             */
+            indexed_at: string | null;
+            /**
+             * @description Why the last request failed; null unless `state` is `failed`.
+             * @enum {string|null}
+             */
+            error: "invalid_payload" | "embedding_failed" | "store_failed" | "internal" | "timeout" | "superseded" | null;
+        };
+        /**
+         * @description One line of the FAQ list, with the fields of the item's head version
+         *     and the item's state in the search copy (`index_state`, as
+         *     `FaqItemIndex.state`).
+         */
         FaqItemSummary: {
             /** Format: uuid */
             id: string;
@@ -10562,6 +10938,8 @@ export interface components {
             question: string;
             category: string | null;
             sensitive: boolean;
+            /** @enum {string} */
+            index_state: "not_indexed" | "pending" | "indexed" | "failed";
         };
         FaqItemPage: {
             data: components["schemas"]["FaqItemSummary"][];
@@ -10582,7 +10960,11 @@ export interface components {
         };
         /**
          * @description How many items are in each status, how many published items have a
-         *     pending change, and how many pending changes are in review.
+         *     pending change, and how many pending changes are in review. Then the
+         *     search copy: how many items, archived ones included, wait for its
+         *     answer (`index_pending`) and how many had their last request fail
+         *     (`index_failed`). And how many searches of the AI that found nothing
+         *     still wait in the line (`unanswered_waiting`).
          */
         FaqSummary: {
             draft: number;
@@ -10591,6 +10973,9 @@ export interface components {
             archived: number;
             with_pending_change: number;
             pending_in_review: number;
+            index_pending: number;
+            index_failed: number;
+            unanswered_waiting: number;
         };
         /**
          * @description A new FAQ item. Every text is trimmed before it is measured and
@@ -10682,6 +11067,24 @@ export interface components {
                 revision: number | null;
             }[];
         };
+        /**
+         * @description The body of a resync: no field. The body may be `{}` or absent (an
+         *     absent body comes without a JSON content type). A resync is not a
+         *     write to the item, so it carries no `base_revision`.
+         */
+        FaqResyncRequest: Record<string, never>;
+        /**
+         * @description What a resync of the whole organization did. `requested`: how many
+         *     items were sent to the search copy again (or had their removal asked
+         *     for). `reconciled`: whether the copy was first told which items to
+         *     keep, so that everything else of the organization is removed from it;
+         *     false when the organization has more than 2000 items to keep, in
+         *     which case the items are still sent and nothing is removed.
+         */
+        FaqResyncAllResult: {
+            requested: number;
+            reconciled: boolean;
+        };
         /** @description `FaqItemCreate`, with the staff member's reason. */
         FaqStaffItemCreate: {
             question: string;
@@ -10735,6 +11138,14 @@ export interface components {
                 base_revision: number;
             }[];
             /** @description Why. Trimmed; blank is refused. Recorded with each item's change. */
+            reason: string;
+        };
+        /**
+         * @description `FaqResyncRequest`, with the staff member's reason: the body of a
+         *     resync of one item and of a resync of the whole organization.
+         */
+        FaqStaffResyncRequest: {
+            /** @description Why. Trimmed; blank is refused. Recorded with the request. */
             reason: string;
         };
     };

@@ -58,6 +58,41 @@ export const FAQ_ACTIONS: readonly FaqAction[] = [
   "unarchive",
 ];
 
+/**
+ * Where an item stands in the search copy the harness keeps of the published
+ * items: nothing there (`not_indexed`), a request sent and not answered yet
+ * (`pending`), the copy holds a version (`indexed`), or the last request
+ * failed (`failed`). `index-sync.ts` moves an item between them.
+ */
+export type FaqIndexState = "not_indexed" | "pending" | "indexed" | "failed";
+export const FAQ_INDEX_STATES: readonly FaqIndexState[] = [
+  "not_indexed",
+  "pending",
+  "indexed",
+  "failed",
+];
+
+/**
+ * Why the last request about an item failed: one of the harness's codes, or
+ * one of the backend's own, `timeout` (no result after every attempt) and
+ * `superseded` (the copy holds a newer revision of the item).
+ */
+export type FaqIndexError =
+  | "invalid_payload"
+  | "embedding_failed"
+  | "store_failed"
+  | "internal"
+  | "timeout"
+  | "superseded";
+export const FAQ_INDEX_ERRORS: readonly FaqIndexError[] = [
+  "invalid_payload",
+  "embedding_failed",
+  "store_failed",
+  "internal",
+  "timeout",
+  "superseded",
+];
+
 /** Who is calling, whatever the way in. Built by the routes; the service only reads it. */
 export interface FaqCaller {
   author: AuditAuthor;
@@ -106,7 +141,7 @@ export function faqAuthorRef(author: AuditAuthor): { type: FaqAuthorType; id: st
 
 /** The lowest organization role for each thing the module does. */
 export const FAQ_MINIMUM: Readonly<
-  Record<"read" | "create" | "import" | FaqAction, "operator" | "admin">
+  Record<"read" | "create" | "import" | "resync" | FaqAction, "operator" | "admin">
 > = Object.freeze({
   read: "operator",
   create: "operator",
@@ -118,6 +153,8 @@ export const FAQ_MINIMUM: Readonly<
   publish: "admin",
   archive: "admin",
   unarchive: "admin",
+  // Sending an item to the search copy again: not a write to the item.
+  resync: "admin",
 });
 
 /**

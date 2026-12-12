@@ -4,6 +4,8 @@
  * Separado do servidor HTTP (src/index.ts) — processo independente.
  * Roda os 4 workers + 2 repeat jobs — timeout scan (B2) e approval
  * expiry (E+B3 / bevox-backend/ADR-019 — supersedes hub ADR-025).
+ * The FAQ adds two: the results of the harness about the search copy of the
+ * published items, and the sweep that sends unanswered requests again.
  * O harness consome bevox.execution.dispatch BullMQ-nativamente
  * (ADR-019) — NÃO aqui.
  *
@@ -49,6 +51,14 @@ import {
 } from "@/modules/calendar/waitlist/constants.js";
 import { drainWaitlistMatch, runWaitlistSweep } from "@/modules/calendar/waitlist/service.js";
 import { handleExpiryScan } from "@/modules/executions/expiry.js";
+import {
+  FAQ_SWEEP_EVERY_MS,
+  FAQ_SWEEP_JOB_NAME,
+  FAQ_SWEEP_QUEUE,
+  FAQ_SWEEP_SCHEDULER_ID,
+  handleFaqSweep,
+  handleKnowledgeResult,
+} from "@/modules/faq/index-worker.js";
 import {
   PACKAGE_EXPIRY_JOB_NAME,
   PACKAGE_EXPIRY_QUEUE,
@@ -158,6 +168,23 @@ async function main(): Promise<void> {
     // Alerts — evaluates the alert rules. The handler takes
     // pg_try_advisory_xact_lock(0x4256, 0x0003) before deciding and writing.
     new Worker(ALERT_EVALUATION_QUEUE, async () => handleAlertEvaluation(), {
+      connection: createBullMQConnection(),
+    }),
+    // FAQ — the results of the harness about the search copy of the published
+    // items (harness contract 1.3.0). The harness produces this queue; one
+    // result at a time. A result carries ids and codes, never content; the
+    // retention below applies when the job itself names none.
+    new Worker(cfg.KNOWLEDGE_RESULTS_QUEUE_NAME, async (job: Job) => handleKnowledgeResult(job), {
+      connection: createBullMQConnection(),
+      concurrency: 1,
+      removeOnComplete: { age: 3600, count: 1000 },
+      removeOnFail: { age: 86_400, count: 1000 },
+    }),
+    // FAQ — the sweep: sends again the requests that got no result, gives up
+    // after the limit, and erases the old text of the unanswered searches.
+    // Rows are taken with FOR UPDATE SKIP LOCKED, so two worker processes
+    // never send the same item.
+    new Worker(FAQ_SWEEP_QUEUE, async () => handleFaqSweep(), {
       connection: createBullMQConnection(),
     }),
   ];
@@ -288,6 +315,22 @@ async function main(): Promise<void> {
     { name: ALERT_EVALUATION_JOB_NAME, data: {} },
   );
 
+  // FAQ — the sweep's schedule, with a fixed id as the alert evaluation's:
+  // one schedule, whatever its interval. Its jobs carry nothing, and only
+  // the last ones are kept.
+  const faqSweepQueue = new Queue(FAQ_SWEEP_QUEUE, {
+    connection: createBullMQConnection(),
+  });
+  await faqSweepQueue.upsertJobScheduler(
+    FAQ_SWEEP_SCHEDULER_ID,
+    { every: FAQ_SWEEP_EVERY_MS },
+    {
+      name: FAQ_SWEEP_JOB_NAME,
+      data: {},
+      opts: { removeOnComplete: { count: 100 }, removeOnFail: { count: 100 } },
+    },
+  );
+
   for (const w of workers) {
     w.on("failed", (job, err) => {
       log.error({ worker: w.name, jobId: job?.id, err }, "worker job failed");
@@ -318,6 +361,7 @@ async function main(): Promise<void> {
     await paymentsReconcileIntentQueue.close();
     await paymentsReconcileRefundQueue.close();
     await alertEvaluationQueue.close();
+    await faqSweepQueue.close();
     await closeQueues();
     try {
       await closeDb();

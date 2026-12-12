@@ -11,8 +11,9 @@
  * disabled, on a write), the reason taken out of the body; the caller each
  * side builds; the import's own body limit.
  *
- * The service, the import, the bulk action and the organization's status read
- * are replaced; the real ones run in the integration tests.
+ * The service, the import, the bulk action, the two resyncs and the
+ * organization's status read are replaced; the real ones run in the
+ * integration tests.
  */
 import Fastify, { type FastifyInstance, type preHandlerHookHandler } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -28,6 +29,8 @@ const svc = vi.hoisted(() => ({
   summarize: vi.fn(),
   importItems: vi.fn(),
   bulkTransition: vi.fn(),
+  resyncItem: vi.fn(),
+  resyncAll: vi.fn(),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
@@ -42,12 +45,16 @@ vi.mock("@/modules/faq/service.js", () => ({
 }));
 vi.mock("@/modules/faq/import.js", () => ({ importItems: svc.importItems }));
 vi.mock("@/modules/faq/bulk.js", () => ({ bulkTransition: svc.bulkTransition }));
+vi.mock("@/modules/faq/index-sync.js", () => ({
+  resyncItem: svc.resyncItem,
+  resyncAll: svc.resyncAll,
+}));
 vi.mock("@/modules/organizations/repository.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   getOrganizationStatus: (id: string) => svc.getOrganizationStatus(id),
 }));
 
-import { FAQ_ROUTES, type FaqRoute } from "@/modules/faq/route-table.js";
+import { FAQ_ROUTES, FAQ_STAFF_ROUTES, type FaqRoute } from "@/modules/faq/route-table.js";
 import { faqRoutes, organizationFaqCaller } from "@/modules/faq/routes.js";
 import { staffFaqCaller, staffFaqRoutes } from "@/modules/faq/staff.routes.js";
 import errorHandlerPlugin from "@/plugins/error-handler.js";
@@ -81,6 +88,8 @@ function bodyOf(route: FaqRoute): Record<string, unknown> | undefined {
   if (route.path === "/items/bulk") {
     return { action: "submit", items: [{ item_id: ITEM, base_revision: 1 }] };
   }
+  // A resync, of one item or of all, takes no field.
+  if (route.path.endsWith("/resync") || route.path === "/resync-all") return {};
   return { base_revision: 1 };
 }
 
@@ -103,6 +112,8 @@ beforeEach(() => {
     svc.summarize,
     svc.importItems,
     svc.bulkTransition,
+    svc.resyncItem,
+    svc.resyncAll,
   ]) {
     fn.mockRejectedValue(errors.notFound("FAQ item", ITEM));
   }
@@ -201,6 +212,36 @@ describe("the organization mount", () => {
       if (r.write) expected.push("idempotency");
       expect(calls, `${r.method} ${r.path}`).toEqual(expected);
     }
+  });
+
+  it("does not mount what only the staff has", async () => {
+    app = await buildOrganizationApp();
+    for (const r of FAQ_STAFF_ROUTES) {
+      expect(
+        app.hasRoute({
+          method: r.method,
+          url: `/api/v1/organizations/:organization_id/faq${r.path}`,
+        }),
+        `${r.method} ${r.path}`,
+      ).toBe(false);
+      const res = await app.inject({
+        method: r.method,
+        url: `${ORG_PREFIX}${r.path}`,
+        payload: {},
+      });
+      expect(res.statusCode).toBe(404);
+    }
+    expect(svc.resyncAll).not.toHaveBeenCalled();
+  });
+
+  it("a resync needs no body, and reaches the service with the caller", async () => {
+    role = "admin";
+    app = await buildOrganizationApp();
+    const res = await app.inject({ method: "POST", url: `${ORG_PREFIX}/items/${ITEM}/resync` });
+    expect(res.statusCode).toBe(404);
+    const [org, itemId, caller] = svc.resyncItem.mock.calls[0]!;
+    expect([org, itemId]).toEqual([ORG, ITEM]);
+    expect(caller.atLeast("admin")).toBe(true);
   });
 
   it("passes the caller to the service: a login, its author and its role", async () => {
@@ -361,8 +402,11 @@ function staffCall(
   });
 }
 
+/** Every route the staff mount has: the table, and what only the staff has. */
+const STAFF_ROUTES: readonly FaqRoute[] = [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES];
+
 function routeOf(method: FaqRoute["method"], path: string): FaqRoute {
-  const found = FAQ_ROUTES.find((r) => r.method === method && r.path === path);
+  const found = STAFF_ROUTES.find((r) => r.method === method && r.path === path);
   if (!found) throw new Error(`no route ${method} ${path}`);
   return found;
 }
@@ -372,7 +416,8 @@ const errorCode = (body: string) => (JSON.parse(body) as { error: { code: string
 describe("the staff mount", () => {
   it("mounts every route of the table under /api/v1/staff/organizations/:organization_id/faq", async () => {
     app = await buildStaffApp();
-    for (const r of FAQ_ROUTES) {
+    expect(STAFF_ROUTES).toHaveLength(FAQ_ROUTES.length + 1);
+    for (const r of STAFF_ROUTES) {
       expect(
         app.hasRoute({
           method: r.method,
@@ -385,21 +430,21 @@ describe("the staff mount", () => {
 
   it("opens reads to the three staff roles and writes to admin and support", async () => {
     app = await buildStaffApp();
-    expect(staffRolesByRoute).toHaveLength(FAQ_ROUTES.length);
-    const reads = FAQ_ROUTES.filter((r) => !r.write).length;
+    expect(staffRolesByRoute).toHaveLength(STAFF_ROUTES.length);
+    const reads = STAFF_ROUTES.filter((r) => !r.write).length;
     const sorted = (roles: StaffRole[]) => [...roles].sort().join(",");
     const seen = staffRolesByRoute.map(sorted);
     expect(seen.filter((s) => s === "bevox_admin,bevox_observer,bevox_support")).toHaveLength(
       reads,
     );
     expect(seen.filter((s) => s === "bevox_admin,bevox_support")).toHaveLength(
-      FAQ_ROUTES.length - reads,
+      STAFF_ROUTES.length - reads,
     );
   });
 
   it("refuses the observer on every write", async () => {
     app = await buildStaffApp();
-    for (const r of FAQ_ROUTES.filter((x) => x.write)) {
+    for (const r of STAFF_ROUTES.filter((x) => x.write)) {
       const res = await staffCall(r, {
         staffRole: "bevox_observer",
         body: { ...bodyOf(r), reason: "Example reason" },
@@ -413,7 +458,7 @@ describe("the staff mount", () => {
     app = await buildStaffApp();
     for (const status of [null, "deleted"]) {
       svc.getOrganizationStatus.mockResolvedValue(status);
-      for (const r of FAQ_ROUTES) {
+      for (const r of STAFF_ROUTES) {
         const res = await staffCall(r, {
           body: r.write ? { ...bodyOf(r), reason: "R" } : undefined,
         });
@@ -470,6 +515,55 @@ describe("the staff mount", () => {
       body: { question: "What are your opening hours?", reason: "Example reason" },
     });
     expect(svc.createItem.mock.calls[0]![1]).toEqual({ question: "What are your opening hours?" });
+  });
+
+  it("the resync of the whole organization: admin and support, with a reason, and no other field", async () => {
+    svc.resyncAll.mockResolvedValue({ requested: 3, reconciled: true });
+    app = await buildStaffApp();
+    const route = routeOf("POST", "/resync-all");
+
+    for (const staffRole of ["bevox_admin", "bevox_support"] as const) {
+      const res = await staffCall(route, { staffRole, body: { reason: "  Example reason  " } });
+      expect(res.statusCode, res.body).toBe(200);
+      expect(res.json()).toEqual({ requested: 3, reconciled: true });
+    }
+    expect(svc.resyncAll).toHaveBeenCalledTimes(2);
+    const [org, caller] = svc.resyncAll.mock.calls[1]!;
+    expect(org).toBe(ORG);
+    expect(caller.author).toEqual({ kind: "staff", staffId: STAFF_ID, role: "bevox_support" });
+    expect(caller.reason).toBe("Example reason");
+
+    svc.resyncAll.mockClear();
+    const observer = await staffCall(route, {
+      staffRole: "bevox_observer",
+      body: { reason: "Example reason" },
+    });
+    expect(observer.statusCode).toBe(403);
+    for (const body of [undefined, {}, { reason: " " }, { reason: "Example reason", keep: [] }]) {
+      const res = await staffCall(route, { body });
+      expect(res.statusCode, JSON.stringify(body)).toBe(400);
+    }
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    const disabled = await staffCall(route, { body: { reason: "Example reason" } });
+    expect(disabled.statusCode).toBe(403);
+    expect(errorCode(disabled.body)).toBe("ORGANIZATION_DISABLED");
+    expect(svc.resyncAll).not.toHaveBeenCalled();
+  });
+
+  it("a resync of one item passes the reason to the service, and nothing else", async () => {
+    app = await buildStaffApp();
+    await staffCall(routeOf("POST", "/items/:item_id/resync"), {
+      staffRole: "bevox_support",
+      body: { reason: "Example reason" },
+    });
+    const [org, itemId, caller] = svc.resyncItem.mock.calls[0]!;
+    expect([org, itemId]).toEqual([ORG, ITEM]);
+    expect(caller.reason).toBe("Example reason");
+    const withRevision = await staffCall(routeOf("POST", "/items/:item_id/resync"), {
+      body: { reason: "Example reason", base_revision: 3 },
+    });
+    expect(withRevision.statusCode).toBe(400);
+    expect(svc.resyncItem).toHaveBeenCalledTimes(1);
   });
 
   it("needs no Idempotency-Key", async () => {

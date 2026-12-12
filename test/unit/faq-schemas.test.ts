@@ -21,10 +21,12 @@ import {
   faqItemPatchSchema,
   faqItemStateOf,
   faqListQuerySchema,
+  faqResyncSchema,
   toFaqCategories,
   toFaqItem,
   toFaqItemPage,
   toFaqItemSummary,
+  toFaqResyncAllResult,
   toFaqSummary,
   toFaqVersion,
   toFaqVersionList,
@@ -332,6 +334,13 @@ function itemRow(overrides: Partial<FaqItemRow> = {}): FaqItemRow {
     created_by_id: USER_ID,
     created_at: new Date(ISO),
     updated_at: new Date(ISO),
+    index_state: "not_indexed",
+    index_request_id: null,
+    index_requested_at: null,
+    index_attempts: 0,
+    index_error: null,
+    indexed_version_id: null,
+    indexed_at: null,
     ...overrides,
   };
 }
@@ -431,6 +440,80 @@ describe("faqItemStateOf and toFaqItem", () => {
     expect(item.published?.id).toBe(V1);
     expect(item.pending?.id).toBe(V2);
     expect(item.pending?.submitted_at).toBe(ISO);
+    // An item the search copy never heard of.
+    expect(item.index).toEqual({
+      state: "not_indexed",
+      indexed_version_id: null,
+      indexed_at: null,
+      error: null,
+    });
+  });
+
+  it("shows where the item stands in the search copy, and nothing of the request", () => {
+    const indexed = toFaqItem({
+      ...view,
+      item: itemRow({ index_state: "indexed", indexed_version_id: V1, indexed_at: new Date(ISO) }),
+    });
+    expect(indexed.index).toEqual({
+      state: "indexed",
+      indexed_version_id: V1,
+      indexed_at: ISO,
+      error: null,
+    });
+
+    const waiting = toFaqItem({
+      ...view,
+      item: itemRow({
+        index_state: "pending",
+        index_request_id: V2,
+        index_requested_at: new Date(ISO),
+        index_attempts: 2,
+        indexed_version_id: V1,
+        indexed_at: new Date(ISO),
+      }),
+    });
+    expect(waiting.index).toEqual({
+      state: "pending",
+      indexed_version_id: V1,
+      indexed_at: ISO,
+      error: null,
+    });
+    // The request id, its time and the attempts stay inside.
+    expect(Object.keys(waiting.index).sort()).toEqual([
+      "error",
+      "indexed_at",
+      "indexed_version_id",
+      "state",
+    ]);
+    expect(JSON.stringify(waiting)).not.toContain("index_request_id");
+    expect(JSON.stringify(waiting)).not.toContain("index_attempts");
+  });
+
+  it("shows each reason a request can fail for, and refuses any other", () => {
+    for (const error of [
+      "invalid_payload",
+      "embedding_failed",
+      "store_failed",
+      "internal",
+      "timeout",
+      "superseded",
+    ]) {
+      const failed = toFaqItem({
+        ...view,
+        item: itemRow({ index_state: "failed", index_error: error }),
+      });
+      expect(failed.index).toMatchObject({ state: "failed", error });
+    }
+    const unknownError: FaqItemView = {
+      ...view,
+      item: itemRow({ index_state: "failed", index_error: "a free text" }),
+    };
+    expect(thrown(() => toFaqItem(unknownError))?.code).toBe("INTERNAL");
+    const unknownState: FaqItemView = {
+      ...view,
+      item: itemRow({ index_state: "queued" as FaqItemRow["index_state"] }),
+    };
+    expect(thrown(() => toFaqItem(unknownState))?.code).toBe("INTERNAL");
   });
 
   it("an archived item: archived, its head the latest version", () => {
@@ -487,6 +570,7 @@ describe("toFaqItemSummary and toFaqItemPage", () => {
     sensitive: true,
     revision: 2,
     updated_at: new Date(ISO),
+    index_state: "pending",
   };
 
   it("leaves the declared fields only", () => {
@@ -502,6 +586,7 @@ describe("toFaqItemSummary and toFaqItemPage", () => {
       question: QUESTION,
       category: null,
       sensitive: true,
+      index_state: "pending",
     });
     expect(toFaqItemSummary(asText(row))).toEqual(toFaqItemSummary(row));
   });
@@ -517,6 +602,8 @@ describe("toFaqItemSummary and toFaqItemPage", () => {
   it("a summary row that does not fit is an error", () => {
     const bad = { ...row, status: "superseded" } as unknown as FaqItemSummaryRow;
     expect(thrown(() => toFaqItemSummary(bad))?.code).toBe("INTERNAL");
+    const badIndex = { ...row, index_state: "queued" } as unknown as FaqItemSummaryRow;
+    expect(thrown(() => toFaqItemSummary(badIndex))?.code).toBe("INTERNAL");
   });
 });
 
@@ -537,8 +624,33 @@ describe("toFaqVersionList, toFaqCategories, toFaqSummary", () => {
       archived: 4,
       with_pending_change: 1,
       pending_in_review: 2,
+      index_pending: 3,
+      index_failed: 1,
+      unanswered_waiting: 5,
     };
     expect(toFaqSummary(counts)).toEqual(counts);
     expect(thrown(() => toFaqSummary({ ...counts, draft: 1.5 }))?.code).toBe("INTERNAL");
+    expect(thrown(() => toFaqSummary({ ...counts, index_failed: 0.5 }))?.code).toBe("INTERNAL");
+  });
+});
+
+describe("a resync", () => {
+  it("takes a body with no field", () => {
+    expect(faqResyncSchema.parse({})).toEqual({});
+    expect(parses(faqResyncSchema, { base_revision: 1 })).toBe(false);
+    expect(parses(faqResyncSchema, { reason: "x" })).toBe(false);
+    expect(parses(faqResyncSchema, null)).toBe(false);
+  });
+
+  it("answers how many requests were sent, and whether the copy was reconciled", () => {
+    expect(toFaqResyncAllResult({ requested: 12, reconciled: true })).toEqual({
+      requested: 12,
+      reconciled: true,
+    });
+    const extra = { requested: 0, reconciled: false, kept: 3 };
+    expect(toFaqResyncAllResult(extra)).toEqual({ requested: 0, reconciled: false });
+    expect(thrown(() => toFaqResyncAllResult({ requested: -1, reconciled: true }))?.code).toBe(
+      "INTERNAL",
+    );
   });
 });

@@ -19,7 +19,9 @@
  */
 
 import { Queue, type JobsOptions } from "bullmq";
+import type { Redis } from "ioredis";
 
+import { env } from "@/config/env.js";
 import {
   GOOGLE_INCREMENTAL_SYNC_QUEUE,
   GOOGLE_PUSH_QUEUE,
@@ -144,6 +146,52 @@ export function getWaitlistMatchQueue(): Queue {
 }
 
 /**
+ * Job options of a request on the knowledge requests queue, as the harness
+ * contract recommends: 3 attempts, exponential backoff from 5 seconds, done
+ * jobs kept one hour and failed ones one day.
+ */
+export const KNOWLEDGE_REQUEST_JOB_OPTIONS: JobsOptions = {
+  attempts: 3,
+  backoff: { type: "exponential", delay: 5_000 },
+  removeOnComplete: { age: 3600 },
+  removeOnFail: { age: 86_400 },
+};
+
+/** An `index.reconcile` is tried once: a repeated one could run after newer requests. */
+export const KNOWLEDGE_RECONCILE_JOB_OPTIONS: JobsOptions = {
+  ...KNOWLEDGE_REQUEST_JOB_OPTIONS,
+  attempts: 1,
+};
+
+let knowledgeRequests: { queue: Queue; connection: Redis } | null = null;
+
+/**
+ * The queue the backend produces and the harness consumes (harness contract
+ * 1.3.0): what the search copy of the published FAQ items should hold. Its
+ * name is `KNOWLEDGE_REQUESTS_QUEUE_NAME`. The harness is the only consumer:
+ * no worker of the backend reads it.
+ */
+export function getKnowledgeRequestsQueue(): Queue {
+  if (!knowledgeRequests) {
+    const connection = createBullMQConnection();
+    const queue = new Queue(env().KNOWLEDGE_REQUESTS_QUEUE_NAME, {
+      connection,
+      defaultJobOptions: KNOWLEDGE_REQUEST_JOB_OPTIONS,
+    });
+    // Without a listener the queue prints every connection error to the
+    // console. Whoever adds a job reports its own failure, with the request.
+    queue.on("error", () => undefined);
+    knowledgeRequests = { queue, connection };
+  }
+  return knowledgeRequests.queue;
+}
+
+/** Whether the knowledge requests queue is connected to Redis right now. */
+export function knowledgeRequestsQueueReady(): boolean {
+  return knowledgeRequests !== null && knowledgeRequests.connection.status === "ready";
+}
+
+/**
  * Gera um jobId UUIDv7 para enfileiramento idempotente.
  */
 export function newJobId(): string {
@@ -179,6 +227,14 @@ export async function closeQueues(): Promise<void> {
     await waitlistMatch.close();
     waitlistMatch = null;
   }
+  if (knowledgeRequests) {
+    const { queue, connection } = knowledgeRequests;
+    knowledgeRequests = null;
+    await queue.close();
+    // The queue does not close a connection it was handed: a job that never
+    // reached Redis is dropped here (the sweep sends its request again).
+    connection.disconnect();
+  }
 }
 
 export function __resetQueuesForTests(): void {
@@ -189,4 +245,5 @@ export function __resetQueuesForTests(): void {
   googlePush = null;
   googleIncremental = null;
   waitlistMatch = null;
+  knowledgeRequests = null;
 }

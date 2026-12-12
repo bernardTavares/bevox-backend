@@ -86,6 +86,10 @@ export type BackendOpenApiAssertions = [
   Expect<Equal<DocumentedComplete["handoff_reason"], BackendComplete["handoff_reason"]>>,
   Expect<Equal<DocumentedProposal["action"], BackendProposal["action"]>>,
   Expect<Equal<DocumentedProposal["idempotency_key"], BackendProposal["idempotency_key"]>>,
+  // The searches that found nothing are documented item by item as the
+  // route reads them, and the field is optional.
+  Expect<Equal<NonNullable<DocumentedComplete["knowledge_gaps"]>[number], KnowledgeGap>>,
+  Expect<undefined extends DocumentedComplete["knowledge_gaps"] ? true : false>,
 ];
 
 const usage = { prompt_tokens: 0, completion_tokens: 0 };

@@ -1,6 +1,8 @@
 /**
  * The FAQ routes of an organization, for the staff: every route of the table
- * (`route-table.ts`) under `/api/v1/staff/organizations/:organization_id/faq`.
+ * (`route-table.ts`) under `/api/v1/staff/organizations/:organization_id/faq`,
+ * and the routes only the staff has (`FAQ_STAFF_ROUTES`: the resync of the
+ * whole organization), with the same guards.
  * Staff never comes through the organization's routes.
  *
  *  - Roles: reads, the three staff roles; writes, `bevox_admin` and
@@ -27,7 +29,7 @@ import { STAFF_ROLES, type StaffRole } from "@/plugins/staff-auth.js";
 import { errors } from "@/shared/errors.js";
 
 import type { FaqCaller } from "./policy.js";
-import { FAQ_ROUTES } from "./route-table.js";
+import { FAQ_ROUTES, FAQ_STAFF_ROUTES } from "./route-table.js";
 
 export const FAQ_STAFF_PREFIX = "/api/v1/staff/organizations/:organization_id/faq";
 
@@ -70,7 +72,7 @@ function organizationGuard(write: boolean): preHandlerHookHandler {
 }
 
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
-  for (const route of FAQ_ROUTES) {
+  for (const route of [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES]) {
     app.route({
       method: route.method,
       url: `${FAQ_STAFF_PREFIX}${route.path}`,

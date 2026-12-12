@@ -10,6 +10,11 @@
  * is deleted, or is not a UUID) is 404; a disabled organization is read, and
  * refused a write with `ORGANIZATION_DISABLED`; support and admin publish.
  *
+ * The synchronization of the search copy is on, as by default: publishing
+ * puts a request on the knowledge queue of this Redis, which nobody consumes
+ * here. The resync routes and what happens to the requests are checked in
+ * test/integration/faq-index-sync.test.ts.
+ *
  * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
  * ephemeral ports and drives the server through `app.inject`. One staff
  * account per role logs in through the staff session route. Organizations
@@ -50,6 +55,7 @@ interface FaqItemBody {
   status: string;
   revision: number;
   pending: { created_by: { type: string; id: string | null } } | null;
+  index: { state: string; indexed_version_id: string | null; error: string | null };
 }
 interface ErrorBody {
   error: { code: string; message: string; details?: Record<string, unknown>; request_id: string };
@@ -97,6 +103,10 @@ beforeAll(async () => {
   process.env.BCRYPT_COST = "4";
   delete process.env.FAQ_MAX_ITEMS_PER_ORGANIZATION;
   delete process.env.FAQ_IMPORT_MAX_ITEMS;
+  // The synchronization of the search copy runs with its defaults.
+  delete process.env.FAQ_INDEX_ENABLED;
+  delete process.env.KNOWLEDGE_REQUESTS_QUEUE_NAME;
+  delete process.env.KNOWLEDGE_RESULTS_QUEUE_NAME;
 
   pool = new pg.Pool({ connectionString: dbUrl, max: 4 });
   await migrate(drizzle(pool), { migrationsFolder: "./db/migrations" });
@@ -236,6 +246,8 @@ function sample(
   if (route.path === "/items/bulk") {
     body = { action: "submit", items: [{ item_id: itemId, base_revision: 1 }] };
   }
+  // A resync takes the reason and no other field.
+  if (route.path.endsWith("/resync")) body = {};
   return { url, body: { ...body, reason: REASON } };
 }
 
@@ -278,8 +290,8 @@ describe("writes", () => {
   it("the observer gets 403 on every write", async () => {
     const org = await seedOrganization();
     const writes = routes.filter((r) => r.write);
-    // Fifteen routes: five reads and ten writes.
-    expect(writes).toHaveLength(10);
+    // Sixteen routes: five reads and eleven writes.
+    expect(writes).toHaveLength(11);
     for (const route of writes) {
       const { url, body } = sample(route, org);
       const res = await call(route.method, url, "observer", body);
@@ -359,6 +371,8 @@ describe("writes", () => {
         }),
       );
       expect(published.status).toBe("published");
+      // Sent to the search copy; the answer has not come back.
+      expect(published.index).toMatchObject({ state: "pending", indexed_version_id: null });
     });
   }
 

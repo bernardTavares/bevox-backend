@@ -6,7 +6,10 @@
  */
 import { describe, expect, it } from "vitest";
 
+import { KNOWLEDGE_RESULT_ERROR_CODES } from "@/integration/knowledge-messages.schema.js";
 import {
+  FAQ_INDEX_ERRORS,
+  FAQ_INDEX_STATES,
   FAQ_MINIMUM,
   faqAuthorRef,
   headVersionId,
@@ -17,6 +20,7 @@ import {
   type FaqItemState,
   type FaqPlan,
 } from "@/modules/faq/policy.js";
+import { FaqItemIndexSchema } from "@/modules/faq/schemas.js";
 
 const ITEM = "01890a5d-ac96-774b-bcce-b302099aa000";
 const V1 = "01890a5d-ac96-774b-bcce-b302099aa001";
@@ -353,7 +357,7 @@ describe("planAction", () => {
 });
 
 describe("FAQ_MINIMUM", () => {
-  it("reading, importing and the editing actions need an operator; publishing and archiving an admin", () => {
+  it("reading, importing and the editing actions need an operator; publishing, archiving and resyncing an admin", () => {
     expect(FAQ_MINIMUM).toEqual({
       read: "operator",
       create: "operator",
@@ -365,11 +369,37 @@ describe("FAQ_MINIMUM", () => {
       publish: "admin",
       archive: "admin",
       unarchive: "admin",
+      resync: "admin",
     });
   });
 
   it("cannot be changed at run time", () => {
     expect(Object.isFrozen(FAQ_MINIMUM)).toBe(true);
+  });
+});
+
+describe("the states of an item in the search copy", () => {
+  it("are the four the table accepts, and the six reasons a request can fail for", () => {
+    expect(FAQ_INDEX_STATES).toEqual(["not_indexed", "pending", "indexed", "failed"]);
+    expect(FAQ_INDEX_ERRORS).toEqual([
+      "invalid_payload",
+      "embedding_failed",
+      "store_failed",
+      "internal",
+      "timeout",
+      "superseded",
+    ]);
+    // The harness's own reasons are all among them.
+    for (const code of KNOWLEDGE_RESULT_ERROR_CODES) expect(FAQ_INDEX_ERRORS).toContain(code);
+  });
+
+  it("are the ones an item's answer can show", () => {
+    expect([...FaqItemIndexSchema.shape.state.options].sort()).toEqual(
+      [...FAQ_INDEX_STATES].sort(),
+    );
+    expect([...FaqItemIndexSchema.shape.error.unwrap().options].sort()).toEqual(
+      [...FAQ_INDEX_ERRORS].sort(),
+    );
   });
 });
 
