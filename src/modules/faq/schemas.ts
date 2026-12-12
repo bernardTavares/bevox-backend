@@ -1,0 +1,329 @@
+/**
+ * Wire formats of an organization's FAQ.
+ *
+ * Inputs (strict: an unknown key is refused; a route parses with `.parse`,
+ * and the error handler turns the Zod failure into `INVALID_INPUT`; the
+ * service checks again with `checkFaqInput`, which throws `INVALID_INPUT`
+ * naming the field):
+ *
+ *  - `faqItemCreateSchema`: a new item, the question required.
+ *  - `faqItemPatchSchema`: a save, with `base_version_id` and at least one
+ *    field; `answer: null` and `category: null` clear the field.
+ *  - `faqBaseVersionSchema`: the body of a transition, `{ base_version_id }`.
+ *  - `faqListQuerySchema`: the list's filters (not strict: `page` and
+ *    `per_page` sit next to them and go through the pagination schema).
+ *
+ * Every text is trimmed before it is measured and stored, and a text that is
+ * empty after trimming is refused.
+ *
+ * Answers: built by `to*` functions that end in a parse, so only the
+ * declared keys leave, dates leave as ISO 8601 strings (a date given as the
+ * driver's text or as a `Date` gives the same string), and a value of the
+ * wrong shape is a server fault rather than a silent pass.
+ */
+import { z } from "zod";
+
+import { paginated } from "@/modules/staff-ops/schemas.js";
+import { errors } from "@/shared/errors.js";
+
+import { headVersionId, itemStatus, type FaqItemState } from "./policy.js";
+import type {
+  FaqItemSummaryRow,
+  FaqItemView,
+  FaqSummaryCounts,
+  FaqVersionRow,
+} from "./repository.js";
+
+export const FAQ_QUESTION_MAX = 500;
+export const FAQ_ANSWER_MAX = 4000;
+export const FAQ_CATEGORY_MAX = 80;
+export const FAQ_KEYWORDS_MAX = 20;
+export const FAQ_KEYWORD_MAX = 60;
+export const FAQ_QUERY_MAX = 200;
+
+const ITEM_STATUSES = ["draft", "in_review", "published", "archived"] as const;
+const PENDING_STATES = ["draft", "in_review"] as const;
+const SOURCES = ["form", "import", "usage", "preset"] as const;
+const VERSION_STATES = ["draft", "in_review", "published", "superseded", "discarded"] as const;
+
+// ----- Inputs -----
+
+/** A text trimmed, then 1 to `max` characters. */
+const text = (max: number) => z.string().trim().min(1).max(max);
+
+const questionField = text(FAQ_QUESTION_MAX);
+const answerField = text(FAQ_ANSWER_MAX);
+const categoryField = text(FAQ_CATEGORY_MAX);
+const keywordsField = z
+  .array(text(FAQ_KEYWORD_MAX))
+  .max(FAQ_KEYWORDS_MAX)
+  .refine((keywords) => new Set(keywords.map((k) => k.toLowerCase())).size === keywords.length, {
+    message: "must not repeat a keyword",
+  });
+const sensitiveField = z.boolean();
+
+export const faqItemCreateSchema = z.strictObject({
+  question: questionField,
+  // null is the same as leaving it out: no answer, no category yet.
+  answer: answerField.nullable().optional(),
+  category: categoryField.nullable().optional(),
+  keywords: keywordsField.optional(),
+  sensitive: sensitiveField.optional(),
+});
+export type FaqItemInput = z.infer<typeof faqItemCreateSchema>;
+
+const PATCH_FIELDS = ["question", "answer", "category", "keywords", "sensitive"] as const;
+
+export const faqItemPatchSchema = z
+  .strictObject({
+    base_version_id: z.string().uuid(),
+    question: questionField.optional(),
+    answer: answerField.nullable().optional(),
+    category: categoryField.nullable().optional(),
+    keywords: keywordsField.optional(),
+    sensitive: sensitiveField.optional(),
+  })
+  .refine((body) => PATCH_FIELDS.some((field) => body[field] !== undefined), {
+    message: "at least one field to change",
+  });
+export type FaqItemPatchRequest = z.infer<typeof faqItemPatchSchema>;
+/** The fields of a save, without the base version. */
+export type FaqItemPatch = Omit<FaqItemPatchRequest, "base_version_id">;
+
+export const faqBaseVersionSchema = z.strictObject({ base_version_id: z.string().uuid() });
+export type FaqBaseVersionRequest = z.infer<typeof faqBaseVersionSchema>;
+
+/** Not strict: `page` and `per_page` sit next to the filters. */
+export const faqListQuerySchema = z.object({
+  status: z.enum(ITEM_STATUSES).optional(),
+  pending_state: z.enum(PENDING_STATES).optional(),
+  category: categoryField.optional(),
+  source: z.enum(SOURCES).optional(),
+  q: text(FAQ_QUERY_MAX).optional(),
+});
+export type FaqListFilters = z.infer<typeof faqListQuerySchema>;
+
+/**
+ * Parses `value`, or throws `INVALID_INPUT` naming the first field at fault
+ * (`details.field`), as the organizations module does.
+ */
+export function checkFaqInput<S extends z.ZodType>(schema: S, value: unknown): z.output<S> {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const field = issue && issue.path.length > 0 ? String(issue.path[0]) : "input";
+    throw errors.invalidInput(`${field}: ${issue?.message ?? "invalid"}`, { field });
+  }
+  return parsed.data;
+}
+
+// ----- Answers -----
+
+const isoDate = z.iso.datetime();
+
+export const FaqAuthorTypeSchema = z.enum(["user", "partner", "partner_person", "staff", "system"]);
+
+export const FaqVersionSchema = z.strictObject({
+  id: z.string().uuid(),
+  number: z.number().int(),
+  state: z.enum(VERSION_STATES),
+  question: z.string(),
+  answer: z.string().nullable(),
+  category: z.string().nullable(),
+  keywords: z.array(z.string()),
+  sensitive: z.boolean(),
+  created_by: z.strictObject({ type: FaqAuthorTypeSchema, id: z.string().uuid().nullable() }),
+  created_at: isoDate,
+  updated_at: isoDate,
+  submitted_at: isoDate.nullable(),
+  published_at: isoDate.nullable(),
+});
+export type FaqVersion = z.infer<typeof FaqVersionSchema>;
+
+export const FaqItemSchema = z.strictObject({
+  id: z.string().uuid(),
+  organization_id: z.string().uuid(),
+  source: z.enum(SOURCES),
+  status: z.enum(ITEM_STATUSES),
+  has_pending_change: z.boolean(),
+  pending_state: z.enum(PENDING_STATES).nullable(),
+  head_version_id: z.string().uuid(),
+  published: FaqVersionSchema.nullable(),
+  pending: FaqVersionSchema.nullable(),
+  archived_at: isoDate.nullable(),
+  created_at: isoDate,
+  updated_at: isoDate,
+});
+export type FaqItem = z.infer<typeof FaqItemSchema>;
+
+export const FaqItemSummarySchema = z.strictObject({
+  id: z.string().uuid(),
+  status: z.enum(ITEM_STATUSES),
+  has_pending_change: z.boolean(),
+  pending_state: z.enum(PENDING_STATES).nullable(),
+  source: z.enum(SOURCES),
+  head_version_id: z.string().uuid(),
+  updated_at: isoDate,
+  question: z.string(),
+  category: z.string().nullable(),
+  sensitive: z.boolean(),
+});
+export type FaqItemSummary = z.infer<typeof FaqItemSummarySchema>;
+
+export const FaqItemPageSchema = z.strictObject({
+  data: z.array(FaqItemSummarySchema),
+  pagination: z.strictObject({
+    page: z.number().int(),
+    per_page: z.number().int(),
+    total: z.number().int(),
+    total_pages: z.number().int(),
+  }),
+});
+export type FaqItemPage = z.infer<typeof FaqItemPageSchema>;
+
+export const FaqVersionListSchema = z.strictObject({ versions: z.array(FaqVersionSchema) });
+export type FaqVersionList = z.infer<typeof FaqVersionListSchema>;
+
+export const FaqCategoriesSchema = z.strictObject({ categories: z.array(z.string()) });
+export type FaqCategories = z.infer<typeof FaqCategoriesSchema>;
+
+export const FaqSummarySchema = z.strictObject({
+  draft: z.number().int(),
+  in_review: z.number().int(),
+  published: z.number().int(),
+  archived: z.number().int(),
+  with_pending_change: z.number().int(),
+  pending_in_review: z.number().int(),
+});
+export type FaqSummary = z.infer<typeof FaqSummarySchema>;
+
+/**
+ * A date as an ISO string, from a `Date` or the driver's text. Anything that
+ * is not a date is left as it is, for the parse to refuse.
+ */
+function iso(value: Date | string | null): unknown {
+  if (value === null) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toISOString();
+}
+
+function parseOrFault<S extends z.ZodType>(schema: S, value: unknown, what: string): z.output<S> {
+  const result = schema.safeParse(value);
+  if (!result.success) throw errors.internal(`faq: unexpected ${what} shape`);
+  return result.data;
+}
+
+/** What the rules need to know about an item, from its read. */
+export function faqItemStateOf(view: FaqItemView): FaqItemState {
+  const pending = view.pending;
+  return {
+    itemId: view.item.id,
+    archived: view.item.archived_at !== null,
+    published: view.published ? { id: view.published.id } : null,
+    pending:
+      pending && (pending.state === "draft" || pending.state === "in_review")
+        ? { id: pending.id, state: pending.state, answer: pending.answer }
+        : null,
+    latest: { id: view.latest.id },
+  };
+}
+
+export function toFaqVersion(row: FaqVersionRow): FaqVersion {
+  return parseOrFault(
+    FaqVersionSchema,
+    {
+      id: row.id,
+      number: row.number,
+      state: row.state,
+      question: row.question,
+      answer: row.answer,
+      category: row.category,
+      keywords: row.keywords,
+      sensitive: row.sensitive,
+      created_by: { type: row.created_by_type, id: row.created_by_id },
+      created_at: iso(row.created_at),
+      updated_at: iso(row.updated_at),
+      submitted_at: iso(row.submitted_at),
+      published_at: iso(row.published_at),
+    },
+    "version",
+  );
+}
+
+export function toFaqItem(view: FaqItemView): FaqItem {
+  const state = faqItemStateOf(view);
+  const { status, has_pending_change, pending_state } = itemStatus(state);
+  return parseOrFault(
+    FaqItemSchema,
+    {
+      id: view.item.id,
+      organization_id: view.item.organization_id,
+      source: view.item.source,
+      status,
+      has_pending_change,
+      pending_state,
+      head_version_id: headVersionId(state),
+      published: view.published ? toFaqVersion(view.published) : null,
+      pending: view.pending ? toFaqVersion(view.pending) : null,
+      archived_at: iso(view.item.archived_at),
+      created_at: iso(view.item.created_at),
+      updated_at: iso(view.item.updated_at),
+    },
+    "item",
+  );
+}
+
+export function toFaqItemSummary(row: FaqItemSummaryRow): FaqItemSummary {
+  return parseOrFault(
+    FaqItemSummarySchema,
+    {
+      id: row.id,
+      status: row.status,
+      has_pending_change: row.has_pending_change,
+      pending_state: row.pending_state,
+      source: row.source,
+      head_version_id: row.head_version_id,
+      updated_at: iso(row.updated_at),
+      question: row.question,
+      category: row.category,
+      sensitive: row.sensitive,
+    },
+    "item summary",
+  );
+}
+
+export function toFaqItemPage(
+  rows: readonly FaqItemSummaryRow[],
+  page: number,
+  perPage: number,
+  total: number,
+): FaqItemPage {
+  return parseOrFault(
+    FaqItemPageSchema,
+    paginated(rows.map(toFaqItemSummary), page, perPage, total),
+    "item page",
+  );
+}
+
+export function toFaqVersionList(rows: readonly FaqVersionRow[]): FaqVersionList {
+  return { versions: rows.map(toFaqVersion) };
+}
+
+export function toFaqCategories(categories: readonly string[]): FaqCategories {
+  return parseOrFault(FaqCategoriesSchema, { categories: [...categories] }, "categories");
+}
+
+export function toFaqSummary(counts: FaqSummaryCounts): FaqSummary {
+  return parseOrFault(
+    FaqSummarySchema,
+    {
+      draft: counts.draft,
+      in_review: counts.in_review,
+      published: counts.published,
+      archived: counts.archived,
+      with_pending_change: counts.with_pending_change,
+      pending_in_review: counts.pending_in_review,
+    },
+    "summary",
+  );
+}
