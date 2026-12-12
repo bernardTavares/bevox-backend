@@ -9512,10 +9512,14 @@ export interface paths {
          *     archived, so that every other document of the organization is removed from it; then
          *     every item that has something to send is sent again (its published version, or the
          *     removal of what the copy holds) and becomes `pending` in `index`. The answers arrive
-         *     later, item by item. With more than 2000 items to keep the first step is skipped
-         *     (`reconciled: false`) and the items are still sent. No item's `revision`, content or
-         *     `updated_at` changes. Recorded once, as `faq.resync_all_requested`, with the counts.
-         *     This route exists for the staff only.
+         *     later, item by item. When the copy confirms the first step, the items are sent once
+         *     more, by themselves: an item published in the meantime is not lost, and every item is
+         *     applied after the copy forgot what it held. An item that was already `indexed` goes
+         *     back to `pending` then, until that second answer arrives; `requested` counts the first
+         *     sending only. With more than 2000 items to keep the first step is skipped
+         *     (`reconciled: false`), the items are still sent, and there is no second sending. No
+         *     item's `revision`, content or `updated_at` changes. Recorded once, as
+         *     `faq.resync_all_requested`, with the counts. This route exists for the staff only.
          *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
          *     body carries `reason` and nothing else; the reason is required and recorded with the
          *     request in the organization's audit trail, with the action prefixed `staff.` and the

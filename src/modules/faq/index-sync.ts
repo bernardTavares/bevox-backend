@@ -19,7 +19,9 @@
  *  - `runFaqSweep`: sends again what got no answer, gives up after
  *    `FAQ_INDEX_MAX_ATTEMPTS`, and erases the old text of the unanswered
  *    searches.
- *  - `resyncItem`, `resyncAll`: a person asks for a resend.
+ *  - `resyncItem`, `resyncAll`: a person asks for a resend. A resend of a
+ *    whole organization goes in two rounds: the items right away, and once
+ *    more when the harness confirms the reconcile that came with them.
  *
  * Index bookkeeping is not a write to the item: it never adds to the item's
  * `revision` and never changes `updated_at`.
@@ -493,7 +495,27 @@ async function applyItemResult(result: KnowledgeResult): Promise<IndexResultOutc
   });
 }
 
-/** The result of an `index.reconcile`: no item, recorded on the organization. */
+/**
+ * The result of an `index.reconcile`: no item, recorded on the organization.
+ *
+ * A reconcile that was done is followed by a second round: every item of
+ * the organization that has something to send is sent again. The harness
+ * only promises to apply the requests sent after a reconcile's `done`:
+ *
+ *  - an item published while the reconcile was on the queue or running is
+ *    not in its `keep`, so the reconcile may have deleted what that
+ *    publication indexed, with the item still shown as `indexed` here;
+ *  - a request of the first round that ran before the reconcile forgot the
+ *    revisions the copy held (after an older state of the data was
+ *    restored) came back `superseded`.
+ *
+ * The second round is sent after the confirmation is recorded, block by
+ * block, and sends no reconcile, so it never starts another round. A result
+ * of the first round that arrives afterwards is stale. Not after a reconcile
+ * that failed, and not with the synchronization off. When the round fails
+ * half way the error is thrown: the queue tries the result again, and the
+ * round runs again from the start, which the harness takes without harm.
+ */
 async function applyReconcileResult(result: KnowledgeResult): Promise<IndexResultOutcome> {
   const db = getDb();
   if (!(await faqOrganizationExists(db, result.organization_id))) return "stale";
@@ -515,6 +537,14 @@ async function applyReconcileResult(result: KnowledgeResult): Promise<IndexResul
     },
     SYSTEM,
   );
+
+  if (result.status === "done" && env().FAQ_INDEX_ENABLED) {
+    const requested = await sendOrganizationItems(result.organization_id);
+    logger().info(
+      { organization_id: result.organization_id, request_id: result.request_id, requested },
+      "faq index: the reconcile was confirmed; the organization's items were sent again",
+    );
+  }
   return "applied";
 }
 
@@ -539,7 +569,9 @@ async function applyReconcileResult(result: KnowledgeResult): Promise<IndexResul
  * Of `result` only `applied` and `version_id` are read: a key a later
  * harness adds does not make a result invalid. An `index.reconcile` has no
  * item: its result is recorded on the organization (`faq.index_reconciled`
- * with the count, or `faq.index_reconcile_failed` with the code).
+ * with the count, or `faq.index_reconcile_failed` with the code), and one
+ * that was done is followed by a second round of the organization's items
+ * (`applyReconcileResult`).
  *
  * An unexpected error (the database is down) is thrown.
  */
@@ -732,6 +764,44 @@ export async function resyncItem(
 }
 
 /**
+ * One round of an organization's items: every item that has something to
+ * send is marked pending with a new request and put on the queue, in blocks
+ * of `FAQ_RESYNC_BLOCK_SIZE` by id, each block its own transaction with its
+ * rows locked, its requests enqueued after its commit. Never one transaction
+ * over the whole organization. Returns how many requests were marked.
+ */
+async function sendOrganizationItems(organizationId: string): Promise<number> {
+  const db = getDb();
+  let requested = 0;
+  let afterId: string | null = null;
+  for (;;) {
+    const cursor: string | null = afterId;
+    const block = await db.transaction(async (tx) => {
+      const items = await lockFaqItemsBlock(tx, organizationId, cursor, FAQ_RESYNC_BLOCK_SIZE);
+      const published = await publishedFaqVersionsOf(
+        tx,
+        items.map((item) => item.id),
+      );
+      const requests: KnowledgeRequest[] = [];
+      for (const item of items) {
+        const mark = await markSubject(
+          tx,
+          { item, published: published.get(item.id) ?? null },
+          { attempts: 1, requestedAt: null },
+        );
+        if (mark.kind === "request") requests.push(mark.request);
+      }
+      return { seen: items.length, last: items[items.length - 1]?.id ?? null, requests };
+    });
+    for (const request of block.requests) await enqueueIndexRequest(request);
+    requested += block.requests.length;
+    if (block.seen < FAQ_RESYNC_BLOCK_SIZE || block.last === null) break;
+    afterId = block.last;
+  }
+  return requested;
+}
+
+/**
  * Sends the whole organization to the search copy again.
  *
  *  1. One `index.reconcile` whose `keep` names every item the copy should
@@ -740,10 +810,13 @@ export async function resyncItem(
  *     held, so the requests that follow always apply. Skipped
  *     (`reconciled: false`) when there are more items to keep than a
  *     reconcile can name.
- *  2. Then every item that has something to send, marked and put on the
- *     queue, in blocks of `FAQ_RESYNC_BLOCK_SIZE`, each block its own
- *     transaction. The items are read after the reconcile is on the queue,
- *     so an item published in between is sent after it.
+ *  2. Then a first round of the items (`sendOrganizationItems`), right
+ *     away, so they are searchable without waiting for the reconcile. The
+ *     items are read after the reconcile is on the queue, so an item
+ *     published in between is sent after it.
+ *  3. Later, when the harness confirms the reconcile, a second round
+ *     (`applyReconcileResult`): only what is sent after that confirmation is
+ *     sure to stand. `requested` counts the first round.
  *
  * Recorded once, as `faq.resync_all_requested`, by the caller. Refuses with
  * `FAQ_INVALID_STATE` when the synchronization is off, and with
@@ -776,32 +849,7 @@ export async function resyncAll(
     });
   }
 
-  let requested = 0;
-  let afterId: string | null = null;
-  for (;;) {
-    const cursor: string | null = afterId;
-    const block = await db.transaction(async (tx) => {
-      const items = await lockFaqItemsBlock(tx, organizationId, cursor, FAQ_RESYNC_BLOCK_SIZE);
-      const published = await publishedFaqVersionsOf(
-        tx,
-        items.map((item) => item.id),
-      );
-      const requests: KnowledgeRequest[] = [];
-      for (const item of items) {
-        const mark = await markSubject(
-          tx,
-          { item, published: published.get(item.id) ?? null },
-          { attempts: 1, requestedAt: null },
-        );
-        if (mark.kind === "request") requests.push(mark.request);
-      }
-      return { seen: items.length, last: items[items.length - 1]?.id ?? null, requests };
-    });
-    for (const request of block.requests) await enqueueIndexRequest(request);
-    requested += block.requests.length;
-    if (block.seen < FAQ_RESYNC_BLOCK_SIZE || block.last === null) break;
-    afterId = block.last;
-  }
+  const requested = await sendOrganizationItems(organizationId);
 
   await writeAuditEvent(
     db,

@@ -8,6 +8,7 @@
  *   the sweep                              → a resend, then `timeout`
  *   POST …/faq/items/{item_id}/resync      (organization and staff)
  *   POST …/staff/…/faq/resync-all          (staff only)
+ *   the reconcile's `done` result          → the items are sent once more
  *
  * There is no harness here. The test stands in its place: it reads the
  * requests queue itself (`takeRequests`), and hands the results to
@@ -1280,7 +1281,7 @@ describe("resync of one item", () => {
 // ----- The resync of the whole organization -----
 
 describe("resync-all", () => {
-  it("sends one reconcile that keeps exactly the published items, and one upsert per published item", async () => {
+  it("sends one reconcile that keeps exactly the published items and one upsert per published item, then the items again once the reconcile is confirmed", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "admin");
     // Two published items, one of them already in the copy.
@@ -1342,10 +1343,9 @@ describe("resync-all", () => {
     for (const untouched of [draft.id, archivedDraft.id, gone.id]) {
       expect((await indexRow(untouched)).index_state).toBe("not_indexed");
     }
-    expect((await indexRow(theirs.id)).index_request_id).not.toBeNull();
-    expect(upserts.map((r) => r.data.request_id)).not.toContain(
-      (await indexRow(theirs.id)).index_request_id,
-    );
+    const theirRequest = (await indexRow(theirs.id)).index_request_id;
+    expect(theirRequest).not.toBeNull();
+    expect(upserts.map((r) => r.data.request_id)).not.toContain(theirRequest);
 
     const audit = await auditOf(org, "staff.faq.resync_all_requested");
     expect(audit).toHaveLength(1);
@@ -1365,7 +1365,18 @@ describe("resync-all", () => {
     });
     expect(await auditOf(org)).toHaveLength(auditBefore + 1);
 
-    // The reconcile's result is recorded on the organization, by the system.
+    // An item is published while the reconcile is still on its way: the
+    // reconcile's `keep` does not name it, so the reconcile may delete what
+    // this publication indexes.
+    const late = await publishNew(org, {
+      question: `Do you have wifi? ${MARKER}`,
+      answer: `Yes. ${MARKER}`,
+    });
+    const lateRequest = await takeRequest();
+    expect(lateRequest.data).toMatchObject({ kind: "index.upsert", payload: { item_id: late.id } });
+    expect((reconcile.data.payload as { keep: string[] }).keep).not.toContain(late.id);
+
+    // The harness confirms the reconcile: recorded on the organization, by the system.
     expect(await sync.applyIndexResult(doneResult(reconcile.data, { deleted: 3 }))).toBe("applied");
     const reconciled = await auditOf(org, "faq.index_reconciled");
     expect(reconciled).toHaveLength(1);
@@ -1375,11 +1386,105 @@ describe("resync-all", () => {
       actor_type: "system",
       after_json: { request_id: reconcile.data.request_id, deleted: 3 },
     });
-    // And the upserts that follow it are applied as any other.
-    for (const upsert of upserts) {
-      expect(await sync.applyIndexResult(doneResult(upsert.data))).toBe("applied");
+
+    // And every item that has something to send is sent again: a second
+    // round, with new request ids and no second reconcile. The item published
+    // on the way is in it.
+    const second = await takeRequests();
+    const itemOfRequest = (r: QueuedRequest) => (r.data.payload as { item_id: string }).item_id;
+    expect(second.map((r) => r.name)).toEqual(["index.upsert", "index.upsert", "index.upsert"]);
+    expect(second.map(itemOfRequest).sort()).toEqual([indexed.id, waiting.id, late.id].sort());
+    const firstRoundIds = [reconcile, ...upserts, lateRequest].map((r) => r.data.request_id);
+    const secondRoundIds = second.map((r) => r.data.request_id);
+    expect(new Set(secondRoundIds).size).toBe(3);
+    for (const id of secondRoundIds) expect(firstRoundIds).not.toContain(id);
+    for (const request of second) {
+      expect(request.data.organization_id).toBe(org);
+      expect(request.jobId).toBe(request.data.request_id);
+      expect(request.opts).toMatchObject({ attempts: 3 });
+      expect(await indexRow(itemOfRequest(request))).toMatchObject({
+        index_state: "pending",
+        index_request_id: request.data.request_id,
+        index_attempts: 1,
+      });
     }
-    expect((await readItem(org, waiting.id)).index.state).toBe("indexed");
+    expect(second.find((r) => itemOfRequest(r) === late.id)!.data).toMatchObject({
+      kind: "index.upsert",
+      payload: { version_id: late.published!.id, revision: late.revision },
+    });
+    // Nothing else moved, and the round records nothing of its own.
+    for (const untouched of [draft.id, archivedDraft.id, gone.id]) {
+      expect((await indexRow(untouched)).index_state).toBe("not_indexed");
+    }
+    expect((await indexRow(theirs.id)).index_request_id).toBe(theirRequest);
+    expect(await auditOf(org, "staff.faq.resync_all_requested")).toHaveLength(1);
+    expect(await auditOf(org, "faq.index_reconciled")).toHaveLength(1);
+
+    // A result of the first round that arrives now is not the current truth.
+    for (const request of [...upserts, lateRequest]) {
+      expect(await sync.applyIndexResult(doneResult(request.data))).toBe("stale");
+    }
+    for (const item of [indexed, waiting, late]) {
+      expect((await readItem(org, item.id)).index.state).toBe("pending");
+    }
+
+    // The second round's results leave the items indexed.
+    for (const request of second) {
+      expect(await sync.applyIndexResult(doneResult(request.data))).toBe("applied");
+    }
+    for (const item of [indexed, waiting, late]) {
+      const read = await readItem(org, item.id);
+      expect(read.index).toMatchObject({
+        state: "indexed",
+        indexed_version_id: item.published!.id,
+        error: null,
+      });
+      // None of it was a write to the item.
+      expect(read.revision).toBe(item.revision);
+    }
+    expect(await takeRequests()).toEqual([]);
+  });
+
+  it("a reconcile that failed sends nothing again, and neither does a confirmed one with the synchronization off", async () => {
+    const org = await seedOrganization();
+    await seedLogin(org, "admin");
+    const published = await publishNew(org);
+    await takeRequests();
+    const url = staffUrl(org, "/resync-all");
+
+    // The harness could not carry the reconcile out: recorded, and that is all.
+    const first = await staffCall("admin", "POST", url, { reason: REASON });
+    expect(first.statusCode, first.body).toBe(200);
+    const firstRound = await takeRequests();
+    expect(firstRound.map((r) => r.name)).toEqual(["index.reconcile", "index.upsert"]);
+    expect(await sync.applyIndexResult(failedResult(firstRound[0]!.data, "store_failed"))).toBe(
+      "applied",
+    );
+    expect(await takeRequests()).toEqual([]);
+    expect((await indexRow(published.id)).index_request_id).toBe(firstRound[1]!.data.request_id);
+    const failure = await auditOf(org, "faq.index_reconcile_failed");
+    expect(failure).toHaveLength(1);
+    expect(failure[0]).toMatchObject({
+      entity_type: "faq_index",
+      entity_id: org,
+      actor_type: "system",
+      after_json: { request_id: firstRound[0]!.data.request_id, error: "store_failed" },
+    });
+    // The first round's own result still counts.
+    expect(await sync.applyIndexResult(doneResult(firstRound[1]!.data))).toBe("applied");
+    expect((await readItem(org, published.id)).index.state).toBe("indexed");
+
+    // A confirmation that arrives with the synchronization off: recorded, nothing sent.
+    const second = await staffCall("admin", "POST", url, { reason: REASON });
+    expect(second.statusCode, second.body).toBe(200);
+    const secondRound = await takeRequests();
+    expect(secondRound.map((r) => r.name)).toEqual(["index.reconcile", "index.upsert"]);
+    process.env.FAQ_INDEX_ENABLED = "false";
+    resetEnvCache();
+    expect(await sync.applyIndexResult(doneResult(secondRound[0]!.data))).toBe("applied");
+    expect(await takeRequests()).toEqual([]);
+    expect((await indexRow(published.id)).index_request_id).toBe(secondRound[1]!.data.request_id);
+    expect(await auditOf(org, "faq.index_reconciled")).toHaveLength(1);
   });
 
   it("is for the staff only, admin and support, and needs a reason", async () => {

@@ -197,15 +197,19 @@ vi.mock("@/modules/faq/repository.js", () => {
       organizationId: string,
       afterId: string | null,
       limit: number,
-    ) =>
-      [...h.items.values()]
+    ) => {
+      // The first block is let through when only a later one is to fail.
+      if (afterId !== null) fail("lockFaqItemsBlock:next");
+      fail("lockFaqItemsBlock");
+      return [...h.items.values()]
         .filter(
           (item) =>
             item.organization_id === organizationId && (afterId === null || item.id > afterId),
         )
         .sort(byId)
         .slice(0, limit)
-        .map((item) => ({ ...item })),
+        .map((item) => ({ ...item }));
+    },
     publishedFaqVersionsOf: async (_db: unknown, itemIds: readonly string[]) => {
       const found = new Map<string, FaqVersionRow>();
       for (const id of itemIds) {
@@ -1037,12 +1041,9 @@ describe("applyIndexResult", () => {
   }
 
   it("a reconcile that was done is recorded on the organization, with the count", async () => {
-    seedPending(10);
-
     const outcome = await applyIndexResult(done("index.reconcile", { deleted: 3 }));
 
     expect(outcome).toBe("applied");
-    expect(stored().index_state).toBe("pending");
     expect(h.audit).toEqual([
       {
         author: SYSTEM,
@@ -1146,6 +1147,274 @@ describe("applyIndexResult", () => {
     for (const content of [MARKER, "opening hours", "We open at nine", "Hours", "open"]) {
       expect(recorded).not.toContain(content);
     }
+  });
+});
+
+// ----- The reconcile, confirmed -----
+
+describe("applyIndexResult, a reconcile that was confirmed", () => {
+  const RECONCILE = "01890a5d-ac96-774b-bcce-b302099b0aaa";
+  const FIRST_ROUND = "01890a5d-ac96-774b-bcce-b302099b0bbb";
+
+  /**
+   * The organization as a resync of all of it left it: an item the copy
+   * holds, one waiting for the first round's result, one published while the
+   * reconcile was on its way (never sent in the first round), a draft, and an
+   * archived item the copy still holds. And another organization's item.
+   */
+  function seedAfterFirstRound(): { toSend: string[]; draft: string; theirs: string } {
+    seedItem({ id: itemId(1), index_state: "indexed", indexed_version_id: itemId(901) });
+    seedPublished(itemId(1), { id: itemId(901) });
+    seedItem({
+      id: itemId(2),
+      index_state: "pending",
+      index_request_id: FIRST_ROUND,
+      index_requested_at: DB_NOW,
+      index_attempts: 1,
+    });
+    seedPublished(itemId(2), { id: itemId(902) });
+    seedItem({ id: itemId(3) });
+    seedPublished(itemId(3), { id: itemId(903) });
+    seedItem({ id: itemId(4) });
+    seedItem({
+      id: itemId(5),
+      archived_at: UPDATED,
+      index_state: "failed",
+      index_error: "store_failed",
+      indexed_version_id: itemId(905),
+    });
+    seedItem({ id: itemId(6), organization_id: OTHER_ORG });
+    seedPublished(itemId(6), { organization_id: OTHER_ORG });
+    return {
+      toSend: [itemId(1), itemId(2), itemId(3), itemId(5)],
+      draft: itemId(4),
+      theirs: itemId(6),
+    };
+  }
+
+  const reconcileDone = (over: Record<string, unknown> = {}) =>
+    done("index.reconcile", { deleted: 2 }, { request_id: RECONCILE, ...over });
+
+  it("sends every item that has something to send again, each with a new request id", async () => {
+    const s = seedAfterFirstRound();
+    // What the audit trail held when each job went on the queue.
+    const auditAtAdd: number[] = [];
+    h.add.mockImplementation(async (name: string) => {
+      auditAtAdd.push(h.audit.length);
+      h.events.push(`add:${name}`);
+      return { id: "job" };
+    });
+
+    expect(await applyIndexResult(reconcileDone())).toBe("applied");
+
+    const sent = jobs();
+    // The items, and no second reconcile.
+    expect(sent.map((j) => j.name)).toEqual([
+      "index.upsert",
+      "index.upsert",
+      "index.upsert",
+      "index.delete",
+    ]);
+    expect(sent.map((j) => (j.data.payload as { item_id: string }).item_id)).toEqual(s.toSend);
+    const ids = sent.map((j) => j.data.request_id);
+    expect(new Set(ids).size).toBe(4);
+    for (const id of ids) {
+      expect(id).toMatch(UUID_V7);
+      expect([RECONCILE, FIRST_ROUND]).not.toContain(id);
+    }
+    for (const job of sent) {
+      expect(knowledgeRequestSchema.safeParse(job.data).success).toBe(true);
+      expect(job.data.organization_id).toBe(ORG);
+      expect(job.opts).toMatchObject({ attempts: 3, jobId: job.data.request_id });
+    }
+    // The item published on the way, which the reconcile did not keep, is among them.
+    expect(sent[2]!.data).toMatchObject({
+      kind: "index.upsert",
+      payload: { item_id: itemId(3), version_id: itemId(903), revision: 4 },
+    });
+
+    // Each item waits for its new request; nothing else about it moved.
+    for (const [i, id] of s.toSend.entries()) {
+      expect(stored(id)).toMatchObject({
+        index_state: "pending",
+        index_request_id: ids[i],
+        index_attempts: 1,
+        index_error: null,
+        revision: 4,
+        updated_at: UPDATED,
+      });
+    }
+    expect(stored(s.draft)).toMatchObject({ index_state: "not_indexed", index_request_id: null });
+    expect(stored(s.theirs)).toMatchObject({ index_state: "not_indexed", index_request_id: null });
+
+    // The confirmation is recorded first, once; the second round records nothing of its own.
+    expect(h.audit).toHaveLength(1);
+    expect(h.audit[0]!.event).toMatchObject({
+      action: "faq.index_reconciled",
+      entityType: "faq_index",
+      entityId: ORG,
+      after: { request_id: RECONCILE, deleted: 2 },
+    });
+    expect(auditAtAdd).toEqual([1, 1, 1, 1]);
+    // One block, its own transaction, on the queue after its commit.
+    expect(h.events).toEqual([
+      "begin",
+      "commit",
+      "add:index.upsert",
+      "add:index.upsert",
+      "add:index.upsert",
+      "add:index.delete",
+    ]);
+  });
+
+  it("the first round's result is stale afterwards, and the second round's is applied", async () => {
+    seedAfterFirstRound();
+
+    await applyIndexResult(reconcileDone());
+    const current = stored(itemId(2)).index_request_id!;
+
+    expect(current).not.toBe(FIRST_ROUND);
+    expect(
+      await applyIndexResult(
+        done(
+          "index.upsert",
+          { item_id: itemId(2), version_id: itemId(902), applied: true },
+          { request_id: FIRST_ROUND },
+        ),
+      ),
+    ).toBe("stale");
+    expect(stored(itemId(2)).index_state).toBe("pending");
+    expect(
+      await applyIndexResult(
+        done(
+          "index.upsert",
+          { item_id: itemId(2), version_id: itemId(902), applied: true },
+          { request_id: current },
+        ),
+      ),
+    ).toBe("applied");
+    expect(stored(itemId(2))).toMatchObject({
+      index_state: "indexed",
+      indexed_version_id: itemId(902),
+    });
+  });
+
+  it("works in blocks, each its own transaction", async () => {
+    const total = FAQ_RESYNC_BLOCK_SIZE + 3;
+    for (let n = 1; n <= total; n++) {
+      seedItem({ id: itemId(n) });
+      seedPublished(itemId(n), { id: itemId(500_000 + n) });
+    }
+
+    expect(await applyIndexResult(reconcileDone())).toBe("applied");
+
+    expect(h.events.filter((e) => e === "begin")).toHaveLength(2);
+    expect(h.events.filter((e) => e === "commit")).toHaveLength(2);
+    expect(h.events.filter((e) => e === "add:index.upsert")).toHaveLength(total);
+    expect(h.events).not.toContain("add:index.reconcile");
+    // The first block is on the queue before the second one is read.
+    expect(h.events.slice(0, 2 + FAQ_RESYNC_BLOCK_SIZE)).toEqual([
+      "begin",
+      "commit",
+      ...Array.from({ length: FAQ_RESYNC_BLOCK_SIZE }, () => "add:index.upsert"),
+    ]);
+  });
+
+  it("an organization with nothing to send: recorded, nothing sent", async () => {
+    seedItem();
+
+    expect(await applyIndexResult(reconcileDone())).toBe("applied");
+
+    expect(h.add).not.toHaveBeenCalled();
+    expect(h.audit).toHaveLength(1);
+    expect(stored().index_state).toBe("not_indexed");
+  });
+
+  it("a reconcile that failed sends nothing again", async () => {
+    const s = seedAfterFirstRound();
+    const before = s.toSend.map((id) => ({ ...stored(id) }));
+
+    expect(
+      await applyIndexResult(
+        failed("store_failed", { kind: "index.reconcile", request_id: RECONCILE }),
+      ),
+    ).toBe("applied");
+
+    expect(h.add).not.toHaveBeenCalled();
+    expect(s.toSend.map((id) => stored(id))).toEqual(before);
+    expect(h.audit.map((a) => a.event.action)).toEqual(["faq.index_reconcile_failed"]);
+    expect(h.events).toEqual([]);
+  });
+
+  it("with the synchronization off, the confirmation is recorded and nothing is sent again", async () => {
+    h.env.FAQ_INDEX_ENABLED = false;
+    const s = seedAfterFirstRound();
+    const before = s.toSend.map((id) => ({ ...stored(id) }));
+
+    expect(await applyIndexResult(reconcileDone())).toBe("applied");
+
+    expect(h.add).not.toHaveBeenCalled();
+    expect(s.toSend.map((id) => stored(id))).toEqual(before);
+    expect(h.audit.map((a) => a.event.action)).toEqual(["faq.index_reconciled"]);
+    expect(h.events).toEqual([]);
+  });
+
+  it("an organization that does not exist: stale, nothing recorded, nothing sent", async () => {
+    const s = seedAfterFirstRound();
+    const theirs = { ...stored(s.theirs) };
+    h.organizations.delete(OTHER_ORG);
+
+    expect(await applyIndexResult(reconcileDone({ organization_id: OTHER_ORG }))).toBe("stale");
+
+    expect(h.add).not.toHaveBeenCalled();
+    expect(h.audit).toEqual([]);
+    expect(stored(s.theirs)).toEqual(theirs);
+    expect(h.events).toEqual([]);
+  });
+
+  it("sends only the organization of the result", async () => {
+    const s = seedAfterFirstRound();
+    h.organizations.add(OTHER_ORG);
+
+    expect(await applyIndexResult(reconcileDone({ organization_id: OTHER_ORG }))).toBe("applied");
+
+    expect(jobs().map((j) => (j.data.payload as { item_id: string }).item_id)).toEqual([s.theirs]);
+    expect(jobs()[0]!.data.organization_id).toBe(OTHER_ORG);
+    expect(stored(itemId(1)).index_state).toBe("indexed");
+    expect(stored(itemId(2)).index_request_id).toBe(FIRST_ROUND);
+  });
+
+  it("when the pass fails half way the error is thrown, and the result repeated sends the rest", async () => {
+    const total = FAQ_RESYNC_BLOCK_SIZE + 2;
+    for (let n = 1; n <= total; n++) {
+      seedItem({ id: itemId(n) });
+      seedPublished(itemId(n), { id: itemId(500_000 + n) });
+    }
+    h.failing = "lockFaqItemsBlock:next";
+
+    await expect(applyIndexResult(reconcileDone())).rejects.toThrow("the database is not there");
+
+    // The first block was done and stays done; the second was not reached.
+    expect(h.events.filter((e) => e === "add:index.upsert")).toHaveLength(FAQ_RESYNC_BLOCK_SIZE);
+    expect(stored(itemId(1)).index_state).toBe("pending");
+    expect(stored(itemId(total)).index_state).toBe("not_indexed");
+
+    // The queue tries the result again: the whole organization, harmlessly.
+    h.add.mockClear();
+    expect(await applyIndexResult(reconcileDone())).toBe("applied");
+    expect(h.add).toHaveBeenCalledTimes(total);
+    expect(stored(itemId(total)).index_state).toBe("pending");
+  });
+
+  it("the second round logs ids and counts, never content", async () => {
+    seedAfterFirstRound();
+
+    await applyIndexResult(reconcileDone());
+
+    const info = h.log.mock.calls.filter(([level]) => level === "info");
+    expect(info).toHaveLength(1);
+    expect(info[0]![1]).toEqual({ organization_id: ORG, request_id: RECONCILE, requested: 4 });
+    expect(everythingLogged()).not.toContain(MARKER);
   });
 });
 
