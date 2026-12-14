@@ -5,7 +5,9 @@
  *  - the results queue (`KNOWLEDGE_RESULTS_QUEUE_NAME`): each job is one
  *    `KnowledgeResult` of the harness, handed to `applyIndexResult`. A result
  *    that is stale or does not fit the contract completes its job: trying it
- *    again would change nothing.
+ *    again would change nothing. So does the result of a request that calls
+ *    a model (`ai.*`, contract 1.4.0): nothing handles one yet, and the
+ *    handling arrives with the next change.
  *  - the sweep (`bevox.faq.sweep`, one schedule with a fixed id, every 60
  *    seconds): `runFaqSweep`.
  *

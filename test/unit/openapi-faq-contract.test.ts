@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { z } from "zod";
 
-import type { KnowledgeResultErrorCode } from "@/integration/knowledge-messages.schema.js";
+import type { KnowledgeIndexErrorCode } from "@/integration/knowledge-messages.schema.js";
 import type { FaqIndexError, FaqIndexState } from "@/modules/faq/policy.js";
 import { FAQ_ROUTES, FAQ_STAFF_ROUTES, type FaqRoute } from "@/modules/faq/route-table.js";
 import type {
@@ -373,6 +373,7 @@ export type FaqContractAssertions = [
   Expect<Same<Api["FaqItemIndex"]["state"], FaqIndexState>>,
   Expect<Same<NonNullable<Api["FaqItemIndex"]["error"]>, FaqIndexError>>,
   Expect<Same<Api["FaqItemSummary"]["index_state"], FaqIndexState>>,
-  // Every reason the harness can give for a failure is one an item can show.
-  Expect<KnowledgeResultErrorCode extends FaqIndexError ? true : false>,
+  // Every reason the harness can give for the failure of an index request is
+  // one an item can show.
+  Expect<KnowledgeIndexErrorCode extends FaqIndexError ? true : false>,
 ];

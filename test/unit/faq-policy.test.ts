@@ -6,7 +6,10 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { KNOWLEDGE_RESULT_ERROR_CODES } from "@/integration/knowledge-messages.schema.js";
+import {
+  KNOWLEDGE_INDEX_ERROR_CODES,
+  KNOWLEDGE_LLM_ERROR_CODES,
+} from "@/integration/knowledge-messages.schema.js";
 import {
   FAQ_INDEX_ERRORS,
   FAQ_INDEX_STATES,
@@ -389,8 +392,10 @@ describe("the states of an item in the search copy", () => {
       "timeout",
       "superseded",
     ]);
-    // The harness's own reasons are all among them.
-    for (const code of KNOWLEDGE_RESULT_ERROR_CODES) expect(FAQ_INDEX_ERRORS).toContain(code);
+    // The harness's own reasons for an index request are all among them.
+    for (const code of KNOWLEDGE_INDEX_ERROR_CODES) expect(FAQ_INDEX_ERRORS).toContain(code);
+    // The two of a model call are not: no index request calls a model.
+    for (const code of KNOWLEDGE_LLM_ERROR_CODES) expect(FAQ_INDEX_ERRORS).not.toContain(code);
   });
 
   it("are the ones an item's answer can show", () => {

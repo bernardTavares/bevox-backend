@@ -33,14 +33,33 @@ import {
 } from "@/integration/harness-callbacks.schema.js";
 import { HarnessHeartbeatSchema } from "@/integration/harness-heartbeat.js";
 import {
+  type KNOWLEDGE_AI_REQUEST_KINDS,
+  type KNOWLEDGE_FINDING_TYPES,
+  type KNOWLEDGE_INDEX_ERROR_CODES,
+  type KNOWLEDGE_INDEX_REQUEST_KINDS,
+  type KNOWLEDGE_LLM_ERROR_CODES,
+  type KNOWLEDGE_TRIAGE_DISCARD_REASONS,
+  type KNOWLEDGE_TRIAGE_OUTCOMES,
+  type KNOWLEDGE_VALIDATE_VERDICTS,
+  type KnowledgeAiRequestKind,
+  type KnowledgeIndexErrorCode,
+  type KnowledgeIndexRequestKind,
   type KnowledgeRequestKind,
   type KnowledgeResultErrorCode,
   type KnowledgeResultStatus,
+  type KnowledgeUsage,
+  aiSuggestAnswerPayloadSchema,
+  aiSuggestAnswerResultSchema,
+  aiTriagePayloadSchema,
+  aiTriageResultSchema,
+  aiValidatePayloadSchema,
+  aiValidateResultSchema,
   type indexDeletePayloadSchema,
   type indexReconcilePayloadSchema,
   type indexUpsertPayloadSchema,
   knowledgeRequestSchema,
   knowledgeResultSchema,
+  knowledgeUsageSchema,
 } from "@/integration/knowledge-messages.schema.js";
 import type { components as BackendApi } from "@/types/api.js";
 import type { components, operations } from "@/types/harness-contract.js";
@@ -232,13 +251,23 @@ describe("harness contract: /complete", () => {
   });
 });
 
-// --- Knowledge queues (harness contract 1.3.0) --------------------------------
+// --- Knowledge queues (harness contract 1.3.0, model tasks since 1.4.0) --------
 
 type ContractRequest = components["schemas"]["KnowledgeRequest"];
 type ContractUpsert = components["schemas"]["KnowledgeIndexUpsertPayload"];
 type ContractDelete = components["schemas"]["KnowledgeIndexDeletePayload"];
 type ContractReconcile = components["schemas"]["KnowledgeIndexReconcilePayload"];
 type ContractResult = components["schemas"]["KnowledgeResult"];
+type ContractSuggestPayload = components["schemas"]["KnowledgeAiSuggestAnswerPayload"];
+type ContractValidatePayload = components["schemas"]["KnowledgeAiValidatePayload"];
+type ContractTriagePayload = components["schemas"]["KnowledgeAiTriagePayload"];
+type ContractSuggestResult = components["schemas"]["KnowledgeAiSuggestAnswerResult"];
+type ContractValidateResult = components["schemas"]["KnowledgeAiValidateResult"];
+type ContractTriageResult = components["schemas"]["KnowledgeAiTriageResult"];
+type ContractUsage = components["schemas"]["KnowledgeUsage"];
+type BackendSuggestResult = z.infer<typeof aiSuggestAnswerResultSchema>;
+type BackendValidateResult = z.infer<typeof aiValidateResultSchema>;
+type BackendTriageResult = z.infer<typeof aiTriageResultSchema>;
 type BackendRequest = z.infer<typeof knowledgeRequestSchema>;
 type BackendResult = z.infer<typeof knowledgeResultSchema>;
 type BackendRequestOf<K extends KnowledgeRequestKind> = Extract<BackendRequest, { kind: K }>;
@@ -282,6 +311,81 @@ export type KnowledgeQueueAssertions = [
   Expect<BackendResult extends ContractResult ? true : false>,
 ];
 
+// The contract leaves the `result` of a model task open (a later version may
+// add a field), which the generated type writes as an index signature next to
+// the fields. This is the same type without that signature: the fields the
+// harness sends today, one object per format.
+type Declared<T> = T extends unknown
+  ? { [K in keyof T as string extends K ? never : number extends K ? never : K]: T[K] }
+  : never;
+type ValidateOf<V extends ContractValidateResult["verdict"]> = Extract<
+  BackendValidateResult,
+  { verdict: V }
+>;
+type TriageOf<O extends BackendTriageResult["outcome"]> = Extract<
+  BackendTriageResult,
+  { outcome: O }
+>;
+type ContractFinding = ContractValidateResult["findings"][number];
+
+// The tasks that call a model (contract 1.4.0): three more kinds on the same
+// two queues, what each one carries and answers, what a model consumed, and
+// two more reasons to fail.
+export type KnowledgeAiAssertions = [
+  // The six kinds are the three of the search copy and the three of a model.
+  Expect<Equal<KnowledgeIndexRequestKind, (typeof KNOWLEDGE_INDEX_REQUEST_KINDS)[number]>>,
+  Expect<Equal<KnowledgeAiRequestKind, (typeof KNOWLEDGE_AI_REQUEST_KINDS)[number]>>,
+  Expect<Equal<ContractRequest["kind"], KnowledgeIndexRequestKind | KnowledgeAiRequestKind>>,
+  Expect<Equal<KnowledgeAiRequestKind, "ai.suggest_answer" | "ai.validate" | "ai.triage">>,
+  // The three payloads: same fields, same types, all required.
+  Expect<Equal<ContractSuggestPayload, z.infer<typeof aiSuggestAnswerPayloadSchema>>>,
+  Expect<Equal<ContractValidatePayload, z.infer<typeof aiValidatePayloadSchema>>>,
+  Expect<Equal<ContractTriagePayload, z.infer<typeof aiTriagePayloadSchema>>>,
+  // Each kind carries its own payload.
+  Expect<Equal<BackendRequestOf<"ai.suggest_answer">["payload"], ContractSuggestPayload>>,
+  Expect<Equal<BackendRequestOf<"ai.validate">["payload"], ContractValidatePayload>>,
+  Expect<Equal<BackendRequestOf<"ai.triage">["payload"], ContractTriagePayload>>,
+  // The three results: the fields the contract declares, and no other.
+  Expect<Equal<Declared<ContractSuggestResult>, BackendSuggestResult>>,
+  Expect<Equal<Declared<ContractValidateResult>, BackendValidateResult>>,
+  Expect<Equal<Declared<ContractTriageResult>, BackendTriageResult>>,
+  // Every result the backend accepts is one the contract describes.
+  Expect<BackendSuggestResult extends ContractSuggestResult ? true : false>,
+  Expect<BackendValidateResult extends ContractValidateResult ? true : false>,
+  Expect<BackendTriageResult extends ContractTriageResult ? true : false>,
+  // A validation: the two verdicts, each with its list, and the finding.
+  Expect<Equal<ContractValidateResult["verdict"], (typeof KNOWLEDGE_VALIDATE_VERDICTS)[number]>>,
+  Expect<Equal<ValidateOf<"consistent">["findings"], ContractFinding[]>>,
+  Expect<Equal<ValidateOf<"findings">["findings"], ContractFinding[]>>,
+  Expect<Equal<ContractFinding["type"], (typeof KNOWLEDGE_FINDING_TYPES)[number]>>,
+  // A triage: the three outcomes, and the reasons of a discard.
+  Expect<Equal<ContractTriageResult["outcome"], (typeof KNOWLEDGE_TRIAGE_OUTCOMES)[number]>>,
+  Expect<Equal<ContractTriageResult["outcome"], BackendTriageResult["outcome"]>>,
+  Expect<
+    Equal<
+      Extract<ContractTriageResult, { outcome: "discard" }>["reason"],
+      (typeof KNOWLEDGE_TRIAGE_DISCARD_REASONS)[number]
+    >
+  >,
+  Expect<Equal<TriageOf<"discard">["reason"], (typeof KNOWLEDGE_TRIAGE_DISCARD_REASONS)[number]>>,
+  // What a model consumed: the same four fields, optional on every result.
+  Expect<Equal<ContractUsage, z.infer<typeof knowledgeUsageSchema>>>,
+  Expect<Equal<ContractUsage, KnowledgeUsage>>,
+  Expect<Equal<ContractResult["usage"], BackendDone["usage"]>>,
+  Expect<Equal<ContractResult["usage"], BackendFailed["usage"]>>,
+  Expect<undefined extends BackendResult["usage"] ? true : false>,
+  // The six codes are the four any request can fail with and the two of a
+  // model call.
+  Expect<Equal<KnowledgeIndexErrorCode, (typeof KNOWLEDGE_INDEX_ERROR_CODES)[number]>>,
+  Expect<
+    Equal<
+      KnowledgeResultErrorCode,
+      KnowledgeIndexErrorCode | (typeof KNOWLEDGE_LLM_ERROR_CODES)[number]
+    >
+  >,
+  Expect<Equal<(typeof KNOWLEDGE_LLM_ERROR_CODES)[number], "llm_failed" | "llm_invalid_output">>,
+];
+
 describe("harness contract: knowledge queue messages", () => {
   const ids = {
     request_id: "5d1c9e2a-3b4f-4a6d-8c7e-9f0a1b2c3d4e",
@@ -289,6 +393,35 @@ describe("harness contract: knowledge queue messages", () => {
   };
   const item = "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b";
   const version = "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a";
+
+  const suggestPayload: ContractSuggestPayload = {
+    question: "Do you open on Saturdays?",
+    category: null,
+    locale: "en-US",
+    instructions: "",
+    services: [{ name: "Consultation", duration_minutes: 30, price_amount: null, currency: "USD" }],
+  };
+  const validatePayload: ContractValidatePayload = {
+    item_id: item,
+    version_id: version,
+    question: "What are your opening hours?",
+    answer: null,
+    category: "Service",
+    keywords: ["hours"],
+    sensitive: false,
+    locale: "en-US",
+  };
+  const triagePayload: ContractTriagePayload = {
+    text: "u open saturday?",
+    locale: "en-US",
+    candidates: [{ item_id: item, question: "Do you open on weekends?" }],
+  };
+  const modelUsage: ContractUsage = {
+    input_tokens: 1200,
+    output_tokens: 85,
+    cost_usd_micros: null,
+    model: "example/model-small",
+  };
 
   const requests: Array<[string, ContractRequest]> = [
     [
@@ -311,6 +444,9 @@ describe("harness contract: knowledge queue messages", () => {
     ["index.delete", { ...ids, kind: "index.delete", payload: { item_id: item, revision: 4 } }],
     ["index.reconcile", { ...ids, kind: "index.reconcile", payload: { keep: [item] } }],
     ["index.reconcile of nothing", { ...ids, kind: "index.reconcile", payload: { keep: [] } }],
+    ["ai.suggest_answer (1.4.0)", { ...ids, kind: "ai.suggest_answer", payload: suggestPayload }],
+    ["ai.validate (1.4.0)", { ...ids, kind: "ai.validate", payload: validatePayload }],
+    ["ai.triage (1.4.0)", { ...ids, kind: "ai.triage", payload: triagePayload }],
   ];
 
   it.each(requests)("accepts a contract-shaped request: %s", (_label, request) => {
@@ -326,6 +462,8 @@ describe("harness contract: knowledge queue messages", () => {
       payload: { item_id: item, revision: 4 },
     };
     expect(knowledgeRequestSchema.safeParse(mixed).success).toBe(false);
+    const mixedTask: ContractRequest = { ...ids, kind: "ai.triage", payload: suggestPayload };
+    expect(knowledgeRequestSchema.safeParse(mixedTask).success).toBe(false);
   });
 
   const results: Array<[string, ContractResult]> = [
@@ -357,6 +495,40 @@ describe("harness contract: knowledge queue messages", () => {
         error: { code: "embedding_failed", message: "The embedding could not be computed." },
       },
     ],
+    [
+      "done ai.suggest_answer with what the model consumed (1.4.0)",
+      {
+        ...ids,
+        kind: "ai.suggest_answer",
+        status: "done",
+        result: {
+          suggestion: "Yes, from nine to one.",
+          missing: [],
+          used_item_ids: [],
+          compared: 0,
+        },
+        usage: modelUsage,
+      },
+    ],
+    [
+      "failed ai.validate after the model was called (1.4.0)",
+      {
+        ...ids,
+        kind: "ai.validate",
+        status: "failed",
+        error: { code: "llm_invalid_output", message: "The model answered outside the format." },
+        usage: modelUsage,
+      },
+    ],
+    [
+      "failed ai.triage before any model was called (1.4.0)",
+      {
+        ...ids,
+        kind: "ai.triage",
+        status: "failed",
+        error: { code: "llm_failed", message: "The model could not be called." },
+      },
+    ],
   ];
 
   it.each(results)("accepts a contract-shaped result: %s", (_label, result) => {
@@ -376,6 +548,55 @@ describe("harness contract: knowledge queue messages", () => {
     };
     expect(knowledgeResultSchema.safeParse(neither).success).toBe(false);
     expect(knowledgeResultSchema.safeParse(both).success).toBe(false);
+  });
+
+  it("accepts the payloads of the model tasks written with the contract's types (1.4.0)", () => {
+    expect(aiSuggestAnswerPayloadSchema.parse(suggestPayload)).toEqual(suggestPayload);
+    expect(aiValidatePayloadSchema.parse(validatePayload)).toEqual(validatePayload);
+    expect(aiTriagePayloadSchema.parse(triagePayload)).toEqual(triagePayload);
+    expect(knowledgeUsageSchema.parse(modelUsage)).toEqual(modelUsage);
+  });
+
+  it("accepts the results of the model tasks written with the contract's types (1.4.0)", () => {
+    const suggested: ContractSuggestResult = {
+      suggestion: "Yes, we open on Saturdays, from nine to one.",
+      missing: ["Opening hours on holidays"],
+      used_item_ids: [item],
+      compared: 4,
+    };
+    const consistent: ContractValidateResult = { verdict: "consistent", compared: 6, findings: [] };
+    const withFindings: ContractValidateResult = {
+      verdict: "findings",
+      compared: 6,
+      findings: [
+        { type: "contradiction", item_id: item, explanation: "The published item says otherwise." },
+      ],
+    };
+    const triaged: ContractTriageResult[] = [
+      { outcome: "match", item_id: item },
+      { outcome: "new", question: "Do you open on Saturdays?", category: null },
+      { outcome: "discard", reason: "personal_data" },
+    ];
+    expect(aiSuggestAnswerResultSchema.parse(suggested)).toEqual(suggested);
+    expect(aiValidateResultSchema.parse(consistent)).toEqual(consistent);
+    expect(aiValidateResultSchema.parse(withFindings)).toEqual(withFindings);
+    for (const result of triaged) expect(aiTriageResultSchema.parse(result)).toEqual(result);
+  });
+
+  it("refuses what the contract's type alone would let through: a verdict against its list", () => {
+    // The generated type cannot say that `consistent` has no finding and that
+    // `findings` has at least one; the contract's prose and its `oneOf` do.
+    const impossible: ContractValidateResult[] = [
+      {
+        verdict: "consistent",
+        compared: 1,
+        findings: [{ type: "overlap", item_id: item, explanation: "The two say the same." }],
+      },
+      { verdict: "findings", compared: 1, findings: [] },
+    ];
+    for (const result of impossible) {
+      expect(aiValidateResultSchema.safeParse(result).success, result.verdict).toBe(false);
+    }
   });
 });
 

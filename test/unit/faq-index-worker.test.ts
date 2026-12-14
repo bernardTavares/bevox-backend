@@ -4,8 +4,9 @@
  * one of the sweep. `applyIndexResult` and `runFaqSweep` are replaced; the
  * real ones are checked in test/unit/faq-index-sync.test.ts.
  *
- *  - a result that was applied, is stale or does not fit the contract
- *    completes its job: trying it again would change nothing;
+ *  - a result that was applied, is stale, does not fit the contract or has
+ *    nothing to handle it completes its job: trying it again would change
+ *    nothing;
  *  - an unexpected error fails the job, so the queue tries it again, and the
  *    error that leaves carries the class and the code of the original, never
  *    its text.
@@ -95,7 +96,7 @@ describe("the sweep's schedule", () => {
 });
 
 describe("handleKnowledgeResult", () => {
-  for (const outcome of ["applied", "stale", "invalid"] as const) {
+  for (const outcome of ["applied", "stale", "invalid", "unhandled"] as const) {
     it(`completes the job of a result that is ${outcome}`, async () => {
       mocks.applyIndexResult.mockResolvedValue(outcome);
 
@@ -105,6 +106,29 @@ describe("handleKnowledgeResult", () => {
       expect(mocks.applyIndexResult).toHaveBeenCalledWith(result);
     });
   }
+
+  it("completes the job of the result of a task that calls a model, and logs nothing of its own", async () => {
+    // Nothing handles such a result yet: `applyIndexResult` says so in its
+    // one log line, and the job is done.
+    mocks.applyIndexResult.mockResolvedValue("unhandled");
+    const aiResult = {
+      request_id: REQUEST,
+      organization_id: ORG,
+      kind: "ai.suggest_answer",
+      status: "done",
+      result: {
+        suggestion: `We open at nine. ${MARKER}`,
+        missing: [],
+        used_item_ids: [],
+        compared: 0,
+      },
+    };
+
+    await expect(handleKnowledgeResult({ id: "10", data: aiResult })).resolves.toBeUndefined();
+
+    expect(mocks.applyIndexResult).toHaveBeenCalledWith(aiResult);
+    expect(mocks.log).not.toHaveBeenCalled();
+  });
 
   it("passes the job's data as it came, whatever it is", async () => {
     mocks.applyIndexResult.mockResolvedValue("invalid");

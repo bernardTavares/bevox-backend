@@ -39,11 +39,16 @@
 import { env } from "@/config/env.js";
 import { getDb } from "@/db/client.js";
 import {
+  isKnowledgeAiKind,
+  KNOWLEDGE_INDEX_ERROR_CODES,
   KNOWLEDGE_RECONCILE_KEEP_MAX_ITEMS,
+  KNOWLEDGE_REQUEST_KINDS,
   knowledgeRequestSchema,
   knowledgeResultSchema,
+  type KnowledgeIndexErrorCode,
   type KnowledgeRequest,
   type KnowledgeResult,
+  type KnowledgeResultErrorCode,
 } from "@/integration/knowledge-messages.schema.js";
 import {
   getKnowledgeRequestsQueue,
@@ -209,7 +214,10 @@ function requestFields(request: KnowledgeRequest): Json {
     organization_id: request.organization_id,
     kind: request.kind,
   };
-  if (request.kind !== "index.reconcile") fields["item_id"] = request.payload.item_id;
+  // The two kinds that are about one item of the search copy.
+  if (request.kind === "index.upsert" || request.kind === "index.delete") {
+    fields["item_id"] = request.payload.item_id;
+  }
   return fields;
 }
 
@@ -393,7 +401,18 @@ export function __resetIndexEnqueueForTests(): void {
 
 // ----- The harness's answer -----
 
-export type IndexResultOutcome = "applied" | "stale" | "invalid";
+export type IndexResultOutcome = "applied" | "stale" | "invalid" | "unhandled";
+
+/**
+ * The code an item records for a failed request. The two codes of a model
+ * call are not codes of an index request; one that comes with it anyway is
+ * the harness's own error.
+ */
+function indexErrorOf(code: KnowledgeResultErrorCode): KnowledgeIndexErrorCode {
+  return (KNOWLEDGE_INDEX_ERROR_CODES as readonly string[]).includes(code)
+    ? (code as KnowledgeIndexErrorCode)
+    : "internal";
+}
 
 /** What a log line may say about a result that does not fit the contract. */
 function invalidResultFields(raw: unknown, issue: { code?: string; path: PropertyKey[] }): Json {
@@ -404,7 +423,7 @@ function invalidResultFields(raw: unknown, issue: { code?: string; path: Propert
   if (isFaqId(r["request_id"])) fields["request_id"] = r["request_id"];
   if (isFaqId(r["organization_id"])) fields["organization_id"] = r["organization_id"];
   const kind = r["kind"];
-  if (kind === "index.upsert" || kind === "index.delete" || kind === "index.reconcile") {
+  if (typeof kind === "string" && (KNOWLEDGE_REQUEST_KINDS as readonly string[]).includes(kind)) {
     fields["kind"] = kind;
   }
   return fields;
@@ -445,7 +464,7 @@ async function applyItemResult(result: KnowledgeResult): Promise<IndexResultOutc
       return "applied";
     };
 
-    if (result.status === "failed") return fail(result.error.code);
+    if (result.status === "failed") return fail(indexErrorOf(result.error.code));
     // The copy holds a newer revision of the item than this request carried.
     if (result.result["applied"] === false) return fail("superseded");
 
@@ -558,6 +577,9 @@ async function applyReconcileResult(result: KnowledgeResult): Promise<IndexResul
  *    changes.
  *  - `applied`: the item's state and one audit event by the system, in one
  *    transaction.
+ *  - `unhandled`: the result of a request that calls a model (`ai.*`,
+ *    contract 1.4.0). Nothing handles one yet: nothing changes, and one log
+ *    line says that it arrived.
  *
  * | Result                                  | Item afterwards         | Audit action            |
  * |-----------------------------------------|-------------------------|-------------------------|
@@ -586,6 +608,22 @@ export async function applyIndexResult(raw: unknown): Promise<IndexResultOutcome
     return "invalid";
   }
   const result = parsed.data;
+  if (isKnowledgeAiKind(result.kind)) {
+    // The backend sends no request of these kinds yet, so nothing here awaits
+    // such a result: it is read and left alone, and its job is done. The
+    // handling arrives with the next change. Of the result only its ids, its
+    // kind and its status are logged: the rest is text a model wrote.
+    logger().warn(
+      {
+        request_id: result.request_id,
+        organization_id: result.organization_id,
+        kind: result.kind,
+        status: result.status,
+      },
+      "faq ai: the result of a request that calls a model arrived and nothing handles it yet",
+    );
+    return "unhandled";
+  }
   const outcome =
     result.kind === "index.reconcile"
       ? await applyReconcileResult(result)

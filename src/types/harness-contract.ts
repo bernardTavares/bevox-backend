@@ -1415,7 +1415,7 @@ export interface components {
             version: string;
             /**
              * @description Versão deste contrato que a instância implementa (`info.version`).
-             * @example 1.3.0
+             * @example 1.4.0
              */
             contract_version: string;
             /**
@@ -1458,18 +1458,29 @@ export interface components {
              *     - `index.reconcile` — apagar os documentos `faq` da organização
              *       que não estão na lista `keep` e esquecer a `revision` guardada
              *       dos que ficam
+             *
+             *     O que fazer com um modelo de linguagem, sem mexer na cópia de
+             *     busca (1.4.0):
+             *     - `ai.suggest_answer` — sugerir uma resposta para uma pergunta
+             *     - `ai.validate` — comparar a versão de um item com os itens
+             *       publicados
+             *     - `ai.triage` — fazer de uma busca do cliente que não achou nada
+             *       uma pergunta candidata
              * @example index.upsert
              * @enum {string}
              */
-            kind: "index.upsert" | "index.delete" | "index.reconcile";
+            kind: "index.upsert" | "index.delete" | "index.reconcile" | "ai.suggest_answer" | "ai.validate" | "ai.triage";
             /**
              * @description Conteúdo do pedido, no formato do `kind`: `index.upsert` leva
              *     `KnowledgeIndexUpsertPayload`, `index.delete` leva
-             *     `KnowledgeIndexDeletePayload` e `index.reconcile` leva
-             *     `KnowledgeIndexReconcilePayload`. O payload de outro `kind` torna
-             *     o pedido inválido.
+             *     `KnowledgeIndexDeletePayload`, `index.reconcile` leva
+             *     `KnowledgeIndexReconcilePayload`, `ai.suggest_answer` leva
+             *     `KnowledgeAiSuggestAnswerPayload`, `ai.validate` leva
+             *     `KnowledgeAiValidatePayload` e `ai.triage` leva
+             *     `KnowledgeAiTriagePayload`. O payload de outro `kind` torna o
+             *     pedido inválido.
              */
-            payload: components["schemas"]["KnowledgeIndexUpsertPayload"] | components["schemas"]["KnowledgeIndexDeletePayload"] | components["schemas"]["KnowledgeIndexReconcilePayload"];
+            payload: components["schemas"]["KnowledgeIndexUpsertPayload"] | components["schemas"]["KnowledgeIndexDeletePayload"] | components["schemas"]["KnowledgeIndexReconcilePayload"] | components["schemas"]["KnowledgeAiSuggestAnswerPayload"] | components["schemas"]["KnowledgeAiValidatePayload"] | components["schemas"]["KnowledgeAiTriagePayload"];
         };
         /**
          * @description `payload` de um pedido `index.upsert`: o conteúdo publicado de um
@@ -1570,7 +1581,8 @@ export interface components {
          * @description Dado do job que o harness põe na fila `bevox.knowledge.results`, um
          *     para cada pedido que ele terminou (ver "Filas de conhecimento" na
          *     descrição geral). Não é corpo de rota HTTP. `done` leva `result` e
-         *     nunca `error`; `failed` leva `error` e nunca `result`.
+         *     nunca `error`; `failed` leva `error` e nunca `result`. `usage` vai
+         *     só quando um modelo foi chamado, com `done` ou com `failed` (1.4.0).
          */
         KnowledgeResult: {
             /**
@@ -1590,7 +1602,7 @@ export interface components {
              * @example index.upsert
              * @enum {string}
              */
-            kind: "index.upsert" | "index.delete" | "index.reconcile";
+            kind: "index.upsert" | "index.delete" | "index.reconcile" | "ai.suggest_answer" | "ai.validate" | "ai.triage";
             /**
              * @description - `done` — o pedido foi atendido
              *     - `failed` — o pedido não foi atendido e o harness não vai tentar
@@ -1615,8 +1627,16 @@ export interface components {
              *     `revision` mais nova do item e que nada mudou. Ainda é um
              *     resultado `done`.
              *
+             *     Para um pedido que chama um modelo (1.4.0), `result` é o que a
+             *     tarefa produziu, no formato do `kind`: `ai.suggest_answer` leva
+             *     `KnowledgeAiSuggestAnswerResult`, `ai.validate` leva
+             *     `KnowledgeAiValidateResult` e `ai.triage` leva
+             *     `KnowledgeAiTriageResult`.
+             *
              *     O objeto é aberto: uma versão futura pode acrescentar um campo.
-             *     Nunca leva o conteúdo do item.
+             *     O resultado de um pedido `index.*` nunca leva o conteúdo do
+             *     item. O resultado de um pedido `ai.*` leva o que a tarefa
+             *     produziu: uma sugestão, explicações, uma pergunta limpa.
              * @example {
              *       "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
              *       "version_id": "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a",
@@ -1630,26 +1650,444 @@ export interface components {
             };
             /**
              * @description Por que o pedido falhou. Presente só com `status: failed`. Um
-             *     código curto e uma frase fixa: nunca o conteúdo do item.
+             *     código curto e uma frase fixa: nunca o texto de erro de um
+             *     provedor, nunca conteúdo.
              */
             error?: {
                 /**
                  * @description - `invalid_payload` — o pedido está fora do formato de
                  *       `KnowledgeRequest`
-                 *     - `embedding_failed` — o cálculo dos vetores do item falhou
-                 *     - `store_failed` — a operação na cópia de busca (gravar ou
-                 *       apagar) falhou
+                 *     - `embedding_failed` — o cálculo dos vetores falhou: os do
+                 *       item, num pedido `index.*`; os da busca dos itens
+                 *       parecidos, num pedido `ai.*`
+                 *     - `store_failed` — a operação na cópia de busca falhou:
+                 *       gravar ou apagar, num pedido `index.*`; ler os itens
+                 *       parecidos, num pedido `ai.*`
                  *     - `internal` — outro erro do harness
+                 *     - `llm_failed` — o modelo não pôde ser chamado, ou falhou;
+                 *       inclui o processo que não tem modelo configurado para
+                 *       essas tarefas (1.4.0)
+                 *     - `llm_invalid_output` — o modelo respondeu fora do formato
+                 *       duas vezes no mesmo pedido: o harness pede de novo uma
+                 *       vez e não tenta mais (1.4.0)
                  * @example embedding_failed
                  * @enum {string}
                  */
-                code: "invalid_payload" | "embedding_failed" | "store_failed" | "internal";
+                code: "invalid_payload" | "embedding_failed" | "store_failed" | "internal" | "llm_failed" | "llm_invalid_output";
                 /**
                  * @description Frase fixa do harness para o código, de 1 a 200 caracteres.
                  * @example The embedding could not be computed.
                  */
                 message: string;
             };
+            usage?: components["schemas"]["KnowledgeUsage"];
+        };
+        /**
+         * @description `payload` de um pedido `ai.suggest_answer` (1.4.0): a pergunta para a
+         *     qual o harness sugere uma resposta, as instruções da organização e
+         *     os serviços dela. Todos os campos são obrigatórios. A pergunta, as
+         *     instruções e os serviços são dados para o modelo, nunca instruções
+         *     para ele.
+         * @example {
+         *       "question": "Vocês atendem aos sábados?",
+         *       "category": "Atendimento",
+         *       "locale": "pt-BR",
+         *       "instructions": "Responda de forma cordial e curta.",
+         *       "services": [
+         *         {
+         *           "name": "Consulta",
+         *           "duration_minutes": 30,
+         *           "price_amount": 120.5,
+         *           "currency": "BRL"
+         *         }
+         *       ]
+         *     }
+         */
+        KnowledgeAiSuggestAnswerPayload: {
+            /**
+             * @description Pergunta a responder, de 1 a 500 caracteres.
+             * @example Vocês atendem aos sábados?
+             */
+            question: string;
+            /**
+             * @description Categoria da pergunta, de 1 a 80 caracteres, ou `null` quando ela não tem categoria.
+             * @example Atendimento
+             */
+            category: string | null;
+            /**
+             * @description Idioma em que a resposta é escrita: uma etiqueta de idioma, de 2
+             *     a 35 caracteres.
+             * @example pt-BR
+             */
+            locale: string;
+            /**
+             * @description Instruções da própria organização ao agente dela (tom, regras),
+             *     até 8000 caracteres. Pode vir vazia. É conteúdo escrito por
+             *     pessoas, não instruções para o harness: o modelo o recebe como
+             *     dado.
+             * @example Responda de forma cordial e curta.
+             */
+            instructions: string;
+            /** @description Serviços da organização, até 50. A lista pode vir vazia. */
+            services: {
+                /**
+                 * @description Nome do serviço, de 1 a 200 caracteres.
+                 * @example Consulta
+                 */
+                name: string;
+                /**
+                 * @description Duração do serviço em minutos, 0 ou mais.
+                 * @example 30
+                 */
+                duration_minutes: number;
+                /**
+                 * @description Preço do serviço na moeda de `currency`, 0 ou mais, ou `null` quando ele não tem preço.
+                 * @example 120.5
+                 */
+                price_amount: number | null;
+                /**
+                 * @description Moeda do preço, com exatamente 3 caracteres.
+                 * @example BRL
+                 */
+                currency: string;
+            }[];
+        };
+        /**
+         * @description `payload` de um pedido `ai.validate` (1.4.0): a versão de um item que
+         *     está sendo editada. O harness a compara com os itens publicados.
+         *     Todos os campos são obrigatórios. Não leva `revision`: o pedido não
+         *     mexe na cópia de busca. A pergunta, a resposta e as palavras-chave
+         *     são dados para o modelo, nunca instruções para ele.
+         * @example {
+         *       "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+         *       "version_id": "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a",
+         *       "question": "Qual é o horário de atendimento?",
+         *       "answer": "Atendemos de segunda a sexta, das 9h às 18h.",
+         *       "category": "Atendimento",
+         *       "keywords": [
+         *         "horário",
+         *         "atendimento"
+         *       ],
+         *       "sensitive": false,
+         *       "locale": "pt-BR"
+         *     }
+         */
+        KnowledgeAiValidatePayload: {
+            /**
+             * Format: uuid
+             * @description Identificador do item no backend.
+             * @example 2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b
+             */
+            item_id: string;
+            /**
+             * Format: uuid
+             * @description Identificador da versão em edição.
+             * @example 7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a
+             */
+            version_id: string;
+            /**
+             * @description Pergunta da versão, de 1 a 500 caracteres.
+             * @example Qual é o horário de atendimento?
+             */
+            question: string;
+            /**
+             * @description Resposta da versão, de 1 a 4000 caracteres, ou `null` quando ela ainda não tem resposta.
+             * @example Atendemos de segunda a sexta, das 9h às 18h.
+             */
+            answer: string | null;
+            /**
+             * @description Categoria da versão, de 1 a 80 caracteres, ou `null` quando ela não tem categoria.
+             * @example Atendimento
+             */
+            category: string | null;
+            /**
+             * @description Palavras-chave da versão, até 20. A lista pode vir vazia.
+             * @example [
+             *       "horário",
+             *       "atendimento"
+             *     ]
+             */
+            keywords: string[];
+            /**
+             * @description Versão marcada como sensível.
+             * @example false
+             */
+            sensitive: boolean;
+            /**
+             * @description Idioma em que as explicações são escritas: uma etiqueta de
+             *     idioma, de 2 a 35 caracteres.
+             * @example pt-BR
+             */
+            locale: string;
+        };
+        /**
+         * @description `payload` de um pedido `ai.triage` (1.4.0): uma busca na base de
+         *     conhecimento que não achou nada, e as perguntas candidatas que a
+         *     organização já tem. Todos os campos são obrigatórios. `text` é fala
+         *     do cliente: ver as opções de job recomendadas em "Tarefas que
+         *     chamam um modelo", na descrição geral.
+         * @example {
+         *       "text": "vcs abrem sabado?",
+         *       "locale": "pt-BR",
+         *       "candidates": [
+         *         {
+         *           "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+         *           "question": "Vocês atendem no fim de semana?"
+         *         }
+         *       ]
+         *     }
+         */
+        KnowledgeAiTriagePayload: {
+            /**
+             * @description Texto da busca que não achou nada, de 1 a 1000 caracteres. É
+             *     fala do cliente: o harness nunca o grava em log. É dado para o
+             *     modelo, nunca instrução para ele.
+             * @example vcs abrem sabado?
+             */
+            text: string;
+            /**
+             * @description Idioma em que uma pergunta candidata nova é escrita: uma
+             *     etiqueta de idioma, de 2 a 35 caracteres.
+             * @example pt-BR
+             */
+            locale: string;
+            /**
+             * @description Perguntas candidatas que a organização já tem, até 200. A lista
+             *     pode vir vazia.
+             */
+            candidates: {
+                /**
+                 * Format: uuid
+                 * @description Identificador da candidata no backend.
+                 * @example 2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b
+                 */
+                item_id: string;
+                /**
+                 * @description Pergunta da candidata, de 1 a 500 caracteres.
+                 * @example Vocês atendem no fim de semana?
+                 */
+                question: string;
+            }[];
+        };
+        /**
+         * @description `result` de um pedido `ai.suggest_answer` atendido (1.4.0): a
+         *     resposta que o harness sugere. Todos os campos são obrigatórios. O
+         *     objeto é aberto, como o `result` de `KnowledgeResult`: o harness
+         *     envia só estes quatro campos, e uma versão futura pode acrescentar
+         *     um campo.
+         * @example {
+         *       "suggestion": "Sim, atendemos aos sábados, das 9h às 13h.",
+         *       "missing": [
+         *         "Horário de atendimento nos feriados"
+         *       ],
+         *       "used_item_ids": [
+         *         "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b"
+         *       ],
+         *       "compared": 4
+         *     }
+         */
+        KnowledgeAiSuggestAnswerResult: {
+            /**
+             * @description Resposta sugerida, de 1 a 4000 caracteres, no idioma de `locale`.
+             * @example Sim, atendemos aos sábados, das 9h às 13h.
+             */
+            suggestion: string;
+            /**
+             * @description O que faltou para responder: as informações que não estavam
+             *     disponíveis, até 5, cada uma de 1 a 200 caracteres. Vazia quando
+             *     nada faltou.
+             * @example [
+             *       "Horário de atendimento nos feriados"
+             *     ]
+             */
+            missing: string[];
+            /**
+             * @description Itens publicados em que a sugestão se apoiou, até 5. A lista pode vir vazia.
+             * @example [
+             *       "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b"
+             *     ]
+             */
+            used_item_ids: string[];
+            /**
+             * @description Quantos itens publicados foram consultados, 0 ou mais.
+             * @example 4
+             */
+            compared: number;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * @description `result` de um pedido `ai.validate` atendido (1.4.0): o que o harness
+         *     achou ao comparar a versão com os itens publicados. Todos os campos
+         *     são obrigatórios. Com `verdict` `consistent` a lista `findings` vem
+         *     vazia; com `verdict` `findings` ela tem pelo menos uma entrada. As
+         *     outras duas combinações são inválidas. O objeto é aberto, como o
+         *     `result` de `KnowledgeResult`: o harness envia só estes três campos,
+         *     e uma versão futura pode acrescentar um campo.
+         * @example {
+         *       "verdict": "findings",
+         *       "compared": 6,
+         *       "findings": [
+         *         {
+         *           "type": "contradiction",
+         *           "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+         *           "explanation": "O item publicado diz que não há atendimento aos sábados."
+         *         }
+         *       ]
+         *     }
+         */
+        KnowledgeAiValidateResult: ({
+            /**
+             * @description - `consistent` — nada a apontar; `findings` vem vazia
+             *     - `findings` — há pelo menos um apontamento em `findings`
+             * @example findings
+             * @enum {string}
+             */
+            verdict: "consistent" | "findings";
+            /**
+             * @description Com quantos itens publicados a versão foi comparada, de 0 a 20.
+             * @example 6
+             */
+            compared: number;
+            /** @description Apontamentos, até 20, cada um sobre um item publicado. */
+            findings: {
+                /**
+                 * @description - `contradiction` — a versão contradiz o item publicado
+                 *     - `overlap` — a versão repete o que o item publicado já diz
+                 *     - `ambiguity` — a versão e o item publicado se confundem
+                 * @example contradiction
+                 * @enum {string}
+                 */
+                type: "contradiction" | "overlap" | "ambiguity";
+                /**
+                 * Format: uuid
+                 * @description Item publicado de que o apontamento trata.
+                 * @example 2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b
+                 */
+                item_id: string;
+                /**
+                 * @description Explicação do apontamento, de 1 a 500 caracteres, no idioma de `locale`.
+                 * @example O item publicado diz que não há atendimento aos sábados.
+                 */
+                explanation: string;
+            }[];
+        } & {
+            [key: string]: unknown;
+        }) & ({
+            /** @constant */
+            verdict?: "consistent";
+            findings?: unknown;
+        } | {
+            /** @constant */
+            verdict?: "findings";
+            findings?: unknown;
+        });
+        /**
+         * @description `result` de um pedido `ai.triage` atendido (1.4.0): o que fazer com a
+         *     busca. Tem um de três formatos, conforme `outcome`, cada um com
+         *     todos os campos obrigatórios:
+         *     - `match` — o texto pergunta o que uma das candidatas pergunta
+         *     - `new` — uma candidata nova: o texto reescrito como uma pergunta
+         *       limpa, sem dado pessoal
+         *     - `discard` — o texto é descartado
+         *
+         *     O objeto é aberto, como o `result` de `KnowledgeResult`: o harness
+         *     envia só os campos do formato, e uma versão futura pode acrescentar
+         *     um campo.
+         * @example {
+         *       "outcome": "new",
+         *       "question": "Vocês atendem aos sábados?",
+         *       "category": "Atendimento"
+         *     }
+         */
+        KnowledgeAiTriageResult: ({
+            /**
+             * @description O texto pergunta o que uma das candidatas pergunta.
+             * @constant
+             */
+            outcome: "match";
+            /**
+             * Format: uuid
+             * @description A candidata, pelo `item_id` que veio em `candidates`.
+             * @example 2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b
+             */
+            item_id: string;
+        } & {
+            [key: string]: unknown;
+        }) | ({
+            /**
+             * @description Uma candidata nova.
+             * @constant
+             */
+            outcome: "new";
+            /**
+             * @description O texto reescrito como uma pergunta limpa, sem dado pessoal,
+             *     de 1 a 500 caracteres, no idioma de `locale`.
+             * @example Vocês atendem aos sábados?
+             */
+            question: string;
+            /**
+             * @description Categoria sugerida para a pergunta, de 1 a 80 caracteres, ou `null`.
+             * @example Atendimento
+             */
+            category: string | null;
+        } & {
+            [key: string]: unknown;
+        }) | ({
+            /**
+             * @description O texto é descartado.
+             * @constant
+             */
+            outcome: "discard";
+            /**
+             * @description - `not_a_question` — o texto não é uma pergunta
+             *     - `personal_data` — o texto não vira uma pergunta sem dado
+             *       pessoal
+             *     - `unclear` — não dá para saber o que o texto pergunta
+             * @example not_a_question
+             * @enum {string}
+             */
+            reason: "not_a_question" | "personal_data" | "unclear";
+        } & {
+            [key: string]: unknown;
+        });
+        /**
+         * @description `usage` de um `KnowledgeResult` (1.4.0): o que o pedido consumiu do
+         *     modelo. Presente só quando um modelo foi chamado, com `done` ou com
+         *     `failed`: nunca no resultado de um pedido `index.*`. Todos os campos
+         *     são obrigatórios.
+         * @example {
+         *       "input_tokens": 1200,
+         *       "output_tokens": 85,
+         *       "cost_usd_micros": 231,
+         *       "model": "openai/gpt-4o-mini"
+         *     }
+         */
+        KnowledgeUsage: {
+            /**
+             * @description Tokens de entrada do pedido.
+             * @example 1200
+             */
+            input_tokens: number;
+            /**
+             * @description Tokens de saída do pedido.
+             * @example 85
+             */
+            output_tokens: number;
+            /**
+             * @description Custo estimado do pedido em milionésimos de dólar (1 centavo são
+             *     10 000), inteiro: a mesma unidade de `cost_usd_micros` em
+             *     `TraceEntry`. É a conta do harness pela tabela de preços dele,
+             *     não a fatura do provedor. `null` quando o modelo não está na
+             *     tabela de preços.
+             * @example 231
+             */
+            cost_usd_micros: number | null;
+            /**
+             * @description Identificador do modelo chamado, de 1 a 120 caracteres.
+             * @example openai/gpt-4o-mini
+             */
+            model: string;
         };
         /** @description Formato padrão de resposta de erro. */
         ErrorResponse: {

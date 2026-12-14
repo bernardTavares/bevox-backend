@@ -1021,6 +1021,26 @@ describe("applyIndexResult", () => {
     });
   }
 
+  // The two codes of a model call are not codes of an index request. One that
+  // comes anyway is the harness's own mistake, and the item says so.
+  for (const code of ["llm_failed", "llm_invalid_output"] as const) {
+    it(`a failed index result with ${code} leaves the item failed with internal`, async () => {
+      seedPending(10);
+
+      expect(await applyIndexResult(failed(code))).toBe("applied");
+
+      expect(stored()).toMatchObject({
+        index_state: "failed",
+        index_error: "internal",
+        index_request_id: null,
+      });
+      expect(h.audit[0]!.event).toMatchObject({
+        action: "faq.item_index_failed",
+        after: { index_state: "failed", error: "internal", request_id: REQUEST },
+      });
+    });
+  }
+
   for (const kind of ["index.upsert", "index.delete"] as const) {
     it(`a done ${kind} that was not applied is failed, superseded`, async () => {
       seedPending(10);
@@ -1147,6 +1167,99 @@ describe("applyIndexResult", () => {
     for (const content of [MARKER, "opening hours", "We open at nine", "Hours", "open"]) {
       expect(recorded).not.toContain(content);
     }
+  });
+});
+
+// ----- The result of a task that calls a model -----
+
+describe("applyIndexResult, the result of a task that calls a model (contract 1.4.0)", () => {
+  const AI_KINDS = ["ai.suggest_answer", "ai.validate", "ai.triage"] as const;
+  const usage = {
+    input_tokens: 1200,
+    output_tokens: 85,
+    cost_usd_micros: 231,
+    model: `example/model-${MARKER}`,
+  };
+
+  /** A result of one of the three kinds, with content everywhere content can be. */
+  function aiResult(kind: (typeof AI_KINDS)[number], status: "done" | "failed") {
+    const envelope = { request_id: REQUEST, organization_id: ORG, kind, status, usage };
+    return status === "done"
+      ? {
+          ...envelope,
+          result: {
+            suggestion: ANSWER,
+            question: QUESTION,
+            missing: [MARKER],
+            findings: [{ type: "overlap", item_id: ITEM, explanation: MARKER }],
+          },
+        }
+      : { ...envelope, error: { code: "llm_failed", message: `The model failed. ${MARKER}` } };
+  }
+
+  for (const kind of AI_KINDS) {
+    for (const status of ["done", "failed"] as const) {
+      it(`concludes a ${status} ${kind} without effect, with one log line`, async () => {
+        // An item that awaits a request with the very same id is not touched.
+        const before = { ...seedPending(10) };
+        seedPublished();
+
+        expect(await applyIndexResult(aiResult(kind, status))).toBe("unhandled");
+
+        expect(stored()).toEqual(before);
+        expect(h.audit).toEqual([]);
+        // No transaction was opened and nothing was put on the queue.
+        expect(h.events).toEqual([]);
+        expect(h.add).not.toHaveBeenCalled();
+        // One line: the ids, the kind and the status, and nothing else.
+        expect(h.log).toHaveBeenCalledTimes(1);
+        const [level, fields, message] = h.log.mock.calls[0]! as [string, unknown, string];
+        expect(level).toBe("warn");
+        expect(fields).toEqual({ request_id: REQUEST, organization_id: ORG, kind, status });
+        expect(typeof message).toBe("string");
+        expect(everythingLogged()).not.toContain(MARKER);
+        expect(everythingLogged()).not.toContain("opening hours");
+        expect(everythingLogged()).not.toContain("1200");
+      });
+    }
+  }
+
+  it("does the same with the synchronization of the search copy off", async () => {
+    h.env.FAQ_INDEX_ENABLED = false;
+    expect(await applyIndexResult(aiResult("ai.triage", "done"))).toBe("unhandled");
+    expect(h.audit).toEqual([]);
+    expect(h.events).toEqual([]);
+  });
+
+  it("drops one outside the contract as any other result, and names its kind", async () => {
+    const raw = { ...aiResult("ai.validate", "done"), question: QUESTION };
+
+    expect(await applyIndexResult(raw)).toBe("invalid");
+
+    expect(h.audit).toEqual([]);
+    expect(h.events).toEqual([]);
+    expect(h.log).toHaveBeenCalledTimes(1);
+    expect(h.log.mock.calls[0]![0]).toBe("warn");
+    expect(h.log.mock.calls[0]![1]).toMatchObject({
+      request_id: REQUEST,
+      organization_id: ORG,
+      kind: "ai.validate",
+    });
+    expect(everythingLogged()).not.toContain(MARKER);
+  });
+
+  it("an index result is still read after one of these", async () => {
+    seedPending(10);
+    seedPublished();
+
+    expect(await applyIndexResult(aiResult("ai.suggest_answer", "done"))).toBe("unhandled");
+    expect(
+      await applyIndexResult(
+        done("index.upsert", { item_id: ITEM, version_id: V1, applied: true }),
+      ),
+    ).toBe("applied");
+
+    expect(stored()).toMatchObject({ index_state: "indexed", indexed_version_id: V1 });
   });
 });
 

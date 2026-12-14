@@ -190,6 +190,24 @@ const baseSchema = z.object({
   // given the same names.
   KNOWLEDGE_REQUESTS_QUEUE_NAME: queueName("bevox.knowledge.requests"),
   KNOWLEDGE_RESULTS_QUEUE_NAME: queueName("bevox.knowledge.results"),
+  // The FAQ requests that call a language model on the harness, over the same
+  // two queues (harness contract 1.4.0): suggesting an answer, validating a
+  // version against the published items, and triaging the searches that
+  // found nothing. Off: none of them is made. It does not depend on
+  // FAQ_INDEX_ENABLED, and FAQ_INDEX_ENABLED does not depend on it.
+  FAQ_AI_ENABLED: booleanFlag(true),
+  // How many suggestions and how many validations an organization may ask
+  // for in one minute, and how many of its searches are triaged in one day.
+  FAQ_AI_SUGGEST_PER_MINUTE: boundedInt(1, 1000, 10),
+  FAQ_AI_VALIDATE_PER_MINUTE: boundedInt(1, 1000, 10),
+  FAQ_AI_TRIAGE_PER_DAY: boundedInt(1, 100_000, 300),
+  // How long a request waits for its result before it is given up: a
+  // suggestion or a validation, which a person waits for, and a triage, which
+  // nobody does.
+  FAQ_AI_REQUEST_TIMEOUT_SECONDS: boundedInt(30, 3600, 120),
+  FAQ_AI_TRIAGE_TIMEOUT_SECONDS: boundedInt(60, 7200, 600),
+  // How many times the triage of one search is tried, the first one included.
+  FAQ_AI_TRIAGE_MAX_ATTEMPTS: boundedInt(1, 10, 2),
 
   // Google Calendar (C2 — integração calendar provider).
   GOOGLE_CLIENT_ID: optionalString,
