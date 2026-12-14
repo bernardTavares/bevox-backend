@@ -8205,6 +8205,354 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/organizations/{organization_id}/faq/ai/suggest-answer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask the AI to suggest an answer to a question
+         * @description Asks the AI for an answer to a question, for a person to read, edit and save as an item's
+         *     answer: nothing is saved by this route. The AI is given the question and its category,
+         *     the organization's language, the instructions the organization wrote for its agent and
+         *     its active services, and reads the published items that are close to the question. The
+         *     answer is 202 with a request that is `queued`; its `result` (`FaqAiSuggestAnswerResult`)
+         *     arrives later, on the request. The text of the question is not kept on the request.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqAiSuggestAnswerRequest"];
+                };
+            };
+            responses: {
+                /** @description The request, `queued`; read it at `ai/requests/{request_id}` until it ends */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAiRequest"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description `item_id` is not an item of the organization, or (partner key) the organization is
+                 *     not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description RATE_LIMITED: the organization already asked for as many suggestions as it may in one
+                 *     minute (`FAQ_AI_SUGGEST_PER_MINUTE`, 10 by default; `details.scope` is
+                 *     `faq-ai-suggest-answer`). `Retry-After` and `details.retry_after_seconds` say in how
+                 *     many seconds the oldest of them leaves that minute. A refused request is not counted.
+                 *     With a partner key, also the per-key limit.
+                 */
+                429: {
+                    headers: {
+                        /** @description Seconds to wait before asking again, at least 1. */
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the request could not be put on the queue of the AI. It is
+                 *     kept as `failed` with `not_queued` (`details.request_id`); ask again.
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+                 *     server
+                 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/items/{item_id}/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask the AI to validate what is being edited in a FAQ item
+         * @description Asks the AI to compare the version of the item that is being edited with the published
+         *     items, and to point out what contradicts, repeats or can be mistaken for one of them. The
+         *     version is the pending one; without a pending change, the published one. The answer is 202
+         *     with a request that is `queued`; its `result` (`FaqAiValidateResult`) arrives later, on
+         *     the request, and is also written on the version (`validation`) when the version did not
+         *     change in the meantime. It is not a write to the item: no `base_revision`, and the item's
+         *     `revision`, content and `updated_at` do not change. The body has no field.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["FaqAiValidateRequest"];
+                };
+            };
+            responses: {
+                /** @description The request, `queued`; read it at `ai/requests/{request_id}` until it ends */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAiRequest"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The item is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description FAQ_INVALID_STATE: the item is archived, or has no version to validate */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description RATE_LIMITED: the organization already asked for as many validations as it may in one
+                 *     minute (`FAQ_AI_VALIDATE_PER_MINUTE`, 10 by default; `details.scope` is
+                 *     `faq-ai-validate`). `Retry-After` and `details.retry_after_seconds` say in how many
+                 *     seconds the oldest of them leaves that minute. A refused request is not counted. With
+                 *     a partner key, also the per-key limit.
+                 */
+                429: {
+                    headers: {
+                        /** @description Seconds to wait before asking again, at least 1. */
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the request could not be put on the queue of the AI. It is
+                 *     kept as `failed` with `not_queued` (`details.request_id`); ask again.
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+                 *     server
+                 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/ai/requests/{request_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a FAQ request that calls a language model
+         * @description A request that calls a language model, as it stands now: `queued`, `done` with its
+         *     `result`, or `failed` with its `error_code`. Read it again until it is `done` or `failed`.
+         *     A request of another organization and one that does not exist answer the same 404.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The id of a FAQ request that calls a language model (UUID), as its creation answered it. */
+                    request_id: components["parameters"]["FaqAiRequestId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The request as it stands now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAiRequest"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The request is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/staff/organizations/{organization_id}/faq/items": {
         parameters: {
             query?: never;
@@ -9495,6 +9843,324 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/staff/organizations/{organization_id}/faq/ai/suggest-answer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask the AI to suggest an answer to a question (bevox_admin, bevox_support)
+         * @description Asks the AI for an answer to a question, for a person to read, edit and save as an item's
+         *     answer: nothing is saved by this route. The AI is given the question and its category,
+         *     the organization's language, the instructions the organization wrote for its agent and
+         *     its active services, and reads the published items that are close to the question. The
+         *     answer is 202 with a request that is `queued`; its `result` (`FaqAiSuggestAnswerResult`)
+         *     arrives later, on the request. The text of the question is not kept on the request.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. Unlike
+         *     the other staff writes, the body carries no `reason`: the request changes nothing of the
+         *     organization's content, and it records the staff account that asked. A `reason` is
+         *     refused as any unknown field (400). An organization that does not exist or is deleted
+         *     answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqAiSuggestAnswerRequest"];
+                };
+            };
+            responses: {
+                /** @description The request, `queued`; read it at `ai/requests/{request_id}` until it ends */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAiRequest"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or `item_id` is not an item of the
+                 *     organization (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description RATE_LIMITED: the organization already asked for as many suggestions as it may in one
+                 *     minute (`FAQ_AI_SUGGEST_PER_MINUTE`, 10 by default; `details.scope` is
+                 *     `faq-ai-suggest-answer`). `Retry-After` and `details.retry_after_seconds` say in how
+                 *     many seconds the oldest of them leaves that minute. A refused request is not counted.
+                 */
+                429: {
+                    headers: {
+                        /** @description Seconds to wait before asking again, at least 1. */
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the request could not be put on the queue of the AI. It is
+                 *     kept as `failed` with `not_queued` (`details.request_id`); ask again.
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+                 *     server
+                 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask the AI to validate what is being edited in a FAQ item (bevox_admin, bevox_support)
+         * @description Asks the AI to compare the version of the item that is being edited with the published
+         *     items, and to point out what contradicts, repeats or can be mistaken for one of them. The
+         *     version is the pending one; without a pending change, the published one. The answer is 202
+         *     with a request that is `queued`; its `result` (`FaqAiValidateResult`) arrives later, on
+         *     the request, and is also written on the version (`validation`) when the version did not
+         *     change in the meantime. It is not a write to the item: no `base_revision`, and the item's
+         *     `revision`, content and `updated_at` do not change. The body has no field.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. Unlike
+         *     the other staff writes, the body carries no `reason`: the request changes nothing of the
+         *     organization's content, and it records the staff account that asked. A `reason` is
+         *     refused as any unknown field (400). An organization that does not exist or is deleted
+         *     answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The FAQ item's id (UUID). */
+                    item_id: components["parameters"]["FaqItemId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["FaqAiValidateRequest"];
+                };
+            };
+            responses: {
+                /** @description The request, `queued`; read it at `ai/requests/{request_id}` until it ends */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAiRequest"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the item is not the organization's
+                 *     (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description FAQ_INVALID_STATE: the item is archived, or has no version to validate */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description RATE_LIMITED: the organization already asked for as many validations as it may in one
+                 *     minute (`FAQ_AI_VALIDATE_PER_MINUTE`, 10 by default; `details.scope` is
+                 *     `faq-ai-validate`). `Retry-After` and `details.retry_after_seconds` say in how many
+                 *     seconds the oldest of them leaves that minute. A refused request is not counted.
+                 */
+                429: {
+                    headers: {
+                        /** @description Seconds to wait before asking again, at least 1. */
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the request could not be put on the queue of the AI. It is
+                 *     kept as `failed` with `not_queued` (`details.request_id`); ask again.
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+                 *     server
+                 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/ai/requests/{request_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a FAQ request that calls a language model
+         * @description A request that calls a language model, as it stands now: `queued`, `done` with its
+         *     `result`, or `failed` with its `error_code`. Read it again until it is `done` or `failed`.
+         *     A request of another organization and one that does not exist answer the same 404.
+         *     Who may call: any staff role. An organization that does not exist or is deleted answers
+         *     404; a disabled organization is read as any other.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The id of a FAQ request that calls a language model (UUID), as its creation answered it. */
+                    request_id: components["parameters"]["FaqAiRequestId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The request as it stands now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAiRequest"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The organization does not exist or is deleted, or the request is not the
+                 *     organization's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/staff/organizations/{organization_id}/faq/resync-all": {
         parameters: {
             query?: never;
@@ -9624,6 +10290,7 @@ export interface components {
                  * @example FAQ_INVALID_STATE
                  * @example FAQ_ANSWER_REQUIRED
                  * @example FAQ_ITEM_LIMIT
+                 * @example FAQ_AI_DISABLED
                  */
                 code: string;
                 message: string;
@@ -10841,6 +11508,155 @@ export interface components {
             submitted_at: string | null;
             /** Format: date-time */
             published_at: string | null;
+            /**
+             * @description What the last validation of this version against the published
+             *     items concluded; null when the version was never validated, or
+             *     was saved since (saving a version's text clears its validation).
+             */
+            validation: components["schemas"]["FaqVersionValidation"] | null;
+        };
+        /**
+         * @description What a validation of a version against the published items concluded
+         *     (`POST …/items/{item_id}/validate`). `state`: `consistent`, nothing
+         *     to point out, with no finding; or `findings`, with at least one.
+         *     `compared` is how many published items the version was compared
+         *     with. It is written on the version only when the version did not
+         *     change between the request and its result, and it does not change the
+         *     item's `revision` or `updated_at`.
+         */
+        FaqVersionValidation: {
+            /** @enum {string} */
+            state: "consistent" | "findings";
+            compared: number;
+            findings: components["schemas"]["FaqValidationFinding"][];
+            /** Format: date-time */
+            validated_at: string;
+        };
+        /**
+         * @description One thing a validation points out about the version, against one
+         *     published item. `type`: `contradiction`, the version contradicts the
+         *     item; `overlap`, it repeats what the item already says; `ambiguity`,
+         *     the two can be mistaken for each other. `explanation` is written by
+         *     the AI, in the organization's language.
+         */
+        FaqValidationFinding: {
+            /** @enum {string} */
+            type: "contradiction" | "overlap" | "ambiguity";
+            /**
+             * Format: uuid
+             * @description The published item the finding is about.
+             */
+            item_id: string;
+            explanation: string;
+        };
+        /**
+         * @description The question to suggest an answer for. `category` is the one the
+         *     question would go under (null is the same as leaving it out).
+         *     `item_id`, when the suggestion is for an existing item, must be an
+         *     item of the organization; it is recorded on the request. Texts are
+         *     trimmed before they are measured. The same body on the organization
+         *     routes and on the staff routes: a staff member gives no `reason`
+         *     here, and one is refused as any unknown field.
+         */
+        FaqAiSuggestAnswerRequest: {
+            question: string;
+            category?: string | null;
+            /** Format: uuid */
+            item_id?: string;
+        };
+        /**
+         * @description The body of a request to validate an item: no field. The body may be
+         *     `{}` or absent (an absent body comes without a JSON content type). It
+         *     is not a write to the item, so it carries no `base_revision`; on the
+         *     staff routes it carries no `reason` either.
+         */
+        FaqAiValidateRequest: Record<string, never>;
+        /**
+         * @description A request that calls a language model: a suggested answer
+         *     (`suggest_answer`) or a validation (`validate`). `state`: `queued`
+         *     (on its way; nothing says when the work starts), `done` (see
+         *     `result`) or `failed` (see `error_code`). Read it again until it is
+         *     `done` or `failed`; by `deadline_at` at the latest it is one of the
+         *     two. `item_id` is the item the request is about, when there is one,
+         *     and `version_id` the version a validation is about. The request
+         *     never shows the text it was about, nor who asked.
+         *     `error_code`: `invalid_payload`, `embedding_failed`, `store_failed`,
+         *     `internal`, `llm_failed` (the model could not be called, or failed)
+         *     and `llm_invalid_output` (the model answered outside the format) are
+         *     the harness's reasons; `timeout`: no result came by the deadline;
+         *     `not_queued`: the request never reached the queue.
+         */
+        FaqAiRequest: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            kind: "suggest_answer" | "validate";
+            /** @enum {string} */
+            state: "queued" | "done" | "failed";
+            /** Format: uuid */
+            item_id: string | null;
+            /** Format: uuid */
+            version_id: string | null;
+            /**
+             * @description What the request produced, by `kind`: `FaqAiSuggestAnswerResult`
+             *     or `FaqAiValidateResult`. Null unless `state` is `done`.
+             */
+            result: components["schemas"]["FaqAiSuggestAnswerResult"] | components["schemas"]["FaqAiValidateResult"] | null;
+            /**
+             * @description Why the request failed; null unless `state` is `failed`.
+             * @enum {string|null}
+             */
+            error_code: "invalid_payload" | "embedding_failed" | "store_failed" | "internal" | "llm_failed" | "llm_invalid_output" | "timeout" | "not_queued" | null;
+            /** @description What the model consumed; null when no model was called, or not yet. */
+            usage: components["schemas"]["FaqAiUsage"] | null;
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description Until when a result is awaited; past it the request fails with `timeout`.
+             */
+            deadline_at: string;
+            /**
+             * Format: date-time
+             * @description When the request became `done` or `failed`; null while it is `queued`.
+             */
+            finished_at: string | null;
+        };
+        /**
+         * @description The `result` of a `suggest_answer` that was done. `suggestion` is the
+         *     answer the AI suggests, in the organization's language: a text for a
+         *     person to read and edit, never saved by itself. `missing` says what
+         *     was not available to answer with (empty when nothing was missing),
+         *     `used_item_ids` the published items the suggestion relied on, and
+         *     `compared` how many published items were read.
+         */
+        FaqAiSuggestAnswerResult: {
+            suggestion: string;
+            missing: string[];
+            used_item_ids: string[];
+            compared: number;
+        };
+        /**
+         * @description The `result` of a `validate` that was done. `verdict`: `consistent`,
+         *     with no finding, or `findings`, with at least one. `compared` is how
+         *     many published items the version was compared with.
+         */
+        FaqAiValidateResult: {
+            /** @enum {string} */
+            verdict: "consistent" | "findings";
+            compared: number;
+            findings: components["schemas"]["FaqValidationFinding"][];
+        };
+        /**
+         * @description What a request consumed of the language model. `cost_usd_micros` is
+         *     the harness's own estimate, in millionths of a dollar, not the
+         *     provider's bill; null when the model is not in its price table.
+         */
+        FaqAiUsage: {
+            input_tokens: number;
+            output_tokens: number;
+            cost_usd_micros: number | null;
+            model: string;
         };
         /**
          * @description A FAQ item with its published version and its pending version.
@@ -11233,6 +12049,8 @@ export interface components {
         IdempotencyKey: string;
         /** @description The FAQ item's id (UUID). */
         FaqItemId: string;
+        /** @description The id of a FAQ request that calls a language model (UUID), as its creation answered it. */
+        FaqAiRequestId: string;
     };
     requestBodies: never;
     headers: never;

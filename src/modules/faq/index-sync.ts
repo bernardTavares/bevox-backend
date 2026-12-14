@@ -15,10 +15,12 @@
  *  - `desiredIndexOp`: what the copy should hold for an item, from the item
  *    alone.
  *  - `applyIndexResult`: the harness's answer. Only the result of the item's
- *    current request counts; any other is stale.
+ *    current request counts; any other is stale. The result of a request
+ *    that calls a model (`ai.*`, contract 1.4.0) arrives on the same queue
+ *    and is handed over to `ai-requests.ts`.
  *  - `runFaqSweep`: sends again what got no answer, gives up after
- *    `FAQ_INDEX_MAX_ATTEMPTS`, and erases the old text of the unanswered
- *    searches.
+ *    `FAQ_INDEX_MAX_ATTEMPTS`, erases the old text of the unanswered
+ *    searches, and closes the requests that call a model at their deadline.
  *  - `resyncItem`, `resyncAll`: a person asks for a resend. A resend of a
  *    whole organization goes in two rounds: the items right away, and once
  *    more when the harness confirms the reconcile that came with them.
@@ -59,9 +61,9 @@ import {
 import { writeAuditEvent, type AuditAuthor } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
 import { logger } from "@/shared/logger.js";
-import { sqlStateOf } from "@/shared/sqlstate.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
+import { applyAiResult, closeOverdueAiRequests, type AiResultOutcome } from "./ai-requests.js";
 import {
   faqCallerReason,
   requireFaqMinimum,
@@ -88,13 +90,23 @@ import {
   type FaqItemView,
   type FaqVersionRow,
 } from "./repository.js";
+import {
+  enqueueKnowledgeRequest,
+  EnqueueTimeout,
+  INDEX_ENQUEUE_WAIT_MS,
+  indexErrorFields,
+} from "./request-queue.js";
 
 export type { FaqIndexError, FaqIndexState } from "./policy.js";
+// The bounded wait for the queue is shared with the requests that call a
+// model: it lives in `request-queue.ts`.
+export {
+  __resetIndexEnqueueForTests,
+  INDEX_ENQUEUE_PAUSE_MS,
+  INDEX_ENQUEUE_WAIT_MS,
+  indexErrorFields,
+} from "./request-queue.js";
 
-/** How long a write waits for the queue to take its request. */
-export const INDEX_ENQUEUE_WAIT_MS = 2_000;
-/** After a failed enqueue, how long the next ones do not wait for a queue that is not connected. */
-export const INDEX_ENQUEUE_PAUSE_MS = 30_000;
 /** Items one transaction of the sweep takes. */
 export const FAQ_SWEEP_BATCH_SIZE = 100;
 /** Transactions one run of the sweep makes at most; the next run takes the rest. */
@@ -182,30 +194,6 @@ function buildRequest(subject: IndexSubject, op: "upsert" | "delete"): Knowledge
 }
 
 // ----- Logs: ids, the kind and short codes, never content -----
-
-/** The class of an error, for a log line that must not carry its text. */
-function errorClass(err: unknown): string {
-  return err instanceof Error ? err.constructor.name : typeof err;
-}
-
-/** A short code of an error (`ECONNREFUSED`, a SQLSTATE), looked up along its causes. */
-function errorCode(err: unknown): string | undefined {
-  const sqlState = sqlStateOf(err);
-  if (sqlState !== undefined) return sqlState;
-  let current: unknown = err;
-  for (let depth = 0; depth < 5 && typeof current === "object" && current !== null; depth++) {
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === "string" && /^[A-Z][A-Z0-9_]{2,39}$/.test(code)) return code;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return undefined;
-}
-
-/** What a log line may say about an error: its class and, when it has one, its code. */
-export function indexErrorFields(err: unknown): { error: string; code?: string } {
-  const code = errorCode(err);
-  return code === undefined ? { error: errorClass(err) } : { error: errorClass(err), code };
-}
 
 /** What a log line may say about a request: its ids and its kind. */
 function requestFields(request: KnowledgeRequest): Json {
@@ -303,11 +291,6 @@ export async function markIndexPending(
 
 // ----- The enqueue, after the commit -----
 
-class EnqueueTimeout extends Error {}
-
-/** Until when a queue that is not connected is not waited for. */
-let enqueuePausedUntil = 0;
-
 function jobOptionsOf(request: KnowledgeRequest) {
   const base =
     request.kind === "index.reconcile"
@@ -325,38 +308,15 @@ const NOT_QUEUED = "faq index: the request was not queued; the sweep sends it ag
  * answer must not depend on Redis. A failure is logged with the ids and the
  * kind and left to the sweep, which sends the request again.
  *
- * The wait is bounded (`INDEX_ENQUEUE_WAIT_MS`). After a failure, while the
- * queue is still not connected, the next requests are not even tried for
- * `INDEX_ENQUEUE_PAUSE_MS`: a bulk action must not wait once per item for a
- * Redis that is down. A job given up on may still reach the queue when Redis
- * comes back; the harness takes a repeated or late request without harm.
+ * The bounded wait, and the pause after a failure while the queue is not
+ * connected, are `enqueueKnowledgeRequest`'s (`request-queue.ts`), shared
+ * with the requests that call a model. A job given up on may still reach the
+ * queue when Redis comes back; the harness takes a repeated or late request
+ * without harm.
  */
 export async function enqueueIndexRequest(request: KnowledgeRequest): Promise<void> {
-  const fields = requestFields(request);
-  if (Date.now() < enqueuePausedUntil && !knowledgeRequestsQueueReady()) {
-    logger().warn({ ...fields, error: "queue_unreachable" }, NOT_QUEUED);
-    return;
-  }
-
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    const adding = getKnowledgeRequestsQueue().add(request.kind, request, jobOptionsOf(request));
-    // Given up on after the wait: whatever it does later is nobody's to handle.
-    adding.catch(() => undefined);
-    await Promise.race([
-      adding,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new EnqueueTimeout()), INDEX_ENQUEUE_WAIT_MS);
-      }),
-    ]);
-    enqueuePausedUntil = 0;
-  } catch (err) {
-    enqueuePausedUntil = Date.now() + INDEX_ENQUEUE_PAUSE_MS;
-    const failure = err instanceof EnqueueTimeout ? { error: "timeout" } : indexErrorFields(err);
-    logger().warn({ ...fields, ...failure }, NOT_QUEUED);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
+  const outcome = await enqueueKnowledgeRequest(request, jobOptionsOf(request));
+  if (!outcome.queued) logger().warn({ ...requestFields(request), ...outcome.failure }, NOT_QUEUED);
 }
 
 /**
@@ -394,14 +354,14 @@ async function enqueueReconcile(request: KnowledgeRequest): Promise<void> {
   }
 }
 
-/** Forgets the pause after a failed enqueue. Tests only. */
-export function __resetIndexEnqueueForTests(): void {
-  enqueuePausedUntil = 0;
-}
-
 // ----- The harness's answer -----
 
-export type IndexResultOutcome = "applied" | "stale" | "invalid" | "unhandled";
+/**
+ * What became of a result of the harness. The first three are of every
+ * result; the result of a request that calls a model can also be `unknown`,
+ * `already_closed` or `unhandled` (`AiResultOutcome`, `ai-requests.ts`).
+ */
+export type IndexResultOutcome = "applied" | "stale" | "invalid" | AiResultOutcome;
 
 /**
  * The code an item records for a failed request. The two codes of a model
@@ -577,9 +537,13 @@ async function applyReconcileResult(result: KnowledgeResult): Promise<IndexResul
  *    changes.
  *  - `applied`: the item's state and one audit event by the system, in one
  *    transaction.
- *  - `unhandled`: the result of a request that calls a model (`ai.*`,
- *    contract 1.4.0). Nothing handles one yet: nothing changes, and one log
- *    line says that it arrived.
+ *
+ * The result of a request that calls a model (`ai.*`, contract 1.4.0) is
+ * not about the search copy: once read, it is handed over to `applyAiResult`
+ * (`ai-requests.ts`), which closes its request and answers what became of
+ * it: `applied`, `unknown` (nobody made that request), `already_closed` (a
+ * repeated result, or one that came after the deadline) or `unhandled` (a
+ * kind nothing handles yet, `ai.triage`). Nothing here logs such a result.
  *
  * | Result                                  | Item afterwards         | Audit action            |
  * |-----------------------------------------|-------------------------|-------------------------|
@@ -608,22 +572,9 @@ export async function applyIndexResult(raw: unknown): Promise<IndexResultOutcome
     return "invalid";
   }
   const result = parsed.data;
-  if (isKnowledgeAiKind(result.kind)) {
-    // The backend sends no request of these kinds yet, so nothing here awaits
-    // such a result: it is read and left alone, and its job is done. The
-    // handling arrives with the next change. Of the result only its ids, its
-    // kind and its status are logged: the rest is text a model wrote.
-    logger().warn(
-      {
-        request_id: result.request_id,
-        organization_id: result.organization_id,
-        kind: result.kind,
-        status: result.status,
-      },
-      "faq ai: the result of a request that calls a model arrived and nothing handles it yet",
-    );
-    return "unhandled";
-  }
+  // Not about the search copy: the requests that call a model apply it, and
+  // say in their own log line what became of it.
+  if (isKnowledgeAiKind(result.kind)) return applyAiResult(result);
   const outcome =
     result.kind === "index.reconcile"
       ? await applyReconcileResult(result)
@@ -704,13 +655,25 @@ async function sweepBatch(
   });
 }
 
+/** What one run of the sweep did. */
+export interface FaqSweepResult {
+  resent: number;
+  failed: number;
+  erased: number;
+  ai_timed_out: number;
+}
+
 /**
  * The periodic sweep. `now` is the clock of the run.
  *
  *  1. Always: the unanswered searches (`faq_unanswered`) that have waited
  *     longer than `FAQ_UNANSWERED_TEXT_HOURS` lose their text and become
  *     `expired`. First, so that it never waits on the rest.
- *  2. With the synchronization on: every item `pending` whose request was
+ *  2. Always, whatever `FAQ_INDEX_ENABLED` and `FAQ_AI_ENABLED` say: every
+ *     request that calls a model still `queued` past its deadline is closed
+ *     as `failed` with `timeout` (`closeOverdueAiRequests`). Before the
+ *     resend, so that it does not wait on it either.
+ *  3. With the synchronization on: every item `pending` whose request was
  *     sent more than `FAQ_INDEX_RETRY_SECONDS` ago. One that was already sent
  *     `FAQ_INDEX_MAX_ATTEMPTS` times is marked `failed` with `timeout`. Any
  *     other gets a new request for what the item needs now, with one more
@@ -719,16 +682,20 @@ async function sweepBatch(
  * Batches of `FAQ_SWEEP_BATCH_SIZE`, at most `FAQ_SWEEP_MAX_BATCHES` per
  * run, each its own transaction with the rows locked and the locked ones
  * skipped: two worker processes never send the same item.
+ *
+ * Returns how many requests were sent again (`resent`), how many items were
+ * given up on (`failed`), how many searches lost their text (`erased`) and
+ * how many requests that call a model were closed at their deadline
+ * (`ai_timed_out`).
  */
-export async function runFaqSweep(
-  now: Date,
-): Promise<{ resent: number; failed: number; erased: number }> {
+export async function runFaqSweep(now: Date): Promise<FaqSweepResult> {
   const cfg = env();
   const erased = await expireFaqUnanswered(
     getDb(),
     new Date(now.getTime() - cfg.FAQ_UNANSWERED_TEXT_HOURS * 3_600_000),
     now,
   );
+  const aiTimedOut = await closeOverdueAiRequests(now);
 
   let resent = 0;
   let failed = 0;
@@ -742,7 +709,7 @@ export async function runFaqSweep(
       if (done.seen < FAQ_SWEEP_BATCH_SIZE) break;
     }
   }
-  return { resent, failed, erased };
+  return { resent, failed, erased, ai_timed_out: aiTimedOut };
 }
 
 // ----- Asking for a resend -----

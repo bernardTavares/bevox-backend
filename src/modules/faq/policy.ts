@@ -19,6 +19,11 @@
  * revision, not the version id, is what tells two writers apart.
  */
 
+import {
+  KNOWLEDGE_RESULT_ERROR_CODES,
+  KNOWLEDGE_VALIDATE_VERDICTS,
+  type KnowledgeResultErrorCode,
+} from "@/integration/knowledge-messages.schema.js";
 import type { AuditAuthor } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
 
@@ -93,6 +98,42 @@ export const FAQ_INDEX_ERRORS: readonly FaqIndexError[] = [
   "superseded",
 ];
 
+/**
+ * A request that calls a language model on the harness (`ai-requests.ts`):
+ * suggesting an answer for a question, or validating a version against the
+ * published items. The table (`faq_ai_requests.kind`) also takes `triage`,
+ * which this module does not ask for yet. On the queue the kind is `ai.`
+ * and this name.
+ */
+export type FaqAiKind = "suggest_answer" | "validate";
+export const FAQ_AI_KINDS: readonly FaqAiKind[] = ["suggest_answer", "validate"];
+
+/**
+ * Where such a request stands: on the queue, done with its result, or failed
+ * with a code. There is no state for "running": the harness does not say
+ * when it starts.
+ */
+export type FaqAiState = "queued" | "done" | "failed";
+export const FAQ_AI_STATES: readonly FaqAiState[] = ["queued", "done", "failed"];
+
+/**
+ * Why such a request failed: one of the harness's codes, or one of the
+ * backend's own, `timeout` (no result by the deadline) and `not_queued` (the
+ * request never reached the queue).
+ */
+export type FaqAiErrorCode = KnowledgeResultErrorCode | "timeout" | "not_queued";
+export const FAQ_AI_ERRORS: readonly FaqAiErrorCode[] = [
+  ...KNOWLEDGE_RESULT_ERROR_CODES,
+  "timeout",
+  "not_queued",
+];
+
+/** What the last validation of a version concluded: nothing to point out, or findings. */
+export type FaqValidationState = (typeof KNOWLEDGE_VALIDATE_VERDICTS)[number];
+export const FAQ_VALIDATION_STATES: readonly FaqValidationState[] = [
+  ...KNOWLEDGE_VALIDATE_VERDICTS,
+];
+
 /** Who is calling, whatever the way in. Built by the routes; the service only reads it. */
 export interface FaqCaller {
   author: AuditAuthor;
@@ -141,7 +182,7 @@ export function faqAuthorRef(author: AuditAuthor): { type: FaqAuthorType; id: st
 
 /** The lowest organization role for each thing the module does. */
 export const FAQ_MINIMUM: Readonly<
-  Record<"read" | "create" | "import" | "resync" | FaqAction, "operator" | "admin">
+  Record<"read" | "create" | "import" | "resync" | FaqAiKind | FaqAction, "operator" | "admin">
 > = Object.freeze({
   read: "operator",
   create: "operator",
@@ -155,6 +196,10 @@ export const FAQ_MINIMUM: Readonly<
   unarchive: "admin",
   // Sending an item to the search copy again: not a write to the item.
   resync: "admin",
+  // Asking the AI for a suggested answer, or to validate what is being
+  // edited: what whoever edits may ask.
+  suggest_answer: "operator",
+  validate: "operator",
 });
 
 /**

@@ -7,13 +7,20 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  KNOWLEDGE_AI_REQUEST_KINDS,
   KNOWLEDGE_INDEX_ERROR_CODES,
   KNOWLEDGE_LLM_ERROR_CODES,
+  KNOWLEDGE_RESULT_ERROR_CODES,
+  KNOWLEDGE_VALIDATE_VERDICTS,
 } from "@/integration/knowledge-messages.schema.js";
 import {
+  FAQ_AI_ERRORS,
+  FAQ_AI_KINDS,
+  FAQ_AI_STATES,
   FAQ_INDEX_ERRORS,
   FAQ_INDEX_STATES,
   FAQ_MINIMUM,
+  FAQ_VALIDATION_STATES,
   faqAuthorRef,
   headVersionId,
   itemStatus,
@@ -373,7 +380,14 @@ describe("FAQ_MINIMUM", () => {
       archive: "admin",
       unarchive: "admin",
       resync: "admin",
+      suggest_answer: "operator",
+      validate: "operator",
     });
+  });
+
+  it("asking for a suggestion or a validation needs what editing needs", () => {
+    expect(FAQ_MINIMUM.suggest_answer).toBe(FAQ_MINIMUM.save);
+    expect(FAQ_MINIMUM.validate).toBe(FAQ_MINIMUM.save);
   });
 
   it("cannot be changed at run time", () => {
@@ -405,6 +419,26 @@ describe("the states of an item in the search copy", () => {
     expect([...FaqItemIndexSchema.shape.error.unwrap().options].sort()).toEqual(
       [...FAQ_INDEX_ERRORS].sort(),
     );
+  });
+});
+
+describe("the requests that call a model", () => {
+  it("are of the two kinds this module asks for, each a kind of the contract", () => {
+    expect(FAQ_AI_KINDS).toEqual(["suggest_answer", "validate"]);
+    for (const kind of FAQ_AI_KINDS) expect(KNOWLEDGE_AI_REQUEST_KINDS).toContain(`ai.${kind}`);
+  });
+
+  it("are queued, done or failed: nothing says when one starts", () => {
+    expect(FAQ_AI_STATES).toEqual(["queued", "done", "failed"]);
+  });
+
+  it("fail with one of the harness's codes, or one of the backend's two", () => {
+    expect(FAQ_AI_ERRORS).toEqual([...KNOWLEDGE_RESULT_ERROR_CODES, "timeout", "not_queued"]);
+    expect(new Set(FAQ_AI_ERRORS).size).toBe(FAQ_AI_ERRORS.length);
+  });
+
+  it("a validation concludes what the contract's verdict says", () => {
+    expect(FAQ_VALIDATION_STATES).toEqual([...KNOWLEDGE_VALIDATE_VERDICTS]);
   });
 });
 

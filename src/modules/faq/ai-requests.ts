@@ -1,0 +1,750 @@
+/**
+ * The FAQ requests that call a language model on the harness (harness
+ * contract 1.4.0): suggesting an answer for a question, and validating the
+ * version of an item that is being edited against the published items. They
+ * travel on the same two queues as the requests of the search copy
+ * (`index-sync.ts`), and do not touch that copy.
+ *
+ * A request is a row of `faq_ai_requests` and a job on the requests queue;
+ * the row's id is the job's `request_id`. It is `queued` until the harness
+ * answers (`done` with its result, or `failed` with a code) or its deadline
+ * passes (`failed`, `timeout`). There is no state for "running": the harness
+ * does not say when it starts. Whoever asked reads the row until it ends.
+ *
+ *  - `requestSuggestion`, `requestValidation`: a person asks. In one
+ *    transaction, under the organization's FAQ lock: the limit of the kind
+ *    is counted (a refusal writes no row), what the request is about is
+ *    read, and the row is inserted. After the commit the job goes on the
+ *    queue; a job that cannot be queued leaves the row `failed` with
+ *    `not_queued` and is answered `UPSTREAM_UNAVAILABLE`.
+ *  - `applyAiResult`: the harness's answer, handed over by
+ *    `applyIndexResult`. One UPDATE closes the row, and only while it is
+ *    `queued`: a repeated result, one that arrives after the deadline and one
+ *    for a request nobody made conclude without effect.
+ *  - `closeOverdueAiRequests`: the deadline, run by the FAQ sweep.
+ *  - `getAiRequest`: the row, for whoever waits.
+ *
+ * A validation that was done is also written on the version it was about,
+ * but only if that version is still as it was when the request was made. It
+ * is not a content write: the item's `revision` and `updated_at` stay.
+ *
+ * Each kind is one entry of `AI_KINDS`: its name on the queue, its limit,
+ * its deadline, its job options, how its result is read and what a done
+ * request changes besides its own row. A new kind is its name in
+ * `FAQ_AI_KINDS` (`policy.ts`), its entry here and its case in
+ * `applyAiResult`; until then its results are `unhandled`.
+ *
+ * The text a request is about (a question, an answer, the organization's
+ * instructions, its services) goes to the job and nowhere else: never to the
+ * request row, a log line, an audit event or an error. A result's text is
+ * kept on the row (`result_json`) and on the version; a log line carries ids,
+ * the kind, the state, counts, tokens and short codes.
+ */
+
+import type { JobsOptions } from "bullmq";
+import type { z } from "zod";
+
+import { env } from "@/config/env.js";
+import { getDb } from "@/db/client.js";
+import {
+  aiSuggestAnswerPayloadSchema,
+  aiSuggestAnswerResultSchema,
+  aiValidateResultSchema,
+  KNOWLEDGE_INSTRUCTIONS_MAX_LENGTH,
+  KNOWLEDGE_LOCALE_MAX_LENGTH,
+  KNOWLEDGE_LOCALE_MIN_LENGTH,
+  KNOWLEDGE_SERVICE_NAME_MAX_LENGTH,
+  KNOWLEDGE_SERVICES_MAX_ITEMS,
+  knowledgeRequestSchema,
+  type AiSuggestAnswerPayload,
+  type AiSuggestAnswerResult,
+  type AiValidatePayload,
+  type AiValidateResult,
+  type KnowledgeAiRequestKind,
+  type KnowledgeRequest,
+  type KnowledgeResult,
+} from "@/integration/knowledge-messages.schema.js";
+import { KNOWLEDGE_AI_REQUEST_JOB_OPTIONS } from "@/lib/queues.js";
+import { readAgentInstructions } from "@/modules/orchestration/agent-profiles.js";
+import { errors } from "@/shared/errors.js";
+import { logger } from "@/shared/logger.js";
+import { uuidv7 } from "@/shared/uuid.js";
+
+import {
+  FAQ_AI_KINDS,
+  faqAuthorRef,
+  itemStatus,
+  requireFaqMinimum,
+  type FaqAiErrorCode,
+  type FaqAiKind,
+  type FaqCaller,
+} from "./policy.js";
+import {
+  closeFaqAiRequest,
+  countFaqAiRequestsInWindow,
+  expireFaqAiRequests,
+  findFaqAiRequest,
+  insertFaqAiRequest,
+  listFaqActiveServices,
+  lockFaqOrganization,
+  readFaqItem,
+  readFaqOrganizationLocale,
+  writeFaqVersionValidation,
+  type FaqAiRequestRow,
+  type FaqDbOrTx,
+  type FaqItemView,
+  type FaqServiceRow,
+  type FaqVersionRow,
+} from "./repository.js";
+import { enqueueKnowledgeRequest, indexErrorFields } from "./request-queue.js";
+import {
+  checkFaqInput,
+  faqAiSuggestAnswerSchema,
+  faqItemStateOf,
+  type FaqAiSuggestAnswerRequest,
+} from "./schemas.js";
+
+export type { FaqAiErrorCode, FaqAiKind, FaqAiState } from "./policy.js";
+export type { FaqAiRequestRow } from "./repository.js";
+
+/** The language a request is written in when the organization has no usable one. */
+export const FAQ_AI_LOCALE_FALLBACK = "pt-BR";
+/** The window the limit of a suggestion and of a validation is counted in. */
+export const FAQ_AI_WINDOW_SECONDS = 60;
+/** Overdue requests one statement of the sweep closes. */
+export const FAQ_AI_SWEEP_BATCH_SIZE = 100;
+/** Statements one run of the sweep makes at most; the next run takes the rest. */
+export const FAQ_AI_SWEEP_MAX_BATCHES = 10;
+
+type Json = Record<string, unknown>;
+
+// ----- The limit of a kind -----
+
+/**
+ * Whether one more request fits the limit, from how many of its kind the
+ * organization made inside the window and when the oldest of them was made.
+ * At the limit it is refused until that oldest one leaves the window: the
+ * seconds until then, rounded up, at least 1.
+ */
+export function aiRequestLimit(v: {
+  count: number;
+  oldest: Date | null;
+  now: Date;
+  limit: number;
+  windowSeconds: number;
+}): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
+  if (v.count < v.limit) return { allowed: true };
+  // Without the oldest one there is nothing to wait for but the whole window.
+  const leavesAt = (v.oldest ?? v.now).getTime() + v.windowSeconds * 1000;
+  return {
+    allowed: false,
+    retryAfterSeconds: Math.max(1, Math.ceil((leavesAt - v.now.getTime()) / 1000)),
+  };
+}
+
+// ----- What a request carries -----
+
+/** `text` cut to `max` units, never in the middle of a character that takes two. */
+function cut(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const last = text.charCodeAt(max - 1);
+  const splitsPair = last >= 0xd800 && last <= 0xdbff;
+  return text.slice(0, splitsPair ? max - 1 : max);
+}
+
+/** The organization's language tag when the contract takes it, otherwise the fallback. */
+function localeOf(locale: string | null): string {
+  const tag = (locale ?? "").trim();
+  return tag.length >= KNOWLEDGE_LOCALE_MIN_LENGTH && tag.length <= KNOWLEDGE_LOCALE_MAX_LENGTH
+    ? tag
+    : FAQ_AI_LOCALE_FALLBACK;
+}
+
+const servicePayloadSchema = aiSuggestAnswerPayloadSchema.shape.services.element;
+
+/**
+ * The payload of an `ai.suggest_answer`: the question and its category, the
+ * language (`FAQ_AI_LOCALE_FALLBACK` without a usable one), the
+ * organization's instructions to its agent cut to the contract's length, and
+ * its services, at most as many as the contract takes, each with its name
+ * trimmed and cut. A service the contract does not take (no name, a currency
+ * that is not a code, a negative number) is left out, not sent wrong.
+ */
+export function buildSuggestAnswerPayload(v: {
+  question: string;
+  category: string | null;
+  locale: string | null;
+  instructions: string;
+  services: readonly FaqServiceRow[];
+}): AiSuggestAnswerPayload {
+  const services: AiSuggestAnswerPayload["services"] = [];
+  for (const service of v.services) {
+    if (services.length >= KNOWLEDGE_SERVICES_MAX_ITEMS) break;
+    const candidate = servicePayloadSchema.safeParse({
+      name: cut(service.name.trim(), KNOWLEDGE_SERVICE_NAME_MAX_LENGTH),
+      duration_minutes: service.duration_minutes,
+      price_amount: service.price_amount,
+      currency: service.currency,
+    });
+    if (candidate.success) services.push(candidate.data);
+  }
+  return {
+    question: v.question,
+    category: v.category,
+    locale: localeOf(v.locale),
+    instructions: cut(v.instructions, KNOWLEDGE_INSTRUCTIONS_MAX_LENGTH),
+    services,
+  };
+}
+
+/** The payload of an `ai.validate`: the version as it is, and the language. */
+export function buildValidatePayload(
+  version: FaqVersionRow,
+  locale: string | null,
+): AiValidatePayload {
+  return {
+    item_id: version.item_id,
+    version_id: version.id,
+    question: version.question,
+    answer: version.answer,
+    category: version.category,
+    keywords: [...version.keywords],
+    sensitive: version.sensitive,
+    locale: localeOf(locale),
+  };
+}
+
+/**
+ * The version a validation is about: the one being edited, that is the
+ * pending version; with no pending version, the published one. Throws
+ * `FAQ_INVALID_STATE` for an archived item and for one with neither.
+ */
+export function validationTarget(view: FaqItemView): FaqVersionRow {
+  if (view.item.archived_at !== null) {
+    throw errors.faqInvalidState(view.item.id, "validate", "archived");
+  }
+  const version = view.pending ?? view.published;
+  if (!version) {
+    throw errors.faqInvalidState(view.item.id, "validate", itemStatus(faqItemStateOf(view)).status);
+  }
+  return version;
+}
+
+// ----- Reading a result -----
+
+/** A result read by its kind's schema, or the first place where it does not fit. */
+export type AiResultRead<R> =
+  | { ok: true; value: R }
+  /** `issue` is the schema's code and `field` the path: never a value. */
+  | { ok: false; issue: string; field: string };
+
+function isPlainObject(value: unknown): value is Json {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** `value` with only the keys named: what this version of the contract knows. */
+function knownKeys(value: Json, keys: readonly string[]): Json {
+  const out: Json = {};
+  for (const key of keys) if (Object.hasOwn(value, key)) out[key] = value[key];
+  return out;
+}
+
+function readWith<S extends z.ZodType>(schema: S, value: unknown): AiResultRead<z.output<S>> {
+  const parsed = schema.safeParse(value);
+  if (parsed.success) return { ok: true, value: parsed.data };
+  const first = parsed.error.issues[0];
+  return {
+    ok: false,
+    issue: first?.code ?? "invalid",
+    field: (first?.path ?? []).map(String).join("."),
+  };
+}
+
+const SUGGEST_RESULT_KEYS = Object.keys(aiSuggestAnswerResultSchema.shape);
+// Both formats of a validation have the same three keys.
+const VALIDATE_RESULT_KEYS = Object.keys(aiValidateResultSchema.options[0].shape);
+const FINDING_KEYS = Object.keys(aiValidateResultSchema.options[0].shape.findings.element.shape);
+
+function readSuggestResult(result: Json): AiResultRead<AiSuggestAnswerResult> {
+  return readWith(aiSuggestAnswerResultSchema, knownKeys(result, SUGGEST_RESULT_KEYS));
+}
+
+function readValidateResult(result: Json): AiResultRead<AiValidateResult> {
+  const known = knownKeys(result, VALIDATE_RESULT_KEYS);
+  const findings = known["findings"];
+  if (Array.isArray(findings)) {
+    known["findings"] = findings.map((entry: unknown) =>
+      isPlainObject(entry) ? knownKeys(entry, FINDING_KEYS) : entry,
+    );
+  }
+  return readWith(aiValidateResultSchema, known);
+}
+
+// ----- The kinds -----
+
+/** What the module needs to know of one kind of request. `R` is its result. */
+interface AiKindSpec<R> {
+  /** The kind on the queue. */
+  wire: KnowledgeAiRequestKind;
+  /** How many an organization may ask for in one window, the window, and the scope a refusal names. */
+  limit(): number;
+  windowSeconds: number;
+  scope: string;
+  /** How long a result is awaited. */
+  timeoutSeconds(): number;
+  /** The job options, without the `jobId` (always the request id). */
+  jobOptions: JobsOptions;
+  /**
+   * `result` of a done request. Keys this version does not know are ignored
+   * (the contract leaves these objects open, and a later harness may add
+   * one); the required fields and the limits are checked.
+   */
+  readResult(result: Json): AiResultRead<R>;
+  /** What a log line may say of a result: counts, never its text. */
+  counts(result: R): Json;
+  /**
+   * What a done request changes besides its own row, in the transaction that
+   * closes it. Returns what a log line may say of it.
+   */
+  afterDone?(tx: FaqDbOrTx, request: FaqAiRequestRow, result: R): Promise<Json>;
+}
+
+const AI_KINDS: {
+  suggest_answer: AiKindSpec<AiSuggestAnswerResult>;
+  validate: AiKindSpec<AiValidateResult>;
+} = {
+  suggest_answer: {
+    wire: "ai.suggest_answer",
+    limit: () => env().FAQ_AI_SUGGEST_PER_MINUTE,
+    windowSeconds: FAQ_AI_WINDOW_SECONDS,
+    scope: "faq-ai-suggest-answer",
+    timeoutSeconds: () => env().FAQ_AI_REQUEST_TIMEOUT_SECONDS,
+    jobOptions: KNOWLEDGE_AI_REQUEST_JOB_OPTIONS,
+    readResult: readSuggestResult,
+    counts: (result) => ({
+      compared: result.compared,
+      missing: result.missing.length,
+      used_items: result.used_item_ids.length,
+    }),
+  },
+  validate: {
+    wire: "ai.validate",
+    limit: () => env().FAQ_AI_VALIDATE_PER_MINUTE,
+    windowSeconds: FAQ_AI_WINDOW_SECONDS,
+    scope: "faq-ai-validate",
+    timeoutSeconds: () => env().FAQ_AI_REQUEST_TIMEOUT_SECONDS,
+    jobOptions: KNOWLEDGE_AI_REQUEST_JOB_OPTIONS,
+    readResult: readValidateResult,
+    counts: (result) => ({ compared: result.compared, findings: result.findings.length }),
+    // The version takes the validation only if it is still as it was.
+    async afterDone(tx, request, result) {
+      const written = await writeFaqVersionValidation(tx, {
+        organizationId: request.organization_id,
+        requestId: request.id,
+        state: result.verdict,
+        json: { compared: result.compared, findings: result.findings },
+      });
+      return { validation_written: written };
+    },
+  },
+};
+
+/** The kind of a request row for a kind on the queue; null for one nothing here handles. */
+function kindOfWire(wire: string): FaqAiKind | null {
+  return FAQ_AI_KINDS.find((kind) => AI_KINDS[kind].wire === wire) ?? null;
+}
+
+/**
+ * `result` of a done request of `kind`, read as `applyAiResult` reads it:
+ * unknown keys ignored, everything else checked.
+ */
+export function readAiResult(kind: FaqAiKind, result: Json): AiResultRead<object> {
+  return AI_KINDS[kind].readResult(result);
+}
+
+// ----- Asking -----
+
+function requireAiEnabled(): void {
+  if (!env().FAQ_AI_ENABLED) throw errors.faqAiDisabled();
+}
+
+/** What a request is about, read inside its transaction. */
+interface AiSubject {
+  itemId: string | null;
+  versionId: string | null;
+  /** The payload of the kind. Its text goes to the job only. */
+  payload: unknown;
+}
+
+/**
+ * Opens a request and sends it. In one transaction, under the organization's
+ * FAQ lock: the limit of the kind (`RATE_LIMITED` at the limit, and no row),
+ * then `subject`, then the row, `queued`. After the commit the job goes on
+ * the queue, with the bounded wait every knowledge request has.
+ */
+async function openAiRequest<R>(
+  kind: FaqAiKind,
+  spec: AiKindSpec<R>,
+  organizationId: string,
+  caller: FaqCaller,
+  subject: (tx: FaqDbOrTx) => Promise<AiSubject>,
+): Promise<FaqAiRequestRow> {
+  const requestedBy = faqAuthorRef(caller.author);
+
+  const { row, request } = await getDb().transaction(async (tx) => {
+    if (!(await lockFaqOrganization(tx, organizationId))) {
+      throw errors.notFound("Organization", organizationId);
+    }
+    const window = await countFaqAiRequestsInWindow(tx, organizationId, kind, spec.windowSeconds);
+    const verdict = aiRequestLimit({
+      ...window,
+      limit: spec.limit(),
+      windowSeconds: spec.windowSeconds,
+    });
+    if (!verdict.allowed) throw errors.rateLimited(verdict.retryAfterSeconds, spec.scope);
+
+    const about = await subject(tx);
+    const parsed = knowledgeRequestSchema.safeParse({
+      request_id: uuidv7(),
+      organization_id: organizationId,
+      kind: spec.wire,
+      payload: about.payload,
+    });
+    if (!parsed.success) {
+      // By the field only: the message of an issue can quote the value.
+      const field = (parsed.error.issues[0]?.path ?? []).map(String).join(".");
+      throw errors.internal(
+        `faq ai: the ${spec.wire} request does not fit the contract (${field})`,
+      );
+    }
+    const inserted = await insertFaqAiRequest(tx, {
+      id: parsed.data.request_id,
+      organizationId,
+      kind,
+      requestedBy,
+      itemId: about.itemId,
+      versionId: about.versionId,
+      unansweredId: null,
+      timeoutSeconds: spec.timeoutSeconds(),
+    });
+    return { row: inserted, request: parsed.data };
+  });
+
+  await sendAiRequest(spec, row, request);
+  return row;
+}
+
+/**
+ * After the commit: puts the request on the queue, the request id as the
+ * job's id. A request that does not reach the queue will never be answered:
+ * its row is closed as `failed` with `not_queued` and `UPSTREAM_UNAVAILABLE`
+ * is thrown, naming the request.
+ */
+async function sendAiRequest<R>(
+  spec: AiKindSpec<R>,
+  row: FaqAiRequestRow,
+  request: KnowledgeRequest,
+): Promise<void> {
+  const outcome = await enqueueKnowledgeRequest(request, {
+    ...spec.jobOptions,
+    jobId: request.request_id,
+  });
+  if (outcome.queued) return;
+
+  const fields = {
+    request_id: row.id,
+    organization_id: row.organization_id,
+    kind: request.kind,
+  };
+  logger().warn({ ...fields, ...outcome.failure }, "faq ai: the request was not queued");
+  try {
+    await closeFaqAiRequest(getDb(), {
+      organizationId: row.organization_id,
+      requestId: row.id,
+      kind: row.kind,
+      state: "failed",
+      result: null,
+      errorCode: "not_queued" satisfies FaqAiErrorCode,
+      usage: null,
+    });
+  } catch (err) {
+    // The caller is told the truth all the same; the deadline closes the row.
+    logger().error(
+      { ...fields, ...indexErrorFields(err) },
+      "faq ai: a request that was not queued could not be closed; its deadline will close it",
+    );
+  }
+  throw errors.upstreamUnavailable(undefined, {
+    dependency: "knowledge_requests_queue",
+    request_id: row.id,
+  });
+}
+
+/**
+ * Asks for a suggested answer to a question. The request carries the
+ * question and its category, the organization's language, the instructions
+ * the organization wrote for its agent and its active services. When
+ * `item_id` is given, the item must be the organization's (`NOT_FOUND`
+ * otherwise) and is recorded on the request.
+ *
+ * Refuses with `FAQ_AI_DISABLED` (503) when these requests are turned off,
+ * `RATE_LIMITED` (429) at `FAQ_AI_SUGGEST_PER_MINUTE`, and
+ * `UPSTREAM_UNAVAILABLE` (502) when the job cannot be queued.
+ */
+export async function requestSuggestion(
+  organizationId: string,
+  input: FaqAiSuggestAnswerRequest,
+  caller: FaqCaller,
+): Promise<FaqAiRequestRow> {
+  requireFaqMinimum(caller, "suggest_answer");
+  const body = checkFaqInput(faqAiSuggestAnswerSchema, input);
+  requireAiEnabled();
+
+  // Read before the transaction: while it holds the organization's lock it
+  // must not wait for a second connection.
+  const db = getDb();
+  const locale = await readFaqOrganizationLocale(db, organizationId);
+  if (locale === null) throw errors.notFound("Organization", organizationId);
+  const instructions = await readAgentInstructions(organizationId);
+  const services = await listFaqActiveServices(db, organizationId, KNOWLEDGE_SERVICES_MAX_ITEMS);
+  const payload = buildSuggestAnswerPayload({
+    question: body.question,
+    category: body.category ?? null,
+    locale,
+    instructions,
+    services,
+  });
+
+  return openAiRequest(
+    "suggest_answer",
+    AI_KINDS.suggest_answer,
+    organizationId,
+    caller,
+    async (tx) => {
+      if (body.item_id !== undefined && !(await readFaqItem(tx, organizationId, body.item_id))) {
+        throw errors.notFound("FAQ item", body.item_id);
+      }
+      return { itemId: body.item_id ?? null, versionId: null, payload };
+    },
+  );
+}
+
+/**
+ * Asks for the validation of the version of an item that is being edited
+ * (`validationTarget`) against the published items. The request records the
+ * item, the version and the time the version was last changed, so that the
+ * result is written on the version only if it did not change meanwhile.
+ *
+ * Refuses with `NOT_FOUND` for an item that is not the organization's,
+ * `FAQ_INVALID_STATE` (409) for an archived item, and as `requestSuggestion`
+ * does, with `FAQ_AI_VALIDATE_PER_MINUTE` as the limit.
+ */
+export async function requestValidation(
+  organizationId: string,
+  itemId: string,
+  caller: FaqCaller,
+): Promise<FaqAiRequestRow> {
+  requireFaqMinimum(caller, "validate");
+  requireAiEnabled();
+
+  return openAiRequest("validate", AI_KINDS.validate, organizationId, caller, async (tx) => {
+    // Locked: no save can change the version between this read and the row
+    // that records its time of last change.
+    const view = await readFaqItem(tx, organizationId, itemId, { forUpdate: true });
+    if (!view) throw errors.notFound("FAQ item", itemId);
+    const version = validationTarget(view);
+    const locale = await readFaqOrganizationLocale(tx, organizationId);
+    return {
+      itemId: view.item.id,
+      versionId: version.id,
+      payload: buildValidatePayload(version, locale),
+    };
+  });
+}
+
+/**
+ * The organization's request, for whoever waits for it. A request of
+ * another organization, one that does not exist and one of a kind this
+ * module does not show get the same `NOT_FOUND`.
+ */
+export async function getAiRequest(
+  organizationId: string,
+  requestId: string,
+  caller: FaqCaller,
+): Promise<FaqAiRequestRow> {
+  requireFaqMinimum(caller, "read");
+  const row = await findFaqAiRequest(getDb(), organizationId, requestId);
+  if (!row || !FAQ_AI_KINDS.includes(row.kind)) throw errors.notFound("FAQ AI request", requestId);
+  return row;
+}
+
+// ----- The harness's answer -----
+
+/**
+ * What became of a result of a request that calls a model:
+ *
+ *  - `applied`: the request was closed with it, as `done` or as `failed`;
+ *  - `unknown`: no request of that organization and kind has that id;
+ *  - `already_closed`: the request ended before (a repeated result, or one
+ *    that arrived after the deadline);
+ *  - `unhandled`: a kind nothing here handles yet (`ai.triage`).
+ */
+export type AiResultOutcome = "applied" | "unknown" | "already_closed" | "unhandled";
+
+/** What a result makes of its request. */
+type AiClosing<R> =
+  | { state: "done"; result: R }
+  | { state: "failed"; errorCode: FaqAiErrorCode; issue?: { issue: string; field: string } };
+
+async function applyWith<R>(
+  kind: FaqAiKind,
+  spec: AiKindSpec<R>,
+  result: KnowledgeResult,
+): Promise<AiResultOutcome> {
+  let closing: AiClosing<R>;
+  if (result.status === "failed") {
+    closing = { state: "failed", errorCode: result.error.code };
+  } else {
+    const read = spec.readResult(result.result);
+    closing = read.ok
+      ? { state: "done", result: read.value }
+      : // Done, but not with what the contract says: nothing of it is kept.
+        { state: "failed", errorCode: "internal", issue: { issue: read.issue, field: read.field } };
+  }
+  const usage = result.usage ?? null;
+  const ids = {
+    request_id: result.request_id,
+    organization_id: result.organization_id,
+    kind: result.kind,
+  };
+
+  const extra = await getDb().transaction(async (tx) => {
+    const closed = await closeFaqAiRequest(tx, {
+      organizationId: result.organization_id,
+      requestId: result.request_id,
+      kind,
+      state: closing.state,
+      result: closing.state === "done" ? closing.result : null,
+      errorCode: closing.state === "failed" ? closing.errorCode : null,
+      usage,
+    });
+    if (!closed) return null;
+    if (closing.state !== "done") return {};
+    return {
+      ...spec.counts(closing.result),
+      ...(spec.afterDone ? await spec.afterDone(tx, closed, closing.result) : {}),
+    };
+  });
+
+  if (extra === null) {
+    // Nothing was closed: either nobody made that request, or it already ended.
+    const existing = await findFaqAiRequest(getDb(), result.organization_id, result.request_id);
+    const outcome: AiResultOutcome =
+      existing !== null && existing.kind === kind ? "already_closed" : "unknown";
+    logger().warn(
+      { ...ids, status: result.status, outcome },
+      "faq ai: a result arrived for a request that does not await one; nothing changed",
+    );
+    return outcome;
+  }
+
+  const fields: Json = { ...ids, state: closing.state };
+  if (closing.state === "failed") fields["error_code"] = closing.errorCode;
+  if (usage !== null) {
+    fields["input_tokens"] = usage.input_tokens;
+    fields["output_tokens"] = usage.output_tokens;
+  }
+  if (closing.state === "failed" && closing.issue) {
+    logger().warn(
+      { ...fields, ...closing.issue },
+      "faq ai: a done result outside the contract closed its request as failed",
+    );
+  } else {
+    logger().info({ ...fields, ...extra }, "faq ai: a request ended");
+  }
+  return "applied";
+}
+
+/**
+ * Applies the result of a request that calls a model (`ai.*`), already read
+ * as a `KnowledgeResult`.
+ *
+ * | Result                          | Request afterwards              |
+ * |---------------------------------|---------------------------------|
+ * | done, fits its kind             | `done`, with the result         |
+ * | done, does not fit its kind     | `failed`, `internal`            |
+ * | failed                          | `failed`, the result's code     |
+ *
+ * `usage`, when the result has it, is stored on the row in the three cases.
+ * The row is closed by one UPDATE that only takes a `queued` request of that
+ * organization and kind, so two workers never both apply, and a result that
+ * is repeated, late or for nobody changes nothing (`AiResultOutcome`).
+ *
+ * A validation that was done is written on its version in the same
+ * transaction, only if the version is still as it was when the request was
+ * made; otherwise the request is `done` all the same and the version is left
+ * alone.
+ *
+ * An unexpected error (the database is down) is thrown, with nothing half
+ * applied: the queue tries the result again.
+ */
+export async function applyAiResult(result: KnowledgeResult): Promise<AiResultOutcome> {
+  const kind = kindOfWire(result.kind);
+  if (kind === null) {
+    // Of the result only its ids, its kind and its status are logged: the
+    // rest is text a model wrote.
+    logger().warn(
+      {
+        request_id: result.request_id,
+        organization_id: result.organization_id,
+        kind: result.kind,
+        status: result.status,
+      },
+      "faq ai: the result of a request that calls a model arrived and nothing handles it yet",
+    );
+    return "unhandled";
+  }
+  // One call per kind, so each result is read and applied with its own type.
+  // A kind added to `FAQ_AI_KINDS` without its case here does not compile.
+  switch (kind) {
+    case "suggest_answer":
+      return applyWith(kind, AI_KINDS.suggest_answer, result);
+    case "validate":
+      return applyWith(kind, AI_KINDS.validate, result);
+  }
+}
+
+// ----- The deadline -----
+
+/**
+ * Closes every request, of any organization and kind, that is still `queued`
+ * past its deadline: `failed` with `timeout`, finished at `now`. In batches
+ * of `FAQ_AI_SWEEP_BATCH_SIZE`, at most `FAQ_AI_SWEEP_MAX_BATCHES` per run,
+ * each one statement that locks its rows and skips the locked ones: two
+ * worker processes never close the same request. Returns how many it closed.
+ *
+ * A harness that does not know these kinds answers nothing for them: this is
+ * what ends such a request.
+ */
+export async function closeOverdueAiRequests(now: Date): Promise<number> {
+  const db = getDb();
+  let closed = 0;
+  for (let batch = 0; batch < FAQ_AI_SWEEP_MAX_BATCHES; batch++) {
+    const rows = await expireFaqAiRequests(db, now, FAQ_AI_SWEEP_BATCH_SIZE);
+    for (const row of rows) {
+      logger().warn(
+        {
+          request_id: row.id,
+          organization_id: row.organization_id,
+          kind: `ai.${row.kind}`,
+          state: "failed",
+          error_code: "timeout" satisfies FaqAiErrorCode,
+        },
+        "faq ai: no result by the deadline; the request was closed",
+      );
+    }
+    closed += rows.length;
+    if (rows.length < FAQ_AI_SWEEP_BATCH_SIZE) break;
+  }
+  return closed;
+}

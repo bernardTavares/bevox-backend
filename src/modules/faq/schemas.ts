@@ -18,6 +18,9 @@
  *    `base_revision`, no item twice.
  *  - `faqResyncSchema`: the body of a resync (of one item, or of the whole
  *    organization): no field.
+ *  - `faqAiSuggestAnswerSchema`: the question to suggest an answer for, with
+ *    an optional category and the item it is for.
+ *  - `faqAiValidateSchema`: the body of a validation: no field.
  *
  * Every text is trimmed before it is measured and stored, and a text that is
  * empty after trimming is refused.
@@ -35,6 +38,7 @@ import { errors } from "@/shared/errors.js";
 import type { FaqImportLine } from "./import.js";
 import { headVersionId, itemStatus, type FaqItemState } from "./policy.js";
 import type {
+  FaqAiRequestRow,
   FaqItemSummaryRow,
   FaqItemView,
   FaqSummaryCounts,
@@ -60,6 +64,20 @@ const INDEX_ERRORS = [
   "internal",
   "timeout",
   "superseded",
+] as const;
+const VALIDATION_STATES = ["consistent", "findings"] as const;
+const FINDING_TYPES = ["contradiction", "overlap", "ambiguity"] as const;
+const AI_KINDS = ["suggest_answer", "validate"] as const;
+const AI_STATES = ["queued", "done", "failed"] as const;
+const AI_ERRORS = [
+  "invalid_payload",
+  "embedding_failed",
+  "store_failed",
+  "internal",
+  "llm_failed",
+  "llm_invalid_output",
+  "timeout",
+  "not_queued",
 ] as const;
 
 // ----- Inputs -----
@@ -159,6 +177,27 @@ export const faqResyncSchema = z.strictObject({});
 export type FaqResyncRequest = z.infer<typeof faqResyncSchema>;
 
 /**
+ * The body of a request for a suggested answer: the question, the category it
+ * would go under, and the item it is for when there is one. The same on both
+ * mounts: a staff member gives no `reason` here, and one is refused as any
+ * unknown key.
+ */
+export const faqAiSuggestAnswerSchema = z.strictObject({
+  question: questionField,
+  // null is the same as leaving it out: no category.
+  category: categoryField.nullable().optional(),
+  item_id: z.string().uuid().optional(),
+});
+export type FaqAiSuggestAnswerRequest = z.infer<typeof faqAiSuggestAnswerSchema>;
+
+/**
+ * The body of a request to validate an item: no field. It carries no
+ * `base_revision`: asking for a validation is not a write to the item.
+ */
+export const faqAiValidateSchema = z.strictObject({});
+export type FaqAiValidateRequest = z.infer<typeof faqAiValidateSchema>;
+
+/**
  * Parses `value`, or throws `INVALID_INPUT` naming the first field at fault
  * (`details.field`), as the organizations module does.
  */
@@ -178,6 +217,27 @@ const isoDate = z.iso.datetime();
 
 export const FaqAuthorTypeSchema = z.enum(["user", "partner", "partner_person", "staff", "system"]);
 
+/** One thing a validation points out, about one published item. */
+export const FaqValidationFindingSchema = z.strictObject({
+  type: z.enum(FINDING_TYPES),
+  item_id: z.string().uuid(),
+  explanation: z.string(),
+});
+export type FaqValidationFinding = z.infer<typeof FaqValidationFindingSchema>;
+
+/**
+ * What the last validation of a version against the published items
+ * concluded: nothing to point out (`consistent`) or findings, how many
+ * published items it was compared with, and when.
+ */
+export const FaqVersionValidationSchema = z.strictObject({
+  state: z.enum(VALIDATION_STATES),
+  compared: z.number().int(),
+  findings: z.array(FaqValidationFindingSchema),
+  validated_at: isoDate,
+});
+export type FaqVersionValidation = z.infer<typeof FaqVersionValidationSchema>;
+
 export const FaqVersionSchema = z.strictObject({
   id: z.string().uuid(),
   number: z.number().int(),
@@ -192,6 +252,8 @@ export const FaqVersionSchema = z.strictObject({
   updated_at: isoDate,
   submitted_at: isoDate.nullable(),
   published_at: isoDate.nullable(),
+  /** Null when the version was never validated, or was saved since. */
+  validation: FaqVersionValidationSchema.nullable(),
 });
 export type FaqVersion = z.infer<typeof FaqVersionSchema>;
 
@@ -279,6 +341,55 @@ export const FaqResyncAllResultSchema = z.strictObject({
 });
 export type FaqResyncAllResult = z.infer<typeof FaqResyncAllResultSchema>;
 
+/** What a request consumed of the model; the cost is an estimate, in millionths of a dollar. */
+export const FaqAiUsageSchema = z.strictObject({
+  input_tokens: z.number().int(),
+  output_tokens: z.number().int(),
+  cost_usd_micros: z.number().int().nullable(),
+  model: z.string(),
+});
+export type FaqAiUsage = z.infer<typeof FaqAiUsageSchema>;
+
+/** What a request for a suggested answer produced. */
+export const FaqAiSuggestAnswerResultSchema = z.strictObject({
+  suggestion: z.string(),
+  missing: z.array(z.string()),
+  used_item_ids: z.array(z.string().uuid()),
+  compared: z.number().int(),
+});
+export type FaqAiSuggestAnswerResult = z.infer<typeof FaqAiSuggestAnswerResultSchema>;
+
+/** What a validation produced. */
+export const FaqAiValidateResultSchema = z.strictObject({
+  verdict: z.enum(VALIDATION_STATES),
+  compared: z.number().int(),
+  findings: z.array(FaqValidationFindingSchema),
+});
+export type FaqAiValidateResult = z.infer<typeof FaqAiValidateResultSchema>;
+
+/**
+ * A request that calls a language model, as an answer shows it: where it
+ * stands, what it is about, and, once it ended, what it produced or why it
+ * failed. Never who asked, and never the text the request was about.
+ */
+export const FaqAiRequestSchema = z.strictObject({
+  id: z.string().uuid(),
+  kind: z.enum(AI_KINDS),
+  state: z.enum(AI_STATES),
+  item_id: z.string().uuid().nullable(),
+  version_id: z.string().uuid().nullable(),
+  /** The result of the kind; null unless `state` is `done`. */
+  result: z.union([FaqAiSuggestAnswerResultSchema, FaqAiValidateResultSchema]).nullable(),
+  /** Null unless `state` is `failed`. */
+  error_code: z.enum(AI_ERRORS).nullable(),
+  /** Null when no model was called, or not yet. */
+  usage: FaqAiUsageSchema.nullable(),
+  created_at: isoDate,
+  deadline_at: isoDate,
+  finished_at: isoDate.nullable(),
+});
+export type FaqAiRequest = z.infer<typeof FaqAiRequestSchema>;
+
 export const FaqImportResultSchema = z.strictObject({
   created: z.number().int().min(0),
   skipped: z.number().int().min(0),
@@ -338,6 +449,38 @@ export function faqItemStateOf(view: FaqItemView): FaqItemState {
   };
 }
 
+/** A stored json value as an object, or an empty one for the parse to refuse. */
+function objectOf(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/** The declared keys of each finding; anything that is not a list is left for the parse to refuse. */
+function findingsOf(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  return value.map((entry) => {
+    const finding = objectOf(entry);
+    return {
+      type: finding["type"],
+      item_id: finding["item_id"],
+      explanation: finding["explanation"],
+    };
+  });
+}
+
+/** What a version shows of its last validation; null when it was never validated. */
+function validationOf(row: FaqVersionRow): unknown {
+  if (row.validation_state === null) return null;
+  const stored = objectOf(row.validation_json);
+  return {
+    state: row.validation_state,
+    compared: stored["compared"],
+    findings: findingsOf(stored["findings"]),
+    validated_at: iso(row.validated_at),
+  };
+}
+
 export function toFaqVersion(row: FaqVersionRow): FaqVersion {
   return parseOrFault(
     FaqVersionSchema,
@@ -355,8 +498,70 @@ export function toFaqVersion(row: FaqVersionRow): FaqVersion {
       updated_at: iso(row.updated_at),
       submitted_at: iso(row.submitted_at),
       published_at: iso(row.published_at),
+      validation: validationOf(row),
     },
     "version",
+  );
+}
+
+/** The result of a done request, by kind: the declared keys of what was stored. */
+function aiResultOf(row: FaqAiRequestRow): unknown {
+  if (row.state !== "done") return null;
+  const stored = objectOf(row.result_json);
+  switch (row.kind) {
+    case "suggest_answer":
+      return parseOrFault(
+        FaqAiSuggestAnswerResultSchema,
+        {
+          suggestion: stored["suggestion"],
+          missing: stored["missing"],
+          used_item_ids: stored["used_item_ids"],
+          compared: stored["compared"],
+        },
+        "suggestion",
+      );
+    case "validate":
+      return parseOrFault(
+        FaqAiValidateResultSchema,
+        {
+          verdict: stored["verdict"],
+          compared: stored["compared"],
+          findings: findingsOf(stored["findings"]),
+        },
+        "validation",
+      );
+    default:
+      // A kind this version does not show.
+      throw errors.internal("faq: unexpected ai request shape");
+  }
+}
+
+export function toFaqAiRequest(row: FaqAiRequestRow): FaqAiRequest {
+  return parseOrFault(
+    FaqAiRequestSchema,
+    {
+      id: row.id,
+      kind: row.kind,
+      state: row.state,
+      item_id: row.item_id,
+      version_id: row.version_id,
+      result: aiResultOf(row),
+      error_code: row.state === "failed" ? row.error_code : null,
+      // The four come together: a result with usage names its model.
+      usage:
+        row.model === null
+          ? null
+          : {
+              input_tokens: row.input_tokens,
+              output_tokens: row.output_tokens,
+              cost_usd_micros: row.cost_usd_micros,
+              model: row.model,
+            },
+      created_at: iso(row.created_at),
+      deadline_at: iso(row.deadline_at),
+      finished_at: iso(row.finished_at),
+    },
+    "ai request",
   );
 }
 

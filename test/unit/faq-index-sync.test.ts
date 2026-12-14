@@ -12,6 +12,10 @@
  * test/unit/faq-index-repository.test.ts, and all of it against a real
  * Postgres and Redis in test/integration/faq-index-sync.test.ts.
  *
+ * The requests that call a model (`ai-requests.ts`) are replaced too: here
+ * only the handing over is checked, of a result of theirs and of their
+ * deadline in the sweep. What they do is in test/unit/faq-ai-requests.test.ts.
+ *
  * All texts are invented. `MARKER` stands for content: it is in the question
  * and the answer of every item, and no log line or audit event may carry it.
  */
@@ -42,6 +46,9 @@ const h = vi.hoisted(() => ({
   add: vi.fn(),
   waitUntilReady: vi.fn(),
   ready: true,
+  /** The two functions of the requests that call a model. */
+  applyAiResult: vi.fn(),
+  closeOverdueAiRequests: vi.fn(),
   env: {
     FAQ_INDEX_ENABLED: true,
     FAQ_INDEX_RETRY_SECONDS: 120,
@@ -69,6 +76,10 @@ vi.mock("@/lib/queues.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   getKnowledgeRequestsQueue: () => ({ add: h.add, waitUntilReady: h.waitUntilReady }),
   knowledgeRequestsQueueReady: () => h.ready,
+}));
+vi.mock("@/modules/faq/ai-requests.js", () => ({
+  applyAiResult: (...args: unknown[]) => h.applyAiResult(...args),
+  closeOverdueAiRequests: (now: Date) => h.closeOverdueAiRequests(now),
 }));
 vi.mock("@/db/client.js", () => {
   const handle = {
@@ -342,6 +353,10 @@ function seedPublished(item: string = ITEM, over: Partial<FaqVersionRow> = {}): 
     published_at: CREATED,
     published_by_type: "user",
     published_by_id: USER_ID,
+    validation_state: null,
+    validation_json: null,
+    validated_at: null,
+    validation_request_id: null,
     ...over,
   };
   h.published.set(item, version);
@@ -451,6 +466,10 @@ beforeEach(() => {
   });
   h.waitUntilReady.mockReset();
   h.waitUntilReady.mockResolvedValue(undefined);
+  h.applyAiResult.mockReset();
+  h.applyAiResult.mockResolvedValue("applied");
+  h.closeOverdueAiRequests.mockReset();
+  h.closeOverdueAiRequests.mockResolvedValue(0);
   h.env.FAQ_INDEX_ENABLED = true;
   h.env.FAQ_INDEX_RETRY_SECONDS = 120;
   h.env.FAQ_INDEX_MAX_ATTEMPTS = 5;
@@ -1199,36 +1218,38 @@ describe("applyIndexResult, the result of a task that calls a model (contract 1.
 
   for (const kind of AI_KINDS) {
     for (const status of ["done", "failed"] as const) {
-      it(`concludes a ${status} ${kind} without effect, with one log line`, async () => {
+      it(`hands a ${status} ${kind} over to the requests that call a model, as it was read`, async () => {
         // An item that awaits a request with the very same id is not touched.
         const before = { ...seedPending(10) };
         seedPublished();
+        const result = aiResult(kind, status);
 
-        expect(await applyIndexResult(aiResult(kind, status))).toBe("unhandled");
+        expect(await applyIndexResult(result)).toBe("applied");
 
+        expect(h.applyAiResult).toHaveBeenCalledTimes(1);
+        expect(h.applyAiResult).toHaveBeenCalledWith(result);
         expect(stored()).toEqual(before);
         expect(h.audit).toEqual([]);
-        // No transaction was opened and nothing was put on the queue.
+        // Nothing of its own: no transaction, no job, no log line.
         expect(h.events).toEqual([]);
         expect(h.add).not.toHaveBeenCalled();
-        // One line: the ids, the kind and the status, and nothing else.
-        expect(h.log).toHaveBeenCalledTimes(1);
-        const [level, fields, message] = h.log.mock.calls[0]! as [string, unknown, string];
-        expect(level).toBe("warn");
-        expect(fields).toEqual({ request_id: REQUEST, organization_id: ORG, kind, status });
-        expect(typeof message).toBe("string");
-        expect(everythingLogged()).not.toContain(MARKER);
-        expect(everythingLogged()).not.toContain("opening hours");
-        expect(everythingLogged()).not.toContain("1200");
+        expect(h.log).not.toHaveBeenCalled();
       });
     }
   }
 
+  for (const outcome of ["applied", "unknown", "already_closed", "unhandled"] as const) {
+    it(`answers what became of it: ${outcome}`, async () => {
+      h.applyAiResult.mockResolvedValue(outcome);
+      expect(await applyIndexResult(aiResult("ai.validate", "done"))).toBe(outcome);
+    });
+  }
+
   it("does the same with the synchronization of the search copy off", async () => {
     h.env.FAQ_INDEX_ENABLED = false;
-    expect(await applyIndexResult(aiResult("ai.triage", "done"))).toBe("unhandled");
+    expect(await applyIndexResult(aiResult("ai.suggest_answer", "done"))).toBe("applied");
+    expect(h.applyAiResult).toHaveBeenCalledTimes(1);
     expect(h.audit).toEqual([]);
-    expect(h.events).toEqual([]);
   });
 
   it("drops one outside the contract as any other result, and names its kind", async () => {
@@ -1236,6 +1257,7 @@ describe("applyIndexResult, the result of a task that calls a model (contract 1.
 
     expect(await applyIndexResult(raw)).toBe("invalid");
 
+    expect(h.applyAiResult).not.toHaveBeenCalled();
     expect(h.audit).toEqual([]);
     expect(h.events).toEqual([]);
     expect(h.log).toHaveBeenCalledTimes(1);
@@ -1248,17 +1270,24 @@ describe("applyIndexResult, the result of a task that calls a model (contract 1.
     expect(everythingLogged()).not.toContain(MARKER);
   });
 
-  it("an index result is still read after one of these", async () => {
+  it("an unexpected error of theirs is thrown, for the queue to try the result again", async () => {
+    h.applyAiResult.mockRejectedValue(new Error("the database is not there"));
+    await expect(applyIndexResult(aiResult("ai.suggest_answer", "done"))).rejects.toThrow(
+      "the database is not there",
+    );
+  });
+
+  it("a result of the search copy never reaches them", async () => {
     seedPending(10);
     seedPublished();
 
-    expect(await applyIndexResult(aiResult("ai.suggest_answer", "done"))).toBe("unhandled");
     expect(
       await applyIndexResult(
         done("index.upsert", { item_id: ITEM, version_id: V1, applied: true }),
       ),
     ).toBe("applied");
 
+    expect(h.applyAiResult).not.toHaveBeenCalled();
     expect(stored()).toMatchObject({ index_state: "indexed", indexed_version_id: V1 });
   });
 });
@@ -1540,7 +1569,7 @@ describe("runFaqSweep", () => {
 
     const result = await runFaqSweep(NOW);
 
-    expect(result).toEqual({ resent: 1, failed: 0, erased: 0 });
+    expect(result).toEqual({ resent: 1, failed: 0, erased: 0, ai_timed_out: 0 });
     const [job] = jobs();
     expect(job!.name).toBe("index.upsert");
     expect(job!.data.request_id).toMatch(UUID_V7);
@@ -1606,7 +1635,7 @@ describe("runFaqSweep", () => {
 
     const result = await runFaqSweep(NOW);
 
-    expect(result).toEqual({ resent: 0, failed: 1, erased: 0 });
+    expect(result).toEqual({ resent: 0, failed: 1, erased: 0, ai_timed_out: 0 });
     expect(h.add).not.toHaveBeenCalled();
     expect(stored()).toMatchObject({
       index_state: "failed",
@@ -1634,7 +1663,7 @@ describe("runFaqSweep", () => {
     seedPublished(itemId(1));
     seedPublished(itemId(2));
 
-    expect(await runFaqSweep(NOW)).toEqual({ resent: 1, failed: 1, erased: 0 });
+    expect(await runFaqSweep(NOW)).toEqual({ resent: 1, failed: 1, erased: 0, ai_timed_out: 0 });
     expect(stored(itemId(1))).toMatchObject({ index_state: "pending", index_attempts: 2 });
     expect(stored(itemId(2))).toMatchObject({ index_state: "failed", index_error: "timeout" });
   });
@@ -1661,7 +1690,7 @@ describe("runFaqSweep", () => {
     const never = { ...seedItem({ id: itemId(5) }) };
     for (const n of [1, 2, 3, 4, 5]) seedPublished(itemId(n));
 
-    expect(await runFaqSweep(NOW)).toEqual({ resent: 0, failed: 0, erased: 0 });
+    expect(await runFaqSweep(NOW)).toEqual({ resent: 0, failed: 0, erased: 0, ai_timed_out: 0 });
 
     expect(h.add).not.toHaveBeenCalled();
     expect(stored(itemId(1))).toEqual(fresh);
@@ -1684,7 +1713,7 @@ describe("runFaqSweep", () => {
 
     const result = await runFaqSweep(NOW);
 
-    expect(result).toEqual({ resent: 0, failed: 0, erased: 7 });
+    expect(result).toEqual({ resent: 0, failed: 0, erased: 7, ai_timed_out: 0 });
     expect(h.expire).toEqual([{ before: new Date(NOW.getTime() - 6 * 3_600_000), now: NOW }]);
   });
 
@@ -1697,7 +1726,7 @@ describe("runFaqSweep", () => {
 
     const result = await runFaqSweep(NOW);
 
-    expect(result).toEqual({ resent: 0, failed: 0, erased: 2 });
+    expect(result).toEqual({ resent: 0, failed: 0, erased: 2, ai_timed_out: 0 });
     expect(h.add).not.toHaveBeenCalled();
     expect(stored()).toEqual(before);
     // The due items were not even read.
@@ -1714,6 +1743,59 @@ describe("runFaqSweep", () => {
     expect(h.expire).toHaveLength(1);
   });
 
+  it("closes the requests that call a model past their deadline, with the clock of the run", async () => {
+    h.closeOverdueAiRequests.mockResolvedValue(3);
+
+    const result = await runFaqSweep(NOW);
+
+    expect(result).toEqual({ resent: 0, failed: 0, erased: 0, ai_timed_out: 3 });
+    expect(h.closeOverdueAiRequests).toHaveBeenCalledTimes(1);
+    expect(h.closeOverdueAiRequests).toHaveBeenCalledWith(NOW);
+  });
+
+  it("closes them whatever the synchronization of the search copy says", async () => {
+    h.env.FAQ_INDEX_ENABLED = false;
+    h.closeOverdueAiRequests.mockResolvedValue(2);
+    seedPending(600);
+    seedPublished();
+
+    expect(await runFaqSweep(NOW)).toEqual({ resent: 0, failed: 0, erased: 0, ai_timed_out: 2 });
+    expect(h.add).not.toHaveBeenCalled();
+  });
+
+  it("erases first, then closes the overdue requests, then sends again", async () => {
+    seedPending(121);
+    seedPublished();
+    let seen: { erased: number; events: string[] } | null = null;
+    h.closeOverdueAiRequests.mockImplementation(async () => {
+      seen = { erased: h.expire.length, events: [...h.events] };
+      return 0;
+    });
+
+    await runFaqSweep(NOW);
+
+    // When the deadlines were closed the erasing was done and no item was read yet.
+    expect(seen).toEqual({ erased: 1, events: [] });
+    expect(h.events).toEqual(["begin", "commit", "add:index.upsert"]);
+  });
+
+  it("the deadlines do not depend on the resend: they are closed before it", async () => {
+    h.closeOverdueAiRequests.mockResolvedValue(1);
+    h.failing = "lockDueFaqIndexItems";
+
+    await expect(runFaqSweep(NOW)).rejects.toThrow("the database is not there");
+
+    expect(h.closeOverdueAiRequests).toHaveBeenCalledTimes(1);
+  });
+
+  it("when closing the overdue requests fails the error is thrown, after the erasing", async () => {
+    h.closeOverdueAiRequests.mockRejectedValue(new Error("the database is not there"));
+
+    await expect(runFaqSweep(NOW)).rejects.toThrow("the database is not there");
+
+    expect(h.expire).toHaveLength(1);
+  });
+
   it("works in batches, each its own transaction, and stops at the limit of a run", async () => {
     const total = FAQ_SWEEP_BATCH_SIZE + 5;
     for (let n = 1; n <= total; n++) {
@@ -1721,7 +1803,12 @@ describe("runFaqSweep", () => {
       seedPublished(itemId(n), { id: itemId(200_000 + n) });
     }
 
-    expect(await runFaqSweep(NOW)).toEqual({ resent: total, failed: 0, erased: 0 });
+    expect(await runFaqSweep(NOW)).toEqual({
+      resent: total,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 0,
+    });
 
     expect(h.events.filter((e) => e === "begin")).toHaveLength(2);
     // The first batch is on the queue before the second one is read.
@@ -1739,7 +1826,7 @@ describe("runFaqSweep", () => {
     seedPending(121);
     seedPublished(ITEM, { answer: null });
 
-    expect(await runFaqSweep(NOW)).toEqual({ resent: 0, failed: 1, erased: 0 });
+    expect(await runFaqSweep(NOW)).toEqual({ resent: 0, failed: 1, erased: 0, ai_timed_out: 0 });
     expect(h.add).not.toHaveBeenCalled();
     expect(stored()).toMatchObject({ index_state: "failed", index_error: "invalid_payload" });
   });

@@ -494,7 +494,7 @@ function failedResult(request: KnowledgeRequest, code: string): unknown {
  * One sweep, a little more than one retry interval (120 s) after the last
  * one, or after now when no sweep ran yet in the case.
  */
-function sweep(): Promise<{ resent: number; failed: number; erased: number }> {
+function sweep(): Promise<IndexSync.FaqSweepResult> {
   clock = Math.max(clock, Date.now()) + 121_000;
   return sync.runFaqSweep(new Date(clock));
 }
@@ -1059,11 +1059,12 @@ describe("the sweep", () => {
       resent: 0,
       failed: 0,
       erased: 0,
+      ai_timed_out: 0,
     });
     expect(await takeRequests()).toEqual([]);
 
     // More than the retry interval (120 s) after it: sent again.
-    expect(await sweep()).toEqual({ resent: 1, failed: 0, erased: 0 });
+    expect(await sweep()).toEqual({ resent: 1, failed: 0, erased: 0, ai_timed_out: 0 });
     const second = await takeRequest();
     expect(second.data.request_id).not.toBe(first.data.request_id);
     expect(second.data).toMatchObject({
@@ -1090,13 +1091,13 @@ describe("the sweep", () => {
     // Sent five times in all (FAQ_INDEX_MAX_ATTEMPTS), then given up on.
     const sent = [first.data.request_id, second.data.request_id];
     for (const attempts of [3, 4, 5]) {
-      expect(await sweep()).toEqual({ resent: 1, failed: 0, erased: 0 });
+      expect(await sweep()).toEqual({ resent: 1, failed: 0, erased: 0, ai_timed_out: 0 });
       sent.push((await takeRequest()).data.request_id);
       expect((await indexRow(published.id)).index_attempts).toBe(attempts);
     }
     expect(new Set(sent).size).toBe(5);
 
-    expect(await sweep()).toEqual({ resent: 0, failed: 1, erased: 0 });
+    expect(await sweep()).toEqual({ resent: 0, failed: 1, erased: 0, ai_timed_out: 0 });
     expect(await takeRequests()).toEqual([]);
     row = await indexRow(published.id);
     expect(row).toMatchObject({
@@ -1119,7 +1120,7 @@ describe("the sweep", () => {
     });
 
     // A failed item is left alone by the sweep; a resync sends it again.
-    expect(await sweep()).toEqual({ resent: 0, failed: 0, erased: 0 });
+    expect(await sweep()).toEqual({ resent: 0, failed: 0, erased: 0, ai_timed_out: 0 });
     itemOf(await write("POST", org, `/items/${published.id}/resync`));
     expect((await takeRequest()).data.kind).toBe("index.upsert");
   });
@@ -1132,7 +1133,7 @@ describe("the sweep", () => {
     const archived = await transition(org, published, "archive");
     await takeRequest();
 
-    expect(await sweep()).toEqual({ resent: 1, failed: 0, erased: 0 });
+    expect(await sweep()).toEqual({ resent: 1, failed: 0, erased: 0, ai_timed_out: 0 });
 
     const request = await takeRequest();
     expect(request.data).toMatchObject({
@@ -1148,7 +1149,12 @@ describe("the sweep", () => {
     const recent = await seedUnanswered(org, execution, 23, `Is there parking? ${MARKER}`);
 
     const now = new Date();
-    expect(await sync.runFaqSweep(now)).toEqual({ resent: 0, failed: 0, erased: 1 });
+    expect(await sync.runFaqSweep(now)).toEqual({
+      resent: 0,
+      failed: 0,
+      erased: 1,
+      ai_timed_out: 0,
+    });
 
     const rows = await pool.query<{
       id: string;
@@ -1586,7 +1592,7 @@ describe("with FAQ_INDEX_ENABLED=false", () => {
     process.env.FAQ_INDEX_ENABLED = "false";
     resetEnvCache();
 
-    expect(await sweep()).toEqual({ resent: 0, failed: 0, erased: 1 });
+    expect(await sweep()).toEqual({ resent: 0, failed: 0, erased: 1, ai_timed_out: 0 });
 
     expect(await takeRequests()).toEqual([]);
     expect(await indexRow(published.id)).toEqual(before);

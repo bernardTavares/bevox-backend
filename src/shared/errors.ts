@@ -29,6 +29,7 @@ export const ERROR_CODES = [
   "FAQ_INVALID_STATE",
   "FAQ_ANSWER_REQUIRED",
   "FAQ_ITEM_LIMIT",
+  "FAQ_AI_DISABLED",
   "INTERNAL",
 ] as const;
 
@@ -57,6 +58,7 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   FAQ_INVALID_STATE: 409,
   FAQ_ANSWER_REQUIRED: 409,
   FAQ_ITEM_LIMIT: 409,
+  FAQ_AI_DISABLED: 503,
   INTERNAL: 500,
 };
 
@@ -254,6 +256,16 @@ export const errors = {
       code: "FAQ_ITEM_LIMIT",
       message: `The organization has reached its limit of ${limit} FAQ items`,
       details: { limit },
+    }),
+
+  /**
+   * The FAQ requests that call a language model (a suggested answer, a
+   * validation) are turned off on this server.
+   */
+  faqAiDisabled: () =>
+    new AppError({
+      code: "FAQ_AI_DISABLED",
+      message: "The FAQ requests that call a language model are turned off (FAQ_AI_ENABLED=false)",
     }),
 
   internal: (message: string, cause?: unknown) =>

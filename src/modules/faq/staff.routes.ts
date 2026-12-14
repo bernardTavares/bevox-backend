@@ -14,6 +14,11 @@
  *  - A write's body is a JSON object with `reason` (`staffReasonField`;
  *    missing or invalid: 400). The reason is taken out, and the rest is the
  *    route's body, so the route's strict schema never sees it.
+ *  - But the writes the table marks `staffReason: false` (the two requests
+ *    that call a language model): they change nothing of the organization's
+ *    content, so they ask for no reason. Their body is the route's own, and a
+ *    `reason` in it is refused as any unknown field. The request row records
+ *    the staff account that asked.
  *  - The caller: the staff member from the token (never from the body),
  *    reaching every minimum, with the reason. The audit trail records the
  *    action prefixed `staff.`, the staff member's id and the reason.
@@ -82,7 +87,8 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         organizationGuard(route.write),
       ],
       handler: async (req, reply) => {
-        const write = route.write ? splitStaffReason(req.body) : null;
+        const asksReason = route.write && route.staffReason !== false;
+        const write = asksReason ? splitStaffReason(req.body) : null;
         const { status, body } = await route.handle({
           organizationId: organizationIdOf(req.params),
           params: req.params as Record<string, string>,

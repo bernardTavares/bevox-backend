@@ -317,6 +317,10 @@ function version(overrides: Partial<FaqVersionRow> = {}): FaqVersionRow {
     published_at: new Date(ISO),
     published_by_type: "user",
     published_by_id: USER_ID,
+    validation_state: null,
+    validation_json: null,
+    validated_at: null,
+    validation_request_id: null,
     ...overrides,
   };
 }
@@ -370,6 +374,8 @@ describe("toFaqVersion", () => {
       updated_at: ISO,
       submitted_at: null,
       published_at: ISO,
+      // Never validated. What a validation shows is in faq-ai-schemas.test.ts.
+      validation: null,
     });
   });
 

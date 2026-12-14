@@ -5,11 +5,13 @@
  *  - the results queue (`KNOWLEDGE_RESULTS_QUEUE_NAME`): each job is one
  *    `KnowledgeResult` of the harness, handed to `applyIndexResult`. A result
  *    that is stale or does not fit the contract completes its job: trying it
- *    again would change nothing. So does the result of a request that calls
- *    a model (`ai.*`, contract 1.4.0): nothing handles one yet, and the
- *    handling arrives with the next change.
+ *    again would change nothing. The same queue carries the results of the
+ *    requests that call a model (`ai.*`, contract 1.4.0), which
+ *    `applyIndexResult` hands to `ai-requests.ts`: one for a request nobody
+ *    awaits, or already closed, completes its job too.
  *  - the sweep (`bevox.faq.sweep`, one schedule with a fixed id, every 60
- *    seconds): `runFaqSweep`.
+ *    seconds): `runFaqSweep`, which also closes the requests that call a
+ *    model at their deadline.
  *
  * An unexpected error (the database is down) fails the job, so the queue
  * tries it again. The error that leaves a handler is a new one that carries
@@ -21,7 +23,12 @@
 import { errors } from "@/shared/errors.js";
 import { logger } from "@/shared/logger.js";
 
-import { applyIndexResult, indexErrorFields, runFaqSweep } from "./index-sync.js";
+import {
+  applyIndexResult,
+  indexErrorFields,
+  runFaqSweep,
+  type FaqSweepResult,
+} from "./index-sync.js";
 
 /** The BullMQ queue of the sweep (one repeated job). */
 export const FAQ_SWEEP_QUEUE = "bevox.faq.sweep";
@@ -57,7 +64,7 @@ export async function handleKnowledgeResult(job: { id?: string; data: unknown })
 /** The handler of the sweep: one run with the clock of now, and its log line. */
 export async function handleFaqSweep(): Promise<void> {
   const log = logger();
-  let result: { resent: number; failed: number; erased: number };
+  let result: FaqSweepResult;
   try {
     result = await runFaqSweep(new Date());
   } catch (err) {
@@ -65,8 +72,11 @@ export async function handleFaqSweep(): Promise<void> {
     log.error(fields, "faq: the sweep failed; the next run tries again");
     throw errors.internal(`faq: the sweep failed (${summary(fields)})`);
   }
-  if (result.resent > 0 || result.failed > 0 || result.erased > 0) {
-    log.info(result, "faq: the sweep sent requests again, gave up on some or erased old text");
+  if (result.resent > 0 || result.failed > 0 || result.erased > 0 || result.ai_timed_out > 0) {
+    log.info(
+      result,
+      "faq: the sweep sent requests again, gave up on some, erased old text or closed requests at their deadline",
+    );
     return;
   }
   log.debug(result, "faq: the sweep found nothing to do");

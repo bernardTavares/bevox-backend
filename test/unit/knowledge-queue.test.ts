@@ -6,6 +6,7 @@
  *  - its name comes from `KNOWLEDGE_REQUESTS_QUEUE_NAME`;
  *  - a job without options of its own gets the ones the contract recommends,
  *    and a reconcile is tried once;
+ *  - a request that calls a model for a person who waits has its own options;
  *  - `knowledgeRequestsQueueReady` says whether the queue is connected now;
  *  - `closeQueues` closes it and its connection.
  */
@@ -63,6 +64,7 @@ import {
   __resetQueuesForTests,
   closeQueues,
   getKnowledgeRequestsQueue,
+  KNOWLEDGE_AI_REQUEST_JOB_OPTIONS,
   KNOWLEDGE_RECONCILE_JOB_OPTIONS,
   KNOWLEDGE_REQUEST_JOB_OPTIONS,
   knowledgeRequestsQueueReady,
@@ -90,6 +92,16 @@ describe("the job options of a knowledge request", () => {
     expect(KNOWLEDGE_RECONCILE_JOB_OPTIONS).toEqual({
       ...KNOWLEDGE_REQUEST_JOB_OPTIONS,
       attempts: 1,
+    });
+  });
+
+  it("a request a person waits for is tried twice, soon, and its job is kept one hour", () => {
+    // The job carries the organization's text: done or failed, it does not stay a day.
+    expect(KNOWLEDGE_AI_REQUEST_JOB_OPTIONS).toEqual({
+      attempts: 2,
+      backoff: { type: "exponential", delay: 2000 },
+      removeOnComplete: { age: 3600 },
+      removeOnFail: { age: 3600 },
     });
   });
 });

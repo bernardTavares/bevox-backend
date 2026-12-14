@@ -3,7 +3,7 @@
  * import — flat-dist alias gate). Every query filters by `organization_id`,
  * but the ones of the sweep, which is the platform's and says so where it
  * reads (`lockDueFaqIndexItems`, `publishedFaqVersionsOf`,
- * `expireFaqUnanswered`).
+ * `expireFaqUnanswered`, `expireFaqAiRequests`).
  *
  * The functions take a database or transaction handle first: the service
  * runs every write inside one transaction, with the item row locked
@@ -20,11 +20,14 @@ import { errors } from "@/shared/errors.js";
 import { containsPattern } from "@/shared/like.js";
 
 import type {
+  FaqAiKind,
+  FaqAiState,
   FaqAuthorType,
   FaqIndexError,
   FaqIndexState,
   FaqItemStatus,
   FaqSource,
+  FaqValidationState,
   FaqVersionState,
 } from "./policy.js";
 
@@ -89,6 +92,44 @@ export interface FaqVersionRow {
   published_at: Date | null;
   published_by_type: FaqAuthorType | null;
   published_by_id: string | null;
+  /** What the last validation of the version concluded; null when it was never validated. */
+  validation_state: FaqValidationState | null;
+  /** What that validation found: `{ compared, findings }`. */
+  validation_json: unknown;
+  validated_at: Date | null;
+  /** The request that validated it (`faq_ai_requests.id`). */
+  validation_request_id: string | null;
+}
+
+/**
+ * A request that calls a language model on the harness, as `faq_ai_requests`
+ * stores it. The row's id is the `request_id` on the queue. It holds no text
+ * a request is about: no question, no instructions.
+ */
+export interface FaqAiRequestRow {
+  id: string;
+  organization_id: string;
+  kind: FaqAiKind;
+  state: FaqAiState;
+  requested_by_type: FaqAuthorType;
+  requested_by_id: string | null;
+  /** What the request is about. */
+  item_id: string | null;
+  version_id: string | null;
+  unanswered_id: string | null;
+  /** What the task produced, once done. */
+  result_json: unknown;
+  /** Why it failed: a short code, never a message. */
+  error_code: string | null;
+  /** What the model consumed; the cost is an estimate, in millionths of a dollar. */
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cost_usd_micros: number | null;
+  model: string | null;
+  /** Until when a result is awaited. */
+  deadline_at: Date;
+  created_at: Date;
+  finished_at: Date | null;
 }
 
 /** An item with its published version, its pending version and its latest version. */
@@ -182,6 +223,21 @@ function textOrNull(value: unknown): string | null {
   return value === null || value === undefined ? null : String(value);
 }
 
+function numberOrNull(value: unknown): number | null {
+  return value === null || value === undefined ? null : Number(value);
+}
+
+/** A `jsonb` value: the driver parses it, and a value handed as text is parsed here. */
+function jsonOrNull(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    throw errors.internal("faq: unexpected json value");
+  }
+}
+
 function toItemRow(row: unknown): FaqItemRow | null {
   if (!row) return null;
   const r = row as Raw;
@@ -234,6 +290,36 @@ function toVersionRow(row: unknown): FaqVersionRow | null {
     published_at: asDateOrNull(r["published_at"]),
     published_by_type: textOrNull(r["published_by_type"]) as FaqAuthorType | null,
     published_by_id: textOrNull(r["published_by_id"]),
+    validation_state: textOrNull(r["validation_state"]) as FaqValidationState | null,
+    validation_json: jsonOrNull(r["validation_json"]),
+    validated_at: asDateOrNull(r["validated_at"]),
+    validation_request_id: textOrNull(r["validation_request_id"]),
+  };
+}
+
+function toAiRequestRow(row: unknown): FaqAiRequestRow | null {
+  if (!row) return null;
+  const r = row as Raw;
+  return {
+    id: String(r["id"]),
+    organization_id: String(r["organization_id"]),
+    kind: String(r["kind"]) as FaqAiKind,
+    state: String(r["state"]) as FaqAiState,
+    requested_by_type: String(r["requested_by_type"]) as FaqAuthorType,
+    requested_by_id: textOrNull(r["requested_by_id"]),
+    item_id: textOrNull(r["item_id"]),
+    version_id: textOrNull(r["version_id"]),
+    unanswered_id: textOrNull(r["unanswered_id"]),
+    result_json: jsonOrNull(r["result_json"]),
+    error_code: textOrNull(r["error_code"]),
+    input_tokens: numberOrNull(r["input_tokens"]),
+    output_tokens: numberOrNull(r["output_tokens"]),
+    // A 64-bit column: the driver hands it as text.
+    cost_usd_micros: numberOrNull(r["cost_usd_micros"]),
+    model: textOrNull(r["model"]),
+    deadline_at: asDate(r["deadline_at"]),
+    created_at: asDate(r["created_at"]),
+    finished_at: asDateOrNull(r["finished_at"]),
   };
 }
 
@@ -264,7 +350,15 @@ const ITEM_SELECT = sql`id, organization_id, source, archived_at, archived_by_ty
 const VERSION_SELECT = sql`id, item_id, organization_id, number, state, question, question_key,
                            answer, category, keywords, sensitive, created_by_type, created_by_id,
                            created_at, updated_at, submitted_at, submitted_by_type,
-                           submitted_by_id, published_at, published_by_type, published_by_id`;
+                           submitted_by_id, published_at, published_by_type, published_by_id,
+                           validation_state, validation_json, validated_at, validation_request_id`;
+
+// `version_updated_at` is left out on purpose: it is only ever copied and
+// compared inside the database (a JavaScript date would lose its microseconds).
+const AI_REQUEST_SELECT = sql`id, organization_id, kind, state, requested_by_type, requested_by_id,
+                              item_id, version_id, unanswered_id, result_json, error_code,
+                              input_tokens, output_tokens, cost_usd_micros, model, deadline_at,
+                              created_at, finished_at`;
 
 function textArray(values: readonly string[]): SQL {
   if (values.length === 0) return sql`'{}'::text[]`;
@@ -502,7 +596,11 @@ export async function findLiveFaqQuestionKeys(
   return new Set(res.rows.map((row) => String((row as Raw)["question_key"])));
 }
 
-/** Sets the fields of a version that is still a draft. Returns whether one was updated. */
+/**
+ * Sets the fields of a version that is still a draft. Returns whether one was
+ * updated. The validation the draft had goes with its old text: the four
+ * validation columns are cleared in the same statement.
+ */
 export async function updateFaqDraftVersion(
   db: FaqDbOrTx,
   organizationId: string,
@@ -517,6 +615,10 @@ export async function updateFaqDraftVersion(
                category = ${f.category},
                keywords = ${textArray(f.keywords)},
                sensitive = ${f.sensitive},
+               validation_state = NULL,
+               validation_json = NULL,
+               validated_at = NULL,
+               validation_request_id = NULL,
                updated_at = now()
          WHERE organization_id = ${organizationId}
            AND id = ${versionId}
@@ -996,4 +1098,246 @@ export async function expireFaqUnanswered(db: FaqDbOrTx, before: Date, now: Date
         SELECT count(*)::int AS n FROM erased`,
   );
   return Number((res.rows[0] as { n: number } | undefined)?.n ?? 0);
+}
+
+// ----- Requests that call a language model -----
+//
+// One row of `faq_ai_requests` per request put on the knowledge requests
+// queue for a task that calls a model. The row never holds the text the
+// request is about.
+
+/**
+ * How many requests of the kind the organization made in the last
+ * `windowSeconds`, when the oldest of them was made, and the database's
+ * clock: what the limit of a kind is decided with.
+ */
+export async function countFaqAiRequestsInWindow(
+  db: FaqDbOrTx,
+  organizationId: string,
+  kind: FaqAiKind,
+  windowSeconds: number,
+): Promise<{ count: number; oldest: Date | null; now: Date }> {
+  const res = await db.execute(
+    sql`SELECT count(*)::int AS n, min(created_at) AS oldest, now() AS now
+          FROM faq_ai_requests
+         WHERE organization_id = ${organizationId}
+           AND kind = ${kind}
+           AND created_at > now() - make_interval(secs => ${windowSeconds})`,
+  );
+  const r = (res.rows[0] ?? {}) as Raw;
+  return {
+    count: Number(r["n"] ?? 0),
+    oldest: asDateOrNull(r["oldest"]),
+    now: asDate(r["now"]),
+  };
+}
+
+/**
+ * Inserts a request, `queued`, with who asked, what it is about and its
+ * deadline (`timeoutSeconds` from the database's clock). With a version, the
+ * time the version was last changed is copied from the version's row in the
+ * same statement: `writeFaqVersionValidation` compares the two later, and a
+ * value that went through a JavaScript date would never be equal again.
+ */
+export async function insertFaqAiRequest(
+  db: FaqDbOrTx,
+  v: {
+    id: string;
+    organizationId: string;
+    kind: FaqAiKind;
+    requestedBy: FaqAuthorRef;
+    itemId: string | null;
+    versionId: string | null;
+    unansweredId: string | null;
+    timeoutSeconds: number;
+  },
+): Promise<FaqAiRequestRow> {
+  const res = await db.execute(
+    sql`INSERT INTO faq_ai_requests
+          (id, organization_id, kind, state, requested_by_type, requested_by_id, item_id,
+           version_id, version_updated_at, unanswered_id, deadline_at)
+        VALUES (${v.id}, ${v.organizationId}, ${v.kind}, 'queued', ${v.requestedBy.type},
+                ${v.requestedBy.id}, ${v.itemId}, ${v.versionId},
+                (SELECT updated_at FROM faq_item_versions
+                  WHERE organization_id = ${v.organizationId} AND id = ${v.versionId}),
+                ${v.unansweredId}, now() + make_interval(secs => ${v.timeoutSeconds}))
+     RETURNING ${AI_REQUEST_SELECT}`,
+  );
+  const row = toAiRequestRow(res.rows[0]);
+  if (!row) throw errors.internal("faq: the request that was inserted did not come back");
+  return row;
+}
+
+/** The organization's request with this id, or null. */
+export async function findFaqAiRequest(
+  db: FaqDbOrTx,
+  organizationId: string,
+  requestId: string,
+): Promise<FaqAiRequestRow | null> {
+  if (!isFaqId(organizationId) || !isFaqId(requestId)) return null;
+  const res = await db.execute(
+    sql`SELECT ${AI_REQUEST_SELECT} FROM faq_ai_requests
+         WHERE organization_id = ${organizationId} AND id = ${requestId}`,
+  );
+  return toAiRequestRow(res.rows[0]);
+}
+
+/**
+ * Closes a request, in one statement: its state, its result or its error
+ * code, what the model consumed and when. Only a request of that
+ * organization and kind that is still `queued` is closed, so two workers
+ * never both apply a result, and a result that comes after the deadline
+ * changes nothing. Returns the row as it is now, or null when nothing was
+ * closed.
+ */
+export async function closeFaqAiRequest(
+  db: FaqDbOrTx,
+  v: {
+    organizationId: string;
+    requestId: string;
+    kind: FaqAiKind;
+    state: "done" | "failed";
+    result: unknown;
+    errorCode: string | null;
+    usage: {
+      input_tokens: number;
+      output_tokens: number;
+      cost_usd_micros: number | null;
+      model: string;
+    } | null;
+  },
+): Promise<FaqAiRequestRow | null> {
+  const result = v.result === null || v.result === undefined ? null : JSON.stringify(v.result);
+  const res = await db.execute(
+    sql`UPDATE faq_ai_requests
+           SET state = ${v.state}, result_json = ${result}::jsonb, error_code = ${v.errorCode},
+               input_tokens = ${v.usage?.input_tokens ?? null},
+               output_tokens = ${v.usage?.output_tokens ?? null},
+               cost_usd_micros = ${v.usage?.cost_usd_micros ?? null},
+               model = ${v.usage?.model ?? null},
+               finished_at = now()
+         WHERE organization_id = ${v.organizationId}
+           AND id = ${v.requestId}
+           AND kind = ${v.kind}
+           AND state = 'queued'
+     RETURNING ${AI_REQUEST_SELECT}`,
+  );
+  return toAiRequestRow(res.rows[0]);
+}
+
+/**
+ * Closes up to `limit` requests, of any organization and any kind, that are
+ * still `queued` past their deadline: `failed` with `timeout`, finished at
+ * `now`. One statement, oldest deadline first; rows another transaction holds
+ * are skipped, so two sweeps never close the same request. Not of one
+ * organization: the sweep is the platform's. Returns what was closed.
+ */
+export async function expireFaqAiRequests(
+  db: FaqDbOrTx,
+  now: Date,
+  limit: number,
+): Promise<Array<{ id: string; organization_id: string; kind: string }>> {
+  const at = now.toISOString();
+  const res = await db.execute(
+    sql`WITH due AS (
+          SELECT id FROM faq_ai_requests
+           WHERE state = 'queued' AND deadline_at < ${at}::timestamptz
+           ORDER BY deadline_at, id
+           LIMIT ${limit}
+             FOR UPDATE SKIP LOCKED)
+        UPDATE faq_ai_requests r
+           SET state = 'failed', error_code = 'timeout', finished_at = ${at}::timestamptz
+          FROM due
+         WHERE r.id = due.id AND r.state = 'queued'
+     RETURNING r.id, r.organization_id, r.kind`,
+  );
+  return res.rows.map((row) => {
+    const r = row as Raw;
+    return {
+      id: String(r["id"]),
+      organization_id: String(r["organization_id"]),
+      kind: String(r["kind"]),
+    };
+  });
+}
+
+/**
+ * Writes what a validation concluded on the version the request was about,
+ * only if the version is still as it was when the request was made: the same
+ * row, not changed since (its `updated_at` is the one the request recorded)
+ * and still pending or published. Returns whether it was written.
+ *
+ * Not a content write: the version's own `updated_at` is left alone, and the
+ * item is not touched (no `revision`, no `updated_at`).
+ */
+export async function writeFaqVersionValidation(
+  db: FaqDbOrTx,
+  v: {
+    organizationId: string;
+    requestId: string;
+    state: FaqValidationState;
+    /** `{ compared, findings }`. */
+    json: unknown;
+  },
+): Promise<boolean> {
+  const res = await db.execute(
+    sql`UPDATE faq_item_versions v
+           SET validation_state = ${v.state},
+               validation_json = ${JSON.stringify(v.json)}::jsonb,
+               validated_at = now(),
+               validation_request_id = r.id
+          FROM faq_ai_requests r
+         WHERE r.organization_id = ${v.organizationId}
+           AND r.id = ${v.requestId}
+           AND v.organization_id = r.organization_id
+           AND v.id = r.version_id
+           AND v.updated_at = r.version_updated_at
+           AND v.state IN ('draft', 'in_review', 'published')
+     RETURNING v.id`,
+  );
+  return res.rows.length > 0;
+}
+
+/** The organization's language tag, or null when there is no such organization. */
+export async function readFaqOrganizationLocale(
+  db: FaqDbOrTx,
+  organizationId: string,
+): Promise<string | null> {
+  if (!isFaqId(organizationId)) return null;
+  const res = await db.execute(sql`SELECT locale FROM organizations WHERE id = ${organizationId}`);
+  const row = res.rows[0] as Raw | undefined;
+  return row ? textOrNull(row["locale"]) : null;
+}
+
+/** A service as a suggestion is told about it. The price is null when the service has none. */
+export interface FaqServiceRow {
+  name: string;
+  duration_minutes: number;
+  price_amount: number | null;
+  currency: string;
+}
+
+/** The organization's active services, by name, at most `limit`. */
+export async function listFaqActiveServices(
+  db: FaqDbOrTx,
+  organizationId: string,
+  limit: number,
+): Promise<FaqServiceRow[]> {
+  const res = await db.execute(
+    sql`SELECT name, duration_minutes, price_amount, currency
+          FROM services
+         WHERE organization_id = ${organizationId} AND is_active = true
+         ORDER BY name, id
+         LIMIT ${limit}`,
+  );
+  return res.rows.map((row) => {
+    const r = row as Raw;
+    return {
+      name: String(r["name"]),
+      duration_minutes: Number(r["duration_minutes"]),
+      // A numeric column: the driver hands it as text.
+      price_amount: numberOrNull(r["price_amount"]),
+      currency: String(r["currency"]),
+    };
+  });
 }
