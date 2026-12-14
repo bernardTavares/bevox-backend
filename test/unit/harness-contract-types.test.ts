@@ -1,7 +1,8 @@
 /**
- * Contract test: the Zod schemas of the harness callbacks against the
- * vendored harness OpenAPI (openapi/vendor/agent-harness-v1.yaml), through
- * the types generated from it (src/types/harness-contract.ts).
+ * Contract test: the Zod schemas of the harness callbacks and of the
+ * knowledge queue messages against the vendored harness OpenAPI
+ * (openapi/vendor/agent-harness-v1.yaml), through the types generated from it
+ * (src/types/harness-contract.ts).
  *
  * Two layers:
  *  - compile time: `ContractAssertions` fails `pnpm typecheck` when an enum
@@ -21,6 +22,9 @@ import {
 } from "@/integration/agent-profiles.schema.js";
 import {
   CompleteCallbackSchema,
+  type KnowledgeGap,
+  type KnowledgeGapSchema,
+  parseKnowledgeGaps,
   type ProposalSchema,
   StatusCallbackSchema,
   TraceEntrySchema,
@@ -28,6 +32,16 @@ import {
   type TracesCallbackAnswer,
 } from "@/integration/harness-callbacks.schema.js";
 import { HarnessHeartbeatSchema } from "@/integration/harness-heartbeat.js";
+import {
+  type KnowledgeRequestKind,
+  type KnowledgeResultErrorCode,
+  type KnowledgeResultStatus,
+  type indexDeletePayloadSchema,
+  type indexReconcilePayloadSchema,
+  type indexUpsertPayloadSchema,
+  knowledgeRequestSchema,
+  knowledgeResultSchema,
+} from "@/integration/knowledge-messages.schema.js";
 import type { components as BackendApi } from "@/types/api.js";
 import type { components, operations } from "@/types/harness-contract.js";
 
@@ -37,6 +51,7 @@ type Expect<T extends true> = T;
 
 type ContractComplete = components["schemas"]["CompletePayload"];
 type ContractProposal = NonNullable<ContractComplete["proposals"]>[number];
+type ContractGaps = NonNullable<ContractComplete["knowledge_gaps"]>;
 type BackendComplete = z.infer<typeof CompleteCallbackSchema>;
 type BackendProposal = z.infer<typeof ProposalSchema>;
 
@@ -49,6 +64,15 @@ export type ContractAssertions = [
   Expect<Equal<ContractProposal["idempotency_key"], BackendProposal["idempotency_key"]>>,
   // The backend accepts at least the sentiments the contract declares.
   Expect<ContractComplete["sentiment"] extends BackendComplete["sentiment"] ? true : false>,
+  // A search that found nothing (contract 1.3.0): the same three fields, the
+  // same `mode` values, the same nullable score.
+  Expect<Equal<ContractGaps[number], KnowledgeGap>>,
+  Expect<Equal<ContractGaps[number], z.infer<typeof KnowledgeGapSchema>>>,
+  // What the route reads from the body is a list the contract could carry.
+  Expect<Equal<ReturnType<typeof parseKnowledgeGaps>, ContractGaps>>,
+  // The body schema itself takes whatever arrives in the field: only
+  // `parseKnowledgeGaps` judges it, so it can never refuse the callback.
+  Expect<Equal<BackendComplete["knowledge_gaps"], unknown>>,
 ];
 
 // The backend's own OpenAPI (openapi/bevox-backend-v1.yaml) describes the same
@@ -62,6 +86,10 @@ export type BackendOpenApiAssertions = [
   Expect<Equal<DocumentedComplete["handoff_reason"], BackendComplete["handoff_reason"]>>,
   Expect<Equal<DocumentedProposal["action"], BackendProposal["action"]>>,
   Expect<Equal<DocumentedProposal["idempotency_key"], BackendProposal["idempotency_key"]>>,
+  // The searches that found nothing are documented item by item as the
+  // route reads them, and the field is optional.
+  Expect<Equal<NonNullable<DocumentedComplete["knowledge_gaps"]>[number], KnowledgeGap>>,
+  Expect<undefined extends DocumentedComplete["knowledge_gaps"] ? true : false>,
 ];
 
 const usage = { prompt_tokens: 0, completion_tokens: 0 };
@@ -104,6 +132,40 @@ const contractExamples: Array<[string, ContractComplete]> = [
   ],
   ["aborted by cost", { response_text: "", sentiment: "neutral", strategy: "aborted_cost", usage }],
   ["workflow", { response_text: "Done.", sentiment: "neutral", strategy: "workflow", usage }],
+  [
+    "answer after searches that found nothing (1.3.0)",
+    {
+      response_text: "I will check that with the team.",
+      sentiment: "neutral",
+      strategy: "react",
+      usage,
+      knowledge_gaps: [
+        { mode: "tool", query: "Do you accept credit cards?", best_score: 0.41 },
+        { mode: "auto", query: "Is there parking nearby?", best_score: null },
+      ],
+    },
+  ],
+  [
+    "human handoff after a search that found nothing (1.3.0)",
+    {
+      response_text: "",
+      sentiment: "neutral",
+      strategy: "request-human",
+      handoff_reason: "no_knowledge_match",
+      usage,
+      knowledge_gaps: [{ mode: "auto", query: "Do you accept credit cards?", best_score: 0.2 }],
+    },
+  ],
+  [
+    "human handoff on a sensitive topic (1.3.0)",
+    {
+      response_text: "",
+      sentiment: "neutral",
+      strategy: "request-human",
+      handoff_reason: "sensitive_topic",
+      usage,
+    },
+  ],
 ];
 
 describe("harness contract: /complete", () => {
@@ -142,6 +204,178 @@ describe("harness contract: /complete", () => {
       usage,
     });
     expect(parsed.success).toBe(false);
+  });
+
+  it("reads contract-shaped knowledge_gaps as they are (1.3.0)", () => {
+    const gaps: ContractGaps = [
+      { mode: "tool", query: "Do you accept credit cards?", best_score: 0.41 },
+      { mode: "auto", query: "q".repeat(1000), best_score: null },
+    ];
+    const payload: ContractComplete = {
+      response_text: "I will check that with the team.",
+      sentiment: "neutral",
+      strategy: "react",
+      usage,
+      knowledge_gaps: gaps,
+    };
+    const parsed = CompleteCallbackSchema.parse(payload);
+    expect(parseKnowledgeGaps(parsed.knowledge_gaps)).toEqual(gaps);
+  });
+
+  it("accepts the five gaps the contract allows, and keeps them all", () => {
+    const gaps: ContractGaps = Array.from({ length: 5 }, (_unused, i) => ({
+      mode: "tool" as const,
+      query: `question ${i + 1}`,
+      best_score: i / 10,
+    }));
+    expect(parseKnowledgeGaps(gaps)).toEqual(gaps);
+  });
+});
+
+// --- Knowledge queues (harness contract 1.3.0) --------------------------------
+
+type ContractRequest = components["schemas"]["KnowledgeRequest"];
+type ContractUpsert = components["schemas"]["KnowledgeIndexUpsertPayload"];
+type ContractDelete = components["schemas"]["KnowledgeIndexDeletePayload"];
+type ContractReconcile = components["schemas"]["KnowledgeIndexReconcilePayload"];
+type ContractResult = components["schemas"]["KnowledgeResult"];
+type BackendRequest = z.infer<typeof knowledgeRequestSchema>;
+type BackendResult = z.infer<typeof knowledgeResultSchema>;
+type BackendRequestOf<K extends KnowledgeRequestKind> = Extract<BackendRequest, { kind: K }>;
+type BackendDone = Extract<BackendResult, { status: "done" }>;
+type BackendFailed = Extract<BackendResult, { status: "failed" }>;
+
+// The contract writes a request as one object whose `payload` is one of three
+// shapes, and a result as one object with `result` and `error` optional. The
+// Zod schemas are stricter where the contract's prose is: the payload is the
+// one of the kind, and a result has `result` or `error` by its status. So the
+// pieces are compared one by one, and the whole in one direction.
+export type KnowledgeQueueAssertions = [
+  // The three payloads: same fields, same types, all required.
+  Expect<Equal<ContractUpsert, z.infer<typeof indexUpsertPayloadSchema>>>,
+  Expect<Equal<ContractDelete, z.infer<typeof indexDeletePayloadSchema>>>,
+  Expect<Equal<ContractReconcile, z.infer<typeof indexReconcilePayloadSchema>>>,
+  // The request: the same four keys, the same kinds, the same payloads.
+  Expect<Equal<keyof ContractRequest, keyof BackendRequest>>,
+  Expect<Equal<ContractRequest["request_id"], BackendRequest["request_id"]>>,
+  Expect<Equal<ContractRequest["organization_id"], BackendRequest["organization_id"]>>,
+  Expect<Equal<ContractRequest["kind"], BackendRequest["kind"]>>,
+  Expect<Equal<ContractRequest["kind"], KnowledgeRequestKind>>,
+  Expect<Equal<ContractRequest["payload"], BackendRequest["payload"]>>,
+  // Each kind carries its own payload.
+  Expect<Equal<BackendRequestOf<"index.upsert">["payload"], ContractUpsert>>,
+  Expect<Equal<BackendRequestOf<"index.delete">["payload"], ContractDelete>>,
+  Expect<Equal<BackendRequestOf<"index.reconcile">["payload"], ContractReconcile>>,
+  // Every request the backend builds is a request of the contract.
+  Expect<BackendRequest extends ContractRequest ? true : false>,
+  // The result: the same statuses, the same kinds, the same ids.
+  Expect<Equal<ContractResult["status"], BackendResult["status"]>>,
+  Expect<Equal<ContractResult["status"], KnowledgeResultStatus>>,
+  Expect<Equal<ContractResult["kind"], BackendResult["kind"]>>,
+  Expect<Equal<ContractResult["request_id"], BackendResult["request_id"]>>,
+  Expect<Equal<ContractResult["organization_id"], BackendResult["organization_id"]>>,
+  // `done` carries the open `result`; `failed` the closed `error`.
+  Expect<Equal<NonNullable<ContractResult["result"]>, BackendDone["result"]>>,
+  Expect<Equal<NonNullable<ContractResult["error"]>, BackendFailed["error"]>>,
+  Expect<Equal<NonNullable<ContractResult["error"]>["code"], KnowledgeResultErrorCode>>,
+  // Every result the backend accepts is a result of the contract.
+  Expect<BackendResult extends ContractResult ? true : false>,
+];
+
+describe("harness contract: knowledge queue messages", () => {
+  const ids = {
+    request_id: "5d1c9e2a-3b4f-4a6d-8c7e-9f0a1b2c3d4e",
+    organization_id: "9b2e7c3a-4d5e-4f70-8192-a3b4c5d6e7f8",
+  };
+  const item = "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b";
+  const version = "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a";
+
+  const requests: Array<[string, ContractRequest]> = [
+    [
+      "index.upsert",
+      {
+        ...ids,
+        kind: "index.upsert",
+        payload: {
+          item_id: item,
+          version_id: version,
+          revision: 3,
+          question: "What are your opening hours?",
+          answer: "We open at nine, Monday to Friday.",
+          keywords: ["hours", "opening"],
+          category: "Service",
+          sensitive: false,
+        },
+      },
+    ],
+    ["index.delete", { ...ids, kind: "index.delete", payload: { item_id: item, revision: 4 } }],
+    ["index.reconcile", { ...ids, kind: "index.reconcile", payload: { keep: [item] } }],
+    ["index.reconcile of nothing", { ...ids, kind: "index.reconcile", payload: { keep: [] } }],
+  ];
+
+  it.each(requests)("accepts a contract-shaped request: %s", (_label, request) => {
+    const parsed = knowledgeRequestSchema.safeParse(request);
+    expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+    expect(parsed.data).toEqual(request);
+  });
+
+  it("refuses what the contract's type alone would let through: the payload of another kind", () => {
+    const mixed: ContractRequest = {
+      ...ids,
+      kind: "index.upsert",
+      payload: { item_id: item, revision: 4 },
+    };
+    expect(knowledgeRequestSchema.safeParse(mixed).success).toBe(false);
+  });
+
+  const results: Array<[string, ContractResult]> = [
+    [
+      "done index.upsert",
+      {
+        ...ids,
+        kind: "index.upsert",
+        status: "done",
+        result: { item_id: item, version_id: version, chunks: 1, reembedded: true, applied: true },
+      },
+    ],
+    [
+      "done index.delete that changed nothing",
+      {
+        ...ids,
+        kind: "index.delete",
+        status: "done",
+        result: { item_id: item, deleted: false, applied: false },
+      },
+    ],
+    ["done index.reconcile", { ...ids, kind: "index.reconcile", status: "done", result: {} }],
+    [
+      "failed",
+      {
+        ...ids,
+        kind: "index.upsert",
+        status: "failed",
+        error: { code: "embedding_failed", message: "The embedding could not be computed." },
+      },
+    ],
+  ];
+
+  it.each(results)("accepts a contract-shaped result: %s", (_label, result) => {
+    const parsed = knowledgeResultSchema.safeParse(result);
+    expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+    expect(parsed.data).toEqual(result);
+  });
+
+  it("refuses what the contract's type alone would let through: a result with neither or both", () => {
+    const neither: ContractResult = { ...ids, kind: "index.delete", status: "done" };
+    const both: ContractResult = {
+      ...ids,
+      kind: "index.delete",
+      status: "failed",
+      result: {},
+      error: { code: "internal", message: "The request failed inside the harness." },
+    };
+    expect(knowledgeResultSchema.safeParse(neither).success).toBe(false);
+    expect(knowledgeResultSchema.safeParse(both).success).toBe(false);
   });
 });
 

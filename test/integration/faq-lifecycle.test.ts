@@ -10,9 +10,13 @@
  * one audit event per write, for each kind of author.
  *
  * Starts Postgres (pg_uuidv7) with testcontainers on its own ephemeral port
- * and applies the migrations. Nothing here uses Redis: `REDIS_URL` only
- * satisfies the environment schema and is never connected to. Every case
- * seeds its own organizations, so nothing is cleaned between cases.
+ * and applies the migrations. There is no Redis here, on purpose: `REDIS_URL`
+ * points at a port nothing listens on. The synchronization of the search copy
+ * is on, as by default, so every publication and archiving tries the
+ * knowledge queue and does not reach it: the write is done all the same, and
+ * the item stays `pending` for the sweep (checked in
+ * test/integration/faq-index-sync.test.ts, with a Redis). Every case seeds
+ * its own organizations, so nothing is cleaned between cases.
  *
  * Run: pnpm vitest run --config vitest.integration.config.ts test/integration/faq-lifecycle.test.ts
  */
@@ -88,9 +92,13 @@ beforeAll(async () => {
   const dbUrl = `postgresql://${PG_USER}:${PG_PASSWORD}@${pgContainer.getHost()}:${pgContainer.getMappedPort(5432)}/${PG_DB}`;
   process.env.NODE_ENV = "test";
   process.env.DATABASE_URL = dbUrl;
-  // Required by the environment schema; never connected to here.
+  // Required by the environment schema; nothing listens there.
   process.env.REDIS_URL = "redis://localhost:1";
   delete process.env.FAQ_MAX_ITEMS_PER_ORGANIZATION;
+  // The synchronization of the search copy runs with its defaults.
+  delete process.env.FAQ_INDEX_ENABLED;
+  delete process.env.KNOWLEDGE_REQUESTS_QUEUE_NAME;
+  delete process.env.KNOWLEDGE_RESULTS_QUEUE_NAME;
 
   pool = new pg.Pool({ connectionString: dbUrl, max: 4 });
   await migrate(drizzle(pool), { migrationsFolder: "./db/migrations" });
@@ -108,6 +116,9 @@ beforeAll(async () => {
 afterAll(async () => {
   const { closeDb } = await import("@/db/client.js");
   await closeDb();
+  // The knowledge queue a publication opened, which never reached a Redis.
+  const { closeQueues } = await import("@/lib/queues.js");
+  await closeQueues();
   await pool?.end();
   await pgContainer?.stop();
 });
@@ -354,6 +365,82 @@ describe("the lifecycle of an item", () => {
       "faq.item_archived",
       "faq.item_unarchived",
     ]);
+  });
+
+  it("a publication is done although the knowledge queue cannot be reached: the item waits for the sweep", async () => {
+    const org = await seedOrganization();
+    const created = await svc.createItem(
+      org,
+      { question: QUESTION, answer: ANSWER },
+      "form",
+      ADMIN,
+    );
+    expect(schemas.toFaqItem(created).index).toEqual({
+      state: "not_indexed",
+      indexed_version_id: null,
+      indexed_at: null,
+      error: null,
+    });
+
+    const started = Date.now();
+    const published = await svc.transitionItem(
+      org,
+      created.item.id,
+      "publish",
+      rev(created),
+      ADMIN,
+    );
+    // The wait for the queue is bounded: about two seconds, and none while
+    // the queue is known to be out of reach.
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(schemas.toFaqItem(published)).toMatchObject({ status: "published", revision: 2 });
+    expect(schemas.toFaqItem(published).index).toEqual({
+      state: "pending",
+      indexed_version_id: null,
+      indexed_at: null,
+      error: null,
+    });
+    const stored = await pool.query<{
+      index_state: string;
+      index_request_id: string | null;
+      index_attempts: number;
+      index_requested_at: Date | null;
+      revision: number;
+    }>(
+      `SELECT index_state, index_request_id, index_attempts, index_requested_at, revision
+         FROM faq_items WHERE id = $1`,
+      [created.item.id],
+    );
+    expect(stored.rows[0]).toMatchObject({
+      index_state: "pending",
+      index_attempts: 1,
+      revision: 2,
+    });
+    expect(stored.rows[0]!.index_request_id).not.toBeNull();
+    expect(stored.rows[0]!.index_requested_at).not.toBeNull();
+
+    // An archiving asks for the removal of what the copy may hold.
+    const archived = await svc.transitionItem(
+      org,
+      created.item.id,
+      "archive",
+      rev(published),
+      ADMIN,
+    );
+    expect(schemas.toFaqItem(archived).index.state).toBe("pending");
+    expect(archived.item.index_request_id).not.toBe(stored.rows[0]!.index_request_id);
+
+    // An item that was never published has nothing in the copy: nothing is sent.
+    const draft = await svc.createItem(org, { question: "Do you take cards?" }, "form", ADMIN);
+    const archivedDraft = await svc.transitionItem(
+      org,
+      draft.item.id,
+      "archive",
+      rev(draft),
+      ADMIN,
+    );
+    expect(schemas.toFaqItem(archivedDraft).index.state).toBe("not_indexed");
+    expect(archivedDraft.item.index_request_id).toBeNull();
   });
 
   it("unarchive of an item that was never published copies its latest version", async () => {
@@ -970,6 +1057,11 @@ describe("the list, categories, summary and versions", () => {
       archived: 1,
       with_pending_change: 1,
       pending_in_review: 2,
+      // The two published items wait for the search copy; the archived one
+      // was never published, so nothing of it was ever sent.
+      index_pending: 2,
+      index_failed: 0,
+      unanswered_waiting: 0,
     });
     expect(await svc.summarize(await seedOrganization(), OPERATOR)).toEqual({
       draft: 0,
@@ -978,6 +1070,9 @@ describe("the list, categories, summary and versions", () => {
       archived: 0,
       with_pending_change: 0,
       pending_in_review: 0,
+      index_pending: 0,
+      index_failed: 0,
+      unanswered_waiting: 0,
     });
   });
 

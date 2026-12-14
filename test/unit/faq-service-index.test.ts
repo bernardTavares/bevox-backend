@@ -1,0 +1,260 @@
+/**
+ * Unit — where the FAQ service (src/modules/faq/service.ts) tells the search
+ * copy that what is published changed: `markIndexPending` inside the write's
+ * transaction, after the revision's step, and `enqueueIndexRequest` after the
+ * commit; on publish, archive, a discarded change that archives the item and
+ * unarchive, and on nothing else.
+ *
+ * The repository, the database handle, the audit trail and the two functions
+ * of `index-sync.ts` are replaced by recorders; the real ones run in
+ * test/integration/faq-index-sync.test.ts.
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { KnowledgeRequest } from "@/integration/knowledge-messages.schema.js";
+import type { FaqCaller } from "@/modules/faq/policy.js";
+import type { FaqItemView, FaqVersionRow } from "@/modules/faq/repository.js";
+
+const h = vi.hoisted(() => ({
+  /** What happened, in order. */
+  events: [] as string[],
+  view: null as FaqItemView | null,
+  request: null as KnowledgeRequest | null,
+  markArgs: [] as unknown[][],
+  enqueued: [] as KnowledgeRequest[],
+}));
+
+vi.mock("@/config/env.js", () => ({ env: () => ({ FAQ_MAX_ITEMS_PER_ORGANIZATION: 2000 }) }));
+vi.mock("@/db/client.js", () => {
+  const handle = {
+    marker: "tx",
+    async transaction<T>(run: (tx: unknown) => Promise<T>): Promise<T> {
+      h.events.push("begin");
+      try {
+        const result = await run(handle);
+        h.events.push("commit");
+        return result;
+      } catch (err) {
+        h.events.push("rollback");
+        throw err;
+      }
+    },
+  };
+  return { getDb: () => handle };
+});
+vi.mock("@/shared/audit-trail.js", () => ({
+  writeAuditEvent: async () => {
+    h.events.push("audit");
+  },
+}));
+vi.mock("@/modules/faq/index-sync.js", () => ({
+  markIndexPending: async (...args: unknown[]) => {
+    h.events.push("mark");
+    h.markArgs.push(args);
+    return h.request;
+  },
+  enqueueIndexRequest: async (request: KnowledgeRequest) => {
+    h.events.push("enqueue");
+    h.enqueued.push(request);
+  },
+}));
+vi.mock("@/modules/faq/repository.js", () => {
+  const recorded =
+    (name: string, value: unknown = undefined) =>
+    async () => {
+      h.events.push(name);
+      return value;
+    };
+  return {
+    isFaqId: () => true,
+    readFaqItem: async () => h.view,
+    lockFaqOrganization: recorded("lock-organization", true),
+    countActiveFaqItems: async () => 0,
+    maxFaqVersionNumber: async () => 1,
+    lastPublishedFaqVersion: async () => null,
+    insertFaqVersion: recorded("insert-version"),
+    updateFaqDraftVersion: recorded("update-draft", true),
+    setFaqVersionState: recorded("set-version-state"),
+    archiveFaqItemRow: recorded("archive-item"),
+    unarchiveFaqItemRow: recorded("unarchive-item"),
+    touchFaqItem: recorded("touch"),
+  };
+});
+
+import { getDb } from "@/db/client.js";
+import { saveItem, transitionItem } from "@/modules/faq/service.js";
+
+const ORG = "01890a5d-ac96-774b-bcce-b302099d0000";
+const ITEM = "01890a5d-ac96-774b-bcce-b302099d0001";
+const V1 = "01890a5d-ac96-774b-bcce-b302099d0002";
+const V2 = "01890a5d-ac96-774b-bcce-b302099d0003";
+const REQUEST = "01890a5d-ac96-774b-bcce-b302099d0004";
+const AT = new Date("2026-02-01T08:00:00.000Z");
+
+const ADMIN: FaqCaller = {
+  author: { kind: "user", userId: null },
+  atLeast: () => true,
+  reason: null,
+};
+
+const REQUEST_TO_SEND: KnowledgeRequest = {
+  request_id: REQUEST,
+  organization_id: ORG,
+  kind: "index.delete",
+  payload: { item_id: ITEM, revision: 4 },
+};
+
+function version(id: string, state: FaqVersionRow["state"]): FaqVersionRow {
+  return {
+    id,
+    item_id: ITEM,
+    organization_id: ORG,
+    number: id === V1 ? 1 : 2,
+    state,
+    question: "What are your opening hours?",
+    question_key: "what are your opening hours?",
+    answer: "We open at nine.",
+    category: null,
+    keywords: [],
+    sensitive: false,
+    created_by_type: "user",
+    created_by_id: null,
+    created_at: AT,
+    updated_at: AT,
+    submitted_at: null,
+    submitted_by_type: null,
+    submitted_by_id: null,
+    published_at: state === "published" ? AT : null,
+    published_by_type: null,
+    published_by_id: null,
+  };
+}
+
+/** The item as the service reads it, before and after (the stand-in does not change it). */
+function setView(opts: {
+  archived?: boolean;
+  published?: boolean;
+  pending?: "draft" | "in_review" | null;
+}): void {
+  const published = opts.published ? version(V1, "published") : null;
+  const pending = opts.pending ? version(V2, opts.pending) : null;
+  h.view = {
+    item: {
+      id: ITEM,
+      organization_id: ORG,
+      source: "form",
+      archived_at: opts.archived ? AT : null,
+      archived_by_type: null,
+      archived_by_id: null,
+      revision: 3,
+      created_by_type: "user",
+      created_by_id: null,
+      created_at: AT,
+      updated_at: AT,
+      index_state: "not_indexed",
+      index_request_id: null,
+      index_requested_at: null,
+      index_attempts: 0,
+      index_error: null,
+      indexed_version_id: null,
+      indexed_at: null,
+    },
+    published,
+    pending,
+    latest: pending ?? published ?? version(V1, "superseded"),
+  };
+}
+
+beforeEach(() => {
+  h.events.length = 0;
+  h.markArgs.length = 0;
+  h.enqueued.length = 0;
+  h.view = null;
+  h.request = REQUEST_TO_SEND;
+});
+
+describe("a write that changes what is published", () => {
+  const cases = [
+    ["publish", { pending: "draft" }],
+    ["publish", { published: true, pending: "in_review" }],
+    ["archive", { published: true }],
+    ["archive", { pending: "draft" }],
+    ["discard_change", { pending: "draft" }],
+    ["unarchive", { archived: true }],
+  ] as const;
+
+  for (const [action, state] of cases) {
+    it(`${action} of ${JSON.stringify(state)}: marks inside the transaction, enqueues after the commit`, async () => {
+      setView(state);
+
+      const view = await transitionItem(ORG, ITEM, action, 3, ADMIN);
+
+      expect(view).toBe(h.view);
+      expect(h.markArgs).toEqual([[getDb(), ORG, ITEM]]);
+      expect(h.enqueued).toEqual([REQUEST_TO_SEND]);
+      const order = (name: string) => h.events.indexOf(name);
+      // After the revision's step, so the request carries the new revision.
+      expect(order("touch")).toBeGreaterThan(order("begin"));
+      expect(order("mark")).toBeGreaterThan(order("touch"));
+      expect(order("audit")).toBeGreaterThan(order("mark"));
+      expect(order("commit")).toBeGreaterThan(order("audit"));
+      expect(order("enqueue")).toBeGreaterThan(order("commit"));
+      expect(h.events.filter((e) => e === "mark" || e === "enqueue")).toEqual(["mark", "enqueue"]);
+    });
+  }
+
+  it("enqueues nothing when the mark has nothing to send", async () => {
+    setView({ pending: "draft" });
+    h.request = null;
+
+    await transitionItem(ORG, ITEM, "publish", 3, ADMIN);
+
+    expect(h.events).toContain("mark");
+    expect(h.events).not.toContain("enqueue");
+  });
+});
+
+describe("a write that leaves what is published as it is", () => {
+  const cases = [
+    ["submit", { pending: "draft" }],
+    ["submit", { published: true, pending: "draft" }],
+    ["return_to_draft", { pending: "in_review" }],
+    // The pending change of a published item is discarded: the published version stays.
+    ["discard_change", { published: true, pending: "draft" }],
+  ] as const;
+
+  for (const [action, state] of cases) {
+    it(`${action} of ${JSON.stringify(state)}: no mark, no enqueue`, async () => {
+      setView(state);
+
+      await transitionItem(ORG, ITEM, action, 3, ADMIN);
+
+      expect(h.events).toContain("commit");
+      expect(h.events).not.toContain("mark");
+      expect(h.events).not.toContain("enqueue");
+    });
+  }
+
+  it("a save: no mark, no enqueue", async () => {
+    setView({ published: true });
+
+    await saveItem(ORG, ITEM, 3, { answer: "We open at ten." }, ADMIN);
+
+    expect(h.events).toContain("touch");
+    expect(h.events).toContain("commit");
+    expect(h.events).not.toContain("mark");
+    expect(h.events).not.toContain("enqueue");
+  });
+});
+
+describe("a write that is refused", () => {
+  it("a stale revision: nothing marked, nothing enqueued", async () => {
+    setView({ pending: "draft" });
+
+    await expect(transitionItem(ORG, ITEM, "publish", 2, ADMIN)).rejects.toMatchObject({
+      code: "FAQ_VERSION_CONFLICT",
+    });
+
+    expect(h.events).toEqual(["begin", "rollback"]);
+  });
+});

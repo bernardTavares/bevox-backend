@@ -11,9 +11,12 @@
  * result; the role each action needs; one audit event per changed item.
  *
  * Starts Postgres (pg_uuidv7) with testcontainers on its own ephemeral port
- * and applies the migrations. Nothing here uses Redis: `REDIS_URL` only
- * satisfies the environment schema and is never connected to. Every case
- * seeds its own organizations, so nothing is cleaned between cases.
+ * and applies the migrations. There is no Redis here, on purpose: `REDIS_URL`
+ * points at a port nothing listens on. The synchronization of the search copy
+ * is on, as by default, so a bulk publication or archiving tries the
+ * knowledge queue for each item and does not reach it: each write is done
+ * all the same. Every case seeds its own organizations, so nothing is
+ * cleaned between cases.
  *
  * Run: pnpm vitest run --config vitest.integration.config.ts test/integration/faq-import.test.ts
  */
@@ -82,10 +85,16 @@ beforeAll(async () => {
   const dbUrl = `postgresql://${PG_USER}:${PG_PASSWORD}@${pgContainer.getHost()}:${pgContainer.getMappedPort(5432)}/${PG_DB}`;
   process.env.NODE_ENV = "test";
   process.env.DATABASE_URL = dbUrl;
-  // Required by the environment schema; never connected to here.
+  // Required by the environment schema; nothing listens there. A publication
+  // or an archiving tries the knowledge queue, does not reach it, and is done
+  // all the same.
   process.env.REDIS_URL = "redis://localhost:1";
   delete process.env.FAQ_MAX_ITEMS_PER_ORGANIZATION;
   delete process.env.FAQ_IMPORT_MAX_ITEMS;
+  // The synchronization of the search copy runs with its defaults.
+  delete process.env.FAQ_INDEX_ENABLED;
+  delete process.env.KNOWLEDGE_REQUESTS_QUEUE_NAME;
+  delete process.env.KNOWLEDGE_RESULTS_QUEUE_NAME;
 
   pool = new pg.Pool({ connectionString: dbUrl, max: 4 });
   await migrate(drizzle(pool), { migrationsFolder: "./db/migrations" });
@@ -105,6 +114,9 @@ beforeAll(async () => {
 afterAll(async () => {
   const { closeDb } = await import("@/db/client.js");
   await closeDb();
+  // The knowledge queue a publication opened, which never reached a Redis.
+  const { closeQueues } = await import("@/lib/queues.js");
+  await closeQueues();
   await pool?.end();
   await pgContainer?.stop();
 });

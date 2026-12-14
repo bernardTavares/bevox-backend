@@ -1,14 +1,15 @@
 /**
- * Unit — the FAQ route table (src/modules/faq/route-table.ts): the fifteen
- * routes, each once; each route's minimum taken from `FAQ_MINIMUM` for what
- * it does; writes are POST or PATCH, reads GET; only the import has its own
- * body limit. Then what each `handle` does with its params, query and body:
+ * Unit — the FAQ route table (src/modules/faq/route-table.ts): the sixteen
+ * routes, each once, and the one route only the staff has; each route's
+ * minimum taken from `FAQ_MINIMUM` for what it does; writes are POST or
+ * PATCH, reads GET; only the import has its own body limit. Then what each
+ * `handle` does with its params, query and body:
  * parsed with the module's schemas (a bad one throws the Zod error the error
  * handler turns into a 400, before the service runs), the service called
  * with the caller, the answer built by the `to*` builder.
  *
- * The service, the import and the bulk action are replaced here; the real
- * ones run in the integration tests.
+ * The service, the import, the bulk action and the two resyncs are replaced
+ * here; the real ones run in the integration tests.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ZodError } from "zod";
@@ -24,6 +25,8 @@ const svc = vi.hoisted(() => ({
   summarize: vi.fn(),
   importItems: vi.fn(),
   bulkTransition: vi.fn(),
+  resyncItem: vi.fn(),
+  resyncAll: vi.fn(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
   listItems: svc.listItems,
@@ -37,12 +40,17 @@ vi.mock("@/modules/faq/service.js", () => ({
 }));
 vi.mock("@/modules/faq/import.js", () => ({ importItems: svc.importItems }));
 vi.mock("@/modules/faq/bulk.js", () => ({ bulkTransition: svc.bulkTransition }));
+vi.mock("@/modules/faq/index-sync.js", () => ({
+  resyncItem: svc.resyncItem,
+  resyncAll: svc.resyncAll,
+}));
 
 import { FAQ_MINIMUM, type FaqCaller } from "@/modules/faq/policy.js";
 import type { FaqItemView, FaqVersionRow } from "@/modules/faq/repository.js";
 import {
   FAQ_IMPORT_BODY_LIMIT,
   FAQ_ROUTES,
+  FAQ_STAFF_ROUTES,
   type FaqRoute,
   type FaqRouteContext,
 } from "@/modules/faq/route-table.js";
@@ -74,6 +82,7 @@ const EXPECTED: ReadonlyArray<
   ["POST", "/items/:item_id/publish", "publish"],
   ["POST", "/items/:item_id/archive", "archive"],
   ["POST", "/items/:item_id/unarchive", "unarchive"],
+  ["POST", "/items/:item_id/resync", "resync"],
   ["GET", "/items/:item_id/versions", "read"],
   ["POST", "/items/import", "import"],
   ["POST", "/items/bulk", "bulk"],
@@ -84,7 +93,9 @@ const EXPECTED: ReadonlyArray<
 const key = (r: { method: string; path: string }) => `${r.method} ${r.path}`;
 
 function route(method: FaqRoute["method"], path: string): FaqRoute {
-  const found = FAQ_ROUTES.find((r) => r.method === method && r.path === path);
+  const found = [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES].find(
+    (r) => r.method === method && r.path === path,
+  );
   if (!found) throw new Error(`no route ${method} ${path}`);
   return found;
 }
@@ -135,6 +146,13 @@ function view(): FaqItemView {
       created_by_id: USER_ID,
       created_at: new Date(ISO),
       updated_at: new Date(ISO),
+      index_state: "not_indexed",
+      index_request_id: null,
+      index_requested_at: null,
+      index_attempts: 0,
+      index_error: null,
+      indexed_version_id: null,
+      indexed_at: null,
     },
     published: null,
     pending: draft,
@@ -158,7 +176,8 @@ beforeEach(() => {
 // ----- The table -----
 
 describe("FAQ_ROUTES", () => {
-  it("has exactly the fifteen routes", () => {
+  it("has exactly the sixteen routes", () => {
+    expect(FAQ_ROUTES).toHaveLength(16);
     expect(FAQ_ROUTES.map(key).sort()).toEqual(EXPECTED.map(([m, p]) => `${m} ${p}`).sort());
   });
 
@@ -201,9 +220,23 @@ describe("FAQ_ROUTES", () => {
   });
 
   it("writes paths after /faq, with Fastify params", () => {
-    for (const r of FAQ_ROUTES) {
+    for (const r of [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES]) {
       expect(r.path, key(r)).toMatch(/^\/[a-z-]+(\/(:item_id|[a-z-]+))*$/);
     }
+  });
+});
+
+describe("FAQ_STAFF_ROUTES", () => {
+  it("has the one route only the staff has: the resync of the whole organization", () => {
+    expect(FAQ_STAFF_ROUTES.map(key)).toEqual(["POST /resync-all"]);
+    expect(FAQ_STAFF_ROUTES[0]).toMatchObject({ write: true, minimum: FAQ_MINIMUM.resync });
+    expect(FAQ_STAFF_ROUTES[0]!.bodyLimit).toBeUndefined();
+  });
+
+  it("is in no way part of the table both sides mount", () => {
+    const shared = new Set(FAQ_ROUTES.map(key));
+    for (const r of FAQ_STAFF_ROUTES) expect(shared.has(key(r)), key(r)).toBe(false);
+    expect(Object.isFrozen(FAQ_STAFF_ROUTES)).toBe(true);
   });
 });
 
@@ -292,6 +325,48 @@ describe("the item routes", () => {
     expect(svc.transitionItem).not.toHaveBeenCalled();
   });
 
+  it("POST /items/:item_id/resync sends the item again and answers the item", async () => {
+    svc.resyncItem.mockResolvedValue(view());
+    for (const body of [undefined, {}]) {
+      const res = await route("POST", "/items/:item_id/resync").handle(
+        ctx({ params: { item_id: ITEM }, body }),
+      );
+      expect(res).toEqual({ status: 200, body: toFaqItem(view()) });
+    }
+    expect(svc.resyncItem).toHaveBeenCalledTimes(2);
+    expect(svc.resyncItem).toHaveBeenLastCalledWith(ORG, ITEM, CALLER);
+  });
+
+  it("a resync takes no field: not even a base revision", async () => {
+    for (const body of [{ base_revision: 2 }, { force: true }, [], "x"]) {
+      const err = await thrown(
+        route("POST", "/items/:item_id/resync").handle(ctx({ params: { item_id: ITEM }, body })),
+      );
+      expect(err, JSON.stringify(body)).toBeInstanceOf(ZodError);
+    }
+    const badId = await thrown(
+      route("POST", "/items/:item_id/resync").handle(ctx({ params: { item_id: "x" }, body: {} })),
+    );
+    expect(badId).toBeInstanceOf(ZodError);
+    expect(svc.resyncItem).not.toHaveBeenCalled();
+  });
+
+  it("the item an answer shows carries its place in the search copy", async () => {
+    const indexed = view();
+    indexed.item.index_state = "failed";
+    indexed.item.index_error = "timeout";
+    indexed.item.indexed_version_id = V1;
+    indexed.item.indexed_at = new Date(ISO);
+    svc.getItem.mockResolvedValue(indexed);
+    const res = await route("GET", "/items/:item_id").handle(ctx({ params: { item_id: ITEM } }));
+    expect((res.body as { index: unknown }).index).toEqual({
+      state: "failed",
+      indexed_version_id: V1,
+      indexed_at: ISO,
+      error: "timeout",
+    });
+  });
+
   it("GET /items/:item_id/versions lists the versions", async () => {
     svc.listVersions.mockResolvedValue([versionRow()]);
     const res = await route("GET", "/items/:item_id/versions").handle(
@@ -374,6 +449,9 @@ describe("import, bulk, categories and summary", () => {
       archived: 0,
       with_pending_change: 1,
       pending_in_review: 0,
+      index_pending: 2,
+      index_failed: 1,
+      unanswered_waiting: 3,
     });
     expect(await route("GET", "/categories").handle(ctx())).toEqual({
       status: 200,
@@ -382,7 +460,32 @@ describe("import, bulk, categories and summary", () => {
     expect(svc.listCategories).toHaveBeenCalledWith(ORG, CALLER);
     const summary = await route("GET", "/summary").handle(ctx());
     expect(summary.status).toBe(200);
-    expect(summary.body).toMatchObject({ draft: 1, published: 2 });
+    expect(summary.body).toMatchObject({
+      draft: 1,
+      published: 2,
+      index_pending: 2,
+      index_failed: 1,
+      unanswered_waiting: 3,
+    });
     expect(svc.summarize).toHaveBeenCalledWith(ORG, CALLER);
+  });
+
+  it("POST /resync-all (staff only) sends the whole organization again", async () => {
+    svc.resyncAll.mockResolvedValue({ requested: 4, reconciled: true });
+    const res = await route("POST", "/resync-all").handle(ctx({ body: {} }));
+    expect(svc.resyncAll).toHaveBeenCalledWith(ORG, CALLER);
+    expect(res).toEqual({ status: 200, body: { requested: 4, reconciled: true } });
+  });
+
+  it("POST /resync-all takes no field", async () => {
+    const err = await thrown(route("POST", "/resync-all").handle(ctx({ body: { keep: [] } })));
+    expect(err).toBeInstanceOf(ZodError);
+    expect(svc.resyncAll).not.toHaveBeenCalled();
+  });
+
+  it("POST /resync-all answers only the declared fields", async () => {
+    svc.resyncAll.mockResolvedValue({ requested: 0, reconciled: false, extra: "x" });
+    const res = await route("POST", "/resync-all").handle(ctx({ body: {} }));
+    expect(res.body).toEqual({ requested: 0, reconciled: false });
   });
 });

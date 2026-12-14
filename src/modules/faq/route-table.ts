@@ -17,6 +17,7 @@
  * | POST  /items/:item_id/publish         | publish          | 200 the item            |
  * | POST  /items/:item_id/archive         | archive          | 200 the item            |
  * | POST  /items/:item_id/unarchive       | unarchive        | 200 the item            |
+ * | POST  /items/:item_id/resync          | resync           | 200 the item            |
  * | GET   /items/:item_id/versions        | read             | 200 the versions        |
  * | POST  /items/import                   | import           | 200 the import's result |
  * | POST  /items/bulk                     | (see below)      | 200 each item's result  |
@@ -27,6 +28,12 @@
  * the lowest minimum of the actions it may apply; the service then checks the
  * action's own (`publish` and `archive` need admin). Only the import has its
  * own body limit (`FAQ_IMPORT_BODY_LIMIT`).
+ *
+ * `FAQ_STAFF_ROUTES` holds what only the staff mount has, in the same form:
+ *
+ * | Method and path                       | Answer                              |
+ * |---------------------------------------|-------------------------------------|
+ * | POST  /resync-all                     | 200 `{ requested, reconciled }`     |
  *
  * Each `handle` parses the params, the query and the body with the schemas
  * of `schemas.ts` (a bad one throws the Zod error, which the error handler
@@ -39,6 +46,7 @@ import { paginationSchema } from "@/modules/staff-ops/schemas.js";
 
 import { bulkTransition } from "./bulk.js";
 import { importItems } from "./import.js";
+import { resyncAll, resyncItem } from "./index-sync.js";
 import { FAQ_MINIMUM, type FaqAction, type FaqCaller } from "./policy.js";
 import {
   FAQ_BULK_ACTIONS,
@@ -48,11 +56,13 @@ import {
   faqItemCreateSchema,
   faqItemPatchSchema,
   faqListQuerySchema,
+  faqResyncSchema,
   toFaqBulkResult,
   toFaqCategories,
   toFaqImportResult,
   toFaqItem,
   toFaqItemPage,
+  toFaqResyncAllResult,
   toFaqSummary,
   toFaqVersionList,
 } from "./schemas.js";
@@ -178,6 +188,19 @@ export const FAQ_ROUTES: readonly FaqRoute[] = Object.freeze([
   transitionRoute("archive", "archive"),
   transitionRoute("unarchive", "unarchive"),
   {
+    // Sends the item to the search copy again. Not a write to the item: no
+    // `base_revision`, and the body has no field (it may be absent).
+    method: "POST",
+    path: "/items/:item_id/resync",
+    minimum: FAQ_MINIMUM.resync,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const itemId = itemIdOf(params);
+      faqResyncSchema.parse(body ?? {});
+      return ok(toFaqItem(await resyncItem(organizationId, itemId, caller)));
+    },
+  },
+  {
     method: "GET",
     path: "/items/:item_id/versions",
     minimum: FAQ_MINIMUM.read,
@@ -223,6 +246,24 @@ export const FAQ_ROUTES: readonly FaqRoute[] = Object.freeze([
     write: false,
     async handle({ organizationId, caller }) {
       return ok(toFaqSummary(await summarize(organizationId, caller)));
+    },
+  },
+] satisfies FaqRoute[]);
+
+/**
+ * The routes only the staff mount has. The organization mount never reads
+ * this list.
+ */
+export const FAQ_STAFF_ROUTES: readonly FaqRoute[] = Object.freeze([
+  {
+    // Sends the whole organization to the search copy again.
+    method: "POST",
+    path: "/resync-all",
+    minimum: FAQ_MINIMUM.resync,
+    write: true,
+    async handle({ organizationId, body, caller }) {
+      faqResyncSchema.parse(body ?? {});
+      return ok(toFaqResyncAllResult(await resyncAll(organizationId, caller)));
     },
   },
 ] satisfies FaqRoute[]);

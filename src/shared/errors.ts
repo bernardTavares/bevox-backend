@@ -220,6 +220,26 @@ export const errors = {
       details: { item_id: itemId, action, status },
     }),
 
+  /**
+   * Nothing to send to the search copy for this item: it has no published
+   * version and the copy holds nothing of it.
+   */
+  faqNothingToIndex: (itemId: string) =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message:
+        "The item has nothing to send to the search index: it has no published version and the index holds nothing of it",
+      details: { item_id: itemId, action: "resync", reason: "nothing_to_send" },
+    }),
+
+  /** The synchronization of the search copy is turned off on this server. */
+  faqIndexDisabled: () =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "The search index synchronization is turned off (FAQ_INDEX_ENABLED=false)",
+      details: { action: "resync", reason: "index_disabled" },
+    }),
+
   /** The FAQ item has no answer, and this action needs one. */
   faqAnswerRequired: (itemId: string) =>
     new AppError({

@@ -4,4 +4,4 @@
  * test/unit/harness-contract-version.test.ts pins it to `info.version` of the
  * vendored YAML (openapi/vendor/agent-harness-v1.yaml).
  */
-export const HARNESS_CONTRACT_VERSION = "1.2.0";
+export const HARNESS_CONTRACT_VERSION = "1.3.0";

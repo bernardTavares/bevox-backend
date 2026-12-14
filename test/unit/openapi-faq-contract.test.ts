@@ -3,6 +3,8 @@
  *
  *  - every route of the table (`FAQ_ROUTES`) is declared under both
  *    prefixes, the organization's and the staff's, with its method;
+ *  - every route only the staff has (`FAQ_STAFF_ROUTES`) is declared under
+ *    the staff prefix, with the same rules, and not under the organization's;
  *  - every success answer points at a `Faq*` component, and no FAQ path
  *    answers a free object;
  *  - the organization routes list the login, the embed access token and the
@@ -20,7 +22,9 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { z } from "zod";
 
-import { FAQ_ROUTES, type FaqRoute } from "@/modules/faq/route-table.js";
+import type { KnowledgeResultErrorCode } from "@/integration/knowledge-messages.schema.js";
+import type { FaqIndexError, FaqIndexState } from "@/modules/faq/policy.js";
+import { FAQ_ROUTES, FAQ_STAFF_ROUTES, type FaqRoute } from "@/modules/faq/route-table.js";
 import type {
   FaqBulkResultSchema,
   faqBaseRevisionSchema,
@@ -29,14 +33,18 @@ import type {
   faqImportSchema,
   FaqImportResultSchema,
   faqItemCreateSchema,
+  FaqItemIndexSchema,
   FaqItemPageSchema,
   faqItemPatchSchema,
   FaqItemSchema,
   FaqItemSummarySchema,
+  FaqResyncAllResultSchema,
+  faqResyncSchema,
   FaqSummarySchema,
   FaqVersionListSchema,
   FaqVersionSchema,
 } from "@/modules/faq/schemas.js";
+import type { staffReasonSchema } from "@/modules/organizations/staff.schemas.js";
 import type { components } from "@/types/api.js";
 
 const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
@@ -87,26 +95,54 @@ function answerBlock(operation: string, status: string): string | null {
 const successOf = (route: FaqRoute) =>
   route.method === "POST" && route.path === "/items" ? "201" : "200";
 
+/** Every route the staff has: the table, and what only the staff has. */
+const STAFF_ROUTES: readonly FaqRoute[] = [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES];
+
 const sides = [
-  { side: "organization", prefix: ORGANIZATION_PREFIX },
-  { side: "staff", prefix: STAFF_PREFIX },
+  { side: "organization", prefix: ORGANIZATION_PREFIX, routes: FAQ_ROUTES },
+  { side: "staff", prefix: STAFF_PREFIX, routes: STAFF_ROUTES },
 ] as const;
 
 describe("openapi contract — FAQ routes", () => {
-  it("has the fifteen routes to check", () => {
-    expect(FAQ_ROUTES).toHaveLength(15);
+  it("has the sixteen routes to check, and the one only the staff has", () => {
+    expect(FAQ_ROUTES).toHaveLength(16);
+    expect(FAQ_STAFF_ROUTES.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /resync-all"]);
   });
 
-  for (const { side, prefix } of sides) {
+  it("is contract 1.19.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.19\.0$/m);
+  });
+
+  it("declares nothing under the organization prefix that only the staff has", () => {
+    for (const r of FAQ_STAFF_ROUTES) {
+      const path = `${ORGANIZATION_PREFIX}${contractPath(r.path)}`;
+      expect(pathBlock(path), path).toBeNull();
+    }
+  });
+
+  it("declares no FAQ path that no route serves", () => {
+    const served = new Set(
+      sides.flatMap(({ prefix, routes }) => routes.map((r) => `${prefix}${contractPath(r.path)}`)),
+    );
+    const declared = yamlLines
+      .filter((line) =>
+        /^ {2}\/api\/v1\/(staff\/)?organizations\/\{organization_id\}\/faq\//.test(line),
+      )
+      .map((line) => line.trim().replace(/:$/, ""));
+    expect(declared.length).toBeGreaterThan(0);
+    expect(declared.filter((path) => !served.has(path))).toEqual([]);
+  });
+
+  for (const { side, prefix, routes } of sides) {
     it(`declares every route under the ${side} prefix, with its method`, () => {
-      const missing = FAQ_ROUTES.filter(
-        (r) => operationBlock(`${prefix}${contractPath(r.path)}`, r.method) === null,
-      ).map((r) => `${r.method} ${prefix}${contractPath(r.path)}`);
+      const missing = routes
+        .filter((r) => operationBlock(`${prefix}${contractPath(r.path)}`, r.method) === null)
+        .map((r) => `${r.method} ${prefix}${contractPath(r.path)}`);
       expect(missing).toEqual([]);
     });
 
     it(`answers every ${side} route with a Faq component, and only its success status`, () => {
-      for (const r of FAQ_ROUTES) {
+      for (const r of routes) {
         const label = `${side} ${r.method} ${r.path}`;
         const operation = operationBlock(`${prefix}${contractPath(r.path)}`, r.method) ?? "";
         const success = answerBlock(operation, successOf(r));
@@ -118,7 +154,7 @@ describe("openapi contract — FAQ routes", () => {
     });
 
     it(`declares a request body on every ${side} write, and a Faq component for it`, () => {
-      for (const r of FAQ_ROUTES) {
+      for (const r of routes) {
         const label = `${side} ${r.method} ${r.path}`;
         const operation = operationBlock(`${prefix}${contractPath(r.path)}`, r.method) ?? "";
         if (r.write) {
@@ -137,7 +173,7 @@ describe("openapi contract — FAQ routes", () => {
 
   it("answers no free object on any FAQ path", () => {
     const paths = new Set(
-      sides.flatMap(({ prefix }) => FAQ_ROUTES.map((r) => `${prefix}${contractPath(r.path)}`)),
+      sides.flatMap(({ prefix, routes }) => routes.map((r) => `${prefix}${contractPath(r.path)}`)),
     );
     for (const path of paths) {
       expect(pathBlock(path) ?? "", path).not.toContain("additionalProperties: true");
@@ -165,7 +201,7 @@ describe("openapi contract — FAQ routes", () => {
   });
 
   it("lists only the staff token on staff routes, with no Idempotency-Key", () => {
-    for (const r of FAQ_ROUTES) {
+    for (const r of STAFF_ROUTES) {
       const operation = operationBlock(`${STAFF_PREFIX}${contractPath(r.path)}`, r.method) ?? "";
       const label = `${r.method} ${r.path}`;
       expect(operation, label).toContain("- staffBearer: []");
@@ -205,9 +241,52 @@ describe("openapi contract — FAQ routes", () => {
       "FaqStaffBaseRevision",
       "FaqStaffImportRequest",
       "FaqStaffBulkRequest",
+      "FaqItemIndex",
+      "FaqResyncRequest",
+      "FaqResyncAllResult",
+      "FaqStaffResyncRequest",
     ]) {
       expect(yaml, name).toMatch(new RegExp(`^ {4}${name}:\\s*$`, "m"));
     }
+  });
+
+  it("declares the refusals of a resync: nothing to send, or the synchronization off", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}/items/{item_id}/resync`, "POST") ?? "";
+      const conflict = answerBlock(operation, "409") ?? "";
+      expect(conflict, prefix).toContain("FAQ_INVALID_STATE");
+      expect(conflict, prefix).toContain("nothing_to_send");
+      expect(conflict, prefix).toContain("index_disabled");
+      // Not a write to the item: no revision to conflict with.
+      expect(conflict, prefix).not.toContain("FAQ_VERSION_CONFLICT");
+    }
+    const all = operationBlock(`${STAFF_PREFIX}/resync-all`, "POST") ?? "";
+    expect(answerBlock(all, "409") ?? "").toContain("index_disabled");
+    expect(answerBlock(all, "502") ?? "").toContain("UPSTREAM_UNAVAILABLE");
+    expect(answerBlock(all, "200") ?? "").toContain("FaqResyncAllResult");
+  });
+
+  it("an organization's resync may come without a body; a staff one carries the reason", () => {
+    const organization =
+      operationBlock(`${ORGANIZATION_PREFIX}/items/{item_id}/resync`, "POST") ?? "";
+    expect(organization).toMatch(/^ {6}requestBody:\n {8}required: false$/m);
+    for (const path of ["/items/{item_id}/resync", "/resync-all"]) {
+      const staff = operationBlock(`${STAFF_PREFIX}${path}`, "POST") ?? "";
+      expect(staff, path).toMatch(/^ {6}requestBody:\n {8}required: true$/m);
+      expect(staff, path).toContain('$ref: "#/components/schemas/FaqStaffResyncRequest"');
+    }
+  });
+
+  it("documents knowledge_gaps as an optional field of the /complete callback", () => {
+    const start = yamlLines.findIndex((line) => line === "    ExecutionCompleteCallback:");
+    const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
+    const component = yamlLines.slice(start, end).join("\n");
+    expect(start).toBeGreaterThan(-1);
+    expect(component).toMatch(/^ {8}knowledge_gaps:\n {10}type: array\n {10}maxItems: 5$/m);
+    expect(component).toContain("required: [mode, query, best_score]");
+    // Optional: not among the callback's required fields.
+    expect(component).toContain("required: [response_text, sentiment, strategy, usage]");
+    expect(component).toContain("never in the execution's `result_payload`");
   });
 
   it("keeps src/types/api.ts generated from the current contract", () => {
@@ -215,6 +294,14 @@ describe("openapi contract — FAQ routes", () => {
     expect(types).toContain('"/api/v1/organizations/{organization_id}/faq/items"');
     expect(types).toContain('"/api/v1/staff/organizations/{organization_id}/faq/items/bulk"');
     expect(types).toContain("FaqStaffImportRequest");
+    expect(types).toContain('"/api/v1/organizations/{organization_id}/faq/items/{item_id}/resync"');
+    expect(types).toContain(
+      '"/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/resync"',
+    );
+    expect(types).toContain('"/api/v1/staff/organizations/{organization_id}/faq/resync-all"');
+    expect(types).not.toContain('"/api/v1/organizations/{organization_id}/faq/resync-all"');
+    expect(types).toContain("FaqItemIndex");
+    expect(types).toContain("unanswered_waiting");
   });
 });
 
@@ -252,6 +339,7 @@ export type FaqContractAssertions = [
   // Answers.
   Expect<Same<Api["FaqVersion"], z.infer<typeof FaqVersionSchema>>>,
   Expect<Same<Api["FaqItem"], z.infer<typeof FaqItemSchema>>>,
+  Expect<Same<Api["FaqItemIndex"], z.infer<typeof FaqItemIndexSchema>>>,
   Expect<Same<Api["FaqItemSummary"], z.infer<typeof FaqItemSummarySchema>>>,
   Expect<Same<Api["FaqItemPage"], z.infer<typeof FaqItemPageSchema>>>,
   Expect<Same<Api["FaqVersionList"], z.infer<typeof FaqVersionListSchema>>>,
@@ -259,6 +347,7 @@ export type FaqContractAssertions = [
   Expect<Same<Api["FaqSummary"], z.infer<typeof FaqSummarySchema>>>,
   Expect<Same<Api["FaqImportResult"], z.infer<typeof FaqImportResultSchema>>>,
   Expect<Same<Api["FaqBulkResult"], z.infer<typeof FaqBulkResultSchema>>>,
+  Expect<Same<Api["FaqResyncAllResult"], z.infer<typeof FaqResyncAllResultSchema>>>,
   // Request bodies of the organization routes.
   Expect<Same<Api["FaqItemCreate"], CreateInput>>,
   Expect<Same<Api["FaqItemPatch"], z.input<typeof faqItemPatchSchema>>>,
@@ -266,6 +355,9 @@ export type FaqContractAssertions = [
   Expect<Same<ImportEnvelope<Api["FaqImportRequest"]>, ImportEnvelope<ImportInput>>>,
   Expect<Same<ImportEntry<Api["FaqImportRequest"]>, CreateInput>>,
   Expect<Same<Api["FaqBulkRequest"], z.input<typeof faqBulkSchema>>>,
+  // A resync's body has no field: an empty closed object on both sides.
+  Expect<Same<Api["FaqResyncRequest"], z.input<typeof faqResyncSchema>>>,
+  Expect<Same<Api["FaqResyncRequest"], Record<string, never>>>,
   // Request bodies of the staff routes: the same, plus the reason.
   Expect<Same<Api["FaqStaffItemCreate"], WithReason<CreateInput>>>,
   Expect<Same<Api["FaqStaffItemPatch"], WithReason<z.input<typeof faqItemPatchSchema>>>>,
@@ -275,4 +367,12 @@ export type FaqContractAssertions = [
   >,
   Expect<Same<ImportEntry<Api["FaqStaffImportRequest"]>, CreateInput>>,
   Expect<Same<Api["FaqStaffBulkRequest"], WithReason<z.input<typeof faqBulkSchema>>>>,
+  // A staff resync's body: the reason, and no field of the route's own.
+  Expect<Same<Api["FaqStaffResyncRequest"], z.input<typeof staffReasonSchema>>>,
+  // What the module records about the search copy is what an answer can show.
+  Expect<Same<Api["FaqItemIndex"]["state"], FaqIndexState>>,
+  Expect<Same<NonNullable<Api["FaqItemIndex"]["error"]>, FaqIndexError>>,
+  Expect<Same<Api["FaqItemSummary"]["index_state"], FaqIndexState>>,
+  // Every reason the harness can give for a failure is one an item can show.
+  Expect<KnowledgeResultErrorCode extends FaqIndexError ? true : false>,
 ];

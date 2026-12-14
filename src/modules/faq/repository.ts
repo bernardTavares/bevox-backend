@@ -1,6 +1,9 @@
 /**
  * Repository — FAQ module. Parameterized SQL through getDb() (no static @db
- * import — flat-dist alias gate). Every query filters by `organization_id`.
+ * import — flat-dist alias gate). Every query filters by `organization_id`,
+ * but the ones of the sweep, which is the platform's and says so where it
+ * reads (`lockDueFaqIndexItems`, `publishedFaqVersionsOf`,
+ * `expireFaqUnanswered`).
  *
  * The functions take a database or transaction handle first: the service
  * runs every write inside one transaction, with the item row locked
@@ -16,7 +19,14 @@ import type { getDb } from "@/db/client.js";
 import { errors } from "@/shared/errors.js";
 import { containsPattern } from "@/shared/like.js";
 
-import type { FaqAuthorType, FaqItemStatus, FaqSource, FaqVersionState } from "./policy.js";
+import type {
+  FaqAuthorType,
+  FaqIndexError,
+  FaqIndexState,
+  FaqItemStatus,
+  FaqSource,
+  FaqVersionState,
+} from "./policy.js";
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -43,6 +53,18 @@ export interface FaqItemRow {
   created_by_id: string | null;
   created_at: Date;
   updated_at: Date;
+  /** Where the item stands in the search copy the harness keeps. */
+  index_state: FaqIndexState;
+  /** The request whose result is awaited; null when none is. */
+  index_request_id: string | null;
+  index_requested_at: Date | null;
+  /** How many times the awaited request was sent. */
+  index_attempts: number;
+  /** Why the last request failed: a short code, never a message. */
+  index_error: string | null;
+  /** The version the search copy holds, and since when. */
+  indexed_version_id: string | null;
+  indexed_at: Date | null;
 }
 
 export interface FaqVersionRow {
@@ -92,6 +114,7 @@ export interface FaqItemSummaryRow {
   sensitive: boolean;
   revision: number;
   updated_at: Date;
+  index_state: FaqIndexState;
 }
 
 export interface FaqSummaryCounts {
@@ -101,6 +124,12 @@ export interface FaqSummaryCounts {
   archived: number;
   with_pending_change: number;
   pending_in_review: number;
+  /** Items, archived ones included, whose request to the search copy awaits its result. */
+  index_pending: number;
+  /** Items, archived ones included, whose last request to the search copy failed. */
+  index_failed: number;
+  /** Searches that found nothing and still wait in the line. */
+  unanswered_waiting: number;
 }
 
 export interface FaqListFilterValues {
@@ -119,6 +148,20 @@ export interface FaqVersionFields {
   category: string | null;
   keywords: string[];
   sensitive: boolean;
+}
+
+/**
+ * One search of the knowledge base that found nothing, as the waiting line
+ * (`faq_unanswered`) stores it. `queryText` is customer speech.
+ */
+export interface FaqUnansweredInsert {
+  id: string;
+  organizationId: string;
+  executionId: string;
+  conversationId: string | null;
+  mode: "auto" | "tool";
+  queryText: string;
+  bestScore: number | null;
 }
 
 // ----- Row conversion -----
@@ -154,6 +197,13 @@ function toItemRow(row: unknown): FaqItemRow | null {
     created_by_id: textOrNull(r["created_by_id"]),
     created_at: asDate(r["created_at"]),
     updated_at: asDate(r["updated_at"]),
+    index_state: String(r["index_state"]) as FaqIndexState,
+    index_request_id: textOrNull(r["index_request_id"]),
+    index_requested_at: asDateOrNull(r["index_requested_at"]),
+    index_attempts: Number(r["index_attempts"]),
+    index_error: textOrNull(r["index_error"]),
+    indexed_version_id: textOrNull(r["indexed_version_id"]),
+    indexed_at: asDateOrNull(r["indexed_at"]),
   };
 }
 
@@ -202,11 +252,14 @@ function toSummaryRow(row: unknown): FaqItemSummaryRow {
     sensitive: r["sensitive"] === true,
     revision: Number(r["revision"]),
     updated_at: asDate(r["updated_at"]),
+    index_state: String(r["index_state"]) as FaqIndexState,
   };
 }
 
 const ITEM_SELECT = sql`id, organization_id, source, archived_at, archived_by_type, archived_by_id,
-                        revision, created_by_type, created_by_id, created_at, updated_at`;
+                        revision, created_by_type, created_by_id, created_at, updated_at,
+                        index_state, index_request_id, index_requested_at, index_attempts,
+                        index_error, indexed_version_id, indexed_at`;
 
 const VERSION_SELECT = sql`id, item_id, organization_id, number, state, question, question_key,
                            answer, category, keywords, sensitive, created_by_type, created_by_id,
@@ -219,6 +272,14 @@ function textArray(values: readonly string[]): SQL {
     values.map((value) => sql`${value}`),
     sql`, `,
   )}]::text[]`;
+}
+
+function uuidArray(values: readonly string[]): SQL {
+  if (values.length === 0) return sql`'{}'::uuid[]`;
+  return sql`ARRAY[${sql.join(
+    values.map((value) => sql`${value}`),
+    sql`, `,
+  )}]::uuid[]`;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -548,7 +609,7 @@ export async function touchFaqItem(
  * rows.
  */
 function itemStates(organizationId: string): SQL {
-  return sql`SELECT i.id, i.organization_id, i.source, i.revision, i.updated_at,
+  return sql`SELECT i.id, i.organization_id, i.source, i.revision, i.updated_at, i.index_state,
                     CASE WHEN i.archived_at IS NOT NULL THEN 'archived'
                          WHEN pub.id IS NOT NULL THEN 'published'
                          WHEN pen.id IS NOT NULL THEN pen.state
@@ -608,7 +669,7 @@ export async function listFaqItemsPage(
   const res = await db.execute(
     sql`SELECT s.id, s.organization_id, s.source, s.status, s.has_pending_change,
                s.pending_state, s.head_version_id, s.question, s.category, s.sensitive,
-               s.revision, s.updated_at
+               s.revision, s.updated_at, s.index_state
           FROM (${itemStates(organizationId)}) s
          WHERE ${where}
          ORDER BY s.updated_at DESC, s.id DESC
@@ -655,8 +716,10 @@ export async function listFaqCategories(db: FaqDbOrTx, organizationId: string): 
 
 /**
  * How many items are in each displayed status, how many published items
- * have a pending change, and how many items not archived have their pending
- * version in review (published or not).
+ * have a pending change, how many items not archived have their pending
+ * version in review (published or not), how many items (archived ones
+ * included) await a result of the search copy or had their last request
+ * fail, and how many unanswered searches still wait in the line.
  */
 export async function summarizeFaq(
   db: FaqDbOrTx,
@@ -668,7 +731,12 @@ export async function summarizeFaq(
                count(*) FILTER (WHERE s.status = 'published')::int AS published,
                count(*) FILTER (WHERE s.status = 'archived')::int AS archived,
                count(*) FILTER (WHERE s.has_pending_change)::int AS with_pending_change,
-               count(*) FILTER (WHERE s.pending_state = 'in_review')::int AS pending_in_review
+               count(*) FILTER (WHERE s.pending_state = 'in_review')::int AS pending_in_review,
+               count(*) FILTER (WHERE s.index_state = 'pending')::int AS index_pending,
+               count(*) FILTER (WHERE s.index_state = 'failed')::int AS index_failed,
+               (SELECT count(*) FROM faq_unanswered u
+                 WHERE u.organization_id = ${organizationId}
+                   AND u.status = 'waiting')::int AS unanswered_waiting
           FROM (${itemStates(organizationId)}) s`,
   );
   const r = (res.rows[0] ?? {}) as Raw;
@@ -679,5 +747,253 @@ export async function summarizeFaq(
     archived: Number(r["archived"] ?? 0),
     with_pending_change: Number(r["with_pending_change"] ?? 0),
     pending_in_review: Number(r["pending_in_review"] ?? 0),
+    index_pending: Number(r["index_pending"] ?? 0),
+    index_failed: Number(r["index_failed"] ?? 0),
+    unanswered_waiting: Number(r["unanswered_waiting"] ?? 0),
   };
+}
+
+// ----- The search copy -----
+//
+// These writes are bookkeeping about the copy the harness keeps, not content
+// writes: none of them adds to `revision` or changes `updated_at`. A caller's
+// `base_revision` stays valid across them, and the list keeps its order.
+
+/**
+ * Records that a request about the item was sent and its result is awaited:
+ * `pending`, with the request's id, when it was sent (`requestedAt`, or the
+ * database's clock when null) and how many times. Clears the last error.
+ */
+export async function setFaqIndexPending(
+  db: FaqDbOrTx,
+  v: {
+    organizationId: string;
+    itemId: string;
+    requestId: string;
+    attempts: number;
+    requestedAt: Date | null;
+  },
+): Promise<void> {
+  const requestedAt =
+    v.requestedAt === null ? sql`now()` : sql`${v.requestedAt.toISOString()}::timestamptz`;
+  await db.execute(
+    sql`UPDATE faq_items
+           SET index_state = 'pending', index_request_id = ${v.requestId},
+               index_requested_at = ${requestedAt}, index_attempts = ${v.attempts},
+               index_error = NULL
+         WHERE organization_id = ${v.organizationId} AND id = ${v.itemId}`,
+  );
+}
+
+/** Records that the search copy holds this version of the item, since now. */
+export async function setFaqIndexed(
+  db: FaqDbOrTx,
+  organizationId: string,
+  itemId: string,
+  versionId: string | null,
+): Promise<void> {
+  await db.execute(
+    sql`UPDATE faq_items
+           SET index_state = 'indexed', indexed_version_id = ${versionId}, indexed_at = now(),
+               index_error = NULL, index_request_id = NULL
+         WHERE organization_id = ${organizationId} AND id = ${itemId}`,
+  );
+}
+
+/** Records that the search copy holds nothing of the item. */
+export async function setFaqNotIndexed(
+  db: FaqDbOrTx,
+  organizationId: string,
+  itemId: string,
+): Promise<void> {
+  await db.execute(
+    sql`UPDATE faq_items
+           SET index_state = 'not_indexed', indexed_version_id = NULL, indexed_at = NULL,
+               index_error = NULL, index_request_id = NULL
+         WHERE organization_id = ${organizationId} AND id = ${itemId}`,
+  );
+}
+
+/**
+ * Records that the last request about the item failed, with its code. What
+ * the copy was last known to hold (`indexed_version_id`, `indexed_at`) is
+ * kept.
+ */
+export async function setFaqIndexFailed(
+  db: FaqDbOrTx,
+  organizationId: string,
+  itemId: string,
+  error: FaqIndexError,
+): Promise<void> {
+  await db.execute(
+    sql`UPDATE faq_items
+           SET index_state = 'failed', index_error = ${error}, index_request_id = NULL
+         WHERE organization_id = ${organizationId} AND id = ${itemId}`,
+  );
+}
+
+/**
+ * The organization's item whose awaited request is this one, its row locked
+ * until the caller's transaction ends; null when no item awaits it.
+ */
+export async function findFaqItemByIndexRequest(
+  db: FaqDbOrTx,
+  organizationId: string,
+  requestId: string,
+): Promise<FaqItemRow | null> {
+  if (!isFaqId(organizationId) || !isFaqId(requestId)) return null;
+  const res = await db.execute(
+    sql`SELECT ${ITEM_SELECT} FROM faq_items
+         WHERE organization_id = ${organizationId}
+           AND index_request_id = ${requestId}
+           AND index_state = 'pending'
+           FOR UPDATE`,
+  );
+  return toItemRow(res.rows[0]);
+}
+
+/**
+ * Up to `limit` items, of any organization, whose request was sent before
+ * `before` and still has no result, oldest first, their rows locked until
+ * the caller's transaction ends. Rows another transaction holds are skipped,
+ * so two sweeps never take the same item. The only read here that is not of
+ * one organization: the sweep is the platform's; what it writes afterwards
+ * is scoped by each row's organization.
+ */
+export async function lockDueFaqIndexItems(
+  db: FaqDbOrTx,
+  before: Date,
+  limit: number,
+): Promise<FaqItemRow[]> {
+  const res = await db.execute(
+    sql`SELECT ${ITEM_SELECT} FROM faq_items
+         WHERE index_state = 'pending'
+           AND (index_requested_at IS NULL
+                OR index_requested_at < ${before.toISOString()}::timestamptz)
+         ORDER BY index_requested_at NULLS FIRST, id
+         LIMIT ${limit}
+           FOR UPDATE SKIP LOCKED`,
+  );
+  return res.rows.map(toItemRow).filter((row): row is FaqItemRow => row !== null);
+}
+
+/**
+ * The organization's next `limit` items by id, after `afterId` (from the
+ * first one when null), their rows locked until the caller's transaction
+ * ends.
+ */
+export async function lockFaqItemsBlock(
+  db: FaqDbOrTx,
+  organizationId: string,
+  afterId: string | null,
+  limit: number,
+): Promise<FaqItemRow[]> {
+  const after = afterId === null ? sql`` : sql` AND id > ${afterId}`;
+  const res = await db.execute(
+    sql`SELECT ${ITEM_SELECT} FROM faq_items
+         WHERE organization_id = ${organizationId}${after}
+         ORDER BY id
+         LIMIT ${limit}
+           FOR UPDATE`,
+  );
+  return res.rows.map(toItemRow).filter((row): row is FaqItemRow => row !== null);
+}
+
+/** The published version of each of these items that has one, by item id. */
+export async function publishedFaqVersionsOf(
+  db: FaqDbOrTx,
+  itemIds: readonly string[],
+): Promise<Map<string, FaqVersionRow>> {
+  const found = new Map<string, FaqVersionRow>();
+  if (itemIds.length === 0) return found;
+  const res = await db.execute(
+    sql`SELECT ${VERSION_SELECT} FROM faq_item_versions
+         WHERE item_id = ANY(${uuidArray(itemIds)}) AND state = 'published'`,
+  );
+  for (const row of res.rows) {
+    const version = toVersionRow(row);
+    if (version) found.set(version.item_id, version);
+  }
+  return found;
+}
+
+/**
+ * The ids of the organization's items the search copy should hold (not
+ * archived, with a published version), by id, at most `limit`.
+ */
+export async function listFaqIndexKeepIds(
+  db: FaqDbOrTx,
+  organizationId: string,
+  limit: number,
+): Promise<string[]> {
+  const res = await db.execute(
+    sql`SELECT i.id
+          FROM faq_items i
+          JOIN faq_item_versions v
+            ON v.item_id = i.id AND v.organization_id = i.organization_id
+           AND v.state = 'published'
+         WHERE i.organization_id = ${organizationId}
+           AND i.archived_at IS NULL
+         ORDER BY i.id
+         LIMIT ${limit}`,
+  );
+  return res.rows.map((row) => String((row as Raw)["id"]));
+}
+
+/** Whether the organization exists. */
+export async function faqOrganizationExists(
+  db: FaqDbOrTx,
+  organizationId: string,
+): Promise<boolean> {
+  if (!isFaqId(organizationId)) return false;
+  const res = await db.execute(sql`SELECT 1 AS ok FROM organizations WHERE id = ${organizationId}`);
+  return res.rows.length > 0;
+}
+
+// ----- Unanswered searches -----
+
+/**
+ * Puts searches that found nothing in the waiting line, one `waiting` row
+ * each, in one statement. An empty list sends nothing to the database.
+ *
+ * The text of a search is customer speech and travels as a query parameter:
+ * a caller that logs a failure of this write logs its SQLSTATE, never the
+ * error itself.
+ */
+export async function insertFaqUnanswered(
+  db: FaqDbOrTx,
+  rows: readonly FaqUnansweredInsert[],
+): Promise<void> {
+  if (rows.length === 0) return;
+  const values = rows.map(
+    (r) =>
+      sql`(${r.id}, ${r.organizationId}, ${r.executionId}, ${r.conversationId}, ${r.mode},
+           ${r.queryText}, ${r.bestScore}, 'waiting')`,
+  );
+  await db.execute(
+    sql`INSERT INTO faq_unanswered
+          (id, organization_id, execution_id, conversation_id, mode, query_text, best_score,
+           status)
+        VALUES ${sql.join(values, sql`, `)}`,
+  );
+}
+
+/**
+ * Erases the text of the searches, of any organization, that have waited
+ * since before `before`: in one statement each becomes `expired`, loses its
+ * text and records when (`now`). A `waiting` row always has its text, so the
+ * status and the text change together. Returns how many were erased.
+ */
+export async function expireFaqUnanswered(db: FaqDbOrTx, before: Date, now: Date): Promise<number> {
+  const res = await db.execute(
+    sql`WITH erased AS (
+          UPDATE faq_unanswered
+             SET status = 'expired', query_text = NULL,
+                 text_erased_at = ${now.toISOString()}::timestamptz
+           WHERE status = 'waiting'
+             AND created_at < ${before.toISOString()}::timestamptz
+       RETURNING 1)
+        SELECT count(*)::int AS n FROM erased`,
+  );
+  return Number((res.rows[0] as { n: number } | undefined)?.n ?? 0);
 }

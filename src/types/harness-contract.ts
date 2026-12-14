@@ -616,7 +616,10 @@ export interface components {
                  * @description Sem trecho relevante ou com a busca indisponível: `answer` roda o
                  *     agente sem trechos; `handoff` passa a conversa para uma pessoa
                  *     (`strategy: request-human`, `handoff_reason` `no_knowledge_match`
-                 *     ou `knowledge_unavailable`).
+                 *     ou `knowledge_unavailable`). Um terceiro motivo não depende
+                 *     desta regra: `sensitive_topic` (1.3.0), quando a busca acha um
+                 *     item marcado como sensível. Os três estão em
+                 *     `CompletePayload.handoff_reason`.
                  * @default answer
                  * @enum {string}
                  */
@@ -786,7 +789,8 @@ export interface components {
          *     `buildCompletePayload` (`src/integration/bevox-callback.ts`) que
          *     sempre preenche defaults seguros (`sentiment: "neutral"`,
          *     `strategy: "direct"`, `usage: {0, 0}`). `proposals` é incluído
-         *     apenas quando não vazio.
+         *     apenas quando não vazio. `knowledge_gaps` (1.3.0) é opcional: um
+         *     `/complete` sem ele continua válido.
          */
         CompletePayload: {
             /**
@@ -822,9 +826,17 @@ export interface components {
              */
             strategy: "direct" | "react" | "plan-execute" | "rewoo" | "workflow" | "request-human" | "failed" | "aborted_timeout" | "aborted_cost";
             /**
-             * @description Motivo do pedido de atendimento humano, como o agente informou na
-             *     tool `request-human`. Opcional. Presente apenas com
-             *     `strategy: "request-human"`.
+             * @description Motivo do pedido de atendimento humano. Opcional. Presente apenas
+             *     com `strategy: "request-human"`. É o texto que o agente informou
+             *     na tool `request-human` ou um dos motivos fixos que o próprio
+             *     harness escreve:
+             *     - `no_knowledge_match` — a consulta à base de um perfil não achou
+             *       trecho relevante e `on_no_match` é `handoff`
+             *     - `knowledge_unavailable` — a consulta à base de um perfil não
+             *       pôde ser feita e `on_no_match` é `handoff`
+             *     - `sensitive_topic` — a busca achou um item marcado como sensível
+             *       (1.3.0): o harness passa a conversa para uma pessoa e envia
+             *       `response_text` vazia
              * @example Cliente pediu para falar com uma pessoa sobre um reembolso.
              */
             handoff_reason?: string;
@@ -867,6 +879,38 @@ export interface components {
             } & {
                 [key: string]: unknown;
             })[];
+            /**
+             * @description Buscas na base de conhecimento que não acharam nada durante esta
+             *     execução, até 5 (1.3.0). Opcional: o campo fica ausente quando
+             *     nenhuma busca ficou sem resultado, e nunca é enviado com os
+             *     desfechos de falha (`strategy` `failed`, `aborted_timeout` ou
+             *     `aborted_cost`).
+             *
+             *     O texto de `query` é fala do cliente. Quem consome deve tratá-lo
+             *     como tal: não o gravar em log.
+             */
+            knowledge_gaps?: {
+                /**
+                 * @description De onde veio a busca:
+                 *     - `auto` — a consulta automática de um perfil de agente
+                 *       (`knowledge.mode: auto`)
+                 *     - `tool` — uma chamada da ferramenta `search-faq`
+                 * @example tool
+                 * @enum {string}
+                 */
+                mode: "auto" | "tool";
+                /**
+                 * @description Texto buscado, até 1000 caracteres. É fala do cliente.
+                 * @example Vocês aceitam cartão de crédito?
+                 */
+                query: string;
+                /**
+                 * @description Melhor pontuação de semelhança que a busca viu, ou `null`
+                 *     quando ela não viu nenhuma.
+                 * @example 0.41
+                 */
+                best_score: number | null;
+            }[];
         };
         /**
          * @description Definição de uma ferramenta disponível no `ToolRegistry` do harness.
@@ -1371,7 +1415,7 @@ export interface components {
             version: string;
             /**
              * @description Versão deste contrato que a instância implementa (`info.version`).
-             * @example 1.2.0
+             * @example 1.3.0
              */
             contract_version: string;
             /**
@@ -1386,6 +1430,226 @@ export interface components {
              * @example 2026-12-09T14:05:15.000Z
              */
             beat_at: string;
+        };
+        /**
+         * @description Dado do job que o backend põe na fila `bevox.knowledge.requests` (ver
+         *     "Filas de conhecimento" na descrição geral). Não é corpo de rota
+         *     HTTP. O nome do job é o `kind`. Objeto fechado: uma chave fora
+         *     destas quatro torna o pedido inválido.
+         */
+        KnowledgeRequest: {
+            /**
+             * Format: uuid
+             * @description Identificador do pedido, escolhido pelo backend. Volta igual no
+             *     `KnowledgeResult`.
+             * @example 5d1c9e2a-3b4f-4a6d-8c7e-9f0a1b2c3d4e
+             */
+            request_id: string;
+            /**
+             * Format: uuid
+             * @description Organização do pedido. É o único identificador de tenant.
+             * @example 9b2e7c3a-4d5e-6f70-8192-a3b4c5d6e7f8
+             */
+            organization_id: string;
+            /**
+             * @description O que fazer na cópia de busca:
+             *     - `index.upsert` — criar ou atualizar o documento de um item
+             *     - `index.delete` — apagar o documento de um item
+             *     - `index.reconcile` — apagar os documentos `faq` da organização
+             *       que não estão na lista `keep` e esquecer a `revision` guardada
+             *       dos que ficam
+             * @example index.upsert
+             * @enum {string}
+             */
+            kind: "index.upsert" | "index.delete" | "index.reconcile";
+            /**
+             * @description Conteúdo do pedido, no formato do `kind`: `index.upsert` leva
+             *     `KnowledgeIndexUpsertPayload`, `index.delete` leva
+             *     `KnowledgeIndexDeletePayload` e `index.reconcile` leva
+             *     `KnowledgeIndexReconcilePayload`. O payload de outro `kind` torna
+             *     o pedido inválido.
+             */
+            payload: components["schemas"]["KnowledgeIndexUpsertPayload"] | components["schemas"]["KnowledgeIndexDeletePayload"] | components["schemas"]["KnowledgeIndexReconcilePayload"];
+        };
+        /**
+         * @description `payload` de um pedido `index.upsert`: o conteúdo publicado de um
+         *     item de FAQ, e mais nada. O harness o guarda como o documento do
+         *     item na cópia de busca (fonte `faq`, id externo igual a `item_id`).
+         *     Todos os campos são obrigatórios.
+         */
+        KnowledgeIndexUpsertPayload: {
+            /**
+             * Format: uuid
+             * @description Identificador do item no backend.
+             * @example 2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b
+             */
+            item_id: string;
+            /**
+             * Format: uuid
+             * @description Identificador da versão publicada do item.
+             * @example 7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a
+             */
+            version_id: string;
+            /**
+             * @description Revisão do item no backend quando o pedido foi criado: um inteiro,
+             *     a partir de 1, que o backend aumenta a cada escrita no item. Um
+             *     pedido com `revision` menor que a que a cópia de busca já guarda
+             *     para o item não muda nada (`applied: false` no resultado).
+             * @example 3
+             */
+            revision: number;
+            /**
+             * @description Pergunta do item, de 1 a 500 caracteres.
+             * @example Qual é o horário de atendimento?
+             */
+            question: string;
+            /**
+             * @description Resposta do item, de 1 a 4000 caracteres.
+             * @example Atendemos de segunda a sexta, das 9h às 18h.
+             */
+            answer: string;
+            /**
+             * @description Palavras-chave do item, até 20. A lista pode vir vazia.
+             * @example [
+             *       "horário",
+             *       "atendimento"
+             *     ]
+             */
+            keywords: string[];
+            /**
+             * @description Categoria do item, de 1 a 80 caracteres, ou `null` quando ele não tem categoria.
+             * @example Atendimento
+             */
+            category: string | null;
+            /**
+             * @description Item marcado como sensível. Quando a busca acha um item assim, o
+             *     harness passa a conversa para uma pessoa (`handoff_reason`
+             *     `sensitive_topic` em `CompletePayload`).
+             * @example false
+             */
+            sensitive: boolean;
+        };
+        /**
+         * @description `payload` de um pedido `index.delete`: o item cujo documento sai da
+         *     cópia de busca, e a revisão dele. O harness guarda essa revisão para
+         *     recusar um `index.upsert` mais antigo que chegue depois.
+         */
+        KnowledgeIndexDeletePayload: {
+            /**
+             * Format: uuid
+             * @description Identificador do item no backend.
+             * @example 2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b
+             */
+            item_id: string;
+            /**
+             * @description Revisão do item no backend quando o pedido foi criado: um inteiro,
+             *     a partir de 1, que o backend aumenta a cada escrita no item. Um
+             *     pedido com `revision` menor que a que a cópia de busca já guarda
+             *     para o item não muda nada (`applied: false` no resultado).
+             * @example 4
+             */
+            revision: number;
+        };
+        /**
+         * @description `payload` de um pedido `index.reconcile`: os itens que ficam. Todo
+         *     outro documento `faq` da organização é apagado, e a `revision`
+         *     guardada dos itens que ficam é esquecida: os `index.upsert` enviados
+         *     depois sempre são aplicados.
+         */
+        KnowledgeIndexReconcilePayload: {
+            /**
+             * @description Identificadores dos itens que devem ficar, até 2000. Uma lista
+             *     vazia apaga todos os documentos `faq` da organização.
+             * @example [
+             *       "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b"
+             *     ]
+             */
+            keep: string[];
+        };
+        /**
+         * @description Dado do job que o harness põe na fila `bevox.knowledge.results`, um
+         *     para cada pedido que ele terminou (ver "Filas de conhecimento" na
+         *     descrição geral). Não é corpo de rota HTTP. `done` leva `result` e
+         *     nunca `error`; `failed` leva `error` e nunca `result`.
+         */
+        KnowledgeResult: {
+            /**
+             * Format: uuid
+             * @description O `request_id` do pedido.
+             * @example 5d1c9e2a-3b4f-4a6d-8c7e-9f0a1b2c3d4e
+             */
+            request_id: string;
+            /**
+             * Format: uuid
+             * @description A `organization_id` do pedido.
+             * @example 9b2e7c3a-4d5e-6f70-8192-a3b4c5d6e7f8
+             */
+            organization_id: string;
+            /**
+             * @description O `kind` do pedido.
+             * @example index.upsert
+             * @enum {string}
+             */
+            kind: "index.upsert" | "index.delete" | "index.reconcile";
+            /**
+             * @description - `done` — o pedido foi atendido
+             *     - `failed` — o pedido não foi atendido e o harness não vai tentar
+             *       de novo
+             * @example done
+             * @enum {string}
+             */
+            status: "done" | "failed";
+            /**
+             * @description O que foi feito. Presente só com `status: done`. Os campos são os
+             *     do `kind`:
+             *     - `index.upsert` — `item_id` (uuid), `version_id` (uuid),
+             *       `chunks` (inteiro, 0 ou mais: os trechos que o documento do
+             *       item tem depois do pedido), `reembedded` (booleano: os vetores
+             *       do item foram calculados de novo) e `applied` (booleano)
+             *     - `index.delete` — `item_id` (uuid), `deleted` (booleano: havia
+             *       conteúdo indexado e ele saiu) e `applied` (booleano)
+             *     - `index.reconcile` — `deleted` (inteiro, 0 ou mais: quantos
+             *       documentos foram apagados)
+             *
+             *     `applied: false` quer dizer que a cópia de busca já guarda uma
+             *     `revision` mais nova do item e que nada mudou. Ainda é um
+             *     resultado `done`.
+             *
+             *     O objeto é aberto: uma versão futura pode acrescentar um campo.
+             *     Nunca leva o conteúdo do item.
+             * @example {
+             *       "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+             *       "version_id": "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a",
+             *       "chunks": 1,
+             *       "reembedded": true,
+             *       "applied": true
+             *     }
+             */
+            result?: {
+                [key: string]: unknown;
+            };
+            /**
+             * @description Por que o pedido falhou. Presente só com `status: failed`. Um
+             *     código curto e uma frase fixa: nunca o conteúdo do item.
+             */
+            error?: {
+                /**
+                 * @description - `invalid_payload` — o pedido está fora do formato de
+                 *       `KnowledgeRequest`
+                 *     - `embedding_failed` — o cálculo dos vetores do item falhou
+                 *     - `store_failed` — a operação na cópia de busca (gravar ou
+                 *       apagar) falhou
+                 *     - `internal` — outro erro do harness
+                 * @example embedding_failed
+                 * @enum {string}
+                 */
+                code: "invalid_payload" | "embedding_failed" | "store_failed" | "internal";
+                /**
+                 * @description Frase fixa do harness para o código, de 1 a 200 caracteres.
+                 * @example The embedding could not be computed.
+                 */
+                message: string;
+            };
         };
         /** @description Formato padrão de resposta de erro. */
         ErrorResponse: {

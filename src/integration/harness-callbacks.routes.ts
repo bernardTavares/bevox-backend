@@ -13,11 +13,12 @@
  * guard, but the inference/proposal/SSE work is deferred to Marco 2.
  */
 
-import type { FastifyInstance, FastifyPluginAsync } from "fastify";
+import type { FastifyBaseLogger, FastifyInstance, FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 
 import { completeErrorSummary } from "@/modules/executions/attempts.js";
 import { resolveComplete } from "@/modules/executions/complete-service.js";
+import { recordUnanswered } from "@/modules/faq/unanswered.js";
 import { releaseGuardAndPromote } from "@/modules/orchestration/guard.js";
 import { getRedis } from "@/lib/redis.js";
 import { publishRealtime } from "@/modules/realtime/publish.js";
@@ -32,6 +33,7 @@ import { sqlStateOf } from "@/shared/sqlstate.js";
 
 import {
   CompleteCallbackSchema,
+  parseKnowledgeGaps,
   StatusCallbackSchema,
   StreamCallbackSchema,
   TracesCallbackSchema,
@@ -39,6 +41,7 @@ import {
 } from "./harness-callbacks.schema.js";
 import {
   applyStatusTransition,
+  type ExecutionRow,
   findExecution,
   findExecutionContext,
   finalizeCompletion,
@@ -79,6 +82,45 @@ async function handoffDeadLetteredConversation(executionId: string): Promise<voi
     action: "conversation.handoff_execution_failed",
     reason: "dead_letter",
   });
+}
+
+/**
+ * Puts the searches of the knowledge base that found nothing during the
+ * execution (`knowledge_gaps` of /complete, harness contract 1.3.0) in the
+ * FAQ's waiting line, under the organization and the conversation of the
+ * execution (never an organization named in the body).
+ *
+ * Best effort, and it never rejects: whatever the field holds and whatever
+ * the database does, the answer of the callback stays the same. The field is
+ * read item by item (`parseKnowledgeGaps`); with no valid item, nothing is
+ * read or written.
+ *
+ * The text of a search is customer speech. It goes to the waiting line and
+ * nowhere else: not to `result_payload`, not to the audit trail, not to a
+ * log line. A failure here is logged by its SQLSTATE only: a query error
+ * carries the query parameters.
+ */
+async function storeKnowledgeGaps(
+  log: FastifyBaseLogger,
+  execution: ExecutionRow,
+  rawGaps: unknown,
+): Promise<void> {
+  try {
+    const gaps = parseKnowledgeGaps(rawGaps);
+    if (gaps.length === 0) return;
+    const context = await findExecutionContext(execution.id);
+    await recordUnanswered({
+      organizationId: execution.organization_id,
+      executionId: execution.id,
+      conversationId: context?.conversation_id ?? null,
+      gaps,
+    });
+  } catch (err) {
+    log.error(
+      { execution_id: execution.id, sqlstate: sqlStateOf(err) },
+      "complete: storing the unanswered searches failed",
+    );
+  }
 }
 
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
@@ -306,6 +348,12 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
           strategy: body.strategy,
         },
       });
+
+      // Last, once the callback's own work is done: the searches that found
+      // nothing go to the FAQ's waiting line. Nothing here changes the answer
+      // below. `knowledge_gaps` is read here and only here: `resultPayload`
+      // and the audit event above are built field by field and never carry it.
+      await storeKnowledgeGaps(req.log, existing, body.knowledge_gaps);
 
       return reply.status(200).send({ ok: true, status: outcome.finalStatus });
     },

@@ -4,7 +4,7 @@
  *   /api/v1/organizations/{organization_id}/faq/items            GET, POST
  *   /api/v1/organizations/{organization_id}/faq/items/{item_id}  GET, PATCH
  *   …/items/{item_id}/submit, /return-to-draft, /discard-change,
- *   /publish, /archive, /unarchive                               POST
+ *   /publish, /archive, /unarchive, /resync                      POST
  *   …/items/{item_id}/versions                                   GET
  *   …/items/import, …/items/bulk                                 POST
  *   …/categories, …/summary                                      GET
@@ -22,6 +22,11 @@
  * ephemeral ports and drives the server through `app.inject`. Each case makes
  * its own organizations; afterwards every FAQ row, audit event, user, partner
  * row and Redis key is removed and the environment restored.
+ *
+ * The synchronization of the search copy is on, as by default: publishing and
+ * archiving put a request on the knowledge queue of this Redis, which nobody
+ * consumes here, so a published item stays `pending` in `index`. What happens
+ * to the requests is checked in test/integration/faq-index-sync.test.ts.
  *
  * Logs: the app logs at trace level into an in-memory stream (pino's stream
  * symbol on the root logger, which every child logger inherits), so a case
@@ -64,6 +69,12 @@ const ENV_KEYS = [
   "PARTNER_RATE_LIMIT_PER_MINUTE",
   "FAQ_MAX_ITEMS_PER_ORGANIZATION",
   "FAQ_IMPORT_MAX_ITEMS",
+  // Left unset: the synchronization of the search copy runs with its defaults.
+  "FAQ_INDEX_ENABLED",
+  "FAQ_INDEX_RETRY_SECONDS",
+  "FAQ_INDEX_MAX_ATTEMPTS",
+  "KNOWLEDGE_REQUESTS_QUEUE_NAME",
+  "KNOWLEDGE_RESULTS_QUEUE_NAME",
 ] as const;
 
 const faqUrl = (organizationId: string, path = "") =>
@@ -91,10 +102,22 @@ interface FaqItemBody {
   revision: number;
   published: FaqVersionBody | null;
   pending: FaqVersionBody | null;
+  index: {
+    state: string;
+    indexed_version_id: string | null;
+    indexed_at: string | null;
+    error: string | null;
+  };
   archived_at: string | null;
 }
 interface PageBody {
-  data: Array<{ id: string; status: string; question: string; category: string | null }>;
+  data: Array<{
+    id: string;
+    status: string;
+    question: string;
+    category: string | null;
+    index_state: string;
+  }>;
   pagination: { page: number; per_page: number; total: number; total_pages: number };
 }
 interface ErrorBody {
@@ -377,6 +400,8 @@ function sample(
   if (route.path === "/items/bulk") {
     return { url, body: { action: "submit", items: [{ item_id: newId(), base_revision: 1 }] } };
   }
+  // A resync takes no field.
+  if (route.path.endsWith("/resync")) return { url, body: {} };
   return { url, body: { base_revision: 1 } };
 }
 
@@ -398,6 +423,13 @@ describe("a Bevox login", () => {
       published: null,
     });
     expect(created.pending).toMatchObject({ number: 1, state: "draft", question: QUESTION });
+    // A draft was never sent to the search copy.
+    expect(created.index).toEqual({
+      state: "not_indexed",
+      indexed_version_id: null,
+      indexed_at: null,
+      error: null,
+    });
 
     const edited = itemOf(
       await write("PATCH", itemUrl(org, created.id), me, {
@@ -433,13 +465,20 @@ describe("a Bevox login", () => {
       expect(published).toMatchObject({ status: "published", has_pending_change: false });
       expect(published.published).toMatchObject({ state: "published", answer: ANSWER });
       expect(published.pending).toBeNull();
+      // Sent to the search copy; the answer has not come back.
+      expect(published.index).toEqual({
+        state: "pending",
+        indexed_version_id: null,
+        indexed_at: null,
+        error: null,
+      });
     });
   }
 
   it("a professional_viewer gets 403 on every route", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "professional_viewer");
-    expect(routes).toHaveLength(15);
+    expect(routes).toHaveLength(16);
     for (const route of routes) {
       const { url, body } = sample(route, org);
       const res = await call(
@@ -699,6 +738,12 @@ describe("reads", () => {
 
     const all = (await call("GET", faqUrl(org, "/items"), me)).json() as PageBody;
     expect(all.pagination).toEqual({ page: 1, per_page: 20, total: 3, total_pages: 1 });
+    // Nothing was published: nothing was sent to the search copy.
+    expect(all.data.map((i) => i.index_state)).toEqual([
+      "not_indexed",
+      "not_indexed",
+      "not_indexed",
+    ]);
 
     const inReview = (
       await call("GET", faqUrl(org, "/items?status=in_review"), me)
@@ -760,7 +805,14 @@ describe("reads", () => {
       archived: 0,
       with_pending_change: 1,
       pending_in_review: 0,
+      // The published item was sent to the search copy; nobody answers here.
+      index_pending: 1,
+      index_failed: 0,
+      unanswered_waiting: 0,
     });
+
+    const rows = (await call("GET", faqUrl(org, "/items?status=published"), me)).json() as PageBody;
+    expect(rows.data.map((i) => [i.id, i.index_state])).toEqual([[item.id, "pending"]]);
   });
 });
 

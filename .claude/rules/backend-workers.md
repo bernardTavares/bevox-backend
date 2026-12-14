@@ -35,6 +35,14 @@ priority: 1
 - Falha de envio ou de publicação nunca interrompe a avaliação. O log leva ids, tipo da regra, canal e o código curto do erro; nunca token, segredo, URL ou nome de organização.
 - Todo horário gravado ou comparado vem do relógio injetado (`deps.now()`), não do relógio do banco.
 
+## Filas de conhecimento e varredura da FAQ
+
+- `bevox.knowledge.results` (nome em `KNOWLEDGE_RESULTS_QUEUE_NAME`): o worker chama `handleKnowledgeResult` com concorrência 1. Resultado velho (o `request_id` não é o do item) ou fora do formato **conclui** o job, sem nova tentativa; só erro inesperado (banco fora) falha o job para o BullMQ tentar de novo. O erro relançado leva só a classe e o código do original: o texto de um erro de banco pode carregar parâmetros.
+- `bevox.faq.sweep`: agenda de id fixo `faq-sweep`, a cada 60 s, handler `handleFaqSweep` → `runFaqSweep(new Date())`. Lotes com `FOR UPDATE SKIP LOCKED`, para dois processos de worker não reenviarem o mesmo item.
+- O backend **produz** em `bevox.knowledge.requests` (`getKnowledgeRequestsQueue()` em `src/lib/queues.ts`): 3 tentativas, espera exponencial a partir de 5 s, 1 h de retenção no sucesso e 24 h na falha; `index.reconcile` vai com 1 tentativa. O `jobId` é o id do pedido.
+- Um `reconcile` confirmado (`done`) dispara um segundo envio dos itens da organização, registrado em `info` com ids e contagem. Não acontece em `reconcile` com falha nem com `FAQ_INDEX_ENABLED=false`.
+- Nenhuma linha de log desses handlers leva pergunta, resposta, palavra-gatilho, categoria ou texto de busca. Só ids, tipo, estado, contagens e código.
+
 ## Schema versionado
 
 - Payload schema versionado em `src/integration/harness-dispatch.schema.ts`
