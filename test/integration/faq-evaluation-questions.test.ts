@@ -527,6 +527,13 @@ async function publishItem(
   return transition(organizationId, created, "publish");
 }
 
+/**
+ * A transition of an item, as the login unless said otherwise. A publication
+ * carries `confirm_evaluation`: once the organization has a test question in
+ * use, publishing a change that no review round evaluated asks for it. What
+ * is asked and when is not this file's: it is checked in
+ * test/integration/faq-evaluation-review.test.ts.
+ */
 async function transition(
   organizationId: string,
   item: Pick<FaqItemBody, "id" | "revision">,
@@ -536,6 +543,7 @@ async function transition(
   return itemOf(
     await write("POST", orgUrl(organizationId, `/items/${item.id}/${action}`), headers, {
       base_revision: item.revision,
+      ...(action === "publish" ? { confirm_evaluation: true } : {}),
     }),
   );
 }
@@ -555,6 +563,8 @@ async function publishItemAsStaff(
   return itemOf(
     await call("POST", staffUrl(organizationId, `/items/${created.id}/publish`), staff("admin"), {
       base_revision: created.revision,
+      // As `transition`: the organization may have a test question in use by now.
+      confirm_evaluation: true,
       reason: REASON,
     }),
   );
@@ -2108,11 +2118,17 @@ describe("an item that came from use, published for the first time", () => {
       reason: REASON,
     });
     expect(res.statusCode, res.body).toBe(200);
+    // The first publication put a test question in use: the second one, of a
+    // change no review round evaluated, is confirmed.
     const bulk = await write("POST", orgUrl(org, "/items/bulk"), login(org), {
       action: "publish",
       items: [{ item_id: inBulk.id, base_revision: inBulk.revision }],
+      confirm_evaluation: true,
     });
     expect(bulk.statusCode, bulk.body).toBe(200);
+    expect((bulk.json() as { results: Array<{ ok: boolean }> }).results.map((r) => r.ok)).toEqual([
+      true,
+    ]);
 
     const rows = await questionRows(org);
     expect(rows.map((row) => row.item_id).sort()).toEqual([byStaff.id, inBulk.id].sort());

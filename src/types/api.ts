@@ -7120,6 +7120,13 @@ export interface paths {
          * Submit a FAQ item's pending draft for review
          * @description Moves the pending draft to `in_review`. `base_revision` is the item's `revision` the
          *     caller read. Recorded as `faq.item_submitted`.
+         *     After the submit a review round of the FAQ evaluation is started for the change, by the
+         *     caller: the test questions are answered again with the change laid over what is
+         *     published, and the version shows it (`evaluation`). A round that cannot be started
+         *     never fails the submit: the version is then left with no round. No round is made when
+         *     the organization has no test question in use; nor with the requests that call a
+         *     language model turned off or past the organization's review rounds of the day, and the
+         *     version then says why (`skip`). A version in review cannot be saved.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, the person only when it was given the `faq`
          *     module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -7219,6 +7226,8 @@ export interface paths {
          * Return a FAQ item in review to draft
          * @description Moves the pending version in review back to `draft`. `base_revision` is the item's
          *     `revision` the caller read. Recorded as `faq.item_returned_to_draft`.
+         *     It clears the evaluation the version recorded when it was sent to review: the round that
+         *     was running ends by itself, and submitting again starts another.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, the person only when it was given the `faq`
          *     module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -7419,6 +7428,17 @@ export interface paths {
          * @description Publishes the pending version; the version published before is superseded. The AI uses
          *     only the published version. `base_revision` is the item's `revision` the caller read.
          *     Recorded as `faq.item_published`.
+         *     The evaluation of the change may ask for a confirmation first. Nothing is asked when
+         *     the requests that call a language model are turned off, nor when the organization has
+         *     no test question in use. Otherwise the review round of the version being published
+         *     decides: `running` (still on its way), `failed` (it ended with no result), `worse` (it
+         *     shows questions that passed before and fail with the change) and `missing` (the change
+         *     has no round) are refused with 409 `FAQ_EVALUATION_CONFIRMATION_REQUIRED` unless the
+         *     body carries `confirm_evaluation: true`; a round that is done with nothing worse asks
+         *     for nothing. A confirmed publication records what was confirmed in its audit event
+         *     (`evaluation`, with the questions that got worse). When the round measured exactly what
+         *     is published afterwards (it carried this change alone, and nothing else was published
+         *     since it was asked for), its results become the last results of the test questions.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `admin` or above, the person only when it was given the `faq` module;
          *     and the partner with its key, which reaches every FAQ route. With the partner key, the
@@ -7443,7 +7463,7 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["FaqBaseRevision"];
+                    "application/json": components["schemas"]["FaqPublishRequest"];
                 };
             };
             responses: {
@@ -7486,7 +7506,12 @@ export interface paths {
                 /**
                  * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
                  *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
-                 *     action; FAQ_ANSWER_REQUIRED: the pending version has no answer
+                 *     action; FAQ_ANSWER_REQUIRED: the pending version has no answer;
+                 *     FAQ_EVALUATION_CONFIRMATION_REQUIRED: the evaluation of the change asks for a
+                 *     confirmation, and the body does not carry `confirm_evaluation: true`. Its `details`
+                 *     are a `FaqEvaluationConfirmation`: `state`, `run_id`, `worsened_count` and
+                 *     `question_ids`, ids and counts only. It comes after the other three, and nothing was
+                 *     written.
                  */
                 409: {
                     headers: {
@@ -8010,8 +8035,16 @@ export interface paths {
          * @description Applies `submit`, `publish` or `archive` to 1 to 500 items, each with the revision the
          *     caller read, in the order given, each in its own transaction and with its own audit
          *     event. An item's refusal (`FAQ_VERSION_CONFLICT`, `FAQ_INVALID_STATE`,
-         *     `FAQ_ANSWER_REQUIRED`, `NOT_FOUND`) becomes that item's result and the others go on.
+         *     `FAQ_ANSWER_REQUIRED`, `FAQ_EVALUATION_CONFIRMATION_REQUIRED`, `NOT_FOUND`) becomes
+         *     that item's result and the others go on.
          *     `publish` and `archive` need the role `admin` or above.
+         *     A bulk `publish` takes `confirm_evaluation` for every item of the request, as the
+         *     publication of one item does; without it, an item whose evaluation asks for a
+         *     confirmation is refused with `FAQ_EVALUATION_CONFIRMATION_REQUIRED` and its result says
+         *     what to confirm (`evaluation`). With another action `confirm_evaluation` is refused
+         *     (400). A bulk `submit` starts the review rounds of the changes it sent to review after
+         *     the whole batch: one round for every 50 changes that were submitted, in the order of
+         *     the request. A round that cannot be started never fails the request.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, the person only when it was given the `faq`
          *     module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -9621,6 +9654,13 @@ export interface paths {
          * Submit a FAQ item's pending draft for review (bevox_admin, bevox_support)
          * @description Moves the pending draft to `in_review`. `base_revision` is the item's `revision` the
          *     caller read. Recorded as `faq.item_submitted`.
+         *     After the submit a review round of the FAQ evaluation is started for the change, by the
+         *     caller: the test questions are answered again with the change laid over what is
+         *     published, and the version shows it (`evaluation`). A round that cannot be started
+         *     never fails the submit: the version is then left with no round. No round is made when
+         *     the organization has no test question in use; nor with the requests that call a
+         *     language model turned off or past the organization's review rounds of the day, and the
+         *     version then says why (`skip`). A version in review cannot be saved.
          *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
          *     body carries `reason` next to the route's own fields; the reason is required and
          *     recorded with the change in the organization's audit trail, with the action prefixed
@@ -9714,6 +9754,8 @@ export interface paths {
          * Return a FAQ item in review to draft (bevox_admin, bevox_support)
          * @description Moves the pending version in review back to `draft`. `base_revision` is the item's
          *     `revision` the caller read. Recorded as `faq.item_returned_to_draft`.
+         *     It clears the evaluation the version recorded when it was sent to review: the round that
+         *     was running ends by itself, and submitting again starts another.
          *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
          *     body carries `reason` next to the route's own fields; the reason is required and
          *     recorded with the change in the organization's audit trail, with the action prefixed
@@ -9902,6 +9944,17 @@ export interface paths {
          * @description Publishes the pending version; the version published before is superseded. The AI uses
          *     only the published version. `base_revision` is the item's `revision` the caller read.
          *     Recorded as `faq.item_published`.
+         *     The evaluation of the change may ask for a confirmation first. Nothing is asked when
+         *     the requests that call a language model are turned off, nor when the organization has
+         *     no test question in use. Otherwise the review round of the version being published
+         *     decides: `running` (still on its way), `failed` (it ended with no result), `worse` (it
+         *     shows questions that passed before and fail with the change) and `missing` (the change
+         *     has no round) are refused with 409 `FAQ_EVALUATION_CONFIRMATION_REQUIRED` unless the
+         *     body carries `confirm_evaluation: true`; a round that is done with nothing worse asks
+         *     for nothing. A confirmed publication records what was confirmed in its audit event
+         *     (`evaluation`, with the questions that got worse). When the round measured exactly what
+         *     is published afterwards (it carried this change alone, and nothing else was published
+         *     since it was asked for), its results become the last results of the test questions.
          *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
          *     body carries `reason` next to the route's own fields; the reason is required and
          *     recorded with the change in the organization's audit trail, with the action prefixed
@@ -9922,7 +9975,7 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["FaqStaffBaseRevision"];
+                    "application/json": components["schemas"]["FaqStaffPublishRequest"];
                 };
             };
             responses: {
@@ -9964,7 +10017,12 @@ export interface paths {
                 /**
                  * @description FAQ_VERSION_CONFLICT: `base_revision` is not the item's revision
                  *     (`details.current_revision`); FAQ_INVALID_STATE: the item's state does not allow the
-                 *     action; FAQ_ANSWER_REQUIRED: the pending version has no answer
+                 *     action; FAQ_ANSWER_REQUIRED: the pending version has no answer;
+                 *     FAQ_EVALUATION_CONFIRMATION_REQUIRED: the evaluation of the change asks for a
+                 *     confirmation, and the body does not carry `confirm_evaluation: true`. Its `details`
+                 *     are a `FaqEvaluationConfirmation`: `state`, `run_id`, `worsened_count` and
+                 *     `question_ids`, ids and counts only. It comes after the other three, and nothing was
+                 *     written.
                  */
                 409: {
                     headers: {
@@ -10445,8 +10503,16 @@ export interface paths {
          * @description Applies `submit`, `publish` or `archive` to 1 to 500 items, each with the revision the
          *     caller read, in the order given, each in its own transaction and with its own audit
          *     event. An item's refusal (`FAQ_VERSION_CONFLICT`, `FAQ_INVALID_STATE`,
-         *     `FAQ_ANSWER_REQUIRED`, `NOT_FOUND`) becomes that item's result and the others go on.
+         *     `FAQ_ANSWER_REQUIRED`, `FAQ_EVALUATION_CONFIRMATION_REQUIRED`, `NOT_FOUND`) becomes
+         *     that item's result and the others go on.
          *     `publish` and `archive` need the role `admin` or above.
+         *     A bulk `publish` takes `confirm_evaluation` for every item of the request, as the
+         *     publication of one item does; without it, an item whose evaluation asks for a
+         *     confirmation is refused with `FAQ_EVALUATION_CONFIRMATION_REQUIRED` and its result says
+         *     what to confirm (`evaluation`). With another action `confirm_evaluation` is refused
+         *     (400). A bulk `submit` starts the review rounds of the changes it sent to review after
+         *     the whole batch: one round for every 50 changes that were submitted, in the order of
+         *     the request. A round that cannot be started never fails the request.
          *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
          *     body carries `reason` next to the route's own fields; the reason is required and
          *     recorded with the change in the organization's audit trail, with the action prefixed
@@ -11725,6 +11791,7 @@ export interface components {
                  * @example FAQ_AI_DISABLED
                  * @example FAQ_EVALUATION_QUESTION_EXISTS
                  * @example FAQ_EVALUATION_QUESTION_LIMIT
+                 * @example FAQ_EVALUATION_CONFIRMATION_REQUIRED
                  */
                 code: string;
                 message: string;
@@ -12948,6 +13015,52 @@ export interface components {
              *     was saved since (saving a version's text clears its validation).
              */
             validation: components["schemas"]["FaqVersionValidation"] | null;
+            /**
+             * @description The evaluation of the change this version is, made when it was
+             *     sent to review; null when the version has neither a round nor a
+             *     reason no round was made (it was never sent to review, the
+             *     organization had no test question in use, or it was returned to
+             *     draft since: a return to draft clears it).
+             */
+            evaluation: components["schemas"]["FaqVersionEvaluation"] | null;
+        };
+        /**
+         * @description The evaluation of a change sent to review: a review round of the FAQ
+         *     evaluation answers the test questions again with the change laid over
+         *     what the organization has published, and the version records that
+         *     round. `state`: `running`, the round is on its way; `done`, it ended
+         *     with a result; `failed`, it ended with none (see `error_code`);
+         *     `skipped`, no round was made, and `skip` says why: `limit`, the
+         *     organization had its review rounds of the day, or `ai_disabled`, the
+         *     requests that call a language model were turned off. `skip` is null
+         *     when a round was made. `run_id` is the round, read at
+         *     `…/evaluation/runs/{run_id}`; null when there is none. `error_code`
+         *     is the code of a round that failed, as a round shows it (`timeout`:
+         *     no result came by the deadline; `not_queued`: the round never reached
+         *     the queue); null otherwise. The six counts are the totals of the
+         *     round, as a round shows them, and null unless `state` is `done`:
+         *     `worsened_count` is how many questions passed before the round and
+         *     fail with the change. Counts and codes only: never a text. It is
+         *     written without a change of the item's `revision` or `updated_at`. A
+         *     version in review cannot be saved, so its round is always of the text
+         *     in review. A published version keeps the evaluation it was published
+         *     with.
+         */
+        FaqVersionEvaluation: {
+            /** @enum {string} */
+            state: "running" | "done" | "failed" | "skipped";
+            /** @enum {string|null} */
+            skip: "limit" | "ai_disabled" | null;
+            /** Format: uuid */
+            run_id: string | null;
+            /** @enum {string|null} */
+            error_code: "invalid_payload" | "embedding_failed" | "store_failed" | "internal" | "llm_failed" | "llm_invalid_output" | "timeout" | "not_queued" | null;
+            evaluated_count: number | null;
+            passed_before: number | null;
+            measured_before: number | null;
+            passed_after: number | null;
+            measured_after: number | null;
+            worsened_count: number | null;
         };
         /**
          * @description What a validation of a version against the published items concluded
@@ -13410,6 +13523,19 @@ export interface components {
             base_revision: number;
         };
         /**
+         * @description The body of a publication: the item's revision the caller read, and
+         *     whether the caller confirms a publication that the evaluation of the
+         *     change asks to be confirmed. Without `confirm_evaluation: true` such
+         *     a publication is refused with 409
+         *     `FAQ_EVALUATION_CONFIRMATION_REQUIRED`; `false` is the same as
+         *     leaving it out, and it is ignored when nothing needs confirming.
+         */
+        FaqPublishRequest: {
+            base_revision: number;
+            /** @description Publish although the evaluation of the change asks for a confirmation. */
+            confirm_evaluation?: boolean;
+        };
+        /**
          * @description An import, in one of two formats.
          *     `csv`: `content` is the text; its first record is the header, with
          *     the columns `question` (required), `answer`, `category`, `keywords`
@@ -13446,7 +13572,13 @@ export interface components {
                 error: string | null;
             }[];
         };
-        /** @description One action for 1 to 500 items, each with the revision the caller read; no item twice. */
+        /**
+         * @description One action for 1 to 500 items, each with the revision the caller
+         *     read; no item twice. `confirm_evaluation` goes only with the action
+         *     `publish`, and confirms the publication of every item of the request,
+         *     as on the publication of one item; with another action it is refused
+         *     (400), whatever its value.
+         */
         FaqBulkRequest: {
             /** @enum {string} */
             action: "submit" | "publish" | "archive";
@@ -13455,6 +13587,11 @@ export interface components {
                 item_id: string;
                 base_revision: number;
             }[];
+            /**
+             * @description With `publish`: publish every item although the evaluation of its
+             *     change asks for a confirmation.
+             */
+            confirm_evaluation?: boolean;
         };
         FaqBulkResult: {
             /** @description One per item, in the order given. */
@@ -13466,7 +13603,36 @@ export interface components {
                 error_code: string | null;
                 /** @description The item's new revision when it was changed; null otherwise. */
                 revision: number | null;
+                /**
+                 * @description What the item's publication asks to be confirmed, when it
+                 *     was refused with `FAQ_EVALUATION_CONFIRMATION_REQUIRED`;
+                 *     null for every other result.
+                 */
+                evaluation: components["schemas"]["FaqEvaluationConfirmation"] | null;
             }[];
+        };
+        /**
+         * @description What a publication asks to be confirmed: the `details` of the error
+         *     `FAQ_EVALUATION_CONFIRMATION_REQUIRED`, and what a bulk publish says
+         *     of an item it refused with that code. `state`, of the review round of
+         *     the change being published: `running`, it is still on its way;
+         *     `failed`, it ended with no result; `worse`, it shows questions that
+         *     passed before and fail with the change; `missing`, the change has no
+         *     round (it was never sent to review, or no round was made when it
+         *     was). `run_id` is that round; null for `missing`. `worsened_count` is
+         *     how many questions got worse; 0 unless `state` is `worse`.
+         *     `question_ids` are those questions, in their own order (the oldest
+         *     first), at most 50; empty unless `state` is `worse`. Ids and counts
+         *     only: the questions are read at `…/evaluation/questions`, and what
+         *     the round measured of each at `…/evaluation/runs/{run_id}`.
+         */
+        FaqEvaluationConfirmation: {
+            /** @enum {string} */
+            state: "running" | "failed" | "worse" | "missing";
+            /** Format: uuid */
+            run_id: string | null;
+            worsened_count: number;
+            question_ids: string[];
         };
         /**
          * @description The body of a resync: no field. The body may be `{}` or absent (an
@@ -13515,6 +13681,14 @@ export interface components {
             /** @description Why. Trimmed; blank is refused. Recorded with the change. */
             reason: string;
         };
+        /** @description `FaqPublishRequest`, with the staff member's reason. */
+        FaqStaffPublishRequest: {
+            base_revision: number;
+            /** @description Publish although the evaluation of the change asks for a confirmation. */
+            confirm_evaluation?: boolean;
+            /** @description Why. Trimmed; blank is refused. Recorded with the change. */
+            reason: string;
+        };
         /** @description `FaqImportRequest`, with the staff member's reason, in either format. */
         FaqStaffImportRequest: {
             /** @enum {string} */
@@ -13529,7 +13703,11 @@ export interface components {
             /** @description Why. Trimmed; blank is refused. Recorded with the import. */
             reason: string;
         };
-        /** @description `FaqBulkRequest`, with the staff member's reason, recorded with each item's change. */
+        /**
+         * @description `FaqBulkRequest`, with the staff member's reason, recorded with each
+         *     item's change. `confirm_evaluation` goes only with the action
+         *     `publish`, as there.
+         */
         FaqStaffBulkRequest: {
             /** @enum {string} */
             action: "submit" | "publish" | "archive";
@@ -13538,6 +13716,11 @@ export interface components {
                 item_id: string;
                 base_revision: number;
             }[];
+            /**
+             * @description With `publish`: publish every item although the evaluation of its
+             *     change asks for a confirmation.
+             */
+            confirm_evaluation?: boolean;
             /** @description Why. Trimmed; blank is refused. Recorded with each item's change. */
             reason: string;
         };

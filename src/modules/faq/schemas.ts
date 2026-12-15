@@ -10,13 +10,17 @@
  *  - `faqItemPatchSchema`: a save, with `base_revision` and at least one
  *    field; `answer: null` and `category: null` clear the field.
  *  - `faqBaseRevisionSchema`: the body of a transition, `{ base_revision }`.
+ *  - `faqPublishSchema`: the body of a publication, `base_revision` and the
+ *    optional `confirm_evaluation`. Only a publication takes it: on any
+ *    other transition it is an unknown key.
  *  - `faqListQuerySchema`: the list's filters and its order (not strict:
  *    `page` and `per_page` sit next to them and go through the pagination
  *    schema).
  *  - `faqImportSchema`: an import, a CSV text or a list of items (each
  *    line is judged in `import.ts` with `faqItemCreateSchema`).
  *  - `faqBulkSchema`: a bulk action, 1 to 500 items with their
- *    `base_revision`, no item twice.
+ *    `base_revision`, no item twice; `confirm_evaluation`, for every item of
+ *    the request, only with the action `publish`.
  *  - `faqResyncSchema`: the body of a resync (of one item, or of the whole
  *    organization): no field.
  *  - `faqAiSuggestAnswerSchema`: the question to suggest an answer for, with
@@ -55,8 +59,10 @@ import { errors } from "@/shared/errors.js";
 import {
   itemConfidence,
   questionExpects,
+  versionEvaluation,
   type FaqEvaluatedItem,
   type FaqItemConfidence,
+  type FaqPublishRefusal,
 } from "./evaluation-policy.js";
 import type {
   FaqEvaluationQuestionRow,
@@ -71,6 +77,7 @@ import type {
   FaqItemView,
   FaqSummaryCounts,
   FaqVersionRow,
+  FaqVersionView,
 } from "./repository.js";
 
 export const FAQ_QUESTION_MAX = 500;
@@ -119,6 +126,9 @@ const EVALUATION_RESULT_FILTERS = ["passed", "failed", "unmeasured"] as const;
 const EVALUATION_MODES = ["full", "review"] as const;
 const EVALUATION_TRIGGERS = ["requested", "generator", "submit"] as const;
 const EVALUATION_HANDOFF_CAUSES = ["no_match", "sensitive"] as const;
+const EVALUATION_SKIPS = ["limit", "ai_disabled"] as const;
+const VERSION_EVALUATION_STATES = ["running", "done", "failed", "skipped"] as const;
+const PUBLISH_GATE_STATES = ["running", "failed", "worse", "missing"] as const;
 
 /** The lowest and the highest percentage `confidence_below` takes. */
 export const FAQ_CONFIDENCE_BELOW_MIN = 1;
@@ -174,6 +184,19 @@ export const faqBaseRevisionSchema = z.strictObject({ base_revision: baseRevisio
 export type FaqBaseRevisionRequest = z.infer<typeof faqBaseRevisionSchema>;
 
 /**
+ * The body of a publication: the item's revision the caller read, and
+ * whether the caller confirms a publication that the evaluation of the
+ * change asks to be confirmed (its round shows a question got worse, failed,
+ * is still running or never ran). `false` is the same as leaving it out, and
+ * it is ignored when nothing needs confirming.
+ */
+export const faqPublishSchema = z.strictObject({
+  base_revision: baseRevisionField,
+  confirm_evaluation: z.boolean().optional(),
+});
+export type FaqPublishRequest = z.infer<typeof faqPublishSchema>;
+
+/**
  * A whole number of a query string (digits only), or the value it was
  * already read as, from `min` to `max`.
  */
@@ -223,17 +246,28 @@ export type FaqBulkAction = (typeof FAQ_BULK_ACTIONS)[number];
 /** How many items one bulk action may name. */
 export const FAQ_BULK_MAX = 500;
 
-/** A bulk action: the action, and each item with the revision the caller read. */
-export const faqBulkSchema = z.strictObject({
-  action: z.enum(FAQ_BULK_ACTIONS),
-  items: z
-    .array(z.strictObject({ item_id: z.string().uuid(), base_revision: baseRevisionField }))
-    .min(1)
-    .max(FAQ_BULK_MAX)
-    .refine((items) => new Set(items.map((i) => i.item_id.toLowerCase())).size === items.length, {
-      message: "must not repeat an item_id",
-    }),
-});
+/**
+ * A bulk action: the action, and each item with the revision the caller
+ * read. `confirm_evaluation` confirms the publication of every item of the
+ * request, as on the publication of one item: it goes only with the action
+ * `publish`, and with any other it is refused, whatever its value.
+ */
+export const faqBulkSchema = z
+  .strictObject({
+    action: z.enum(FAQ_BULK_ACTIONS),
+    items: z
+      .array(z.strictObject({ item_id: z.string().uuid(), base_revision: baseRevisionField }))
+      .min(1)
+      .max(FAQ_BULK_MAX)
+      .refine((items) => new Set(items.map((i) => i.item_id.toLowerCase())).size === items.length, {
+        message: "must not repeat an item_id",
+      }),
+    confirm_evaluation: z.boolean().optional(),
+  })
+  .refine((body) => body.confirm_evaluation === undefined || body.action === "publish", {
+    path: ["confirm_evaluation"],
+    message: "only with the action publish",
+  });
 export type FaqBulkRequest = z.infer<typeof faqBulkSchema>;
 
 /**
@@ -419,6 +453,27 @@ export const FaqVersionValidationSchema = z.strictObject({
 });
 export type FaqVersionValidation = z.infer<typeof FaqVersionValidationSchema>;
 
+/**
+ * The evaluation of the change a version is, as the version shows it: where
+ * it stands (`running` while its round is on its way, `done`, `failed`, or
+ * `skipped` when no round was made), why none was made (`skip`), the round,
+ * the code of the round's request when it failed, and the totals of the
+ * round, null unless it is `done`. Counts and codes: never a text.
+ */
+export const FaqVersionEvaluationSchema = z.strictObject({
+  state: z.enum(VERSION_EVALUATION_STATES),
+  skip: z.enum(EVALUATION_SKIPS).nullable(),
+  run_id: z.string().uuid().nullable(),
+  error_code: z.enum(AI_ERRORS).nullable(),
+  evaluated_count: z.number().int().nullable(),
+  passed_before: z.number().int().nullable(),
+  measured_before: z.number().int().nullable(),
+  passed_after: z.number().int().nullable(),
+  measured_after: z.number().int().nullable(),
+  worsened_count: z.number().int().nullable(),
+});
+export type FaqVersionEvaluationShown = z.infer<typeof FaqVersionEvaluationSchema>;
+
 export const FaqVersionSchema = z.strictObject({
   id: z.string().uuid(),
   number: z.number().int(),
@@ -435,6 +490,8 @@ export const FaqVersionSchema = z.strictObject({
   published_at: isoDate.nullable(),
   /** Null when the version was never validated, or was saved since. */
   validation: FaqVersionValidationSchema.nullable(),
+  /** Null when the version has neither a round nor a reason no round was made. */
+  evaluation: FaqVersionEvaluationSchema.nullable(),
 });
 export type FaqVersion = z.infer<typeof FaqVersionSchema>;
 
@@ -795,6 +852,25 @@ export const FaqImportResultSchema = z.strictObject({
 });
 export type FaqImportResult = z.infer<typeof FaqImportResultSchema>;
 
+/**
+ * What a publication asks to be confirmed: the details of
+ * `FAQ_EVALUATION_CONFIRMATION_REQUIRED`, and what a bulk publish says of an
+ * item it refused with that code. `state`: the round of the change is still
+ * on its way (`running`), ended with no result (`failed`), shows a question
+ * that got worse (`worse`), or never ran (`missing`). Ids and counts: never
+ * a text.
+ */
+export const FaqEvaluationConfirmationSchema = z.strictObject({
+  state: z.enum(PUBLISH_GATE_STATES),
+  /** The round of the change; null when it has none. */
+  run_id: z.string().uuid().nullable(),
+  /** The questions that passed before the round and fail in it; 0 unless `worse`. */
+  worsened_count: z.number().int(),
+  /** Those questions, at most fifty; empty unless `worse`. */
+  question_ids: z.array(z.string().uuid()),
+});
+export type FaqEvaluationConfirmation = z.infer<typeof FaqEvaluationConfirmationSchema>;
+
 export const FaqBulkResultSchema = z.strictObject({
   results: z.array(
     z.strictObject({
@@ -802,6 +878,8 @@ export const FaqBulkResultSchema = z.strictObject({
       ok: z.boolean(),
       error_code: z.string().nullable(),
       revision: z.number().int().nullable(),
+      /** Null but for an item refused with `FAQ_EVALUATION_CONFIRMATION_REQUIRED`. */
+      evaluation: FaqEvaluationConfirmationSchema.nullable(),
     }),
   ),
 });
@@ -871,7 +949,25 @@ function validationOf(row: FaqVersionRow): unknown {
   };
 }
 
-export function toFaqVersion(row: FaqVersionRow): FaqVersion {
+/** What a version shows of its evaluation, with only its declared keys; null when there is none. */
+function versionEvaluationOf(row: FaqVersionView): unknown {
+  const shown = versionEvaluation({ skip: row.evaluation_skip, round: row.evaluation_run });
+  if (shown === null) return null;
+  return {
+    state: shown.state,
+    skip: shown.skip,
+    run_id: shown.run_id,
+    error_code: shown.error_code,
+    evaluated_count: shown.evaluated_count,
+    passed_before: shown.passed_before,
+    measured_before: shown.measured_before,
+    passed_after: shown.passed_after,
+    measured_after: shown.measured_after,
+    worsened_count: shown.worsened_count,
+  };
+}
+
+export function toFaqVersion(row: FaqVersionView): FaqVersion {
   return parseOrFault(
     FaqVersionSchema,
     {
@@ -889,6 +985,7 @@ export function toFaqVersion(row: FaqVersionRow): FaqVersion {
       submitted_at: iso(row.submitted_at),
       published_at: iso(row.published_at),
       validation: validationOf(row),
+      evaluation: versionEvaluationOf(row),
     },
     "version",
   );
@@ -1059,7 +1156,7 @@ export function toFaqItemPage(
   );
 }
 
-export function toFaqVersionList(rows: readonly FaqVersionRow[]): FaqVersionList {
+export function toFaqVersionList(rows: readonly FaqVersionView[]): FaqVersionList {
   return { versions: rows.map(toFaqVersion) };
 }
 
@@ -1090,12 +1187,32 @@ export function toFaqImportResult(result: {
   );
 }
 
+/**
+ * What a refused publication asks to be confirmed, from the details of its
+ * refusal (`FAQ_EVALUATION_CONFIRMATION_REQUIRED`), with only its declared
+ * keys. Details of another shape are a server fault.
+ */
+export function toFaqPublishRefusal(details: unknown): FaqPublishRefusal {
+  const said = objectOf(details);
+  return parseOrFault(
+    FaqEvaluationConfirmationSchema,
+    {
+      state: said["state"],
+      run_id: said["run_id"],
+      worsened_count: said["worsened_count"],
+      question_ids: said["question_ids"],
+    },
+    "publication refusal",
+  );
+}
+
 export function toFaqBulkResult(result: {
   results: ReadonlyArray<{
     item_id: string;
     ok: boolean;
     error_code: string | null;
     revision: number | null;
+    evaluation: FaqPublishRefusal | null;
   }>;
 }): FaqBulkResult {
   return parseOrFault(
@@ -1106,6 +1223,7 @@ export function toFaqBulkResult(result: {
         ok: r.ok,
         error_code: r.error_code,
         revision: r.revision,
+        evaluation: r.evaluation === null ? null : toFaqPublishRefusal(r.evaluation),
       })),
     },
     "bulk result",

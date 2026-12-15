@@ -36,6 +36,12 @@
  *  - `startGeneratorRound`: the system asks for a full round, after a
  *    generation that added questions. It counts against no limit, and says
  *    what happened instead of refusing.
+ *  - `startReviewRound`: a change was sent to review, and a review round
+ *    evaluates it laid over what is published. Several may be on their way
+ *    at once. It is held to a limit of its own, of review rounds in a day;
+ *    at that limit, and with these requests turned off, no round is made and
+ *    the versions record why. It says what happened instead of refusing
+ *    (`evaluation-review.ts` calls it after the commit of a submit).
  *  - `startTriage`, `startDueTriages`: the system asks, and nobody waits.
  *    An organization has at most one triage on its way: two searches that
  *    ask the same new thing must not become two candidates. In one
@@ -138,7 +144,12 @@ import { errors } from "@/shared/errors.js";
 import { logger } from "@/shared/logger.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
-import type { FaqEvaluationMode, FaqEvaluationTrigger } from "./evaluation-policy.js";
+import type {
+  FaqEvaluationMode,
+  FaqEvaluationSkip,
+  FaqEvaluationTrigger,
+  FaqReviewChange,
+} from "./evaluation-policy.js";
 import {
   applyGeneratedQuestions,
   prepareGeneration,
@@ -150,12 +161,16 @@ import {
   checkEvaluationResult,
   fullRoundQuestions,
   prepareEvaluationRound,
+  reviewRoundQuestions,
   type FaqEvaluationApplied,
   type FaqEvaluationRoundRefusal,
   type FaqEvaluationRunRow,
   type FaqRoundQuestion,
 } from "./evaluation-runs.js";
-import { countFaqEvaluationRunsInWindow } from "./evaluation.repository.js";
+import {
+  countActiveFaqEvaluationQuestions,
+  countFaqEvaluationRunsInWindow,
+} from "./evaluation.repository.js";
 import {
   cutText,
   FAQ_AI_ASKED_KINDS,
@@ -179,8 +194,10 @@ import {
   listFaqActiveServices,
   listFaqTriageDueOrganizations,
   lockFaqOrganization,
+  lockFaqReviewChanges,
   readFaqItem,
   readFaqOrganizationLocale,
+  setFaqVersionEvaluation,
   writeFaqVersionValidation,
   type FaqAiRequestRow,
   type FaqAuthorRef,
@@ -423,14 +440,9 @@ interface AiWindowCount {
   now: Date;
 }
 
-/**
- * What the module needs to know of one kind of request. `R` is its result,
- * and `A` what applying a done one hands back.
- */
-interface AiKindSpec<R, A extends object = Json> {
-  /** The kind on the queue. */
-  wire: KnowledgeAiRequestKind;
-  /** How many of the kind an organization may have in one window, and the window. */
+/** A limit an organization is held to: how many in one window, and what counts against it. */
+interface AiLimit {
+  /** How many an organization may have in one window, and the window. */
   limit(): number;
   windowSeconds: number;
   /**
@@ -439,6 +451,15 @@ interface AiKindSpec<R, A extends object = Json> {
    * inside the window (`countFaqAiRequestsInWindow`).
    */
   countInWindow?(tx: FaqDbOrTx, organizationId: string): Promise<AiWindowCount>;
+}
+
+/**
+ * What the module needs to know of one kind of request: its limit, and the
+ * rest. `R` is its result, and `A` what applying a done one hands back.
+ */
+interface AiKindSpec<R, A extends object = Json> extends AiLimit {
+  /** The kind on the queue. */
+  wire: KnowledgeAiRequestKind;
   /** How long a result is awaited. */
   timeoutSeconds(): number;
   /** The job options, without the `jobId` (always the request id). */
@@ -592,7 +613,8 @@ const AI_KINDS: {
     // One entry per question of the round, none twice, and a full round
     // evaluates them all: known only with the round's row in hand.
     agrees: (tx, request, result) => checkEvaluationResult(tx, request, result),
-    // The rows of the round take the result, and the questions their last one.
+    // The rows of the round take the result and, of a full round, the
+    // questions their last one.
     afterDone: (tx, request, result) => applyEvaluationResult(tx, request, result),
   },
 };
@@ -637,21 +659,21 @@ interface AiSubject {
 }
 
 /**
- * Whether one more request of the kind fits the organization's limit, read
- * in the transaction that would open it: what counts against the limit is
- * what the kind says (`countInWindow`), or every request of the kind the
+ * Whether one more request of the kind fits a limit of the organization,
+ * read in the transaction that would open it: what counts against the limit
+ * is what the limit says (`countInWindow`), or every request of the kind the
  * organization made inside the window.
  */
-async function limitVerdict<R, A extends object>(
+async function limitVerdict(
   tx: FaqDbOrTx,
   kind: FaqAiKind,
-  spec: AiKindSpec<R, A>,
+  limit: AiLimit,
   organizationId: string,
 ): Promise<ReturnType<typeof aiRequestLimit>> {
-  const window = spec.countInWindow
-    ? await spec.countInWindow(tx, organizationId)
-    : await countFaqAiRequestsInWindow(tx, organizationId, kind, spec.windowSeconds);
-  return aiRequestLimit({ ...window, limit: spec.limit(), windowSeconds: spec.windowSeconds });
+  const window = limit.countInWindow
+    ? await limit.countInWindow(tx, organizationId)
+    : await countFaqAiRequestsInWindow(tx, organizationId, kind, limit.windowSeconds);
+  return aiRequestLimit({ ...window, limit: limit.limit(), windowSeconds: limit.windowSeconds });
 }
 
 /**
@@ -952,24 +974,65 @@ interface EvaluationRoundOpening {
   /** What made the round run. */
   trigger: FaqEvaluationTrigger;
   requestedBy: FaqAuthorRef;
-  /** Whether the round counts against the limit of its kind and is stopped by it. */
-  limited: boolean;
-  /** Reads what the round asks, in the transaction that opens it. */
-  questions(tx: FaqDbOrTx): Promise<FaqRoundQuestion[]>;
+  /**
+   * Reads what the round asks, in the transaction that opens it; a review
+   * round is handed the changes it carries.
+   */
+  questions(tx: FaqDbOrTx, changes: readonly FaqReviewChange[]): Promise<FaqRoundQuestion[]>;
+  /** What only a review round has; absent for a full round. */
+  review?: {
+    /** Reads again, locked, the changes the round is for: the ones still in review. */
+    changes(tx: FaqDbOrTx): Promise<FaqReviewChange[]>;
+    /** What a round stopped by its limit leaves on its versions, in the same transaction. */
+    limited(tx: FaqDbOrTx): Promise<void>;
+    /** Records the round on the version of each change it carries. */
+    attached(tx: FaqDbOrTx, runId: string, changes: readonly FaqReviewChange[]): Promise<void>;
+  };
+}
+
+/** The limit of the review rounds: how many an organization may have in a day, whatever made them run. */
+const REVIEW_ROUND_LIMIT: AiLimit = {
+  limit: () => env().FAQ_AI_EVALUATION_REVIEW_PER_DAY,
+  windowSeconds: FAQ_AI_EVALUATION_WINDOW_SECONDS,
+  // Every review round counts, whatever its trigger and whatever became of it.
+  countInWindow: (tx, organizationId) =>
+    countFaqEvaluationRunsInWindow(tx, organizationId, {
+      mode: "review",
+      windowSeconds: FAQ_AI_EVALUATION_WINDOW_SECONDS,
+    }),
+};
+
+/**
+ * The limit a round is held to, by the kind of round it is; null when it is
+ * held to none.
+ *
+ * | The round                         | Its limit                                    |
+ * |-----------------------------------|----------------------------------------------|
+ * | full, a person asked for it       | `FAQ_AI_EVALUATION_FULL_PER_DAY`, of such rounds |
+ * | review                            | `FAQ_AI_EVALUATION_REVIEW_PER_DAY`, of review rounds |
+ * | full, started after a generation  | none                                         |
+ */
+function evaluationRoundLimit(
+  mode: FaqEvaluationMode,
+  trigger: FaqEvaluationTrigger,
+): AiLimit | null {
+  if (mode === "review") return REVIEW_ROUND_LIMIT;
+  return trigger === "requested" ? AI_KINDS.evaluation : null;
 }
 
 /**
  * What became of an attempt to open a round:
  *
  *  - `started`: the round was opened and its job is on the batch queue;
- *  - `limit`: the organization asked for as many rounds as it may;
- *  - `evaluation_running`, `no_questions`, `agent_config_invalid`: what
- *    `prepareEvaluationRound` refuses with. No row was written;
+ *  - `limit`: the organization had as many rounds of that kind as it may;
+ *  - `evaluation_running`, `no_changes`, `no_questions`,
+ *    `agent_config_invalid`: what `prepareEvaluationRound` refuses with. No
+ *    row was written;
  *  - `not_queued`: the round was opened and its job could not be queued; its
  *    request is closed as `failed`.
  */
 type EvaluationRoundStart =
-  | { started: true; run: FaqEvaluationRunRow }
+  | { started: true; run: FaqEvaluationRunRow; changes: number }
   | { started: false; reason: "limit"; retryAfterSeconds: number }
   | { started: false; reason: FaqEvaluationRoundRefusal }
   | { started: false; reason: "not_queued"; request_id: string };
@@ -978,7 +1041,14 @@ type EvaluationRoundStart =
 type EvaluationRoundOpened =
   | { reason: "limit"; retryAfterSeconds: number }
   | { reason: FaqEvaluationRoundRefusal }
-  | { reason: null; row: FaqAiRequestRow; request: KnowledgeRequest; run: FaqEvaluationRunRow };
+  | {
+      reason: null;
+      row: FaqAiRequestRow;
+      request: KnowledgeRequest;
+      run: FaqEvaluationRunRow;
+      /** The changes the round carries; 0 for a full round. */
+      changes: number;
+    };
 
 /**
  * What an execution dispatch of the organization carries as its agent
@@ -1006,11 +1076,15 @@ async function roundAgentConfig(organizationId: string): Promise<AgentConfigWire
  * organization's lock must not wait for a second connection.
  *
  * Then, in one transaction, under the organization's FAQ lock: the limit of
- * the kind, when the round counts against it; then what
- * `prepareEvaluationRound` does (the round already on its way, the content
- * version, the questions, the agent configuration); then the request row,
- * `queued`, by whoever asked, about no item and no version; then the round
- * and the rows of its questions (`opened`). A refusal writes no row.
+ * the kind of round (`evaluationRoundLimit`), when it has one; then what
+ * `prepareEvaluationRound` does (the round already on its way, the changes
+ * of a review round, the content version, the questions, the agent
+ * configuration); then the request row, `queued`, by whoever asked, about no
+ * item and no version, but for a review round of exactly one change, which
+ * is about that change's item and version; then the round and the rows of
+ * its questions (`opened`). A refusal writes no row; a review round stopped
+ * by its limit leaves on its versions why no round was made
+ * (`review.limited`), in that same transaction.
  *
  * After the commit the job goes on the batch queue, with the bounded wait
  * every knowledge request has; one that cannot be queued leaves the request
@@ -1032,10 +1106,13 @@ async function openEvaluationRound(
     if (!(await lockFaqOrganization(tx, organizationId))) {
       throw errors.notFound("Organization", organizationId);
     }
-    if (v.limited) {
-      const verdict = await limitVerdict(tx, "evaluation", spec, organizationId);
-      if (!verdict.allowed)
+    const limit = evaluationRoundLimit(v.mode, v.trigger);
+    if (limit !== null) {
+      const verdict = await limitVerdict(tx, "evaluation", limit, organizationId);
+      if (!verdict.allowed) {
+        if (v.review) await v.review.limited(tx);
         return { reason: "limit", retryAfterSeconds: verdict.retryAfterSeconds };
+      }
     }
     const prepared = await prepareEvaluationRound(tx, organizationId, {
       mode: v.mode,
@@ -1043,6 +1120,7 @@ async function openEvaluationRound(
       locale,
       agentConfig,
       questions: v.questions,
+      ...(v.review ? { review: { changes: v.review.changes, attached: v.review.attached } } : {}),
     });
     if (!prepared.ready) return { reason: prepared.reason };
 
@@ -1052,9 +1130,19 @@ async function openEvaluationRound(
       spec,
       organizationId,
       v.requestedBy,
-      { itemId: null, versionId: null, payload: prepared.payload },
+      {
+        itemId: prepared.about.itemId,
+        versionId: prepared.about.versionId,
+        payload: prepared.payload,
+      },
     );
-    return { reason: null, row, request, run: await prepared.opened(row) };
+    return {
+      reason: null,
+      row,
+      request,
+      run: await prepared.opened(row),
+      changes: prepared.changes.length,
+    };
   });
 
   if (opened.reason === "limit") {
@@ -1064,7 +1152,7 @@ async function openEvaluationRound(
   if (!(await queueAiRequest(spec, opened.row, opened.request))) {
     return { started: false, reason: "not_queued", request_id: opened.row.id };
   }
-  return { started: true, run: opened.run };
+  return { started: true, run: opened.run, changes: opened.changes };
 }
 
 /**
@@ -1106,7 +1194,6 @@ export async function requestEvaluationRun(
     mode: "full",
     trigger: "requested",
     requestedBy: faqAuthorRef(caller.author),
-    limited: true,
     questions: (tx) => fullRoundQuestions(tx, organizationId),
   });
   if (start.started) return start.run;
@@ -1115,6 +1202,8 @@ export async function requestEvaluationRun(
       throw errors.rateLimited(start.retryAfterSeconds, AI_KINDS.evaluation.scope);
     case "evaluation_running":
       throw errors.faqEvaluationRunning();
+    case "no_changes":
+      throw errors.internal("faq evaluation: a full round was held to changes it does not have");
     case "no_questions":
       throw errors.faqEvaluationNoQuestions();
     case "agent_config_invalid":
@@ -1141,9 +1230,12 @@ export type GeneratorRoundStart =
   | { started: true; run_id: string }
   | {
       started: false;
-      reason: "disabled" | FaqEvaluationRoundRefusal;
+      reason: "disabled" | FullRoundRefusal;
     }
   | { started: false; reason: "not_queued"; request_id: string };
+
+/** Why a full round is not opened: it has no changes to be left without. */
+type FullRoundRefusal = Exclude<FaqEvaluationRoundRefusal, "no_changes">;
 
 /**
  * Starts a full evaluation round for the organization, by the system, after
@@ -1162,7 +1254,7 @@ export async function startGeneratorRound(organizationId: string): Promise<Gener
     kind: AI_KINDS.evaluation.wire,
     trigger: "generator" satisfies FaqEvaluationTrigger,
   };
-  const skipped = (reason: "disabled" | FaqEvaluationRoundRefusal): GeneratorRoundStart => {
+  const skipped = (reason: "disabled" | FullRoundRefusal): GeneratorRoundStart => {
     logger().info(
       { ...ids, reason },
       "faq evaluation: the round after a generation was not started",
@@ -1175,7 +1267,6 @@ export async function startGeneratorRound(organizationId: string): Promise<Gener
     mode: "full",
     trigger: "generator",
     requestedBy: SYSTEM_REF,
-    limited: false,
     questions: (tx) => fullRoundQuestions(tx, organizationId),
   });
   if (start.started) {
@@ -1194,6 +1285,140 @@ export async function startGeneratorRound(organizationId: string): Promise<Gener
   if (start.reason === "not_queued") return start;
   if (start.reason === "limit") {
     throw errors.internal("faq evaluation: a round of the system was held to a limit");
+  }
+  if (start.reason === "no_changes") {
+    throw errors.internal("faq evaluation: a full round was held to changes it does not have");
+  }
+  return skipped(start.reason);
+}
+
+// ----- The review round of a change -----
+
+/**
+ * What became of the round of the changes a submit sent to review:
+ *
+ *  - `started`: a review round was opened and its job is on the batch queue;
+ *    the version of each change it carries records it;
+ *  - `disabled`: the requests that call a model are turned off; each version
+ *    records `ai_disabled`;
+ *  - `limit`: the organization had its day's review rounds; each version
+ *    still in review records `limit`;
+ *  - `no_questions`: the organization has no test question in use; nothing
+ *    is recorded;
+ *  - `no_changes`: none of the versions is still in review with an answer,
+ *    of an item that is not archived, in a form the contract takes; nothing
+ *    is recorded;
+ *  - `agent_config_invalid`: the agent profiles stored for the organization
+ *    are not valid; nothing is recorded;
+ *  - `not_queued`: the round was opened and its job could not be queued; its
+ *    request is closed as `failed`, and the versions keep the round.
+ */
+export type ReviewRoundStart =
+  | { started: true; run_id: string }
+  | { started: false; reason: ReviewRoundSkip }
+  | { started: false; reason: "not_queued"; request_id: string };
+
+/** Why no review round was opened. A full round on its way is not among them: it holds none back. */
+type ReviewRoundSkip =
+  | "disabled"
+  | "limit"
+  | Exclude<FaqEvaluationRoundRefusal, "evaluation_running">;
+
+/**
+ * Starts the review round of changes that were sent to review: at most as
+ * many as one request carries, by whoever submitted them. Each is evaluated
+ * laid over what the organization has published, in the harness's memory.
+ * Nobody waits for it: it says what happened and never refuses.
+ *
+ * With the requests that call a model turned off there is no round, and each
+ * version records why (`ai_disabled`). With no test question in use nothing
+ * happens at all, and nothing more is read: not even the organization's
+ * agent configuration, a read that creates its row when it has none. That
+ * look is made before the transaction; the transaction reads the questions
+ * again, under the lock.
+ *
+ * Otherwise `openEvaluationRound` opens it: under the organization's FAQ
+ * lock, the day's limit of review rounds first (at the limit each version
+ * still in review records `limit`); then the versions are read again,
+ * locked; then the content version, the questions with the changes on top,
+ * and the rows. A review round does not hold a full round back, and is not
+ * held back by one.
+ *
+ * What a version records of its evaluation (`setFaqVersionEvaluation`) is
+ * not a write of content: the item's `revision` and `updated_at` stay.
+ *
+ * What happened is said in one line, with ids and counts and never a text.
+ * An unexpected error (the database is down) is thrown, with nothing opened:
+ * the caller, which must not fail a submit, catches it.
+ */
+export async function startReviewRound(
+  organizationId: string,
+  v: { requestedBy: FaqAuthorRef; versionIds: readonly string[] },
+): Promise<ReviewRoundStart> {
+  const ids = {
+    organization_id: organizationId,
+    kind: AI_KINDS.evaluation.wire,
+    mode: "review" satisfies FaqEvaluationMode,
+    trigger: "submit" satisfies FaqEvaluationTrigger,
+  };
+  const versionIds = [...v.versionIds];
+  const record = async (db: FaqDbOrTx, skip: FaqEvaluationSkip): Promise<void> => {
+    await setFaqVersionEvaluation(db, { organizationId, versionIds, runId: null, skip });
+  };
+  const skipped = (reason: ReviewRoundSkip): ReviewRoundStart => {
+    const line = [
+      { ...ids, changes: versionIds.length, reason },
+      "faq evaluation: the review round of a submit was not started",
+    ] as const;
+    // Most submits are of organizations that have no test question yet.
+    if (reason === "no_questions") logger().debug(...line);
+    else logger().info(...line);
+    return { started: false, reason };
+  };
+
+  if (!env().FAQ_AI_ENABLED) {
+    await record(getDb(), "ai_disabled");
+    return skipped("disabled");
+  }
+  if ((await countActiveFaqEvaluationQuestions(getDb(), organizationId)) === 0) {
+    return skipped("no_questions");
+  }
+
+  const start = await openEvaluationRound(organizationId, {
+    mode: "review",
+    trigger: "submit",
+    requestedBy: v.requestedBy,
+    questions: (tx, changes) => reviewRoundQuestions(tx, organizationId, changes),
+    review: {
+      changes: (tx) => lockFaqReviewChanges(tx, organizationId, versionIds),
+      limited: (tx) => record(tx, "limit"),
+      attached: async (tx, runId, changes) => {
+        await setFaqVersionEvaluation(tx, {
+          organizationId,
+          versionIds: changes.map((change) => change.version_id),
+          runId,
+          skip: null,
+        });
+      },
+    },
+  });
+  if (start.started) {
+    logger().info(
+      {
+        ...ids,
+        request_id: start.run.id,
+        changes: start.changes,
+        questions: start.run.question_count,
+        content_version: start.run.content_version,
+      },
+      "faq evaluation: a review round was started for a submit",
+    );
+    return { started: true, run_id: start.run.id };
+  }
+  // The queue's failure was logged where it happened.
+  if (start.reason === "not_queued") return start;
+  if (start.reason === "evaluation_running") {
+    throw errors.internal("faq evaluation: a review round was held back by another round");
   }
   return skipped(start.reason);
 }

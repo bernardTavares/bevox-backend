@@ -44,6 +44,14 @@
  * action's own (`publish` and `archive` need admin). Only the import has its
  * own body limit (`FAQ_IMPORT_BODY_LIMIT`).
  *
+ * A publication, of one item and in bulk, takes `confirm_evaluation` next to
+ * the revision: the explicit confirmation a publication needs when the
+ * evaluation of the change asks for one (`evaluation-review.ts`). Without
+ * it such a publication is refused with 409
+ * `FAQ_EVALUATION_CONFIRMATION_REQUIRED`; in bulk the refusal is the item's
+ * result, which then says what to confirm. The other transitions keep the
+ * body of a transition: there the field is an unknown one.
+ *
  * The two requests that call a language model while a person edits
  * (`ai-requests.ts`) answer 202: the request is on its way, and whoever asked
  * reads it at `/ai/requests/:request_id` until it is `done` or `failed`. They
@@ -120,6 +128,7 @@ import {
   faqItemCreateSchema,
   faqItemPatchSchema,
   faqListQuerySchema,
+  faqPublishSchema,
   faqResyncSchema,
   toFaqAiRequest,
   toFaqBulkResult,
@@ -276,7 +285,22 @@ export const FAQ_ROUTES: readonly FaqRoute[] = Object.freeze([
   transitionRoute("submit", "submit"),
   transitionRoute("return-to-draft", "return_to_draft"),
   transitionRoute("discard-change", "discard_change"),
-  transitionRoute("publish", "publish"),
+  {
+    // A transition with a body of its own: the revision, and the confirmation
+    // a publication needs when the evaluation of the change asks for one.
+    method: "POST",
+    path: "/items/:item_id/publish",
+    minimum: FAQ_MINIMUM.publish,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const itemId = itemIdOf(params);
+      const { base_revision, confirm_evaluation } = faqPublishSchema.parse(body);
+      const view = await transitionItem(organizationId, itemId, "publish", base_revision, caller, {
+        confirmEvaluation: confirm_evaluation === true,
+      });
+      return ok(toFaqItem(view));
+    },
+  },
   transitionRoute("archive", "archive"),
   transitionRoute("unarchive", "unarchive"),
   {
@@ -318,8 +342,11 @@ export const FAQ_ROUTES: readonly FaqRoute[] = Object.freeze([
     minimum: BULK_MINIMUM,
     write: true,
     async handle({ organizationId, body, caller }) {
-      const { action, items } = faqBulkSchema.parse(body);
-      return ok(toFaqBulkResult(await bulkTransition(organizationId, action, items, caller)));
+      const { action, items, confirm_evaluation } = faqBulkSchema.parse(body);
+      const done = await bulkTransition(organizationId, action, items, caller, {
+        ...(confirm_evaluation === undefined ? {} : { confirmEvaluation: confirm_evaluation }),
+      });
+      return ok(toFaqBulkResult(done));
     },
   },
   {

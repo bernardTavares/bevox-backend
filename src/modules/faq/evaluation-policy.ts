@@ -31,6 +31,13 @@
  * are the confidence of an item (`itemConfidence`), from the last results of
  * the questions that refer to it, and whether those last results are of what
  * is published now (`resultsCurrent`).
+ *
+ * A change sent to review is evaluated by a review round. Decided here too:
+ * the item a review round holds a question against (`evaluatedItemOver`),
+ * what a version shows of its evaluation (`versionEvaluation`), what that
+ * evaluation asks to be confirmed before the version is published
+ * (`publishGate`), and when a publication promotes the results of its round
+ * to the questions' last results (`promotableRound`, `roundPromotion`).
  */
 
 import {
@@ -49,7 +56,7 @@ import {
 } from "@/integration/knowledge-messages.schema.js";
 import { errors } from "@/shared/errors.js";
 
-import { cutText } from "./policy.js";
+import { cutText, type FaqAiState } from "./policy.js";
 
 /** What the AI's answer to a test question is held against. */
 export type FaqEvaluationExpectation = "item" | "text" | "handoff";
@@ -586,4 +593,262 @@ export function resultsCurrent(v: {
 }): boolean | null {
   if (v.resultsRunId === null) return null;
   return v.resultsContentVersion === v.contentVersion;
+}
+
+// ----- The evaluation of a change -----
+
+/**
+ * Why no round was made for a version when it went to review: the
+ * organization had its day's review rounds (`limit`), or the requests that
+ * call a model were turned off (`ai_disabled`).
+ */
+export type FaqEvaluationSkip = "limit" | "ai_disabled";
+export const FAQ_EVALUATION_SKIPS: readonly FaqEvaluationSkip[] = ["limit", "ai_disabled"];
+
+/**
+ * A pending change as a review round lays it over what is published: the
+ * content its item would have if the change were published. The version is
+ * in review and has an answer.
+ */
+export interface FaqReviewChange {
+  item_id: string;
+  version_id: string;
+  question: string;
+  answer: string;
+  keywords: string[];
+  category: string | null;
+  sensitive: boolean;
+}
+
+/**
+ * The item a review round holds a question against: with a change of the
+ * item in the round, its version in review, whatever is published of it;
+ * without one, the item as it is published.
+ */
+export function evaluatedItemOver(
+  published: FaqEvaluatedItem | null,
+  change: Pick<FaqReviewChange, "answer" | "sensitive"> | undefined,
+): FaqEvaluatedItem | null {
+  if (change === undefined) return published;
+  return { archived: false, version: { answer: change.answer, sensitive: change.sensitive } };
+}
+
+/**
+ * The round that evaluated a version when it went to review, as the version
+ * is read with it: the round's own row and what its request says of it.
+ */
+export interface FaqVersionRound {
+  id: string;
+  /** Where the round's request stands. */
+  state: FaqAiState;
+  /** Why the request failed: a short code, never a message. */
+  error_code: string | null;
+  /** The one version the request is about; null when the round carried several changes. */
+  version_id: string | null;
+  /** The organization's content version when the round was asked for. */
+  content_version: number;
+  /** What the result brought; all null until it is applied. */
+  evaluated_count: number | null;
+  passed_before: number | null;
+  measured_before: number | null;
+  passed_after: number | null;
+  measured_after: number | null;
+  worsened_count: number | null;
+}
+
+/**
+ * Where the evaluation of a version stands: its round is on its way
+ * (`running`), ended with a result (`done`) or without one (`failed`), or no
+ * round was made and the version says why (`skipped`).
+ */
+export type FaqVersionEvaluationState = "running" | "done" | "failed" | "skipped";
+export const FAQ_VERSION_EVALUATION_STATES: readonly FaqVersionEvaluationState[] = [
+  "running",
+  "done",
+  "failed",
+  "skipped",
+];
+
+/** What a version shows of its evaluation. Counts and codes: never a text. */
+export interface FaqVersionEvaluation {
+  state: FaqVersionEvaluationState;
+  /** Why no round was made; null when one was. */
+  skip: FaqEvaluationSkip | null;
+  run_id: string | null;
+  /** The code of the round's request when it failed. */
+  error_code: string | null;
+  /** The totals of the round; null unless it is done. */
+  evaluated_count: number | null;
+  passed_before: number | null;
+  measured_before: number | null;
+  passed_after: number | null;
+  measured_after: number | null;
+  worsened_count: number | null;
+}
+
+/**
+ * What a version shows of its evaluation, from what it records (`skip`) and
+ * the round it is read with; null when it has neither a round nor a reason.
+ *
+ * | The version has          | state     | the six numbers |
+ * |--------------------------|-----------|-----------------|
+ * | a round, request queued  | `running` | null            |
+ * | a round, request done    | `done`    | the round's     |
+ * | a round, request failed  | `failed`  | null            |
+ * | no round, and a reason   | `skipped` | null            |
+ * | neither                  | (null)    |                 |
+ */
+export function versionEvaluation(v: {
+  skip: FaqEvaluationSkip | null;
+  round: FaqVersionRound | null;
+}): FaqVersionEvaluation | null {
+  const { round } = v;
+  const none = {
+    evaluated_count: null,
+    passed_before: null,
+    measured_before: null,
+    passed_after: null,
+    measured_after: null,
+    worsened_count: null,
+  };
+  if (round === null) {
+    if (v.skip === null) return null;
+    return { state: "skipped", skip: v.skip, run_id: null, error_code: null, ...none };
+  }
+  if (round.state === "done") {
+    return {
+      state: "done",
+      skip: null,
+      run_id: round.id,
+      error_code: null,
+      evaluated_count: round.evaluated_count,
+      passed_before: round.passed_before,
+      measured_before: round.measured_before,
+      passed_after: round.passed_after,
+      measured_after: round.measured_after,
+      worsened_count: round.worsened_count,
+    };
+  }
+  const failed = round.state === "failed";
+  return {
+    state: failed ? "failed" : "running",
+    skip: null,
+    run_id: round.id,
+    error_code: failed ? round.error_code : null,
+    ...none,
+  };
+}
+
+/**
+ * What the evaluation of a change asks to be confirmed before the change is
+ * published: its round is still on its way (`running`), ended without a
+ * result (`failed`), shows a question that got worse (`worse`), or never ran
+ * (`missing`).
+ */
+export type FaqPublishGateState = "running" | "failed" | "worse" | "missing";
+export const FAQ_PUBLISH_GATE_STATES: readonly FaqPublishGateState[] = [
+  "running",
+  "failed",
+  "worse",
+  "missing",
+];
+
+/** The questions that got worse a refusal and an audit event name, at most. */
+export const FAQ_EVALUATION_CONFIRMATION_QUESTIONS_MAX = 50;
+
+/** What a publication is asked to confirm: ids and counts, never a text. */
+export interface FaqPublishGate {
+  state: FaqPublishGateState;
+  /** The round of the version; null when it has none. */
+  run_id: string | null;
+  /** The questions that passed before the round and fail in it; 0 unless `worse`. */
+  worsened_count: number;
+}
+
+/**
+ * What a publication refused for want of a confirmation says: what is asked
+ * to be confirmed, and the questions that got worse, by their ids, at most
+ * `FAQ_EVALUATION_CONFIRMATION_QUESTIONS_MAX` (empty unless `worse`).
+ */
+export interface FaqPublishRefusal extends FaqPublishGate {
+  question_ids: string[];
+}
+
+/**
+ * What the evaluation of the version being published asks to be confirmed,
+ * from the round the version is read with (null when it has none, whatever
+ * reason it records); null when nothing is asked.
+ *
+ * | The round                      | Asked     |
+ * |--------------------------------|-----------|
+ * | none                           | `missing` |
+ * | its request is queued          | `running` |
+ * | its request failed             | `failed`  |
+ * | done, a question got worse     | `worse`   |
+ * | done, nothing worse            | nothing   |
+ *
+ * Whether anything is asked at all (the requests that call a model turned
+ * on, a test question in use) is the caller's to say first.
+ */
+export function publishGate(
+  round: Pick<FaqVersionRound, "id" | "state" | "worsened_count"> | null,
+): FaqPublishGate | null {
+  if (round === null) return { state: "missing", run_id: null, worsened_count: 0 };
+  if (round.state === "queued") return { state: "running", run_id: round.id, worsened_count: 0 };
+  if (round.state === "failed") return { state: "failed", run_id: round.id, worsened_count: 0 };
+  const worsened = round.worsened_count ?? 0;
+  return worsened > 0 ? { state: "worse", run_id: round.id, worsened_count: worsened } : null;
+}
+
+/**
+ * Whether the round of a version that is being published is one a
+ * publication can promote: it is done, and its request is about this version
+ * and no other (the round carried this change alone).
+ */
+export function promotableRound(
+  versionId: string,
+  round: Pick<FaqVersionRound, "state" | "version_id"> | null,
+): boolean {
+  return (
+    round !== null &&
+    round.state === "done" &&
+    round.version_id !== null &&
+    round.version_id.toLowerCase() === versionId.toLowerCase()
+  );
+}
+
+/**
+ * What a publication promotes of the round of the version it published. The
+ * round measured what is published with this change on top; once the change
+ * is published, and nothing else was meanwhile, that is what is published.
+ *
+ * Promoted when the round is one a publication can promote
+ * (`promotableRound`), it was asked at the content version the publication
+ * found (`before.content_version`), and the publication's own step is the
+ * only one since (`after` is that version plus one). Then each question the
+ * round evaluated takes its result as its last one, and, when the last
+ * results were of what was published before (`results_content_version`
+ * equal to that content version), they stay current
+ * (`resultsStayCurrent`).
+ *
+ * A round that shows questions got worse is promoted like any other: those
+ * questions then show as failed.
+ */
+export function roundPromotion(v: {
+  /** The version that was published. */
+  versionId: string;
+  round: Pick<FaqVersionRound, "state" | "version_id" | "content_version"> | null;
+  /** The organization's state as the publication found it, before raising the content version. */
+  before: { content_version: number; results_content_version: number | null };
+  /** The content version the publication raised it to. */
+  after: number;
+}): { promoted: false } | { promoted: true; resultsStayCurrent: boolean } {
+  const { round, before } = v;
+  if (round === null || !promotableRound(v.versionId, round)) return { promoted: false };
+  if (round.content_version !== before.content_version) return { promoted: false };
+  if (v.after !== before.content_version + 1) return { promoted: false };
+  return {
+    promoted: true,
+    resultsStayCurrent: before.results_content_version === before.content_version,
+  };
 }

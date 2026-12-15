@@ -960,8 +960,14 @@ describe("import and bulk", () => {
     expect(res.statusCode, res.body).toBe(200);
     expect(res.json()).toEqual({
       results: [
-        { item_id: a.id, ok: true, error_code: null, revision: 2 },
-        { item_id: b.id, ok: false, error_code: "FAQ_VERSION_CONFLICT", revision: null },
+        { item_id: a.id, ok: true, error_code: null, revision: 2, evaluation: null },
+        {
+          item_id: b.id,
+          ok: false,
+          error_code: "FAQ_VERSION_CONFLICT",
+          revision: null,
+          evaluation: null,
+        },
       ],
     });
     const publish = await write("POST", faqUrl(org, "/items/bulk"), login(org), {

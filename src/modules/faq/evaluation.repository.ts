@@ -759,6 +759,37 @@ export async function readFaqContentVersion(
   return Number((res.rows[0] as { content_version: number } | undefined)?.content_version ?? 0);
 }
 
+/** What `faq_evaluation_state` holds of an organization. */
+export interface FaqEvaluationStateRow {
+  /** The organization's content version now; 0 when nothing was ever published. */
+  content_version: number;
+  /** The content version and the round the questions' last results are of; null while there are none. */
+  results_content_version: number | null;
+  results_run_id: string | null;
+}
+
+/**
+ * The organization's state: its content version, and which content version
+ * and round the questions' last results are of. An organization with no row
+ * yet is at content version 0, with no results.
+ */
+export async function readFaqEvaluationState(
+  db: FaqDbOrTx,
+  organizationId: string,
+): Promise<FaqEvaluationStateRow> {
+  const res = await db.execute(
+    sql`SELECT content_version, results_content_version, results_run_id
+          FROM faq_evaluation_state
+         WHERE organization_id = ${organizationId}`,
+  );
+  const r = (res.rows[0] ?? {}) as Raw;
+  return {
+    content_version: Number(r["content_version"] ?? 0),
+    results_content_version: numberOrNull(r["results_content_version"]),
+    results_run_id: textOrNull(r["results_run_id"]),
+  };
+}
+
 /**
  * Adds 1 to the organization's content version, now: what it has published
  * changed. One statement, which inserts the organization's row at version 1
@@ -811,22 +842,23 @@ const ROUND_SELECT = sql`id, organization_id, mode, "trigger", content_version, 
                          created_at`;
 
 /**
- * How many rounds of that mode and trigger the organization asked for in the
- * last `windowSeconds`, whatever became of them, when the oldest of them was
+ * How many rounds of that mode the organization asked for in the last
+ * `windowSeconds`, whatever became of them, when the oldest of them was
  * asked for, and the database's clock: what the limit of such rounds is
- * decided with.
+ * decided with. With `trigger`, only the rounds that one made run; without
+ * it, the rounds of the mode whatever made them run.
  */
 export async function countFaqEvaluationRunsInWindow(
   db: FaqDbOrTx,
   organizationId: string,
-  v: { mode: FaqEvaluationMode; trigger: FaqEvaluationTrigger; windowSeconds: number },
+  v: { mode: FaqEvaluationMode; trigger?: FaqEvaluationTrigger; windowSeconds: number },
 ): Promise<{ count: number; oldest: Date | null; now: Date }> {
+  const trigger = v.trigger === undefined ? sql`` : sql` AND "trigger" = ${v.trigger}`;
   const res = await db.execute(
     sql`SELECT count(*)::int AS n, min(created_at) AS oldest, now() AS now
           FROM faq_evaluation_runs
          WHERE organization_id = ${organizationId}
-           AND mode = ${v.mode}
-           AND "trigger" = ${v.trigger}
+           AND mode = ${v.mode}${trigger}
            AND created_at > now() - make_interval(secs => ${v.windowSeconds})`,
   );
   const r = (res.rows[0] ?? {}) as Raw;
@@ -1046,28 +1078,76 @@ export async function setFaqEvaluationRunTotals(
  * the round, whether it passed, what the AI did, and now. One statement.
  * Not a change to the question: its `updated_at` is left alone. Returns how
  * many questions were written.
+ *
+ * With `unchangedSinceFinished`, for a round whose results are taken up
+ * after it ended (a publication promotes them): a question changed after the
+ * round's request finished (its `updated_at` is later than the request's
+ * `finished_at`) is left out, because what the round measured is no longer
+ * that question's. A round applied as its result arrives needs no such
+ * condition: a question that changes while a round runs loses its row of it.
  */
 export async function keepFaqEvaluationLastResults(
   db: FaqDbOrTx,
   organizationId: string,
   runId: string,
+  opts: { unchangedSinceFinished?: boolean } = {},
 ): Promise<number> {
+  const request = opts.unchangedSinceFinished
+    ? sql`
+          JOIN faq_ai_requests a ON a.id = r.run_id AND a.organization_id = r.organization_id`
+    : sql``;
+  const unchanged = opts.unchangedSinceFinished
+    ? sql`
+           AND q.updated_at <= a.finished_at`
+    : sql``;
   const res = await db.execute(
     sql`UPDATE faq_evaluation_questions q
            SET last_run_id = r.run_id,
                last_passed = r.passed,
                last_outcome = r.outcome,
                last_evaluated_at = now()
-          FROM faq_evaluation_results r
+          FROM faq_evaluation_results r${request}
          WHERE r.organization_id = ${organizationId}
            AND r.run_id = ${runId}
            AND r.evaluated
            AND r.passed IS NOT NULL
            AND q.id = r.question_id
-           AND q.organization_id = r.organization_id
+           AND q.organization_id = r.organization_id${unchanged}
      RETURNING q.id`,
   );
   return res.rows.length;
+}
+
+/**
+ * The questions that got worse in a round: the ones that passed before it
+ * and fail in it, in the questions' own order (the oldest first), at most
+ * `limit`. The text of a question is the organization's content: it is for
+ * the audit trail of the organization, never for a log line or an error.
+ */
+export async function listFaqEvaluationWorsenedQuestions(
+  db: FaqDbOrTx,
+  organizationId: string,
+  runId: string,
+  limit: number,
+): Promise<Array<{ id: string; text: string }>> {
+  if (!isFaqId(organizationId) || !isFaqId(runId)) return [];
+  const res = await db.execute(
+    sql`SELECT q.id, q.text
+          FROM faq_evaluation_results r
+          JOIN faq_evaluation_questions q
+            ON q.id = r.question_id AND q.organization_id = r.organization_id
+         WHERE r.organization_id = ${organizationId}
+           AND r.run_id = ${runId}
+           AND r.evaluated
+           AND r.passed_before
+           AND r.passed IS FALSE
+         ORDER BY q.created_at, q.id
+         LIMIT ${limit}`,
+  );
+  return res.rows.map((row) => {
+    const r = row as Raw;
+    return { id: String(r["id"]), text: String(r["text"]) };
+  });
 }
 
 /**

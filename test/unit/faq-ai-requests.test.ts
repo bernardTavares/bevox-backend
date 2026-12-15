@@ -51,7 +51,7 @@ import type {
   FaqItemRow,
   FaqItemView,
   FaqServiceRow,
-  FaqVersionRow,
+  FaqVersionView,
 } from "@/modules/faq/repository.js";
 import type { AuditAuthor } from "@/shared/audit-trail.js";
 
@@ -194,7 +194,7 @@ vi.mock("@/modules/faq/repository.js", () => {
     }
   };
   /** The version with this id, wherever an item holds it. */
-  const versionOf = (organizationId: string, versionId: string | null): FaqVersionRow | null => {
+  const versionOf = (organizationId: string, versionId: string | null): FaqVersionView | null => {
     for (const view of h.items.values()) {
       for (const version of [view.pending, view.published, view.latest]) {
         if (version && version.id === versionId && version.organization_id === organizationId) {
@@ -370,7 +370,7 @@ vi.mock("@/modules/faq/repository.js", () => {
       v: {
         organizationId: string;
         requestId: string;
-        state: FaqVersionRow["validation_state"];
+        state: FaqVersionView["validation_state"];
         json: unknown;
       },
     ) => {
@@ -463,7 +463,7 @@ function callerOf(
   };
 }
 
-function versionRow(over: Partial<FaqVersionRow> = {}): FaqVersionRow {
+function versionRow(over: Partial<FaqVersionView> = {}): FaqVersionView {
   return {
     id: V1,
     item_id: ITEM,
@@ -490,6 +490,8 @@ function versionRow(over: Partial<FaqVersionRow> = {}): FaqVersionRow {
     validation_json: null,
     validated_at: null,
     validation_request_id: null,
+    evaluation_skip: null,
+    evaluation_run: null,
     ...over,
   };
 }
@@ -524,8 +526,8 @@ function itemRow(over: Partial<FaqItemRow> = {}): FaqItemRow {
 function seedItem(
   v: {
     item?: Partial<FaqItemRow>;
-    published?: Partial<FaqVersionRow> | null;
-    pending?: Partial<FaqVersionRow> | null;
+    published?: Partial<FaqVersionView> | null;
+    pending?: Partial<FaqVersionView> | null;
   } = {},
 ): FaqItemView {
   const item = itemRow(v.item);

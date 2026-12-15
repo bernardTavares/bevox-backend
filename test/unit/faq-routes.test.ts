@@ -1342,6 +1342,181 @@ describe("the staff mount, the rounds of the evaluation", () => {
   });
 });
 
+describe("the confirmation to publish, on both mounts", () => {
+  /** In the text of a question, as a careless refusal could carry it. */
+  const MARKER = "MARKER-refusal-2e91";
+  const refusal = () =>
+    errors.faqEvaluationConfirmationRequired({
+      state: "worse",
+      run_id: RUN,
+      worsened_count: 2,
+      question_ids: [QUESTION],
+    });
+  const publishRoute = () => routeOf("POST", "/items/:item_id/publish");
+  const bulkRoute = () => routeOf("POST", "/items/bulk");
+
+  beforeEach(() => {
+    actor = { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: USER_ID };
+    role = "admin";
+  });
+
+  it("the organization's publish takes confirm_evaluation next to the revision, and hands it to the service", async () => {
+    app = await buildOrganizationApp();
+    for (const [body, confirmEvaluation] of [
+      [{ base_revision: 4 }, false],
+      [{ base_revision: 4, confirm_evaluation: false }, false],
+      [{ base_revision: 4, confirm_evaluation: true }, true],
+    ] as const) {
+      svc.transitionItem.mockClear();
+      await app.inject({
+        method: "POST",
+        url: `${ORG_PREFIX}/items/${ITEM}/publish`,
+        payload: body,
+      });
+      const [org, itemId, action, baseRevision, , options] = svc.transitionItem.mock.calls[0]!;
+      expect([org, itemId, action, baseRevision]).toEqual([ORG, ITEM, "publish", 4]);
+      expect(options, JSON.stringify(body)).toEqual({ confirmEvaluation });
+    }
+  });
+
+  it("the staff's publish takes it with the reason: the reason goes to the caller, the confirmation to the service", async () => {
+    app = await buildStaffApp();
+    await staffCall(publishRoute(), {
+      staffRole: "bevox_support",
+      body: { base_revision: 4, confirm_evaluation: true, reason: "Asked by the owner" },
+    });
+    const [, , action, baseRevision, caller, options] = svc.transitionItem.mock.calls[0]!;
+    expect([action, baseRevision]).toEqual(["publish", 4]);
+    expect(caller.reason).toBe("Asked by the owner");
+    expect(options).toEqual({ confirmEvaluation: true });
+
+    // The reason is still required.
+    const noReason = await staffCall(publishRoute(), {
+      body: { base_revision: 4, confirm_evaluation: true },
+    });
+    expect(noReason.statusCode).toBe(400);
+    expect(svc.transitionItem).toHaveBeenCalledTimes(1);
+  });
+
+  it("the refusal is 409 with ids and counts, on both mounts", async () => {
+    for (const side of ["organization", "staff"] as const) {
+      app = side === "organization" ? await buildOrganizationApp() : await buildStaffApp();
+      svc.transitionItem.mockRejectedValue(refusal());
+      const res =
+        side === "organization"
+          ? await app.inject({
+              method: "POST",
+              url: `${ORG_PREFIX}/items/${ITEM}/publish`,
+              payload: { base_revision: 4 },
+            })
+          : await staffCall(publishRoute(), { body: { base_revision: 4, reason: "Why" } });
+      expect(res.statusCode, side).toBe(409);
+      const { error } = res.json() as {
+        error: { code: string; message: string; details: Record<string, unknown> };
+      };
+      expect(error.code, side).toBe("FAQ_EVALUATION_CONFIRMATION_REQUIRED");
+      expect(error.details, side).toEqual({
+        state: "worse",
+        run_id: RUN,
+        worsened_count: 2,
+        question_ids: [QUESTION],
+      });
+      expect(res.body, side).not.toContain(MARKER);
+      await app.close();
+      app = null;
+    }
+  });
+
+  it("the other transitions refuse confirm_evaluation as any unknown field, on both mounts", async () => {
+    const others = ["submit", "return-to-draft", "discard-change", "archive", "unarchive"];
+    app = await buildOrganizationApp();
+    for (const segment of others) {
+      const res = await app.inject({
+        method: "POST",
+        url: `${ORG_PREFIX}/items/${ITEM}/${segment}`,
+        payload: { base_revision: 4, confirm_evaluation: true },
+      });
+      expect(res.statusCode, segment).toBe(400);
+      expect(errorCode(res.body), segment).toBe("INVALID_INPUT");
+    }
+    await app.close();
+    app = await buildStaffApp();
+    for (const segment of others) {
+      const res = await staffCall(routeOf("POST", `/items/:item_id/${segment}`), {
+        body: { base_revision: 4, confirm_evaluation: true, reason: "Why" },
+      });
+      expect(res.statusCode, segment).toBe(400);
+    }
+    expect(svc.transitionItem).not.toHaveBeenCalled();
+  });
+
+  it("a bulk takes it for every item with the action publish, and refuses it with another, naming the field", async () => {
+    const items = [{ item_id: ITEM, base_revision: 4 }];
+    svc.bulkTransition.mockResolvedValue({
+      results: [
+        {
+          item_id: ITEM,
+          ok: false,
+          error_code: "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
+          revision: null,
+          evaluation: { state: "missing", run_id: null, worsened_count: 0, question_ids: [] },
+        },
+      ],
+    });
+
+    app = await buildOrganizationApp();
+    const asked = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/items/bulk`,
+      payload: { action: "publish", items },
+    });
+    expect(asked.statusCode).toBe(200);
+    expect(asked.json()).toEqual({
+      results: [
+        {
+          item_id: ITEM,
+          ok: false,
+          error_code: "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
+          revision: null,
+          evaluation: { state: "missing", run_id: null, worsened_count: 0, question_ids: [] },
+        },
+      ],
+    });
+    expect(svc.bulkTransition.mock.calls[0]![4]).toEqual({});
+
+    await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/items/bulk`,
+      payload: { action: "publish", items, confirm_evaluation: true },
+    });
+    expect(svc.bulkTransition.mock.calls[1]![4]).toEqual({ confirmEvaluation: true });
+
+    const refused = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/items/bulk`,
+      payload: { action: "submit", items, confirm_evaluation: true },
+    });
+    expect(refused.statusCode).toBe(400);
+    const { error } = refused.json() as {
+      error: { code: string; details: { issues: Array<{ path: string }> } };
+    };
+    expect(error.code).toBe("INVALID_INPUT");
+    expect(error.details.issues.map((issue) => issue.path)).toEqual(["confirm_evaluation"]);
+    expect(svc.bulkTransition).toHaveBeenCalledTimes(2);
+    await app.close();
+
+    // The staff's, with the reason as today.
+    app = await buildStaffApp();
+    await staffCall(bulkRoute(), {
+      body: { action: "publish", items, confirm_evaluation: true, reason: "Why" },
+    });
+    const [, action, , caller, options] = svc.bulkTransition.mock.calls[2]!;
+    expect(action).toBe("publish");
+    expect(caller.reason).toBe("Why");
+    expect(options).toEqual({ confirmEvaluation: true });
+  });
+});
+
 describe("staffFaqCaller", () => {
   it("the staff member from the token, every minimum, the reason given", () => {
     const caller = staffFaqCaller({ staff_id: STAFF_ID, role: "bevox_observer" }, null);

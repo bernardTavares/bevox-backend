@@ -1134,7 +1134,8 @@ describe("buildEvaluatePayload", () => {
     expect(sent).toEqual(many.slice(0, KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS));
   });
 
-  it("only a full round is built here", () => {
+  it("a review round is not built without its changes", () => {
+    // What a review round carries is in test/unit/faq-evaluation-review.test.ts.
     expect(() =>
       buildEvaluatePayload({
         mode: "review",

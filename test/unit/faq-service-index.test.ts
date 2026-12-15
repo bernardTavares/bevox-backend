@@ -14,18 +14,27 @@
  * item written, on a publication and on an archiving of an item that has a
  * published version, and on nothing else.
  *
+ * And where it hands a change to the evaluation: the confirmation a
+ * publication may need is asked for after the item is read and before
+ * anything is written; the promotion of a round is planned before the
+ * content version is raised and applied after it; and a submit starts its
+ * review round after its commit, unless the caller says it does that itself.
+ * What those do is checked in test/unit/faq-evaluation-review.test.ts.
+ *
  * The repository, the database handle, the audit trail, the two functions
- * of `index-sync.ts`, the one of `evaluation-questions.ts` and the one of
- * `evaluation.repository.ts` are replaced by recorders; the real ones run in
+ * of `index-sync.ts`, the one of `evaluation-questions.ts`, the one of
+ * `evaluation.repository.ts` and the four of `evaluation-review.ts` are
+ * replaced by recorders; the real ones run in
  * test/integration/faq-index-sync.test.ts,
- * test/integration/faq-evaluation-questions.test.ts and
- * test/integration/faq-evaluation-runs.test.ts.
+ * test/integration/faq-evaluation-questions.test.ts,
+ * test/integration/faq-evaluation-runs.test.ts and
+ * test/integration/faq-evaluation-review.test.ts.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { KnowledgeRequest } from "@/integration/knowledge-messages.schema.js";
 import type { FaqCaller } from "@/modules/faq/policy.js";
-import type { FaqItemView, FaqVersionRow } from "@/modules/faq/repository.js";
+import type { FaqItemView, FaqVersionView } from "@/modules/faq/repository.js";
 
 const h = vi.hoisted(() => ({
   /** What happened, in order. */
@@ -35,9 +44,16 @@ const h = vi.hoisted(() => ({
   markArgs: [] as unknown[][],
   enqueued: [] as KnowledgeRequest[],
   /** The item's last version ever published, as the repository would find it before the write. */
-  lastPublished: null as FaqVersionRow | null,
+  lastPublished: null as FaqVersionView | null,
   usageArgs: [] as unknown[][],
   bumpArgs: [] as unknown[][],
+  /** What the stand-ins of `evaluation-review.ts` were called with. */
+  confirmArgs: [] as unknown[][],
+  planArgs: [] as unknown[][],
+  promoteArgs: [] as unknown[][],
+  reviewArgs: [] as unknown[][],
+  /** What planning a promotion hands back: null when there is none to make. */
+  promotion: null as unknown,
 }));
 
 vi.mock("@/config/env.js", () => ({ env: () => ({ FAQ_MAX_ITEMS_PER_ORGANIZATION: 2000 }) }));
@@ -86,6 +102,29 @@ vi.mock("@/modules/faq/evaluation.repository.js", () => ({
     h.events.push("bump-content-version");
     h.bumpArgs.push(args);
     return 1;
+  },
+}));
+vi.mock("@/modules/faq/evaluation-review.js", () => ({
+  confirmPublication: async (...args: unknown[]) => {
+    h.events.push("confirm-publication");
+    h.confirmArgs.push(args);
+    return null;
+  },
+  planRoundPromotion: async (...args: unknown[]) => {
+    h.events.push("plan-promotion");
+    h.planArgs.push(args);
+    return h.promotion;
+  },
+  promoteRound: async (...args: unknown[]) => {
+    h.events.push("promote-round");
+    h.promoteArgs.push(args);
+    return true;
+  },
+  reviewSubmitted: async (...args: unknown[]) => {
+    h.events.push("review-submitted");
+    h.reviewArgs.push(args);
+    // As the real one when nothing was recorded: the item as it was submitted.
+    return args[1];
   },
 }));
 vi.mock("@/modules/faq/repository.js", () => {
@@ -137,7 +176,7 @@ const REQUEST_TO_SEND: KnowledgeRequest = {
   payload: { item_id: ITEM, revision: 4 },
 };
 
-function version(id: string, state: FaqVersionRow["state"]): FaqVersionRow {
+function version(id: string, state: FaqVersionView["state"]): FaqVersionView {
   return {
     id,
     item_id: ITEM,
@@ -164,6 +203,8 @@ function version(id: string, state: FaqVersionRow["state"]): FaqVersionRow {
     validation_json: null,
     validated_at: null,
     validation_request_id: null,
+    evaluation_skip: null,
+    evaluation_run: null,
   };
 }
 
@@ -215,6 +256,11 @@ beforeEach(() => {
   h.lastPublished = null;
   h.usageArgs.length = 0;
   h.bumpArgs.length = 0;
+  h.confirmArgs.length = 0;
+  h.planArgs.length = 0;
+  h.promoteArgs.length = 0;
+  h.reviewArgs.length = 0;
+  h.promotion = null;
 });
 
 describe("a write that changes what is published", () => {
@@ -535,5 +581,115 @@ describe("the content version of what is published", () => {
     expect(h.events.filter((e) => e === "touch")).toHaveLength(1);
     // The version is the organization's: the item is not named to it.
     expect(h.bumpArgs[0]).toHaveLength(2);
+  });
+});
+
+describe("the evaluation of a change", () => {
+  const order = (name: string) => h.events.indexOf(name);
+
+  it("a publication asks whether it may go on once the item is read, and before anything is written", async () => {
+    // An item that came from use: its publication also looks at what was published before.
+    setView({ source: "usage", pending: "in_review" });
+
+    await transitionItem(ORG, ITEM, "publish", 3, ADMIN, { confirmEvaluation: true });
+
+    // The version being published, as it was read under the lock, and the confirmation.
+    expect(h.confirmArgs).toEqual([[getDb(), ORG, h.view!.pending, true]]);
+    expect(order("confirm-publication")).toBeGreaterThan(order("lock-organization"));
+    for (const write of ["last-published", "set-version-state", "touch", "mark", "audit"]) {
+      expect(order(write), write).toBeGreaterThan(order("confirm-publication"));
+    }
+  });
+
+  it("without the confirmation, or with it false, none is handed over", async () => {
+    setView({ pending: "draft" });
+    await transitionItem(ORG, ITEM, "publish", 3, ADMIN);
+    await transitionItem(ORG, ITEM, "publish", 3, ADMIN, { confirmEvaluation: false });
+    expect(h.confirmArgs.map((args) => args[3])).toEqual([false, false]);
+  });
+
+  it("a refusal of the item's own comes first: the evaluation is not even asked", async () => {
+    setView({ pending: "draft" });
+    await expect(transitionItem(ORG, ITEM, "publish", 2, ADMIN)).rejects.toMatchObject({
+      code: "FAQ_VERSION_CONFLICT",
+    });
+    expect(h.events).not.toContain("confirm-publication");
+  });
+
+  it("no other transition asks", async () => {
+    const cases = [
+      ["submit", { pending: "draft" }],
+      ["return_to_draft", { pending: "in_review" }],
+      ["discard_change", { published: true, pending: "draft" }],
+      ["archive", { published: true }],
+      ["unarchive", { archived: true }],
+    ] as const;
+    for (const [action, state] of cases) {
+      setView(state);
+      await transitionItem(ORG, ITEM, action, 3, ADMIN, { confirmEvaluation: true });
+    }
+    expect(h.confirmArgs).toEqual([]);
+  });
+
+  it("a publication plans the promotion of its round before the content version is raised, and applies it after", async () => {
+    setView({ published: true, pending: "in_review" });
+    h.promotion = { planned: true };
+
+    await transitionItem(ORG, ITEM, "publish", 3, ADMIN);
+
+    expect(h.planArgs).toEqual([[getDb(), ORG, h.view!.pending]]);
+    // With what was planned, and the content version the publication's step gave.
+    expect(h.promoteArgs).toEqual([[getDb(), ORG, { planned: true }, 1]]);
+    expect(order("plan-promotion")).toBeLessThan(order("bump-content-version"));
+    expect(order("bump-content-version")).toBeLessThan(order("promote-round"));
+    expect(order("promote-round")).toBeLessThan(order("commit"));
+  });
+
+  it("with nothing planned nothing is promoted; an archiving plans nothing", async () => {
+    setView({ pending: "draft" });
+    await transitionItem(ORG, ITEM, "publish", 3, ADMIN);
+    expect(h.events).toContain("plan-promotion");
+    expect(h.events).not.toContain("promote-round");
+
+    h.events.length = 0;
+    setView({ published: true });
+    await transitionItem(ORG, ITEM, "archive", 3, ADMIN);
+    expect(h.events).toContain("bump-content-version");
+    expect(h.events).not.toContain("plan-promotion");
+  });
+
+  it("a submit hands its change to the review after its commit, by its caller, and answers what that hands back", async () => {
+    setView({ published: true, pending: "draft" });
+
+    const view = await transitionItem(ORG, ITEM, "submit", 3, ADMIN);
+
+    expect(h.reviewArgs).toEqual([[ORG, h.view, { type: "user", id: null }]]);
+    expect(order("review-submitted")).toBeGreaterThan(order("commit"));
+    expect(view).toBe(h.view);
+  });
+
+  it("a submit whose caller starts the rounds itself hands nothing; no other transition does", async () => {
+    setView({ pending: "draft" });
+    await transitionItem(ORG, ITEM, "submit", 3, ADMIN, { deferReview: true });
+    const cases = [
+      ["return_to_draft", { pending: "in_review" }],
+      ["discard_change", { published: true, pending: "draft" }],
+      ["publish", { pending: "in_review" }],
+      ["archive", { published: true }],
+      ["unarchive", { archived: true }],
+    ] as const;
+    for (const [action, state] of cases) {
+      setView(state);
+      await transitionItem(ORG, ITEM, action, 3, ADMIN);
+    }
+    expect(h.reviewArgs).toEqual([]);
+  });
+
+  it("a submit that is refused hands nothing", async () => {
+    setView({ pending: "in_review" });
+    await expect(transitionItem(ORG, ITEM, "submit", 3, ADMIN)).rejects.toMatchObject({
+      code: "FAQ_INVALID_STATE",
+    });
+    expect(h.reviewArgs).toEqual([]);
   });
 });

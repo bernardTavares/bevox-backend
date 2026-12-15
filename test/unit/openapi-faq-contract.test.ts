@@ -25,6 +25,10 @@
  *    list, what the read of one takes, a round and its results, the
  *    confidence of an item with its filter, and what the summary says of the
  *    rounds;
+ *  - the evaluation of a change: the body of a publication and of a bulk
+ *    action with `confirm_evaluation`, on both sides, the refusal that asks
+ *    for it, what a bulk publish says of an item it refused, and what a
+ *    version shows of its evaluation;
  *  - compile time: the zod wire formats of src/modules/faq/schemas.ts and the
  *    contract's components describe the same types.
  *
@@ -53,8 +57,13 @@ import type {
   FaqEvaluationOrigin,
   FaqEvaluationOutcome,
   FaqEvaluationResultFilter,
+  FaqEvaluationSkip,
   FaqEvaluationTrigger,
   FaqItemConfidence,
+  FaqPublishGateState,
+  FaqPublishRefusal,
+  FaqVersionEvaluation,
+  FaqVersionEvaluationState,
 } from "@/modules/faq/evaluation-policy.js";
 import type { FaqGenerationApplied } from "@/modules/faq/evaluation-questions.js";
 import type {
@@ -80,6 +89,7 @@ import type {
   faqBaseRevisionSchema,
   faqBulkSchema,
   FaqCategoriesSchema,
+  FaqEvaluationConfirmationSchema,
   faqEvaluationGenerateSchema,
   FaqEvaluationLastFullRunSchema,
   FaqEvaluationLastResultSchema,
@@ -106,14 +116,17 @@ import type {
   FaqItemSchema,
   FaqItemSummarySchema,
   faqListQuerySchema,
+  faqPublishSchema,
   FaqResyncAllResultSchema,
   faqResyncSchema,
   FaqSummarySchema,
   FaqValidationFindingSchema,
+  FaqVersionEvaluationSchema,
   FaqVersionListSchema,
   FaqVersionSchema,
   FaqVersionValidationSchema,
 } from "@/modules/faq/schemas.js";
+import { ERROR_CODES } from "@/shared/errors.js";
 import type { staffReasonSchema } from "@/modules/organizations/staff.schemas.js";
 import type { components, paths } from "@/types/api.js";
 
@@ -370,6 +383,10 @@ describe("openapi contract — FAQ routes", () => {
       "FaqEvaluationRunPage",
       "FaqEvaluationResult",
       "FaqEvaluationRunDetail",
+      "FaqPublishRequest",
+      "FaqStaffPublishRequest",
+      "FaqVersionEvaluation",
+      "FaqEvaluationConfirmation",
     ]) {
       expect(yaml, name).toMatch(new RegExp(`^ {4}${name}:\\s*$`, "m"));
     }
@@ -968,6 +985,164 @@ describe("openapi contract — FAQ routes", () => {
     }
   });
 
+  // ----- The evaluation of a change -----
+
+  /** The request body of an operation: from `requestBody:` to `responses:`. */
+  const bodyBlock = (operation: string) =>
+    operation.slice(operation.indexOf("requestBody:"), operation.indexOf("      responses:"));
+
+  it("a publication has a body of its own on both sides; the other transitions keep theirs", () => {
+    const bodies = [
+      [ORGANIZATION_PREFIX, "FaqPublishRequest", "FaqBaseRevision"],
+      [STAFF_PREFIX, "FaqStaffPublishRequest", "FaqStaffBaseRevision"],
+    ] as const;
+    for (const [prefix, publish, transition] of bodies) {
+      const operation = operationBlock(`${prefix}/items/{item_id}/publish`, "POST") ?? "";
+      expect(bodyBlock(operation), prefix).toContain(`$ref: "#/components/schemas/${publish}"`);
+      expect(operation, prefix).toMatch(/^ {6}requestBody:\n {8}required: true$/m);
+      expect(operation, prefix).toContain("`confirm_evaluation: true`");
+      for (const segment of [
+        "submit",
+        "return-to-draft",
+        "discard-change",
+        "archive",
+        "unarchive",
+      ]) {
+        const other = operationBlock(`${prefix}/items/{item_id}/${segment}`, "POST") ?? "";
+        expect(bodyBlock(other), `${prefix} ${segment}`).toContain(
+          `$ref: "#/components/schemas/${transition}"`,
+        );
+        // Nothing but a publication asks for the confirmation.
+        expect(other, `${prefix} ${segment}`).not.toContain("FAQ_EVALUATION_CONFIRMATION_REQUIRED");
+      }
+    }
+    // The two bodies: closed, the confirmation optional, the staff's with its reason.
+    const organization = componentBlock("FaqPublishRequest");
+    expect(organization).toContain("required: [base_revision]");
+    expect(organization).toContain("additionalProperties: false");
+    expect(organization).toMatch(/^ {8}confirm_evaluation:\n {10}type: boolean$/m);
+    expect(organization).not.toMatch(/^ {8}reason:/m);
+    const staff = componentBlock("FaqStaffPublishRequest");
+    expect(staff).toContain("required: [base_revision, reason]");
+    expect(staff).toContain("additionalProperties: false");
+    expect(staff).toMatch(/^ {8}confirm_evaluation:\n {10}type: boolean$/m);
+    // The body of the other transitions does not take it.
+    expect(componentBlock("FaqBaseRevision")).not.toContain("confirm_evaluation");
+    expect(componentBlock("FaqStaffBaseRevision")).not.toContain("confirm_evaluation");
+  });
+
+  it("a publication declares the refusal that asks for the confirmation: 409, with ids and counts", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}/items/{item_id}/publish`, "POST") ?? "";
+      const conflict = answerBlock(operation, "409") ?? "";
+      expect(conflict, prefix).toContain("FAQ_EVALUATION_CONFIRMATION_REQUIRED");
+      for (const key of ["state", "run_id", "worsened_count", "question_ids"]) {
+        expect(conflict, `${prefix} ${key}`).toContain(`\`${key}\``);
+      }
+      expect(conflict, prefix).toContain("FaqEvaluationConfirmation");
+      // The refusals it had are still there, and come first.
+      for (const code of ["FAQ_VERSION_CONFLICT", "FAQ_INVALID_STATE", "FAQ_ANSWER_REQUIRED"]) {
+        expect(conflict, `${prefix} ${code}`).toContain(code);
+      }
+      expect(conflict.indexOf("FAQ_ANSWER_REQUIRED"), prefix).toBeLessThan(
+        conflict.indexOf("FAQ_EVALUATION_CONFIRMATION_REQUIRED"),
+      );
+      // The four states, and that nothing is asked with the AI turned off or with no question in use.
+      for (const state of ["running", "failed", "worse", "missing"]) {
+        expect(operation, `${prefix} ${state}`).toContain(`\`${state}\``);
+      }
+      expect(operation, prefix).toContain("no test question in use");
+    }
+  });
+
+  it("lists FAQ_EVALUATION_CONFIRMATION_REQUIRED among the error codes, and every FAQ code the server has", () => {
+    const component = componentBlock("Error");
+    expect(component).toMatch(/^ {16}- FAQ_EVALUATION_CONFIRMATION_REQUIRED$/m);
+    for (const code of ERROR_CODES.filter((name) => name.startsWith("FAQ_"))) {
+      expect(component, code).toMatch(new RegExp(`^ {16}- ${code}$`, "m"));
+    }
+  });
+
+  it("a bulk takes confirm_evaluation with publish on both sides, and says what a refused item asks to confirm", () => {
+    for (const [prefix, component] of [
+      [ORGANIZATION_PREFIX, "FaqBulkRequest"],
+      [STAFF_PREFIX, "FaqStaffBulkRequest"],
+    ] as const) {
+      const operation = operationBlock(`${prefix}/items/bulk`, "POST") ?? "";
+      expect(bodyBlock(operation), prefix).toContain(`$ref: "#/components/schemas/${component}"`);
+      expect(operation, prefix).toContain("`confirm_evaluation`");
+      expect(operation, prefix).toContain("FAQ_EVALUATION_CONFIRMATION_REQUIRED");
+      // An item's refusal is its result: the route itself answers no 409.
+      expect(answerBlock(operation, "409"), prefix).toBeNull();
+      expect(answerBlock(operation, "200") ?? "", prefix).toContain("FaqBulkResult");
+      const body = componentBlock(component);
+      expect(body, component).toMatch(/^ {8}confirm_evaluation:\n {10}type: boolean$/m);
+      // Whatever the line it breaks on.
+      expect(body.replace(/\s+/g, " "), component).toContain("only with the action `publish`");
+      expect(body, component).not.toMatch(/required: \[.*confirm_evaluation/);
+    }
+    const result = componentBlock("FaqBulkResult");
+    expect(result).toContain("required: [item_id, ok, error_code, revision, evaluation]");
+    expect(result).toMatch(
+      /^ {14}evaluation:[\s\S]*\$ref: "#\/components\/schemas\/FaqEvaluationConfirmation"[\s\S]*- type: "null"/m,
+    );
+  });
+
+  it("what a publication asks to be confirmed: a state, the round, a count and ids, and never a text", () => {
+    const component = componentBlock("FaqEvaluationConfirmation");
+    expect(component).toContain("required: [state, run_id, worsened_count, question_ids]");
+    expect(component).toContain("additionalProperties: false");
+    expect(component).toContain("enum: [running, failed, worse, missing]");
+    expect(component).toMatch(/^ {8}run_id: \{ type: \[string, "null"\], format: uuid \}$/m);
+    expect(component).toContain("maxItems: 50");
+    expect(component).toContain("items: { type: string, format: uuid }");
+    for (const key of ["text", "answer", "reason", "questions"]) {
+      expect(component, key).not.toMatch(new RegExp(`^ {8}${key}:`, "m"));
+    }
+  });
+
+  it("a version shows the evaluation of its change, or null", () => {
+    const version = componentBlock("FaqVersion");
+    expect(version).toMatch(/^ {8}- evaluation$/m);
+    expect(version).toMatch(
+      /^ {8}evaluation:[\s\S]*\$ref: "#\/components\/schemas\/FaqVersionEvaluation"[\s\S]*- type: "null"/m,
+    );
+    const component = componentBlock("FaqVersionEvaluation");
+    expect(component).toContain("additionalProperties: false");
+    expect(component).toContain("enum: [running, done, failed, skipped]");
+    expect(component).toContain("enum: [limit, ai_disabled, null]");
+    for (const key of [
+      "state",
+      "skip",
+      "run_id",
+      "error_code",
+      "evaluated_count",
+      "passed_before",
+      "measured_before",
+      "passed_after",
+      "measured_after",
+      "worsened_count",
+    ]) {
+      expect(component, key).toMatch(new RegExp(`^ {8}- ${key}$`, "m"));
+      expect(component, key).toMatch(new RegExp(`^ {8}${key}:`, "m"));
+    }
+    // The codes of a failed round are the ones a round and a request show.
+    expect(component).toContain("not_queued");
+    expect(component).toContain("llm_invalid_output");
+  });
+
+  it("a submit says it starts a review round, and a return to draft that it clears it, on both sides", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const submit = operationBlock(`${prefix}/items/{item_id}/submit`, "POST") ?? "";
+      expect(submit, prefix).toContain("review round");
+      expect(submit, prefix).toContain("never fails");
+      const back = operationBlock(`${prefix}/items/{item_id}/return-to-draft`, "POST") ?? "";
+      expect(back, prefix).toContain("clears");
+      const bulk = operationBlock(`${prefix}/items/bulk`, "POST") ?? "";
+      expect(bulk, prefix).toContain("one round for every 50");
+    }
+  });
+
   it("documents knowledge_gaps as an optional field of the /complete callback", () => {
     const start = yamlLines.findIndex((line) => line === "    ExecutionCompleteCallback:");
     const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
@@ -1048,6 +1223,22 @@ describe("openapi contract — FAQ routes", () => {
     expect(types).toContain("confidence_below?: number;");
     expect(types).toContain('confidence: components["schemas"]["FaqItemConfidence"] | null;');
     expect(types).toContain("changed?: boolean;");
+    for (const name of [
+      "FaqPublishRequest",
+      "FaqStaffPublishRequest",
+      "FaqVersionEvaluation",
+      "FaqEvaluationConfirmation",
+    ]) {
+      expect(types, name).toContain(`${name}: `);
+    }
+    expect(types).toContain("confirm_evaluation?: boolean;");
+    expect(types).toContain('evaluation: components["schemas"]["FaqVersionEvaluation"] | null;');
+    expect(types).toContain(
+      'evaluation: components["schemas"]["FaqEvaluationConfirmation"] | null;',
+    );
+    expect(types).toContain('state: "running" | "done" | "failed" | "skipped";');
+    expect(types).toContain('state: "running" | "failed" | "worse" | "missing";');
+    expect(types).toContain('skip: "limit" | "ai_disabled" | null;');
   });
 });
 
@@ -1118,6 +1309,18 @@ type StaffRunQuery = NonNullable<
 >;
 /** What the harness says of one question, without the id: what a result of a round shows of it. */
 type HarnessEntry = Omit<AiEvaluateResultEntry, "question_id">;
+/** The body of a publication as the contract declares it under each prefix. */
+type OrganizationPublishBody =
+  paths["/api/v1/organizations/{organization_id}/faq/items/{item_id}/publish"]["post"]["requestBody"]["content"]["application/json"];
+type StaffPublishBody =
+  paths["/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/publish"]["post"]["requestBody"]["content"]["application/json"];
+/** The body of every other transition, under each prefix. */
+type OrganizationSubmitBody =
+  paths["/api/v1/organizations/{organization_id}/faq/items/{item_id}/submit"]["post"]["requestBody"]["content"]["application/json"];
+type StaffSubmitBody =
+  paths["/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/submit"]["post"]["requestBody"]["content"]["application/json"];
+/** One item's result of a bulk action. */
+type BulkItemResult = Api["FaqBulkResult"]["results"][number];
 
 // Whole formats: a field added, removed, renamed, retyped or made nullable on
 // one side only breaks the build.
@@ -1257,4 +1460,28 @@ export type FaqContractAssertions = [
   Expect<Same<Api["FaqEvaluationResult"]["question"]["expectation"], FaqEvaluationExpectation>>,
   // What the harness says of a question is what a result shows of it, field by field.
   Expect<HarnessEntry extends Pick<Api["FaqEvaluationResult"], keyof HarnessEntry> ? true : false>,
+
+  // The evaluation of a change. The body of a publication: the revision and the
+  // confirmation, with the staff's reason on its side; the other transitions keep theirs.
+  Expect<Same<Api["FaqPublishRequest"], z.input<typeof faqPublishSchema>>>,
+  Expect<Same<Api["FaqStaffPublishRequest"], WithReason<z.input<typeof faqPublishSchema>>>>,
+  Expect<Same<OrganizationPublishBody, Api["FaqPublishRequest"]>>,
+  Expect<Same<StaffPublishBody, Api["FaqStaffPublishRequest"]>>,
+  Expect<Same<OrganizationSubmitBody, Api["FaqBaseRevision"]>>,
+  Expect<Same<StaffSubmitBody, Api["FaqStaffBaseRevision"]>>,
+  // What a version shows of its evaluation, as an answer shows it and as the rules compute it.
+  Expect<Same<Api["FaqVersionEvaluation"], z.infer<typeof FaqVersionEvaluationSchema>>>,
+  Expect<Same<Api["FaqVersion"]["evaluation"], Api["FaqVersionEvaluation"] | null>>,
+  Expect<Same<Api["FaqVersionEvaluation"]["state"], FaqVersionEvaluationState>>,
+  Expect<Same<NonNullable<Api["FaqVersionEvaluation"]["skip"]>, FaqEvaluationSkip>>,
+  Expect<Same<NonNullable<Api["FaqVersionEvaluation"]["error_code"]>, FaqAiErrorCode>>,
+  Expect<
+    Same<Omit<Api["FaqVersionEvaluation"], "error_code">, Omit<FaqVersionEvaluation, "error_code">>
+  >,
+  // What a publication asks to be confirmed: the details of the refusal, and
+  // what a bulk publish says of an item it refused.
+  Expect<Same<Api["FaqEvaluationConfirmation"], z.infer<typeof FaqEvaluationConfirmationSchema>>>,
+  Expect<Same<Api["FaqEvaluationConfirmation"], FaqPublishRefusal>>,
+  Expect<Same<Api["FaqEvaluationConfirmation"]["state"], FaqPublishGateState>>,
+  Expect<Same<BulkItemResult["evaluation"], Api["FaqEvaluationConfirmation"] | null>>,
 ];

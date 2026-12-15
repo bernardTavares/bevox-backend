@@ -12,7 +12,7 @@ import type {
   FaqItemRow,
   FaqItemSummaryRow,
   FaqItemView,
-  FaqVersionRow,
+  FaqVersionView,
 } from "@/modules/faq/repository.js";
 import {
   checkFaqInput,
@@ -322,7 +322,7 @@ describe("checkFaqInput", () => {
 
 // ----- Answers -----
 
-function version(overrides: Partial<FaqVersionRow> = {}): FaqVersionRow {
+function version(overrides: Partial<FaqVersionView> = {}): FaqVersionView {
   return {
     id: V1,
     item_id: ITEM,
@@ -349,6 +349,8 @@ function version(overrides: Partial<FaqVersionRow> = {}): FaqVersionRow {
     validation_json: null,
     validated_at: null,
     validation_request_id: null,
+    evaluation_skip: null,
+    evaluation_run: null,
     ...overrides,
   };
 }
@@ -406,6 +408,8 @@ describe("toFaqVersion", () => {
       published_at: ISO,
       // Never validated. What a validation shows is in faq-ai-schemas.test.ts.
       validation: null,
+      // Never sent to review. What an evaluation shows is in faq-evaluation-review-schemas.test.ts.
+      evaluation: null,
     });
   });
 
@@ -421,12 +425,12 @@ describe("toFaqVersion", () => {
   });
 
   it("a row that does not fit is an error, not a silent pass", () => {
-    const bad = version({ state: "bogus" as FaqVersionRow["state"] });
+    const bad = version({ state: "bogus" as FaqVersionView["state"] });
     const err = thrown(() => toFaqVersion(bad));
     expect(err?.code).toBe("INTERNAL");
     const badDate = version({ created_at: "not a date" as unknown as Date });
     expect(thrown(() => toFaqVersion(badDate))?.code).toBe("INTERNAL");
-    const badAuthor = version({ created_by_type: "cli" as FaqVersionRow["created_by_type"] });
+    const badAuthor = version({ created_by_type: "cli" as FaqVersionView["created_by_type"] });
     expect(thrown(() => toFaqVersion(badAuthor))?.code).toBe("INTERNAL");
   });
 });

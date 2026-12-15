@@ -6,7 +6,8 @@
  * has published. A round asks the harness to answer each test question from
  * the search copy, as the organization's agent would, and to judge the
  * answer. A round is `full`, over what is published, or a `review`, with
- * pending changes laid over it; only full rounds are opened here so far.
+ * pending changes laid over it (the harness lays them in memory, from the
+ * `changes` of the request): the round of a change sent to review.
  *
  * A round is an AI request (`faq_ai_requests`, kind `evaluation`) and a row
  * of `faq_evaluation_runs` with the same id, with one row of
@@ -19,6 +20,8 @@
  *    run and what reads its questions, so that a round of another mode is
  *    opened the same way. `fullRoundQuestions` reads the questions of a full
  *    round: every question in use, against what is published.
+ *    `reviewRoundQuestions` reads the same questions for a review round,
+ *    each held against its item with the round's changes on top.
  *  - `checkEvaluationResult`: whether a done result agrees with its round,
  *    in the transaction that closes the request and before the statement
  *    that closes it. A result that does not closes the request as failed,
@@ -47,19 +50,24 @@
 import { getDb } from "@/db/client.js";
 import type { AgentConfigWire } from "@/integration/agent-profiles.schema.js";
 import {
+  aiEvaluateChangeSchema,
   aiEvaluateQuestionSchema,
+  KNOWLEDGE_EVALUATE_CHANGES_MAX_ITEMS,
   KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS,
+  type AiEvaluateChange,
   type AiEvaluatePayload,
   type AiEvaluateResult,
 } from "@/integration/knowledge-messages.schema.js";
 import { errors } from "@/shared/errors.js";
 
 import {
+  evaluatedItemOver,
   roundQuestionOf,
   roundResultFault,
   roundTotals,
   type FaqEvaluationMode,
   type FaqEvaluationTrigger,
+  type FaqReviewChange,
   type FaqRoundQuestion,
 } from "./evaluation-policy.js";
 import {
@@ -101,6 +109,7 @@ import {
 export type {
   FaqEvaluationMode,
   FaqEvaluationTrigger,
+  FaqReviewChange,
   FaqRoundQuestion,
 } from "./evaluation-policy.js";
 export type {
@@ -129,18 +138,36 @@ export interface FaqEvaluationRoundInput {
   agentConfig: AgentConfigWire | null;
   /**
    * Reads what the round asks, in the transaction that opens it and after
-   * the content version was read.
+   * the content version was read. A review round is handed the changes it
+   * carries, to hold each question against its item with them on top; a full
+   * round is handed none.
    */
-  questions(tx: FaqDbOrTx): Promise<FaqRoundQuestion[]>;
+  questions(tx: FaqDbOrTx, changes: readonly FaqReviewChange[]): Promise<FaqRoundQuestion[]>;
+  /** What only a review round has; absent for a full round. */
+  review?: {
+    /**
+     * Reads again, locked, the pending changes the round is for: the ones
+     * that are still in review. In the transaction that opens the round,
+     * before the content version is read.
+     */
+    changes(tx: FaqDbOrTx): Promise<FaqReviewChange[]>;
+    /**
+     * Records the round on the version of each change it carries, once the
+     * round and its rows are written.
+     */
+    attached(tx: FaqDbOrTx, runId: string, changes: readonly FaqReviewChange[]): Promise<void>;
+  };
 }
 
 /**
  * Why a round is not opened: a full round of the organization is still on
- * its way, there is no question to ask, or the agent profiles stored for the
- * organization are not valid.
+ * its way, none of the changes of a review round is still in review (or
+ * none fits the contract), there is no question to ask, or the agent
+ * profiles stored for the organization are not valid.
  */
 export type FaqEvaluationRoundRefusal =
   | "evaluation_running"
+  | "no_changes"
   | "no_questions"
   | "agent_config_invalid";
 
@@ -155,10 +182,19 @@ export type FaqEvaluationRoundPreparation =
       questionCount: number;
       /** The organization's content version the round is of. */
       contentVersion: number;
+      /** The changes a review round is sent with, in the order given; none for a full round. */
+      changes: FaqReviewChange[];
+      /**
+       * What the round's request is about: the item and the version of its
+       * one change, when a review round carries exactly one; neither for a
+       * round of several changes, and for a full round.
+       */
+      about: { itemId: string | null; versionId: string | null };
       /**
        * Writes the round, with the id of its request, and one row per
-       * question sent, once the request row exists. Returns the round as an
-       * answer shows it.
+       * question sent, once the request row exists; a review round is then
+       * recorded on the version of each of its changes. Returns the round as
+       * an answer shows it.
        */
       opened(request: FaqAiRequestRow): Promise<FaqEvaluationRunRow>;
     };
@@ -179,6 +215,36 @@ export async function fullRoundQuestions(
     KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS,
   );
   return rows.map((row) => roundQuestionOf(row, faqEvaluatedItemOf(row)));
+}
+
+/**
+ * The questions of a review round: every question of the organization in
+ * use, the oldest first, as a full round reads them and with the same cap,
+ * each with what is expected of it with the round's changes on top
+ * (`evaluatedItemOver`). A question that refers to an item the round carries
+ * a change of is held against that item's version in review; every other
+ * against what is published, as in a full round.
+ */
+export async function reviewRoundQuestions(
+  tx: FaqDbOrTx,
+  organizationId: string,
+  changes: readonly FaqReviewChange[],
+): Promise<FaqRoundQuestion[]> {
+  const rows = await listActiveFaqEvaluationQuestions(
+    tx,
+    organizationId,
+    KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS,
+  );
+  const changeOf = new Map(changes.map((change) => [change.item_id.toLowerCase(), change]));
+  return rows.map((row) =>
+    roundQuestionOf(
+      row,
+      evaluatedItemOver(
+        faqEvaluatedItemOf(row),
+        row.item_id === null ? undefined : changeOf.get(row.item_id.toLowerCase()),
+      ),
+    ),
+  );
 }
 
 /** A question a round is sent with, and how the job carries it. */
@@ -214,33 +280,80 @@ function sendable(questions: readonly FaqRoundQuestion[]): SentQuestion[] {
   return kept;
 }
 
+/** A change a review round is sent with, and how the job carries it. */
+interface SentChange {
+  change: FaqReviewChange;
+  wire: AiEvaluateChange;
+}
+
 /**
- * The payload of an `ai.evaluate`, and the questions it carries (`sent`):
- * the mode, the language of the round (`FAQ_AI_LOCALE_FALLBACK` without a
- * usable one), the agent configuration as a dispatch sends it, and each
- * question with what is expected of it, its reference and the item it refers
- * to. A question the contract does not take is left out, not sent wrong.
+ * The changes a review round can be sent with, in the order given: a change
+ * the contract does not take, or a second change of one item (two ids that
+ * differ only in the case of their letters are the same item), is left out,
+ * not sent wrong, and so is whatever passes what one request carries.
+ */
+function sendableChanges(changes: readonly FaqReviewChange[]): SentChange[] {
+  const kept: SentChange[] = [];
+  const seen = new Set<string>();
+  for (const change of changes) {
+    if (kept.length >= KNOWLEDGE_EVALUATE_CHANGES_MAX_ITEMS) break;
+    const itemId = change.item_id.toLowerCase();
+    if (seen.has(itemId)) continue;
+    const taken = aiEvaluateChangeSchema.safeParse({
+      item_id: change.item_id,
+      version_id: change.version_id,
+      question: change.question,
+      answer: change.answer,
+      keywords: [...change.keywords],
+      category: change.category,
+      sensitive: change.sensitive,
+    });
+    if (!taken.success) continue;
+    seen.add(itemId);
+    kept.push({ change, wire: taken.data });
+  }
+  return kept;
+}
+
+/**
+ * The payload of an `ai.evaluate`, and what it carries (`sent`, the
+ * questions; `changes`, the changes): the mode, the language of the round
+ * (`FAQ_AI_LOCALE_FALLBACK` without a usable one), the agent configuration
+ * as a dispatch sends it, and each question with what is expected of it, its
+ * reference and the item it refers to. A question the contract does not take
+ * is left out, not sent wrong.
  *
- * Only a full round is built here: a review round also carries its changes.
+ * A review round also carries its changes, each as the contract takes it:
+ * the item, the version, and the content the item would have. A change the
+ * contract does not take is left out, as a question is. A review round with
+ * no change it can carry is not a round: a server fault. A full round
+ * carries no change, whatever it is handed.
  */
 export function buildEvaluatePayload(v: {
   mode: FaqEvaluationMode;
   locale: string | null;
   agentConfig: AgentConfigWire;
   questions: readonly FaqRoundQuestion[];
-}): { payload: AiEvaluatePayload; sent: FaqRoundQuestion[] } {
-  if (v.mode !== "full") {
-    throw errors.internal("faq evaluation: only a full round is opened here");
-  }
+  /** The pending changes of a review round. */
+  changes?: readonly FaqReviewChange[];
+}): { payload: AiEvaluatePayload; sent: FaqRoundQuestion[]; changes: FaqReviewChange[] } {
   const kept = sendable(v.questions);
+  const round = {
+    locale: faqAiLocale(v.locale),
+    agent_config: v.agentConfig,
+    questions: kept.map((entry) => entry.wire),
+  };
+  const sent = kept.map((entry) => entry.question);
+  if (v.mode === "full") return { payload: { mode: "full", ...round }, sent, changes: [] };
+
+  const changes = sendableChanges(v.changes ?? []);
+  if (changes.length === 0) {
+    throw errors.internal("faq evaluation: a review round carries no change");
+  }
   return {
-    payload: {
-      mode: "full",
-      locale: faqAiLocale(v.locale),
-      agent_config: v.agentConfig,
-      questions: kept.map((entry) => entry.wire),
-    },
-    sent: kept.map((entry) => entry.question),
+    payload: { mode: "review", ...round, changes: changes.map((entry) => entry.wire) },
+    sent,
+    changes: changes.map((entry) => entry.change),
   };
 }
 
@@ -273,17 +386,24 @@ function runOf(
  *
  *  1. a full round is not opened while another full round of the
  *     organization is on its way, whatever made that one run. A round of
- *     another mode does not hold a full one back;
- *  2. the organization's content version is read, before any content;
- *  3. the questions are read (`input.questions`), and the ones the contract
- *     takes are kept. With none, there is nothing to ask;
- *  4. the agent profiles stored for the organization must be valid.
+ *     another mode does not hold a full one back, and is not held back by
+ *     one: several review rounds may be on their way at once;
+ *  2. a review round reads its changes again, locked (`input.review.changes`):
+ *     the versions that are still in review, and of them the ones the
+ *     contract takes. With none left, there is nothing to evaluate;
+ *  3. the organization's content version is read, before any published
+ *     content;
+ *  4. the questions are read (`input.questions`, with the changes of a
+ *     review round), and the ones the contract takes are kept. With none,
+ *     there is nothing to ask;
+ *  5. the agent profiles stored for the organization must be valid.
  *
  * Nothing is written until the caller has inserted the request row and
  * calls `opened` with it: then the round is inserted with the same id, the
- * content version read in step 2 and how many questions are sent, and one
+ * content version read in step 3 and how many questions are sent, and one
  * row per question sent, with what is expected of it and its last result at
- * that moment, in one statement.
+ * that moment, in one statement; a review round is then recorded on the
+ * version of each change it carries (`input.review.attached`).
  */
 export async function prepareEvaluationRound(
   tx: FaqDbOrTx,
@@ -293,25 +413,41 @@ export async function prepareEvaluationRound(
   if (input.mode === "full" && (await hasQueuedFaqEvaluationRun(tx, organizationId, "full"))) {
     return { ready: false, reason: "evaluation_running" };
   }
-  // First of all that is read: a publication or an archiving that lands
-  // after this makes the round look older than its content, never newer.
+  const review = input.mode === "review" ? input.review : undefined;
+  if (input.mode === "review" && review === undefined) {
+    throw errors.internal("faq evaluation: a review round is opened without its changes");
+  }
+  // The versions in review, locked: their text does not change from here on,
+  // so the round is of the text in review. A change the contract does not
+  // take is not carried, and so not laid over what its item has published.
+  const carried =
+    review === undefined
+      ? []
+      : sendableChanges(await review.changes(tx)).map((entry) => entry.change);
+  if (review !== undefined && carried.length === 0) return { ready: false, reason: "no_changes" };
+  // Before anything published is read: a publication or an archiving that
+  // lands after this makes the round look older than its content, never newer.
   const contentVersion = await readFaqContentVersion(tx, organizationId);
-  const asked = sendable(await input.questions(tx)).map((entry) => entry.question);
+  const asked = sendable(await input.questions(tx, carried)).map((entry) => entry.question);
   if (asked.length === 0) return { ready: false, reason: "no_questions" };
   // Judged last, and nothing of the profiles is said.
   if (input.agentConfig === null) return { ready: false, reason: "agent_config_invalid" };
-  const { payload, sent } = buildEvaluatePayload({
+  const { payload, sent, changes } = buildEvaluatePayload({
     mode: input.mode,
     locale: input.locale,
     agentConfig: input.agentConfig,
     questions: asked,
+    changes: carried,
   });
+  const only = changes.length === 1 ? changes[0] : undefined;
 
   return {
     ready: true,
     payload,
     questionCount: sent.length,
     contentVersion,
+    changes,
+    about: { itemId: only?.item_id ?? null, versionId: only?.version_id ?? null },
     async opened(request) {
       const round = await insertFaqEvaluationRun(tx, {
         id: request.id,
@@ -330,6 +466,7 @@ export async function prepareEvaluationRound(
           passedBefore: question.passed_before,
         })),
       });
+      if (review !== undefined) await review.attached(tx, round.id, changes);
       return runOf(round, request, contentVersion);
     },
   };
@@ -410,6 +547,10 @@ export async function checkEvaluationResult(
  *    change to the question: its `updated_at` stays;
  *  - the organization's state records that the questions' last results are
  *    of this round, and of the content version it was asked at.
+ *
+ * A review round writes neither: what it measured is not what is published.
+ * Its results become the questions' last ones only if its change is then
+ * published (`evaluation-review.ts`).
  *
  * An unexpected error is thrown, for the caller's transaction to be undone:
  * the request stays open and the result is tried again.

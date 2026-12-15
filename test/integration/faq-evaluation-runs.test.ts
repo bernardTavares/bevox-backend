@@ -624,6 +624,13 @@ async function publishItem(
   return transition(organizationId, created, "publish");
 }
 
+/**
+ * A transition of an item, as the login unless said otherwise. A publication
+ * carries `confirm_evaluation`: once the organization has a test question in
+ * use, publishing a change that no review round evaluated asks for it. What
+ * is asked and when is not this file's: it is checked in
+ * test/integration/faq-evaluation-review.test.ts.
+ */
 async function transition(
   organizationId: string,
   item: Pick<FaqItemBody, "id" | "revision">,
@@ -633,6 +640,7 @@ async function transition(
   return itemOf(
     await write("POST", orgUrl(organizationId, `/items/${item.id}/${action}`), headers, {
       base_revision: item.revision,
+      ...(action === "publish" ? { confirm_evaluation: true } : {}),
     }),
   );
 }
@@ -652,6 +660,8 @@ async function publishItemAsStaff(
   return itemOf(
     await call("POST", staffUrl(organizationId, `/items/${created.id}/publish`), staff("admin"), {
       base_revision: created.revision,
+      // As `transition`: the organization may have a test question in use by now.
+      confirm_evaluation: true,
       reason: REASON,
     }),
   );

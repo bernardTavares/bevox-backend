@@ -80,7 +80,8 @@ import type {
   FaqEvaluationRunRow,
 } from "@/modules/faq/evaluation.repository.js";
 import { FAQ_MINIMUM, type FaqCaller } from "@/modules/faq/policy.js";
-import type { FaqAiRequestRow, FaqItemView, FaqVersionRow } from "@/modules/faq/repository.js";
+import { errors } from "@/shared/errors.js";
+import type { FaqAiRequestRow, FaqItemView, FaqVersionView } from "@/modules/faq/repository.js";
 import {
   FAQ_IMPORT_BODY_LIMIT,
   FAQ_ROUTES,
@@ -104,6 +105,7 @@ const USER_ID = "01890a5d-ac96-774b-bcce-b302099ae003";
 const REQUEST = "01890a5d-ac96-774b-bcce-b302099ae004";
 const QUESTION = "01890a5d-ac96-774b-bcce-b302099ae005";
 const RUN = "01890a5d-ac96-774b-bcce-b302099ae006";
+const V2 = "01890a5d-ac96-774b-bcce-b302099ae007";
 const ISO = "2026-01-02T03:04:05.000Z";
 
 const CALLER: FaqCaller = {
@@ -158,7 +160,7 @@ function ctx(over: Partial<FaqRouteContext> = {}): FaqRouteContext {
   return { organizationId: ORG, params: {}, query: {}, body: undefined, caller: CALLER, ...over };
 }
 
-function versionRow(over: Partial<FaqVersionRow> = {}): FaqVersionRow {
+function versionRow(over: Partial<FaqVersionView> = {}): FaqVersionView {
   return {
     id: V1,
     item_id: ITEM,
@@ -185,6 +187,8 @@ function versionRow(over: Partial<FaqVersionRow> = {}): FaqVersionRow {
     validation_json: null,
     validated_at: null,
     validation_request_id: null,
+    evaluation_skip: null,
+    evaluation_run: null,
     ...over,
   };
 }
@@ -515,7 +519,6 @@ describe("the item routes", () => {
     ["submit", "submit"],
     ["return-to-draft", "return_to_draft"],
     ["discard-change", "discard_change"],
-    ["publish", "publish"],
     ["archive", "archive"],
     ["unarchive", "unarchive"],
   ] as const) {
@@ -527,16 +530,71 @@ describe("the item routes", () => {
       expect(svc.transitionItem).toHaveBeenCalledWith(ORG, ITEM, action, 2, CALLER);
       expect(res).toEqual({ status: 200, body: toFaqItem(view()) });
     });
+
+    it(`POST /items/:item_id/${segment} refuses a body with more than the base revision`, async () => {
+      for (const extra of [{ reason: "x" }, { confirm_evaluation: true }]) {
+        const err = await thrown(
+          route("POST", `/items/:item_id/${segment}`).handle(
+            ctx({ params: { item_id: ITEM }, body: { base_revision: 2, ...extra } }),
+          ),
+        );
+        expect(err, JSON.stringify(extra)).toBeInstanceOf(ZodError);
+      }
+      expect(svc.transitionItem).not.toHaveBeenCalled();
+    });
   }
 
-  it("a transition refuses a body with more than the base revision", async () => {
-    const err = await thrown(
-      route("POST", "/items/:item_id/publish").handle(
-        ctx({ params: { item_id: ITEM }, body: { base_revision: 2, reason: "x" } }),
-      ),
-    );
-    expect(err).toBeInstanceOf(ZodError);
-    expect(svc.transitionItem).not.toHaveBeenCalled();
+  describe("POST /items/:item_id/publish", () => {
+    const publish = (body: unknown) =>
+      route("POST", "/items/:item_id/publish").handle(ctx({ params: { item_id: ITEM }, body }));
+
+    it("is the transition publish, without the confirmation unless the body gives it", async () => {
+      svc.transitionItem.mockResolvedValue(view());
+
+      const res = await publish({ base_revision: 2 });
+
+      expect(svc.transitionItem).toHaveBeenCalledWith(ORG, ITEM, "publish", 2, CALLER, {
+        confirmEvaluation: false,
+      });
+      expect(res).toEqual({ status: 200, body: toFaqItem(view()) });
+    });
+
+    it("takes confirm_evaluation next to the revision: true confirms, false is the same as leaving it out", async () => {
+      svc.transitionItem.mockResolvedValue(view());
+      await publish({ base_revision: 2, confirm_evaluation: true });
+      expect(svc.transitionItem).toHaveBeenLastCalledWith(ORG, ITEM, "publish", 2, CALLER, {
+        confirmEvaluation: true,
+      });
+      await publish({ base_revision: 2, confirm_evaluation: false });
+      expect(svc.transitionItem).toHaveBeenLastCalledWith(ORG, ITEM, "publish", 2, CALLER, {
+        confirmEvaluation: false,
+      });
+    });
+
+    it("refuses a confirmation that is not a yes or a no, any other field, and a body without the revision", async () => {
+      for (const body of [
+        { base_revision: 2, confirm_evaluation: "true" },
+        { base_revision: 2, confirm_evaluation: 1 },
+        { base_revision: 2, confirm_evaluation: null },
+        { base_revision: 2, reason: "x" },
+        { confirm_evaluation: true },
+        { base_revision: 0, confirm_evaluation: true },
+      ]) {
+        expect(await thrown(publish(body)), JSON.stringify(body)).toBeInstanceOf(ZodError);
+      }
+      expect(svc.transitionItem).not.toHaveBeenCalled();
+    });
+
+    it("the refusal that asks for the confirmation is the service's, passed on as it is", async () => {
+      const refusal = errors.faqEvaluationConfirmationRequired({
+        state: "worse",
+        run_id: V1,
+        worsened_count: 1,
+        question_ids: [V2],
+      });
+      svc.transitionItem.mockRejectedValue(refusal);
+      expect(await thrown(publish({ base_revision: 2 }))).toBe(refusal);
+    });
   });
 
   it("POST /items/:item_id/resync sends the item again and answers the item", async () => {
@@ -759,16 +817,85 @@ describe("import, bulk, categories and summary", () => {
 
   it("POST /items/bulk passes the action and the items", async () => {
     svc.bulkTransition.mockResolvedValue({
-      results: [{ item_id: ITEM, ok: true, error_code: null, revision: 3 }],
+      results: [{ item_id: ITEM, ok: true, error_code: null, revision: 3, evaluation: null }],
     });
     const items = [{ item_id: ITEM, base_revision: 2 }];
     const res = await route("POST", "/items/bulk").handle(
       ctx({ body: { action: "publish", items } }),
     );
-    expect(svc.bulkTransition).toHaveBeenCalledWith(ORG, "publish", items, CALLER);
+    expect(svc.bulkTransition).toHaveBeenCalledWith(ORG, "publish", items, CALLER, {});
     expect(res).toEqual({
       status: 200,
-      body: { results: [{ item_id: ITEM, ok: true, error_code: null, revision: 3 }] },
+      body: {
+        results: [{ item_id: ITEM, ok: true, error_code: null, revision: 3, evaluation: null }],
+      },
+    });
+  });
+
+  it("POST /items/bulk passes the confirmation of a bulk publish, as it was given", async () => {
+    svc.bulkTransition.mockResolvedValue({ results: [] });
+    const items = [{ item_id: ITEM, base_revision: 2 }];
+    for (const confirm_evaluation of [true, false]) {
+      await route("POST", "/items/bulk").handle(
+        ctx({ body: { action: "publish", items, confirm_evaluation } }),
+      );
+      expect(svc.bulkTransition).toHaveBeenLastCalledWith(ORG, "publish", items, CALLER, {
+        confirmEvaluation: confirm_evaluation,
+      });
+    }
+  });
+
+  it("POST /items/bulk refuses the confirmation with another action, naming the field, before the service runs", async () => {
+    const items = [{ item_id: ITEM, base_revision: 2 }];
+    for (const action of ["submit", "archive"]) {
+      for (const confirm_evaluation of [true, false]) {
+        const err = await thrown(
+          route("POST", "/items/bulk").handle(ctx({ body: { action, items, confirm_evaluation } })),
+        );
+        expect(err, action).toBeInstanceOf(ZodError);
+        expect((err as ZodError).issues.map((issue) => issue.path.join("."))).toEqual([
+          "confirm_evaluation",
+        ]);
+      }
+    }
+    // A confirmation that is not a yes or a no is refused with any action.
+    expect(
+      await thrown(
+        route("POST", "/items/bulk").handle(
+          ctx({ body: { action: "publish", items, confirm_evaluation: "yes" } }),
+        ),
+      ),
+    ).toBeInstanceOf(ZodError);
+    expect(svc.bulkTransition).not.toHaveBeenCalled();
+  });
+
+  it("POST /items/bulk answers what a refused publication asks to be confirmed, and no more", async () => {
+    const evaluation = { state: "worse", run_id: V1, worsened_count: 2, question_ids: [V2] };
+    svc.bulkTransition.mockResolvedValue({
+      results: [
+        {
+          item_id: ITEM,
+          ok: false,
+          error_code: "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
+          revision: null,
+          // A key that is not the format's never leaves.
+          evaluation: { ...evaluation, questions: [{ id: V2, text: "Are you open on Sundays?" }] },
+        },
+      ],
+    });
+    const res = await route("POST", "/items/bulk").handle(
+      ctx({ body: { action: "publish", items: [{ item_id: ITEM, base_revision: 2 }] } }),
+    );
+    expect(res.body).toEqual({
+      results: [
+        {
+          item_id: ITEM,
+          ok: false,
+          error_code: "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
+          revision: null,
+          evaluation,
+        },
+      ],
     });
   });
 

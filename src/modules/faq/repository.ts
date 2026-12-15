@@ -12,6 +12,12 @@
  *
  * A raw query returns a timestamptz column as the driver's text: every row
  * is converted here, so the row types hold `Date`.
+ *
+ * A version is shown with the evaluation of the change it is: the round that
+ * evaluated it when it went to review (`faq_evaluation_runs`, with what the
+ * round's request says of it), or why none was made. The two reads an answer
+ * is built from (`readFaqItem`, `listFaqVersions`) bring it in the statement
+ * that reads the versions.
  */
 
 import { sql, type SQL } from "drizzle-orm";
@@ -20,6 +26,7 @@ import type { getDb } from "@/db/client.js";
 import { errors } from "@/shared/errors.js";
 import { containsPattern } from "@/shared/like.js";
 
+import type { FaqEvaluationSkip, FaqReviewChange, FaqVersionRound } from "./evaluation-policy.js";
 import type {
   FaqAiKind,
   FaqAiState,
@@ -109,6 +116,21 @@ export interface FaqVersionRow {
 }
 
 /**
+ * A version with the evaluation of the change it is: what an answer shows of
+ * a version, and what a publication decides with.
+ */
+export interface FaqVersionView extends FaqVersionRow {
+  /** Why no round was made for the version when it went to review; null when one was, or none was due. */
+  evaluation_skip: FaqEvaluationSkip | null;
+  /**
+   * The round that evaluated the version when it went to review, with what
+   * its request says of it; null when the version has none, and when the
+   * round it names is no longer there.
+   */
+  evaluation_run: FaqVersionRound | null;
+}
+
+/**
  * A request that calls a language model on the harness, as `faq_ai_requests`
  * stores it. The row's id is the `request_id` on the queue. It holds no text
  * a request is about: no question, no instructions.
@@ -153,10 +175,10 @@ export interface FaqItemEvaluationCounts {
 /** An item with its published version, its pending version and its latest version. */
 export interface FaqItemView {
   item: FaqItemRow;
-  published: FaqVersionRow | null;
-  pending: FaqVersionRow | null;
+  published: FaqVersionView | null;
+  pending: FaqVersionView | null;
   /** The version with the highest number. */
-  latest: FaqVersionRow;
+  latest: FaqVersionView;
   /** The last results of the test questions in use that refer to the item. */
   evaluation: FaqItemEvaluationCounts;
 }
@@ -337,6 +359,36 @@ function toVersionRow(row: unknown): FaqVersionRow | null {
   };
 }
 
+/** A version read with its evaluation (`VERSION_VIEW_SELECT`). */
+function toVersionView(row: unknown): FaqVersionView | null {
+  const version = toVersionRow(row);
+  if (!version) return null;
+  const r = row as Raw;
+  const runId = textOrNull(r["evaluation_run_id"]);
+  const state = textOrNull(r["evaluation_state"]);
+  return {
+    ...version,
+    evaluation_skip: textOrNull(r["evaluation_skip"]) as FaqEvaluationSkip | null,
+    // A round is read with its request: without both there is no round to show.
+    evaluation_run:
+      runId === null || state === null
+        ? null
+        : {
+            id: runId,
+            state: state as FaqAiState,
+            error_code: textOrNull(r["evaluation_error_code"]),
+            version_id: textOrNull(r["evaluation_version_id"]),
+            content_version: Number(r["evaluation_content_version"] ?? 0),
+            evaluated_count: numberOrNull(r["evaluation_evaluated_count"]),
+            passed_before: numberOrNull(r["evaluation_passed_before"]),
+            measured_before: numberOrNull(r["evaluation_measured_before"]),
+            passed_after: numberOrNull(r["evaluation_passed_after"]),
+            measured_after: numberOrNull(r["evaluation_measured_after"]),
+            worsened_count: numberOrNull(r["evaluation_worsened_count"]),
+          },
+  };
+}
+
 function toAiRequestRow(row: unknown): FaqAiRequestRow | null {
   if (!row) return null;
   const r = row as Raw;
@@ -403,6 +455,43 @@ const VERSION_SELECT = sql`id, item_id, organization_id, number, state, question
                            created_at, updated_at, submitted_at, submitted_by_type,
                            submitted_by_id, published_at, published_by_type, published_by_id,
                            validation_state, validation_json, validated_at, validation_request_id`;
+
+/**
+ * A version with its evaluation: the version's own columns, why no round was
+ * made for it, and the round that evaluated it with what the round's request
+ * says. Goes with `VERSION_VIEW_FROM`, which names the three tables.
+ */
+const VERSION_VIEW_SELECT = sql`v.id, v.item_id, v.organization_id, v.number, v.state, v.question,
+                                v.question_key, v.answer, v.category, v.keywords, v.sensitive,
+                                v.created_by_type, v.created_by_id, v.created_at, v.updated_at,
+                                v.submitted_at, v.submitted_by_type, v.submitted_by_id,
+                                v.published_at, v.published_by_type, v.published_by_id,
+                                v.validation_state, v.validation_json, v.validated_at,
+                                v.validation_request_id,
+                                v.evaluation_skip,
+                                er.id AS evaluation_run_id,
+                                ea.state AS evaluation_state,
+                                ea.error_code AS evaluation_error_code,
+                                ea.version_id AS evaluation_version_id,
+                                er.content_version AS evaluation_content_version,
+                                er.evaluated_count AS evaluation_evaluated_count,
+                                er.passed_before AS evaluation_passed_before,
+                                er.measured_before AS evaluation_measured_before,
+                                er.passed_after AS evaluation_passed_after,
+                                er.measured_after AS evaluation_measured_after,
+                                er.worsened_count AS evaluation_worsened_count`;
+
+/**
+ * The versions (`v`), each with the round it records (`er`) and that round's
+ * request (`ea`). A version records at most one round and a round is one
+ * request, so the joins never multiply the versions.
+ */
+const VERSION_VIEW_FROM = sql`faq_item_versions v
+                              LEFT JOIN faq_evaluation_runs er
+                                ON er.id = v.evaluation_run_id
+                               AND er.organization_id = v.organization_id
+                              LEFT JOIN faq_ai_requests ea
+                                ON ea.id = er.id AND ea.organization_id = er.organization_id`;
 
 // `version_updated_at` is left out on purpose: it is only ever copied and
 // compared inside the database (a JavaScript date would lose its microseconds).
@@ -487,7 +576,8 @@ export function isFaqId(value: unknown): value is string {
  * version (by number), and what the evaluation measured of it, or null when
  * the organization has no such item. With `forUpdate`, the item row is
  * locked until the caller's transaction ends; the versions are read after
- * the lock is held.
+ * the lock is held. Each version comes with the evaluation of the change it
+ * is, in the statement that reads the versions.
  */
 export async function readFaqItem(
   db: FaqDbOrTx,
@@ -506,15 +596,19 @@ export async function readFaqItem(
   const evaluation = evaluationCountsOf(itemRes.rows[0] as Raw);
 
   const versionsRes = await db.execute(
-    sql`SELECT ${VERSION_SELECT} FROM faq_item_versions
-         WHERE organization_id = ${organizationId}
-           AND item_id = ${itemId}
-           AND (state IN ('published', 'draft', 'in_review')
-                OR number = (SELECT max(number) FROM faq_item_versions
-                              WHERE organization_id = ${organizationId} AND item_id = ${itemId}))`,
+    sql`SELECT ${VERSION_VIEW_SELECT}
+          FROM ${VERSION_VIEW_FROM}
+         WHERE v.organization_id = ${organizationId}
+           AND v.item_id = ${itemId}
+           AND (v.state IN ('published', 'draft', 'in_review')
+                OR v.number = (SELECT max(number) FROM faq_item_versions
+                                WHERE organization_id = ${organizationId}
+                                  AND item_id = ${itemId}))`,
   );
-  const versions = versionsRes.rows.map(toVersionRow).filter((v): v is FaqVersionRow => v !== null);
-  let latest: FaqVersionRow | null = null;
+  const versions = versionsRes.rows
+    .map(toVersionView)
+    .filter((v): v is FaqVersionView => v !== null);
+  let latest: FaqVersionView | null = null;
   for (const v of versions) if (latest === null || v.number > latest.number) latest = v;
   if (latest === null) throw errors.internal("faq: an item without versions");
   return {
@@ -731,7 +825,10 @@ export async function updateFaqDraftVersion(
 /**
  * Sets a version's state. `in_review` records who submitted it and when;
  * `published` records who published it and when; back to `draft` clears the
- * submission. `superseded` and `discarded` keep what the version recorded.
+ * submission, and with it what the version recorded of its evaluation (the
+ * round that evaluated it, or why none was made): that was of the change as
+ * it was sent to review. `superseded` and `discarded` keep what the version
+ * recorded, and so does `published`.
  */
 export async function setFaqVersionState(
   db: FaqDbOrTx,
@@ -748,13 +845,122 @@ export async function setFaqVersionState(
     extra = sql`, published_at = now(), published_by_type = ${author.type},
                 published_by_id = ${author.id}`;
   } else if (to === "draft") {
-    extra = sql`, submitted_at = NULL, submitted_by_type = NULL, submitted_by_id = NULL`;
+    extra = sql`, submitted_at = NULL, submitted_by_type = NULL, submitted_by_id = NULL,
+                evaluation_run_id = NULL, evaluation_skip = NULL`;
   }
   await db.execute(
     sql`UPDATE faq_item_versions
            SET state = ${to}, updated_at = now()${extra}
          WHERE organization_id = ${organizationId} AND id = ${versionId}`,
   );
+}
+
+// ----- The evaluation of a change sent to review -----
+//
+// What a version records of its evaluation is bookkeeping, as its validation
+// is: none of these writes changes the version's text or its `updated_at`,
+// and none touches the item (no `revision`, no `updated_at`). A caller's
+// `base_revision` stays valid across them.
+
+/**
+ * Records on versions in review what became of their evaluation: the round
+ * that evaluates them (`runId`, and the reason is cleared), or why no round
+ * was made (`skip`, and no round). One statement. Only a version that is
+ * still in review is written: one that was returned to draft, published or
+ * discarded meanwhile keeps what it has. Returns how many versions were
+ * written. A list with no id sends nothing to the database.
+ */
+export async function setFaqVersionEvaluation(
+  db: FaqDbOrTx,
+  v: {
+    organizationId: string;
+    versionIds: readonly string[];
+    runId: string | null;
+    skip: FaqEvaluationSkip | null;
+  },
+): Promise<number> {
+  if (v.runId !== null && v.skip !== null) {
+    throw errors.internal("faq: a version records its round or why it has none, never both");
+  }
+  const ids = v.versionIds.filter(isFaqId);
+  if (!isFaqId(v.organizationId) || ids.length === 0) return 0;
+  const res = await db.execute(
+    sql`UPDATE faq_item_versions
+           SET evaluation_run_id = ${v.runId}, evaluation_skip = ${v.skip}
+         WHERE organization_id = ${v.organizationId}
+           AND id = ANY(${uuidArray(ids)})
+           AND state = 'in_review'
+     RETURNING id`,
+  );
+  return res.rows.length;
+}
+
+/**
+ * The changes a review round lays over what is published, of these versions
+ * of the organization, in the order the versions are given: each one that is
+ * still in review (so the pending version of its item), has an answer and is
+ * of an item that is not archived. Any other is left out.
+ *
+ * Two statements. The first locks the items of the versions until the
+ * caller's transaction ends, in the order of their ids (the order every
+ * statement that locks several items uses). The second reads the versions,
+ * once the locks are held: what a save, a return to draft or a publication
+ * committed while the lock was awaited is what is read, and nothing changes
+ * the versions afterwards.
+ */
+export async function lockFaqReviewChanges(
+  db: FaqDbOrTx,
+  organizationId: string,
+  versionIds: readonly string[],
+): Promise<FaqReviewChange[]> {
+  const ids = versionIds.filter(isFaqId);
+  if (!isFaqId(organizationId) || ids.length === 0) return [];
+  await db.execute(
+    sql`SELECT i.id
+          FROM faq_items i
+         WHERE i.organization_id = ${organizationId}
+           AND i.id IN (SELECT v.item_id FROM faq_item_versions v
+                         WHERE v.organization_id = ${organizationId}
+                           AND v.id = ANY(${uuidArray(ids)}))
+         ORDER BY i.id
+           FOR UPDATE OF i`,
+  );
+  const res = await db.execute(
+    sql`SELECT v.id AS version_id, v.item_id, v.question, v.answer, v.keywords, v.category,
+               v.sensitive
+          FROM faq_item_versions v
+          JOIN faq_items i ON i.id = v.item_id AND i.organization_id = v.organization_id
+         WHERE v.organization_id = ${organizationId}
+           AND v.id = ANY(${uuidArray(ids)})
+           AND v.state = 'in_review'
+           AND v.answer IS NOT NULL
+           AND i.archived_at IS NULL`,
+  );
+  const found = new Map<string, FaqReviewChange>();
+  for (const row of res.rows) {
+    const r = row as Raw;
+    const keywords = r["keywords"];
+    if (!Array.isArray(keywords)) throw errors.internal("faq: unexpected keywords value");
+    const versionId = String(r["version_id"]);
+    found.set(versionId.toLowerCase(), {
+      item_id: String(r["item_id"]),
+      version_id: versionId,
+      question: String(r["question"]),
+      answer: String(r["answer"]),
+      keywords: keywords.map(String),
+      category: textOrNull(r["category"]),
+      sensitive: r["sensitive"] === true,
+    });
+  }
+  const changes: FaqReviewChange[] = [];
+  for (const id of ids) {
+    const change = found.get(id.toLowerCase());
+    if (change === undefined) continue;
+    changes.push(change);
+    // A version named twice is one change.
+    found.delete(id.toLowerCase());
+  }
+  return changes;
 }
 
 /** Archives the item: when, and by whom. */
@@ -933,22 +1139,24 @@ export async function listFaqItemsPage(
 
 /**
  * The item's versions that are or were published (`published`,
- * `superseded`) and its pending one, newest first. Discarded versions are
- * not listed.
+ * `superseded`) and its pending one, newest first, each with the evaluation
+ * of the change it is, in the one statement. Discarded versions are not
+ * listed.
  */
 export async function listFaqVersions(
   db: FaqDbOrTx,
   organizationId: string,
   itemId: string,
-): Promise<FaqVersionRow[]> {
+): Promise<FaqVersionView[]> {
   const res = await db.execute(
-    sql`SELECT ${VERSION_SELECT} FROM faq_item_versions
-         WHERE organization_id = ${organizationId}
-           AND item_id = ${itemId}
-           AND state IN ('published', 'superseded', 'draft', 'in_review')
-         ORDER BY number DESC`,
+    sql`SELECT ${VERSION_VIEW_SELECT}
+          FROM ${VERSION_VIEW_FROM}
+         WHERE v.organization_id = ${organizationId}
+           AND v.item_id = ${itemId}
+           AND v.state IN ('published', 'superseded', 'draft', 'in_review')
+         ORDER BY v.number DESC`,
   );
-  return res.rows.map(toVersionRow).filter((v): v is FaqVersionRow => v !== null);
+  return res.rows.map(toVersionView).filter((v): v is FaqVersionView => v !== null);
 }
 
 /** The distinct categories of the head versions of items not archived, alphabetically. */

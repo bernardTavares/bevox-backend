@@ -570,11 +570,29 @@ describe("bulk actions", () => {
     );
 
     expect(results).toEqual([
-      { item_id: draftA.item.id, ok: true, error_code: null, revision: 2 },
-      { item_id: stale.item.id, ok: false, error_code: "FAQ_VERSION_CONFLICT", revision: null },
-      { item_id: inReview.item.id, ok: false, error_code: "FAQ_INVALID_STATE", revision: null },
-      { item_id: foreign.item.id, ok: false, error_code: "NOT_FOUND", revision: null },
-      { item_id: draftB.item.id, ok: true, error_code: null, revision: 2 },
+      { item_id: draftA.item.id, ok: true, error_code: null, revision: 2, evaluation: null },
+      {
+        item_id: stale.item.id,
+        ok: false,
+        error_code: "FAQ_VERSION_CONFLICT",
+        revision: null,
+        evaluation: null,
+      },
+      {
+        item_id: inReview.item.id,
+        ok: false,
+        error_code: "FAQ_INVALID_STATE",
+        revision: null,
+        evaluation: null,
+      },
+      {
+        item_id: foreign.item.id,
+        ok: false,
+        error_code: "NOT_FOUND",
+        revision: null,
+        evaluation: null,
+      },
+      { item_id: draftB.item.id, ok: true, error_code: null, revision: 2, evaluation: null },
     ]);
     expect(schemas.toFaqBulkResult({ results })).toEqual({ results });
 
@@ -610,8 +628,14 @@ describe("bulk actions", () => {
       ADMIN,
     );
     expect(published.results).toEqual([
-      { item_id: ready.item.id, ok: true, error_code: null, revision: 2 },
-      { item_id: noAnswer.item.id, ok: false, error_code: "FAQ_ANSWER_REQUIRED", revision: null },
+      { item_id: ready.item.id, ok: true, error_code: null, revision: 2, evaluation: null },
+      {
+        item_id: noAnswer.item.id,
+        ok: false,
+        error_code: "FAQ_ANSWER_REQUIRED",
+        revision: null,
+        evaluation: null,
+      },
     ]);
     expect(await statusOf(org, ready.item.id)).toBe("published");
 
@@ -660,7 +684,9 @@ describe("bulk actions", () => {
     expect(err.details).toEqual({ required_role: "operator" });
 
     const { results } = await bulk.bulkTransition(org, "submit", targets, OPERATOR);
-    expect(results).toEqual([{ item_id: item.item.id, ok: true, error_code: null, revision: 2 }]);
+    expect(results).toEqual([
+      { item_id: item.item.id, ok: true, error_code: null, revision: 2, evaluation: null },
+    ]);
     expect(await auditRows(org, "faq_item")).toHaveLength(before.length + 1);
   });
 });

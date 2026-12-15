@@ -32,6 +32,7 @@ export const ERROR_CODES = [
   "FAQ_AI_DISABLED",
   "FAQ_EVALUATION_QUESTION_EXISTS",
   "FAQ_EVALUATION_QUESTION_LIMIT",
+  "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
   "INTERNAL",
 ] as const;
 
@@ -63,6 +64,7 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   FAQ_AI_DISABLED: 503,
   FAQ_EVALUATION_QUESTION_EXISTS: 409,
   FAQ_EVALUATION_QUESTION_LIMIT: 409,
+  FAQ_EVALUATION_CONFIRMATION_REQUIRED: 409,
   INTERNAL: 500,
 };
 
@@ -335,6 +337,34 @@ export const errors = {
       code: "FAQ_INVALID_STATE",
       message: "The agent configuration stored for this organization is not valid",
       details: { action: "evaluate", reason: "agent_config_invalid" },
+    }),
+
+  /**
+   * The evaluation of the change being published asks for a confirmation:
+   * its round is still on its way, ended with no result, shows a question
+   * that got worse, or never ran. The publication goes on once the caller
+   * confirms it. One fixed message, and ids and counts only: an error is
+   * logged, so it never carries the text of a question, of an answer or of a
+   * judge's sentence.
+   */
+  faqEvaluationConfirmationRequired: (details: {
+    state: "running" | "failed" | "worse" | "missing";
+    /** The round of the change; null when it has none. */
+    run_id: string | null;
+    /** The questions that passed before the round and fail in it; 0 unless `worse`. */
+    worsened_count: number;
+    /** Those questions, at most fifty; empty unless `worse`. */
+    question_ids: string[];
+  }) =>
+    new AppError({
+      code: "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
+      message: "The evaluation of this change asks for a confirmation before it is published",
+      details: {
+        state: details.state,
+        run_id: details.run_id,
+        worsened_count: details.worsened_count,
+        question_ids: [...details.question_ids],
+      },
     }),
 
   internal: (message: string, cause?: unknown) =>
