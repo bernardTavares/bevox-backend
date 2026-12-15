@@ -3,7 +3,7 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
-TARGET="${CLAUDE_TOOL_FILE_PATH:-}"
+TARGET="$(hook_target)"
 [[ "$TARGET" =~ ^src/modules/[^/]+/routes\.ts$ ]] || exit 0
 
 module_dir="$(dirname "$TARGET")"
@@ -20,4 +20,5 @@ if [[ -d "$REPO_ROOT/openapi" ]]; then
   fi
 fi
 
+emit_warnings
 exit 0

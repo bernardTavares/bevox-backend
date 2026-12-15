@@ -3,7 +3,7 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
-TARGET="${CLAUDE_TOOL_FILE_PATH:-}"
+TARGET="$(hook_target)"
 [[ "$TARGET" =~ ^(src/|db/) ]] || exit 0
 
 # Bridge files legítimos (ADR-021 bridge legado)
@@ -20,4 +20,5 @@ if grep -qE '\b(workspace_id|workspaces)\b' "$REPO_ROOT/$TARGET" 2>/dev/null; th
   dispatch_warning tenancy "'$TARGET' contém 'workspace_id' ou 'workspaces' — termo retirado pós ADR-021 (canon: organizationId). Bridge legítimo: src/integration/{resolve-organization-id,harness-dispatch.schema}.ts"
 fi
 
+emit_warnings
 exit 0
