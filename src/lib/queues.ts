@@ -195,13 +195,14 @@ export const KNOWLEDGE_AI_TRIAGE_JOB_OPTIONS: JobsOptions = {
  * (`ai.generate_questions`, `ai.evaluate`, harness contract 1.5.0): tried
  * once. Each attempt repeats the whole task, minutes of model calls, and pays
  * for all of it again, so a failure is reported and never retried by the
- * queue. Done jobs are kept one hour and failed ones one day, as on the
- * requests queue.
+ * queue. The job carries what the organization wrote (answers, references,
+ * the instructions of its agent): done or failed, it is kept one hour, like
+ * the other requests that call a model.
  */
 export const KNOWLEDGE_BATCH_REQUEST_JOB_OPTIONS: JobsOptions = {
   attempts: 1,
   removeOnComplete: { age: 3600 },
-  removeOnFail: { age: 86_400 },
+  removeOnFail: { age: 3600 },
 };
 
 let knowledgeRequests: { queue: Queue; connection: Redis } | null = null;

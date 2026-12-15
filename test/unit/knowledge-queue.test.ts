@@ -130,13 +130,13 @@ describe("the job options of a knowledge request", () => {
     });
   });
 
-  it("a request of the batch queue is tried once, and is kept one hour done and one day failed", () => {
+  it("a request of the batch queue is tried once, and is kept one hour, done or failed", () => {
     // Each attempt repeats the whole task and pays for it again: no retry,
-    // and so no backoff.
+    // and so no backoff. The job carries what the organization wrote.
     expect(KNOWLEDGE_BATCH_REQUEST_JOB_OPTIONS).toEqual({
       attempts: 1,
       removeOnComplete: { age: 3600 },
-      removeOnFail: { age: 86400 },
+      removeOnFail: { age: 3600 },
     });
   });
 });
