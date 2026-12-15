@@ -190,6 +190,11 @@ const baseSchema = z.object({
   // given the same names.
   KNOWLEDGE_REQUESTS_QUEUE_NAME: queueName("bevox.knowledge.requests"),
   KNOWLEDGE_RESULTS_QUEUE_NAME: queueName("bevox.knowledge.results"),
+  // The third knowledge queue, of the long requests (harness contract 1.5.0:
+  // generating test questions and running an evaluation round). The backend
+  // produces it, the harness consumes it, and the results come back on the
+  // results queue. The three names must differ.
+  KNOWLEDGE_BATCH_QUEUE_NAME: queueName("bevox.knowledge.batch"),
   // The FAQ requests that call a language model on the harness, over the same
   // two queues (harness contract 1.4.0): suggesting an answer, validating a
   // version against the published items, and triaging the searches that
@@ -208,6 +213,23 @@ const baseSchema = z.object({
   FAQ_AI_TRIAGE_TIMEOUT_SECONDS: boundedInt(60, 7200, 600),
   // How many times the triage of one search is tried, the first one included.
   FAQ_AI_TRIAGE_MAX_ATTEMPTS: boundedInt(1, 10, 2),
+  // The test questions of an organization's FAQ and its evaluation rounds
+  // (harness contract 1.5.0), which travel on the batch queue. How many
+  // generations of test questions an organization may have in one day, and
+  // how many rounds of each mode: a full round is evaluated against what is
+  // published, a review round with pending changes laid over it.
+  FAQ_AI_GENERATE_PER_DAY: boundedInt(1, 1000, 5),
+  FAQ_AI_EVALUATION_FULL_PER_DAY: boundedInt(1, 1000, 5),
+  FAQ_AI_EVALUATION_REVIEW_PER_DAY: boundedInt(1, 100_000, 100),
+  // How long a generation and a round wait for their result before they are
+  // given up. Both take minutes.
+  FAQ_AI_GENERATE_TIMEOUT_SECONDS: boundedInt(60, 7200, 900),
+  FAQ_AI_EVALUATION_TIMEOUT_SECONDS: boundedInt(60, 14_400, 1800),
+  // The least and the most test questions of an evaluation. 200 is the most
+  // questions one round of the contract carries; the most cannot be below
+  // the least.
+  FAQ_EVALUATION_MIN_QUESTIONS: boundedInt(1, 200, 50),
+  FAQ_EVALUATION_MAX_QUESTIONS: boundedInt(1, 200, 200),
 
   // Google Calendar (C2 — integração calendar provider).
   GOOGLE_CLIENT_ID: optionalString,
@@ -339,6 +361,27 @@ const envSchema = baseSchema.superRefine((val, ctx) => {
       code: "custom",
       path: ["KNOWLEDGE_RESULTS_QUEUE_NAME"],
       message: "KNOWLEDGE_RESULTS_QUEUE_NAME must differ from KNOWLEDGE_REQUESTS_QUEUE_NAME",
+    });
+  }
+  // The batch queue is a third queue. With the name of the requests queue the
+  // long requests would hold the short ones again; with the name of the
+  // results queue the backend would consume its own long requests.
+  for (const other of ["KNOWLEDGE_REQUESTS_QUEUE_NAME", "KNOWLEDGE_RESULTS_QUEUE_NAME"] as const) {
+    if (val.KNOWLEDGE_BATCH_QUEUE_NAME === val[other]) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["KNOWLEDGE_BATCH_QUEUE_NAME"],
+        message: `KNOWLEDGE_BATCH_QUEUE_NAME must differ from ${other}`,
+      });
+    }
+  }
+
+  // The most test questions of an evaluation cannot be below the least.
+  if (val.FAQ_EVALUATION_MAX_QUESTIONS < val.FAQ_EVALUATION_MIN_QUESTIONS) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["FAQ_EVALUATION_MAX_QUESTIONS"],
+      message: "FAQ_EVALUATION_MAX_QUESTIONS must not be below FAQ_EVALUATION_MIN_QUESTIONS",
     });
   }
 

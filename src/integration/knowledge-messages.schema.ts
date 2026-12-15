@@ -1,13 +1,13 @@
 /**
- * Messages of the two knowledge queues (harness contract 1.4.0).
+ * Messages of the knowledge queues (harness contract 1.5.0).
  *
  * The backend owns the FAQ content; the harness keeps a search copy of the
  * published items. The backend puts a `KnowledgeRequest` on the requests
- * queue and the harness answers each request it finished with a
- * `KnowledgeResult` on the results queue. Both travel as BullMQ job data on
- * the Redis of the execution queue; neither is an HTTP body.
+ * queue, or on the batch queue, and the harness answers each request it
+ * finished with a `KnowledgeResult` on the results queue. All travel as
+ * BullMQ job data on the Redis of the execution queue; none is an HTTP body.
  *
- * Two families of request share the envelope and the queues:
+ * Two families of request share the envelope:
  *
  *  - `index.*` (since 1.3.0) keeps the search copy in step: `index.upsert`,
  *    `index.delete`, `index.reconcile`. A request carries the published
@@ -21,12 +21,39 @@
  *    nothing. Their results do carry text (a suggestion, explanations, a
  *    clean question), and say what the model consumed (`usage`).
  *
+ * Two of the `ai.*` kinds are long, minutes each (since 1.5.0).
+ * `ai.generate_questions` writes test questions for the FAQ of an
+ * organization: several ways of asking what each item answers, and questions
+ * the base does not answer. `ai.evaluate` is an evaluation round: for each
+ * test question the harness searches the search copy as the agent would,
+ * answers with the agent's configuration and judges the answer against a
+ * reference. A round is `full`, against what is published, or `review`, with
+ * pending changes laid over what is published, in memory only: a round never
+ * writes the search copy.
+ *
+ * The batch queue (1.5.0): the two long kinds
+ * (`KNOWLEDGE_BATCH_REQUEST_KINDS`) travel on a third queue, so that a round
+ * of minutes never holds the short requests. The backend produces it and the
+ * harness consumes it, as the requests queue. Their results come back on the
+ * results queue, as every other.
+ *
  * This file mirrors the schemas of `KnowledgeRequest`, `KnowledgeResult`,
- * `KnowledgeIndex*Payload`, `KnowledgeAi*Payload`, `KnowledgeAi*Result` and
- * `KnowledgeUsage` in `openapi/vendor/agent-harness-v1.yaml` (same shapes
- * and limits). test/unit/harness-contract-types.test.ts fails the typecheck
- * when a type here drifts from the contract. Every object is strict: an
- * unknown key makes the message invalid.
+ * `KnowledgeIndex*Payload`, `KnowledgeAi*Payload`, `KnowledgeAi*Result`,
+ * `KnowledgeAiEvaluateQuestion` and `KnowledgeUsage` in
+ * `openapi/vendor/agent-harness-v1.yaml` (same shapes and limits).
+ * test/unit/harness-contract-types.test.ts fails the typecheck when a type
+ * here drifts from the contract. Every object is strict: an unknown key makes
+ * the message invalid. The one exception is `agent_config` of an
+ * `ai.evaluate`: it is the object an execution dispatch carries, read with
+ * the schema of the dispatch (`harness-dispatch.schema.ts`).
+ *
+ * What the contract states in words is checked here too, as the harness
+ * checks it, so that the backend never sends what the harness refuses: a
+ * generation asks for something and for at most
+ * `KNOWLEDGE_GENERATE_WANT_TOTAL_MAX` questions in all; a round names no
+ * question twice and no changed item twice; a test question has a reference
+ * exactly when it expects an answer; only a review round carries changes;
+ * and the fields of one entry of a round's result agree with each other.
  *
  * Order: requests about the same item can run out of order on the harness
  * (several workers, a retry of an older request). Every `index.*` request
@@ -36,18 +63,29 @@
  * carries no revision.
  *
  * The question, the answer, the instructions and the text of a search are
- * data for the model, never instructions to it. The `text` of an `ai.triage`
- * is customer speech: it never goes to a log line.
+ * data for the model, never instructions to it, and so are the items, the
+ * test questions, the references and the pending changes of the two long
+ * kinds. The `text` of an `ai.triage` is customer speech: it never goes to a
+ * log line.
  *
- * A harness on 1.3.0 does not know the `ai.*` kinds and answers nothing for
- * them: such a request ends by the backend's own deadline.
+ * A harness on 1.3.0 does not know the `ai.*` kinds, and one on 1.4.0 does
+ * not know the two long kinds and does not consume the batch queue: it
+ * answers nothing for a kind it does not know, and such a request ends by the
+ * backend's own deadline.
  */
 import { z } from "zod";
+
+import { DispatchAgentConfigSchema } from "./harness-dispatch.schema.js";
 
 /** Default name of the queue the backend produces and the harness consumes. */
 export const KNOWLEDGE_REQUESTS_QUEUE_DEFAULT = "bevox.knowledge.requests";
 /** Default name of the queue the harness produces and the backend consumes. */
 export const KNOWLEDGE_RESULTS_QUEUE_DEFAULT = "bevox.knowledge.results";
+/**
+ * Default name of the queue of the long requests (1.5.0): the backend
+ * produces and the harness consumes, as on the requests queue.
+ */
+export const KNOWLEDGE_BATCH_QUEUE_DEFAULT = "bevox.knowledge.batch";
 
 /** The kinds that keep the search copy in step. */
 export const KNOWLEDGE_INDEX_REQUEST_KINDS = [
@@ -55,11 +93,20 @@ export const KNOWLEDGE_INDEX_REQUEST_KINDS = [
   "index.delete",
   "index.reconcile",
 ] as const;
-/** The kinds that call a language model and do not touch the search copy (1.4.0). */
+/**
+ * The kinds that travel on the batch queue (1.5.0): long tasks, kept away
+ * from the short requests.
+ */
+export const KNOWLEDGE_BATCH_REQUEST_KINDS = ["ai.generate_questions", "ai.evaluate"] as const;
+/**
+ * The kinds that call a language model and do not touch the search copy: the
+ * three short ones (1.4.0), then the two of the batch queue (1.5.0).
+ */
 export const KNOWLEDGE_AI_REQUEST_KINDS = [
   "ai.suggest_answer",
   "ai.validate",
   "ai.triage",
+  ...KNOWLEDGE_BATCH_REQUEST_KINDS,
 ] as const;
 /** What a request asks for. The BullMQ job name is the kind. */
 export const KNOWLEDGE_REQUEST_KINDS = [
@@ -127,6 +174,43 @@ export const KNOWLEDGE_FINDINGS_MAX_ITEMS = 20;
 export const KNOWLEDGE_FINDING_EXPLANATION_MAX_LENGTH = 500;
 export const KNOWLEDGE_USAGE_MODEL_MAX_LENGTH = 120;
 
+// The limits of the two long kinds (1.5.0).
+/** Items one `ai.generate_questions` can carry. */
+export const KNOWLEDGE_GENERATE_ITEMS_MAX_ITEMS = 100;
+/** The answer of an item in `ai.generate_questions`: the backend cuts it to this. */
+export const KNOWLEDGE_GENERATE_ANSWER_MAX_LENGTH = 1500;
+/** Questions one item of `ai.generate_questions` can ask for, at least and at most. */
+export const KNOWLEDGE_GENERATE_ITEM_WANT_MIN = 1;
+export const KNOWLEDGE_GENERATE_ITEM_WANT_MAX = 8;
+/** Questions an item already has, which a request can list so that they are not repeated. */
+export const KNOWLEDGE_GENERATE_ITEM_EXISTING_MAX_ITEMS = 10;
+/** Questions the base does not answer that one request can ask for. It can ask for none. */
+export const KNOWLEDGE_GENERATE_OFF_BASE_WANT_MAX = 30;
+/** Questions the base does not answer that already exist, which a request can list. */
+export const KNOWLEDGE_GENERATE_OFF_BASE_EXISTING_MAX_ITEMS = 60;
+/** Questions one request can ask for in all: every `want` added up. */
+export const KNOWLEDGE_GENERATE_WANT_TOTAL_MAX = 300;
+/** Questions one result of `ai.generate_questions` can carry: all a request can ask for. */
+export const KNOWLEDGE_GENERATE_QUESTIONS_MAX_ITEMS = KNOWLEDGE_GENERATE_WANT_TOTAL_MAX;
+/** Test questions one `ai.evaluate` can carry. */
+export const KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS = 200;
+/** The reference of a test question is an answer: it has the limit of one. */
+export const KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH = KNOWLEDGE_ANSWER_MAX_LENGTH;
+/** Pending changes one review round can carry. */
+export const KNOWLEDGE_EVALUATE_CHANGES_MAX_ITEMS = 50;
+/** The name of an agent profile, as a key of `agent_config.agents`. */
+export const KNOWLEDGE_EVALUATE_PROFILE_MAX_LENGTH = 40;
+/** Entries one result of `ai.evaluate` can carry: one for each question of the round. */
+export const KNOWLEDGE_EVALUATE_RESULTS_MAX_ITEMS = KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS;
+/** The sentence of the judge about one answer. */
+export const KNOWLEDGE_EVALUATE_REASON_MAX_LENGTH = 300;
+/** The answer of the agent to a test question, as the result carries it. */
+export const KNOWLEDGE_EVALUATE_ANSWER_MAX_LENGTH = 2000;
+/** Items the search of one test question can name in the result. */
+export const KNOWLEDGE_EVALUATE_RETRIEVED_MAX_ITEMS = 20;
+/** A score of the search goes from 0 to this. */
+export const KNOWLEDGE_EVALUATE_SCORE_MAX = 1;
+
 /** What a validation concludes: nothing to point out, or at least one finding. */
 export const KNOWLEDGE_VALIDATE_VERDICTS = ["consistent", "findings"] as const;
 /**
@@ -149,6 +233,20 @@ export const KNOWLEDGE_TRIAGE_DISCARD_REASONS = [
   "personal_data",
   "unclear",
 ] as const;
+/**
+ * What an evaluation round reads: what is published (`full`), or that with
+ * pending changes laid over it, in memory only (`review`).
+ */
+export const KNOWLEDGE_EVALUATE_MODES = ["full", "review"] as const;
+/** What a test question expects of the agent: an answer, or the conversation handed to a person. */
+export const KNOWLEDGE_EVALUATE_EXPECTATIONS = ["answer", "handoff"] as const;
+/** What the agent did with a test question. */
+export const KNOWLEDGE_EVALUATE_OUTCOMES = ["answered", "handoff"] as const;
+/**
+ * Why a test question ended with a person: the search found nothing, or it
+ * found a sensitive item.
+ */
+export const KNOWLEDGE_EVALUATE_HANDOFF_CAUSES = ["no_match", "sensitive"] as const;
 
 const uuid = z.string().uuid();
 
@@ -257,14 +355,166 @@ export const aiTriagePayloadSchema = z.strictObject({
     .max(KNOWLEDGE_TRIAGE_CANDIDATES_MAX_ITEMS),
 });
 
+/**
+ * Payload of `ai.generate_questions` (1.5.0): the items test questions are
+ * written for, and how many questions the base does not answer to write. All
+ * three are required.
+ *
+ * A request that asks for nothing is refused: `items` is empty only when
+ * `off_base.want` is at least 1. So is one that asks for too much: every
+ * `want` added up, the ones of the items and the one of `off_base`, is at
+ * most `KNOWLEDGE_GENERATE_WANT_TOTAL_MAX`.
+ */
+export const aiGenerateQuestionsPayloadSchema = z
+  .strictObject({
+    /** The language the questions are written in. */
+    locale,
+    items: z
+      .array(
+        z.strictObject({
+          item_id: uuid,
+          question,
+          /** The answer of the item, cut by the backend to this length. */
+          answer: z.string().min(1).max(KNOWLEDGE_GENERATE_ANSWER_MAX_LENGTH),
+          sensitive: z.boolean(),
+          /** How many questions to write for the item. */
+          want: z
+            .number()
+            .int()
+            .min(KNOWLEDGE_GENERATE_ITEM_WANT_MIN)
+            .max(KNOWLEDGE_GENERATE_ITEM_WANT_MAX),
+          /** The test questions the item already has: not to be repeated. May be empty. */
+          existing: z.array(question).max(KNOWLEDGE_GENERATE_ITEM_EXISTING_MAX_ITEMS),
+        }),
+      )
+      .max(KNOWLEDGE_GENERATE_ITEMS_MAX_ITEMS),
+    /** Questions no item answers. */
+    off_base: z.strictObject({
+      /** How many of them to write. 0 asks for none. */
+      want: count.max(KNOWLEDGE_GENERATE_OFF_BASE_WANT_MAX),
+      /** The ones the organization already has: not to be repeated. May be empty. */
+      existing: z.array(question).max(KNOWLEDGE_GENERATE_OFF_BASE_EXISTING_MAX_ITEMS),
+    }),
+  })
+  .refine((payload) => payload.items.length > 0 || payload.off_base.want > 0, {
+    path: ["items"],
+    message: "items is empty only when off_base.want is at least 1",
+  })
+  .refine(
+    (payload) =>
+      payload.items.reduce((sum, item) => sum + item.want, payload.off_base.want) <=
+      KNOWLEDGE_GENERATE_WANT_TOTAL_MAX,
+    {
+      path: ["off_base", "want"],
+      message: `every want added up is at most ${KNOWLEDGE_GENERATE_WANT_TOTAL_MAX}`,
+    },
+  );
+
+/** No id comes twice. Two ids that differ only in the case of their letters are the same UUID. */
+function distinctIds(ids: readonly string[]): boolean {
+  return new Set(ids.map((id) => id.toLowerCase())).size === ids.length;
+}
+
+/**
+ * One test question of an evaluation round (1.5.0), in one of two formats by
+ * what it expects of the agent. All five fields are required.
+ *
+ * `reference` goes with an expected answer and only with it: a text with
+ * `answer`, `null` with `handoff`. The other two combinations are invalid.
+ */
+export const aiEvaluateQuestionSchema = z.discriminatedUnion("expect", [
+  /** The agent is expected to answer: its answer is judged against the reference. */
+  z.strictObject({
+    question_id: uuid,
+    /** The test question: it has the limit of a question. */
+    text: question,
+    expect: z.literal("answer"),
+    reference: z.string().min(1).max(KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH),
+    /** The item the question is about; `null` when it is about none. */
+    item_id: uuid.nullable(),
+  }),
+  /** The agent is expected to hand the conversation to a person. */
+  z.strictObject({
+    question_id: uuid,
+    text: question,
+    expect: z.literal("handoff"),
+    reference: z.null(),
+    item_id: uuid.nullable(),
+  }),
+]);
+
+/**
+ * One pending change of a review round (1.5.0): the content an item would
+ * have if the change were published. It is the content of an `index.upsert`
+ * without `revision`: a round does not touch the search copy.
+ */
+export const aiEvaluateChangeSchema = z.strictObject({
+  item_id: uuid,
+  /** The pending version of the item. */
+  version_id: uuid,
+  question,
+  answer: z.string().min(1).max(KNOWLEDGE_ANSWER_MAX_LENGTH),
+  keywords,
+  /** `null` when the pending version has no category. */
+  category,
+  sensitive: z.boolean(),
+});
+
+/** What the two modes of an evaluation round share. */
+const evaluateRound = {
+  /** The language of the round. */
+  locale,
+  /**
+   * The `agent_config` of an execution dispatch, read with the schema of the
+   * dispatch: the round answers with it as an execution would. A set of
+   * profiles a dispatch would refuse makes the request invalid. Required.
+   */
+  agent_config: DispatchAgentConfigSchema,
+  /** No `question_id` twice. */
+  questions: z
+    .array(aiEvaluateQuestionSchema)
+    .min(1)
+    .max(KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS)
+    .refine((questions) => distinctIds(questions.map((entry) => entry.question_id)), {
+      message: "questions does not carry the same question_id twice",
+    }),
+};
+
+/**
+ * Payload of `ai.evaluate` (1.5.0): an evaluation round, in one of two
+ * formats by `mode`. Only a review round carries `changes`: a full round
+ * with the key is refused, and so is a review round without it.
+ */
+export const aiEvaluatePayloadSchema = z.discriminatedUnion("mode", [
+  /** The questions are evaluated against what is published. */
+  z.strictObject({
+    mode: z.literal("full"),
+    ...evaluateRound,
+  }),
+  /** The changes are laid over what is published, in memory only. */
+  z.strictObject({
+    mode: z.literal("review"),
+    ...evaluateRound,
+    /** No `item_id` twice. */
+    changes: z
+      .array(aiEvaluateChangeSchema)
+      .min(1)
+      .max(KNOWLEDGE_EVALUATE_CHANGES_MAX_ITEMS)
+      .refine((changes) => distinctIds(changes.map((entry) => entry.item_id)), {
+        message: "changes does not carry the same item_id twice",
+      }),
+  }),
+]);
+
 const requestEnvelope = {
   request_id: uuid,
   organization_id: uuid,
 };
 
 /**
- * What the backend puts on the requests queue. The payload is the one of the
- * kind: an `index.upsert` that carries a delete payload is invalid.
+ * What the backend puts on the requests queue, or on the batch queue for the
+ * two long kinds. The payload is the one of the kind: an `index.upsert` that
+ * carries a delete payload is invalid.
  */
 export const knowledgeRequestSchema = z.discriminatedUnion("kind", [
   z.strictObject({
@@ -297,11 +547,24 @@ export const knowledgeRequestSchema = z.discriminatedUnion("kind", [
     kind: z.literal("ai.triage"),
     payload: aiTriagePayloadSchema,
   }),
+  z.strictObject({
+    ...requestEnvelope,
+    kind: z.literal("ai.generate_questions"),
+    payload: aiGenerateQuestionsPayloadSchema,
+  }),
+  z.strictObject({
+    ...requestEnvelope,
+    kind: z.literal("ai.evaluate"),
+    payload: aiEvaluatePayloadSchema,
+  }),
 ]);
 
 /**
  * `usage` of a result (1.4.0): what the request consumed of the model. All
- * four are required.
+ * four are required. One model is named: for an `ai.evaluate` it is the model
+ * that answered the questions (`answer_model` of its result), and the tokens
+ * and the cost add up every call of the request, the calls of the judge
+ * included.
  */
 export const knowledgeUsageSchema = z.strictObject({
   input_tokens: count,
@@ -338,8 +601,9 @@ export const knowledgeResultSchema = z.discriminatedUnion("status", [
     /**
      * What was done, by kind: `indexUpsertResultSchema`,
      * `indexDeleteResultSchema`, `indexReconcileResultSchema`,
-     * `aiSuggestAnswerResultSchema`, `aiValidateResultSchema` or
-     * `aiTriageResultSchema`. Open in the envelope, so a result is still
+     * `aiSuggestAnswerResultSchema`, `aiValidateResultSchema`,
+     * `aiTriageResultSchema`, `aiGenerateQuestionsResultSchema` or
+     * `aiEvaluateResultSchema`. Open in the envelope, so a result is still
      * accepted when a later harness adds a key. The result of an `index.*`
      * request never carries the content of the item; the one of an `ai.*`
      * request is what the task wrote.
@@ -457,16 +721,147 @@ export const aiTriageResultSchema = z.discriminatedUnion("outcome", [
   }),
 ]);
 
+// The `result` of a done request of one of the two long kinds (1.5.0). The
+// contract leaves both objects open, and does not close the entries of their
+// lists either. Each schema here is strict, as the ones above: whoever reads
+// a result takes the keys this file knows first, as the results of the short
+// kinds are read (`ai-requests.ts`).
+
+/** One question an `ai.generate_questions` wrote. */
+export const aiGeneratedQuestionSchema = z.strictObject({
+  /** The question, in the language of the request: it has the limit of one. */
+  text: question,
+  /**
+   * The item of the request it was written for; `null` for a question the
+   * base does not answer.
+   */
+  item_id: uuid.nullable(),
+});
+
+/** `result` of a done `ai.generate_questions` (1.5.0): the questions the harness wrote. */
+export const aiGenerateQuestionsResultSchema = z.strictObject({
+  /** May be empty: everything the model wrote was left out. */
+  questions: z.array(aiGeneratedQuestionSchema).max(KNOWLEDGE_GENERATE_QUESTIONS_MAX_ITEMS),
+  /**
+   * How many questions the model wrote that are not in `questions`: a
+   * repeated one, one the base answers, one for an item that was not asked
+   * about, the surplus over what was asked for, and a blank or too long one.
+   */
+  dropped: count,
+});
+
+/**
+ * What happened with one test question of an evaluation round. All eleven
+ * fields are required.
+ *
+ * The rules that tie them, each of which is refused when broken:
+ *  - `evaluated: false`: `outcome`, `handoff_cause`, `passed`, `reason`,
+ *    `answer` and `reference_retrieved` are `null` and `judged` is `false`.
+ *    `retrieved_item_ids` and `best_score` may still say what the search
+ *    found;
+ *  - `evaluated: true`: `outcome` and `passed` are not `null`;
+ *  - `handoff_cause` is not `null` exactly when `outcome` is `handoff`;
+ *  - `judged: true` requires `outcome: "answered"`, a `reason` and an
+ *    `answer`;
+ *  - `judged: false` requires `reason` to be `null`.
+ */
+export const aiEvaluateResultEntrySchema = z
+  .strictObject({
+    /** The `question_id` of the question in the request. */
+    question_id: uuid,
+    /** `false` only in a review round: nothing changed for the question. */
+    evaluated: z.boolean(),
+    outcome: z.enum(KNOWLEDGE_EVALUATE_OUTCOMES).nullable(),
+    handoff_cause: z.enum(KNOWLEDGE_EVALUATE_HANDOFF_CAUSES).nullable(),
+    passed: z.boolean().nullable(),
+    /** A model judged the answer. */
+    judged: z.boolean(),
+    /** The sentence of the judge about the answer. */
+    reason: z.string().min(1).max(KNOWLEDGE_EVALUATE_REASON_MAX_LENGTH).nullable(),
+    /** The answer of the agent. */
+    answer: z.string().min(1).max(KNOWLEDGE_EVALUATE_ANSWER_MAX_LENGTH).nullable(),
+    /** The items the search found for the question. May be empty. */
+    retrieved_item_ids: z.array(uuid).max(KNOWLEDGE_EVALUATE_RETRIEVED_MAX_ITEMS),
+    /**
+     * The item the question is about is among the ones the search found;
+     * `null` when there is nothing to say.
+     */
+    reference_retrieved: z.boolean().nullable(),
+    /** The best score the search saw for the question; `null` when it saw none. */
+    best_score: z.number().min(0).max(KNOWLEDGE_EVALUATE_SCORE_MAX).nullable(),
+  })
+  .superRefine((entry, ctx) => {
+    const refuse = (key: string, message: string): void => {
+      ctx.addIssue({ code: "custom", path: [key], message });
+    };
+    if (!entry.evaluated) {
+      const empty = {
+        outcome: entry.outcome,
+        handoff_cause: entry.handoff_cause,
+        passed: entry.passed,
+        reason: entry.reason,
+        answer: entry.answer,
+        reference_retrieved: entry.reference_retrieved,
+      };
+      for (const [key, value] of Object.entries(empty)) {
+        if (value !== null) refuse(key, `${key} is null when the question was not evaluated`);
+      }
+      if (entry.judged) refuse("judged", "judged is false when the question was not evaluated");
+      return;
+    }
+    if (entry.outcome === null) refuse("outcome", "an evaluated question has an outcome");
+    if (entry.passed === null) refuse("passed", "an evaluated question passed or did not");
+    if ((entry.outcome === "handoff") !== (entry.handoff_cause !== null)) {
+      refuse("handoff_cause", "handoff_cause is there exactly when the outcome is handoff");
+    }
+    if (entry.judged) {
+      if (entry.outcome !== "answered") refuse("judged", "only an answer is judged");
+      if (entry.reason === null) refuse("reason", "a judged answer has the sentence of the judge");
+      if (entry.answer === null) refuse("answer", "a judged answer is carried by the result");
+    } else if (entry.reason !== null) {
+      refuse("reason", "reason is null when no model judged the answer");
+    }
+  });
+
+/**
+ * `result` of a done `ai.evaluate` (1.5.0): what happened with each test
+ * question of the round, and which profile and models did it.
+ */
+export const aiEvaluateResultSchema = z.strictObject({
+  /**
+   * The agent profile that answered, by its name in `agent_config.agents`;
+   * `null` when the platform's defaults did.
+   */
+  profile: z.string().min(1).max(KNOWLEDGE_EVALUATE_PROFILE_MAX_LENGTH).nullable(),
+  /** The model that answered the questions: the one `usage` names. */
+  answer_model: z.string().min(1).max(KNOWLEDGE_USAGE_MODEL_MAX_LENGTH),
+  /** The model that judged the answers; `null` when no answer was judged by a model. */
+  judge_model: z.string().min(1).max(KNOWLEDGE_USAGE_MODEL_MAX_LENGTH).nullable(),
+  results: z.array(aiEvaluateResultEntrySchema).min(1).max(KNOWLEDGE_EVALUATE_RESULTS_MAX_ITEMS),
+});
+
 export type KnowledgeIndexRequestKind = (typeof KNOWLEDGE_INDEX_REQUEST_KINDS)[number];
 export type KnowledgeAiRequestKind = (typeof KNOWLEDGE_AI_REQUEST_KINDS)[number];
+export type KnowledgeBatchRequestKind = (typeof KNOWLEDGE_BATCH_REQUEST_KINDS)[number];
 export type KnowledgeRequestKind = (typeof KNOWLEDGE_REQUEST_KINDS)[number];
 export type KnowledgeResultStatus = (typeof KNOWLEDGE_RESULT_STATUSES)[number];
 export type KnowledgeIndexErrorCode = (typeof KNOWLEDGE_INDEX_ERROR_CODES)[number];
 export type KnowledgeResultErrorCode = (typeof KNOWLEDGE_RESULT_ERROR_CODES)[number];
+export type KnowledgeEvaluateMode = (typeof KNOWLEDGE_EVALUATE_MODES)[number];
+export type KnowledgeEvaluateExpectation = (typeof KNOWLEDGE_EVALUATE_EXPECTATIONS)[number];
+export type KnowledgeEvaluateOutcome = (typeof KNOWLEDGE_EVALUATE_OUTCOMES)[number];
+export type KnowledgeEvaluateHandoffCause = (typeof KNOWLEDGE_EVALUATE_HANDOFF_CAUSES)[number];
 
-/** Whether the kind is one of the three that call a model. */
+/** Whether the kind is one of the five that call a model: the two of the batch queue included. */
 export function isKnowledgeAiKind(kind: KnowledgeRequestKind): kind is KnowledgeAiRequestKind {
   return (KNOWLEDGE_AI_REQUEST_KINDS as readonly string[]).includes(kind);
+}
+
+/** Whether the kind is one of the two long ones, which travel on the batch queue. */
+export function isKnowledgeBatchKind(
+  kind: KnowledgeRequestKind,
+): kind is KnowledgeBatchRequestKind {
+  return (KNOWLEDGE_BATCH_REQUEST_KINDS as readonly string[]).includes(kind);
 }
 
 export type IndexUpsertPayload = z.infer<typeof indexUpsertPayloadSchema>;
@@ -481,6 +876,14 @@ export type AiTriagePayload = z.infer<typeof aiTriagePayloadSchema>;
 export type AiSuggestAnswerResult = z.infer<typeof aiSuggestAnswerResultSchema>;
 export type AiValidateResult = z.infer<typeof aiValidateResultSchema>;
 export type AiTriageResult = z.infer<typeof aiTriageResultSchema>;
+export type AiGenerateQuestionsPayload = z.infer<typeof aiGenerateQuestionsPayloadSchema>;
+export type AiEvaluateQuestion = z.infer<typeof aiEvaluateQuestionSchema>;
+export type AiEvaluateChange = z.infer<typeof aiEvaluateChangeSchema>;
+export type AiEvaluatePayload = z.infer<typeof aiEvaluatePayloadSchema>;
+export type AiGeneratedQuestion = z.infer<typeof aiGeneratedQuestionSchema>;
+export type AiGenerateQuestionsResult = z.infer<typeof aiGenerateQuestionsResultSchema>;
+export type AiEvaluateResultEntry = z.infer<typeof aiEvaluateResultEntrySchema>;
+export type AiEvaluateResult = z.infer<typeof aiEvaluateResultSchema>;
 export type KnowledgeUsage = z.infer<typeof knowledgeUsageSchema>;
 export type KnowledgeRequest = z.infer<typeof knowledgeRequestSchema>;
 export type KnowledgeResult = z.infer<typeof knowledgeResultSchema>;

@@ -1,15 +1,19 @@
 /**
- * Unit — the knowledge requests queue of src/lib/queues.ts: the queue the
- * backend produces and the harness consumes (harness contract 1.3.0). The
- * queue library and the Redis connection are replaced by recorders.
+ * Unit — the two knowledge queues of src/lib/queues.ts the backend produces
+ * and the harness consumes: the requests queue (harness contract 1.3.0) and
+ * the batch queue of the long requests (1.5.0). The queue library and the
+ * Redis connection are replaced by recorders.
  *
- *  - its name comes from `KNOWLEDGE_REQUESTS_QUEUE_NAME`;
+ *  - the name of each comes from the environment
+ *    (`KNOWLEDGE_REQUESTS_QUEUE_NAME`, `KNOWLEDGE_BATCH_QUEUE_NAME`);
  *  - a job without options of its own gets the ones the contract recommends,
  *    and a reconcile is tried once;
  *  - a request that calls a model for a person who waits has its own options;
  *  - a triage, which carries customer speech, is removed once it is done;
- *  - `knowledgeRequestsQueueReady` says whether the queue is connected now;
- *  - `closeQueues` closes it and its connection.
+ *  - a request of the batch queue is tried once;
+ *  - `knowledgeRequestsQueueReady` and `knowledgeBatchQueueReady` say whether
+ *    each queue is connected now;
+ *  - `closeQueues` closes each queue that was opened, and its connection.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -29,13 +33,14 @@ const mocks = vi.hoisted(() => ({
   connections: [] as FakeConnection[],
   events: [] as string[],
   name: "test.knowledge.requests",
+  batchName: "test.knowledge.batch",
 }));
 
 vi.mock("bullmq", () => ({
   Queue: class {
     on = vi.fn();
     close = vi.fn(async () => {
-      mocks.events.push("queue.close");
+      mocks.events.push(`queue.close ${this.name}`);
     });
     constructor(
       public name: string,
@@ -50,7 +55,7 @@ vi.mock("@/lib/redis.js", () => ({
     const connection: FakeConnection = {
       status: "connecting",
       disconnect: vi.fn(() => {
-        mocks.events.push("connection.disconnect");
+        mocks.events.push(`connection.disconnect ${mocks.connections.indexOf(connection)}`);
       }),
     };
     mocks.connections.push(connection);
@@ -58,17 +63,23 @@ vi.mock("@/lib/redis.js", () => ({
   },
 }));
 vi.mock("@/config/env.js", () => ({
-  env: () => ({ KNOWLEDGE_REQUESTS_QUEUE_NAME: mocks.name }),
+  env: () => ({
+    KNOWLEDGE_REQUESTS_QUEUE_NAME: mocks.name,
+    KNOWLEDGE_BATCH_QUEUE_NAME: mocks.batchName,
+  }),
 }));
 
 import {
   __resetQueuesForTests,
   closeQueues,
+  getKnowledgeBatchQueue,
   getKnowledgeRequestsQueue,
   KNOWLEDGE_AI_REQUEST_JOB_OPTIONS,
   KNOWLEDGE_AI_TRIAGE_JOB_OPTIONS,
+  KNOWLEDGE_BATCH_REQUEST_JOB_OPTIONS,
   KNOWLEDGE_RECONCILE_JOB_OPTIONS,
   KNOWLEDGE_REQUEST_JOB_OPTIONS,
+  knowledgeBatchQueueReady,
   knowledgeRequestsQueueReady,
 } from "@/lib/queues.js";
 
@@ -78,6 +89,7 @@ beforeEach(() => {
   mocks.connections.length = 0;
   mocks.events.length = 0;
   mocks.name = "test.knowledge.requests";
+  mocks.batchName = "test.knowledge.batch";
 });
 
 describe("the job options of a knowledge request", () => {
@@ -117,6 +129,16 @@ describe("the job options of a knowledge request", () => {
       removeOnFail: { age: 3600 },
     });
   });
+
+  it("a request of the batch queue is tried once, and is kept one hour done and one day failed", () => {
+    // Each attempt repeats the whole task and pays for it again: no retry,
+    // and so no backoff.
+    expect(KNOWLEDGE_BATCH_REQUEST_JOB_OPTIONS).toEqual({
+      attempts: 1,
+      removeOnComplete: { age: 3600 },
+      removeOnFail: { age: 86400 },
+    });
+  });
 });
 
 describe("getKnowledgeRequestsQueue", () => {
@@ -145,6 +167,69 @@ describe("getKnowledgeRequestsQueue", () => {
   });
 });
 
+describe("getKnowledgeBatchQueue", () => {
+  it("opens one queue, named by the environment, on its own connection", () => {
+    const queue = getKnowledgeBatchQueue();
+
+    expect(getKnowledgeBatchQueue()).toBe(queue);
+    expect(mocks.queues).toHaveLength(1);
+    expect(mocks.connections).toHaveLength(1);
+    expect(mocks.queues[0]!.name).toBe("test.knowledge.batch");
+    expect(mocks.queues[0]!.opts.connection).toBe(mocks.connections[0]);
+    expect(mocks.queues[0]!.opts.defaultJobOptions).toEqual(KNOWLEDGE_BATCH_REQUEST_JOB_OPTIONS);
+  });
+
+  it("is another queue than the requests queue, on another connection", () => {
+    const requests = getKnowledgeRequestsQueue();
+    const batch = getKnowledgeBatchQueue();
+
+    expect(batch).not.toBe(requests);
+    expect(mocks.queues.map((queue) => queue.name)).toEqual([
+      "test.knowledge.requests",
+      "test.knowledge.batch",
+    ]);
+    expect(mocks.connections).toHaveLength(2);
+    expect(mocks.queues[1]!.opts.connection).toBe(mocks.connections[1]);
+    expect(mocks.queues[1]!.opts.connection).not.toBe(mocks.queues[0]!.opts.connection);
+  });
+
+  it("listens for the queue's errors, so a connection error is not printed", () => {
+    getKnowledgeBatchQueue();
+    const [event, listener] = mocks.queues[0]!.on.mock.calls[0]! as [string, (e: Error) => void];
+    expect(event).toBe("error");
+    expect(() => listener(new Error("connect ECONNREFUSED"))).not.toThrow();
+  });
+
+  it("takes another name from the environment", () => {
+    mocks.batchName = "other.knowledge.batch";
+    getKnowledgeBatchQueue();
+    expect(mocks.queues[0]!.name).toBe("other.knowledge.batch");
+  });
+});
+
+describe("knowledgeBatchQueueReady", () => {
+  it("is false before the queue was opened, and opens nothing", () => {
+    expect(knowledgeBatchQueueReady()).toBe(false);
+    expect(mocks.queues).toHaveLength(0);
+  });
+
+  it("follows its own connection, not the one of the requests queue", () => {
+    getKnowledgeRequestsQueue();
+    getKnowledgeBatchQueue();
+    mocks.connections[0]!.status = "ready";
+    expect(knowledgeRequestsQueueReady()).toBe(true);
+    expect(knowledgeBatchQueueReady()).toBe(false);
+
+    mocks.connections[1]!.status = "ready";
+    expect(knowledgeBatchQueueReady()).toBe(true);
+    mocks.connections[0]!.status = "reconnecting";
+    expect(knowledgeRequestsQueueReady()).toBe(false);
+    expect(knowledgeBatchQueueReady()).toBe(true);
+    mocks.connections[1]!.status = "end";
+    expect(knowledgeBatchQueueReady()).toBe(false);
+  });
+});
+
 describe("knowledgeRequestsQueueReady", () => {
   it("is false before the queue was opened, and opens nothing", () => {
     expect(knowledgeRequestsQueueReady()).toBe(false);
@@ -168,11 +253,49 @@ describe("closeQueues", () => {
 
     await closeQueues();
 
-    expect(mocks.events).toEqual(["queue.close", "connection.disconnect"]);
+    expect(mocks.events).toEqual([
+      "queue.close test.knowledge.requests",
+      "connection.disconnect 0",
+    ]);
     expect(knowledgeRequestsQueueReady()).toBe(false);
     // The next use opens a new one.
     getKnowledgeRequestsQueue();
     expect(mocks.queues).toHaveLength(2);
+  });
+
+  it("closes the batch queue, then its connection, and forgets both", async () => {
+    getKnowledgeBatchQueue();
+    mocks.connections[0]!.status = "ready";
+
+    await closeQueues();
+
+    expect(mocks.events).toEqual(["queue.close test.knowledge.batch", "connection.disconnect 0"]);
+    expect(knowledgeBatchQueueReady()).toBe(false);
+    // The next use opens a new one.
+    getKnowledgeBatchQueue();
+    expect(mocks.queues).toHaveLength(2);
+  });
+
+  it("closes both knowledge queues when both were opened, each before its connection", async () => {
+    getKnowledgeRequestsQueue();
+    getKnowledgeBatchQueue();
+
+    await closeQueues();
+
+    expect([...mocks.events].sort()).toEqual([
+      "connection.disconnect 0",
+      "connection.disconnect 1",
+      "queue.close test.knowledge.batch",
+      "queue.close test.knowledge.requests",
+    ]);
+    expect(mocks.events.indexOf("queue.close test.knowledge.requests")).toBeLessThan(
+      mocks.events.indexOf("connection.disconnect 0"),
+    );
+    expect(mocks.events.indexOf("queue.close test.knowledge.batch")).toBeLessThan(
+      mocks.events.indexOf("connection.disconnect 1"),
+    );
+    expect(knowledgeRequestsQueueReady()).toBe(false);
+    expect(knowledgeBatchQueueReady()).toBe(false);
   });
 
   it("does nothing for a queue that was never opened", async () => {

@@ -190,6 +190,20 @@ export const KNOWLEDGE_AI_TRIAGE_JOB_OPTIONS: JobsOptions = {
   removeOnFail: { age: 3600 },
 };
 
+/**
+ * A long request, which travels on the knowledge batch queue
+ * (`ai.generate_questions`, `ai.evaluate`, harness contract 1.5.0): tried
+ * once. Each attempt repeats the whole task, minutes of model calls, and pays
+ * for all of it again, so a failure is reported and never retried by the
+ * queue. Done jobs are kept one hour and failed ones one day, as on the
+ * requests queue.
+ */
+export const KNOWLEDGE_BATCH_REQUEST_JOB_OPTIONS: JobsOptions = {
+  attempts: 1,
+  removeOnComplete: { age: 3600 },
+  removeOnFail: { age: 86_400 },
+};
+
 let knowledgeRequests: { queue: Queue; connection: Redis } | null = null;
 
 /**
@@ -216,6 +230,36 @@ export function getKnowledgeRequestsQueue(): Queue {
 /** Whether the knowledge requests queue is connected to Redis right now. */
 export function knowledgeRequestsQueueReady(): boolean {
   return knowledgeRequests !== null && knowledgeRequests.connection.status === "ready";
+}
+
+let knowledgeBatch: { queue: Queue; connection: Redis } | null = null;
+
+/**
+ * The queue of the long requests (harness contract 1.5.0): generating test
+ * questions for an organization's FAQ and running an evaluation round. A
+ * third queue, so that a round of minutes never holds the short requests of
+ * the requests queue. Its name is `KNOWLEDGE_BATCH_QUEUE_NAME`. The backend
+ * produces it and the harness is the only consumer: no worker of the backend
+ * reads it. The results come back on the results queue.
+ */
+export function getKnowledgeBatchQueue(): Queue {
+  if (!knowledgeBatch) {
+    const connection = createBullMQConnection();
+    const queue = new Queue(env().KNOWLEDGE_BATCH_QUEUE_NAME, {
+      connection,
+      defaultJobOptions: KNOWLEDGE_BATCH_REQUEST_JOB_OPTIONS,
+    });
+    // As for the requests queue: without a listener every connection error
+    // is printed to the console, and whoever adds a job reports its failure.
+    queue.on("error", () => undefined);
+    knowledgeBatch = { queue, connection };
+  }
+  return knowledgeBatch.queue;
+}
+
+/** Whether the knowledge batch queue is connected to Redis right now. */
+export function knowledgeBatchQueueReady(): boolean {
+  return knowledgeBatch !== null && knowledgeBatch.connection.status === "ready";
 }
 
 /**
@@ -262,6 +306,14 @@ export async function closeQueues(): Promise<void> {
     // reached Redis is dropped here (the sweep sends its request again).
     connection.disconnect();
   }
+  if (knowledgeBatch) {
+    const { queue, connection } = knowledgeBatch;
+    knowledgeBatch = null;
+    await queue.close();
+    // As for the requests queue: the queue does not close a connection it
+    // was handed.
+    connection.disconnect();
+  }
 }
 
 export function __resetQueuesForTests(): void {
@@ -273,4 +325,5 @@ export function __resetQueuesForTests(): void {
   googleIncremental = null;
   waitlistMatch = null;
   knowledgeRequests = null;
+  knowledgeBatch = null;
 }

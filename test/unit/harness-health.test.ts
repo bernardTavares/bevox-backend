@@ -96,7 +96,7 @@ describe("HARNESS_QUEUE_WAIT_DEGRADED_SECONDS", () => {
 const NOW = new Date("2026-12-09T14:05:20.000Z");
 const INSTANCE = "6f0c1d0e-6f0a-4a3e-9d55-2f1f0f6f7a11";
 
-function heartbeat(contractVersion = "1.4.0") {
+function heartbeat(contractVersion = "1.5.0") {
   return JSON.stringify({
     instance_id: INSTANCE,
     version: "0.1.0",
@@ -129,13 +129,13 @@ describe("readHarnessHealth", () => {
     await expect(readHarnessHealth(s)).resolves.toEqual({
       status: "ok",
       checked_at: "2026-12-09T14:05:20.000Z",
-      expected_contract_version: "1.4.0",
+      expected_contract_version: "1.5.0",
       queue_wait_degraded_seconds: 60,
       instances: [
         {
           instance_id: INSTANCE,
           version: "0.1.0",
-          contract_version: "1.4.0",
+          contract_version: "1.5.0",
           contract_matches: true,
           started_at: "2026-12-09T14:00:00.000Z",
           last_beat_at: "2026-12-09T14:05:15.000Z",
@@ -158,7 +158,7 @@ describe("readHarnessHealth", () => {
     const out = await readHarnessHealth(s);
     expect(out.instances[0]?.contract_matches).toBe(false);
     expect(out.instances[0]?.contract_version).toBe("1.1.0");
-    expect(out.expected_contract_version).toBe("1.4.0");
+    expect(out.expected_contract_version).toBe("1.5.0");
   });
 
   it("is down with no instance, and last_completed_at is null with no completion", async () => {

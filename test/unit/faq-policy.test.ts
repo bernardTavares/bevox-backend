@@ -13,6 +13,7 @@ import {
   KNOWLEDGE_RESULT_ERROR_CODES,
   KNOWLEDGE_TRIAGE_DISCARD_REASONS,
   KNOWLEDGE_VALIDATE_VERDICTS,
+  isKnowledgeBatchKind,
 } from "@/integration/knowledge-messages.schema.js";
 import {
   FAQ_AI_ASKED_KINDS,
@@ -435,9 +436,13 @@ describe("the states of an item in the search copy", () => {
 });
 
 describe("the requests that call a model", () => {
-  it("are of the three kinds of the contract, by the same names", () => {
+  it("are of the three short kinds of the contract, by the same names", () => {
     expect(FAQ_AI_KINDS).toEqual(["suggest_answer", "validate", "triage"]);
-    expect(FAQ_AI_KINDS.map((kind) => `ai.${kind}`)).toEqual([...KNOWLEDGE_AI_REQUEST_KINDS]);
+    // The two long kinds of the batch queue (contract 1.5.0) are not kinds
+    // of a request here yet.
+    expect(FAQ_AI_KINDS.map((kind) => `ai.${kind}`)).toEqual(
+      KNOWLEDGE_AI_REQUEST_KINDS.filter((kind) => !isKnowledgeBatchKind(kind)),
+    );
   });
 
   it("a person asks for two of them; the triage is opened by the system", () => {

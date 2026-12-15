@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import { EnvValidationError, loadEnv } from "@/config/env.js";
 
 import {
+  KNOWLEDGE_BATCH_QUEUE_DEFAULT,
+  KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS,
   KNOWLEDGE_REQUESTS_QUEUE_DEFAULT,
   KNOWLEDGE_RESULTS_QUEUE_DEFAULT,
 } from "@/integration/knowledge-messages.schema.js";
@@ -14,11 +16,15 @@ import {
  *
  * And the synchronization of the search copy: whether it is on, how long a
  * request waits for its result before it is sent again, how many times it is
- * sent, and the names of the two knowledge queues.
+ * sent, and the names of the three knowledge queues, which must differ.
  *
  * And the requests that call a model: whether they are on, how many an
  * organization may make, how long one waits for its result, and how many
  * times an unanswered search is triaged.
+ *
+ * And the test questions and the evaluation rounds: how many generations and
+ * rounds an organization may have in one day, how long each waits for its
+ * result, and the least and the most test questions of an evaluation.
  */
 
 const base = {
@@ -31,14 +37,18 @@ function load(extra: Record<string, string>) {
   return loadEnv({ ...base, ...extra } as unknown as NodeJS.ProcessEnv);
 }
 
-function issuePaths(extra: Record<string, string>): string[] {
+function issuesOf(extra: Record<string, string>): Array<{ path: string; message: string }> {
   try {
     load(extra);
   } catch (err) {
     expect(err).toBeInstanceOf(EnvValidationError);
-    return (err as EnvValidationError).issues.map((i) => i.path);
+    return (err as EnvValidationError).issues;
   }
   throw new Error("loadEnv should have thrown");
+}
+
+function issuePaths(extra: Record<string, string>): string[] {
+  return issuesOf(extra).map((i) => i.path);
 }
 
 describe("env schema — FAQ limits", () => {
@@ -140,10 +150,15 @@ describe("env schema — FAQ search copy", () => {
     const cfg = load({});
     expect(cfg.KNOWLEDGE_REQUESTS_QUEUE_NAME).toBe(KNOWLEDGE_REQUESTS_QUEUE_DEFAULT);
     expect(cfg.KNOWLEDGE_RESULTS_QUEUE_NAME).toBe(KNOWLEDGE_RESULTS_QUEUE_DEFAULT);
+    expect(cfg.KNOWLEDGE_BATCH_QUEUE_NAME).toBe(KNOWLEDGE_BATCH_QUEUE_DEFAULT);
     expect(cfg.KNOWLEDGE_REQUESTS_QUEUE_NAME).toBe("bevox.knowledge.requests");
     expect(cfg.KNOWLEDGE_RESULTS_QUEUE_NAME).toBe("bevox.knowledge.results");
+    expect(cfg.KNOWLEDGE_BATCH_QUEUE_NAME).toBe("bevox.knowledge.batch");
     expect(load({ KNOWLEDGE_REQUESTS_QUEUE_NAME: " " }).KNOWLEDGE_REQUESTS_QUEUE_NAME).toBe(
       KNOWLEDGE_REQUESTS_QUEUE_DEFAULT,
+    );
+    expect(load({ KNOWLEDGE_BATCH_QUEUE_NAME: " " }).KNOWLEDGE_BATCH_QUEUE_NAME).toBe(
+      KNOWLEDGE_BATCH_QUEUE_DEFAULT,
     );
   });
 
@@ -151,15 +166,20 @@ describe("env schema — FAQ search copy", () => {
     const cfg = load({
       KNOWLEDGE_REQUESTS_QUEUE_NAME: " test.knowledge.requests ",
       KNOWLEDGE_RESULTS_QUEUE_NAME: "test.knowledge.results",
+      KNOWLEDGE_BATCH_QUEUE_NAME: " test.knowledge.batch ",
     });
     expect(cfg.KNOWLEDGE_REQUESTS_QUEUE_NAME).toBe("test.knowledge.requests");
     expect(cfg.KNOWLEDGE_RESULTS_QUEUE_NAME).toBe("test.knowledge.results");
+    expect(cfg.KNOWLEDGE_BATCH_QUEUE_NAME).toBe("test.knowledge.batch");
     // A queue name with a colon is refused by the queue library.
     expect(issuePaths({ KNOWLEDGE_REQUESTS_QUEUE_NAME: "bevox:knowledge" })).toContain(
       "KNOWLEDGE_REQUESTS_QUEUE_NAME",
     );
     expect(issuePaths({ KNOWLEDGE_RESULTS_QUEUE_NAME: "bevox:knowledge" })).toContain(
       "KNOWLEDGE_RESULTS_QUEUE_NAME",
+    );
+    expect(issuePaths({ KNOWLEDGE_BATCH_QUEUE_NAME: "bevox:knowledge" })).toContain(
+      "KNOWLEDGE_BATCH_QUEUE_NAME",
     );
   });
 
@@ -170,6 +190,69 @@ describe("env schema — FAQ search copy", () => {
         KNOWLEDGE_RESULTS_QUEUE_NAME: "same.queue",
       }),
     ).toContain("KNOWLEDGE_RESULTS_QUEUE_NAME");
+  });
+
+  it("the three queue names differ: each pair that is the same is refused, and named", () => {
+    expect(
+      issuesOf({
+        KNOWLEDGE_REQUESTS_QUEUE_NAME: "same.queue",
+        KNOWLEDGE_RESULTS_QUEUE_NAME: "same.queue",
+      }),
+    ).toEqual([
+      {
+        path: "KNOWLEDGE_RESULTS_QUEUE_NAME",
+        message: "KNOWLEDGE_RESULTS_QUEUE_NAME must differ from KNOWLEDGE_REQUESTS_QUEUE_NAME",
+      },
+    ]);
+    expect(
+      issuesOf({
+        KNOWLEDGE_REQUESTS_QUEUE_NAME: "same.queue",
+        KNOWLEDGE_BATCH_QUEUE_NAME: "same.queue",
+      }),
+    ).toEqual([
+      {
+        path: "KNOWLEDGE_BATCH_QUEUE_NAME",
+        message: "KNOWLEDGE_BATCH_QUEUE_NAME must differ from KNOWLEDGE_REQUESTS_QUEUE_NAME",
+      },
+    ]);
+    expect(
+      issuesOf({
+        KNOWLEDGE_RESULTS_QUEUE_NAME: "same.queue",
+        KNOWLEDGE_BATCH_QUEUE_NAME: "same.queue",
+      }),
+    ).toEqual([
+      {
+        path: "KNOWLEDGE_BATCH_QUEUE_NAME",
+        message: "KNOWLEDGE_BATCH_QUEUE_NAME must differ from KNOWLEDGE_RESULTS_QUEUE_NAME",
+      },
+    ]);
+  });
+
+  it("a batch queue named as the default of another queue is refused too", () => {
+    // Only one name was set: the other is the default it collides with.
+    expect(issuePaths({ KNOWLEDGE_BATCH_QUEUE_NAME: KNOWLEDGE_REQUESTS_QUEUE_DEFAULT })).toEqual([
+      "KNOWLEDGE_BATCH_QUEUE_NAME",
+    ]);
+    expect(issuePaths({ KNOWLEDGE_BATCH_QUEUE_NAME: KNOWLEDGE_RESULTS_QUEUE_DEFAULT })).toEqual([
+      "KNOWLEDGE_BATCH_QUEUE_NAME",
+    ]);
+    expect(issuePaths({ KNOWLEDGE_REQUESTS_QUEUE_NAME: KNOWLEDGE_BATCH_QUEUE_DEFAULT })).toEqual([
+      "KNOWLEDGE_BATCH_QUEUE_NAME",
+    ]);
+  });
+
+  it("the three names the same are refused once per pair", () => {
+    expect(
+      issuePaths({
+        KNOWLEDGE_REQUESTS_QUEUE_NAME: "same.queue",
+        KNOWLEDGE_RESULTS_QUEUE_NAME: "same.queue",
+        KNOWLEDGE_BATCH_QUEUE_NAME: "same.queue",
+      }).sort(),
+    ).toEqual([
+      "KNOWLEDGE_BATCH_QUEUE_NAME",
+      "KNOWLEDGE_BATCH_QUEUE_NAME",
+      "KNOWLEDGE_RESULTS_QUEUE_NAME",
+    ]);
   });
 });
 
@@ -244,4 +327,106 @@ describe("env schema — FAQ requests that call a model", () => {
       }
     });
   }
+});
+
+describe("env schema — FAQ test questions and evaluation rounds", () => {
+  const numbers = [
+    { name: "FAQ_AI_GENERATE_PER_DAY", fallback: 5, min: 1, max: 1000 },
+    { name: "FAQ_AI_EVALUATION_FULL_PER_DAY", fallback: 5, min: 1, max: 1000 },
+    { name: "FAQ_AI_EVALUATION_REVIEW_PER_DAY", fallback: 100, min: 1, max: 100_000 },
+    { name: "FAQ_AI_GENERATE_TIMEOUT_SECONDS", fallback: 900, min: 60, max: 7200 },
+    { name: "FAQ_AI_EVALUATION_TIMEOUT_SECONDS", fallback: 1800, min: 60, max: 14_400 },
+  ] as const;
+  const outOfBounds = ["0", "201", "-1", "1.5", "many"];
+
+  it("defaults: 5 generations, 5 full rounds and 100 review rounds a day, 900 and 1800 seconds, 50 to 200 questions", () => {
+    const cfg = load({});
+    expect({
+      generate: cfg.FAQ_AI_GENERATE_PER_DAY,
+      full: cfg.FAQ_AI_EVALUATION_FULL_PER_DAY,
+      review: cfg.FAQ_AI_EVALUATION_REVIEW_PER_DAY,
+      generateTimeout: cfg.FAQ_AI_GENERATE_TIMEOUT_SECONDS,
+      evaluationTimeout: cfg.FAQ_AI_EVALUATION_TIMEOUT_SECONDS,
+      minQuestions: cfg.FAQ_EVALUATION_MIN_QUESTIONS,
+      maxQuestions: cfg.FAQ_EVALUATION_MAX_QUESTIONS,
+    }).toEqual({
+      generate: 5,
+      full: 5,
+      review: 100,
+      generateTimeout: 900,
+      evaluationTimeout: 1800,
+      minQuestions: 50,
+      maxQuestions: 200,
+    });
+  });
+
+  for (const { name, fallback, min, max } of numbers) {
+    it(`${name} is ${fallback} by default, from ${min} to ${max}, whole`, () => {
+      expect(load({})[name]).toBe(fallback);
+      expect(load({ [name]: "" })[name]).toBe(fallback);
+      expect(load({ [name]: " " })[name]).toBe(fallback);
+      expect(load({ [name]: String(min) })[name]).toBe(min);
+      expect(load({ [name]: String(max) })[name]).toBe(max);
+      for (const value of [String(min - 1), String(max + 1), "-1", `${min}.5`, "many"]) {
+        expect(issuePaths({ [name]: value }), value).toContain(name);
+      }
+    });
+  }
+
+  it("FAQ_EVALUATION_MIN_QUESTIONS is 50 by default, from 1 to 200, whole", () => {
+    expect(load({ FAQ_EVALUATION_MIN_QUESTIONS: "" }).FAQ_EVALUATION_MIN_QUESTIONS).toBe(50);
+    expect(load({ FAQ_EVALUATION_MIN_QUESTIONS: " " }).FAQ_EVALUATION_MIN_QUESTIONS).toBe(50);
+    expect(load({ FAQ_EVALUATION_MIN_QUESTIONS: "1" }).FAQ_EVALUATION_MIN_QUESTIONS).toBe(1);
+    expect(load({ FAQ_EVALUATION_MIN_QUESTIONS: "200" }).FAQ_EVALUATION_MIN_QUESTIONS).toBe(200);
+    for (const value of outOfBounds) {
+      expect(issuePaths({ FAQ_EVALUATION_MIN_QUESTIONS: value }), value).toContain(
+        "FAQ_EVALUATION_MIN_QUESTIONS",
+      );
+    }
+  });
+
+  it("FAQ_EVALUATION_MAX_QUESTIONS is 200 by default, from 1 to 200, whole", () => {
+    // The least is lowered with it, so that only the bounds are judged.
+    const withMax = (value: string) => ({
+      FAQ_EVALUATION_MIN_QUESTIONS: "1",
+      FAQ_EVALUATION_MAX_QUESTIONS: value,
+    });
+    expect(load(withMax("")).FAQ_EVALUATION_MAX_QUESTIONS).toBe(200);
+    expect(load(withMax(" ")).FAQ_EVALUATION_MAX_QUESTIONS).toBe(200);
+    expect(load(withMax("1")).FAQ_EVALUATION_MAX_QUESTIONS).toBe(1);
+    expect(load(withMax("200")).FAQ_EVALUATION_MAX_QUESTIONS).toBe(200);
+    for (const value of outOfBounds) {
+      expect(issuePaths(withMax(value)), value).toContain("FAQ_EVALUATION_MAX_QUESTIONS");
+    }
+  });
+
+  it("200 is the most questions one round of the contract carries", () => {
+    expect(KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS).toBe(200);
+    expect(load({}).FAQ_EVALUATION_MAX_QUESTIONS).toBe(KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS);
+    expect(
+      issuePaths({
+        FAQ_EVALUATION_MAX_QUESTIONS: String(KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS + 1),
+      }),
+    ).toContain("FAQ_EVALUATION_MAX_QUESTIONS");
+  });
+
+  it("the most test questions cannot be below the least", () => {
+    const refusal = {
+      path: "FAQ_EVALUATION_MAX_QUESTIONS",
+      message: "FAQ_EVALUATION_MAX_QUESTIONS must not be below FAQ_EVALUATION_MIN_QUESTIONS",
+    };
+    expect(
+      issuesOf({ FAQ_EVALUATION_MIN_QUESTIONS: "60", FAQ_EVALUATION_MAX_QUESTIONS: "59" }),
+    ).toEqual([refusal]);
+    // Against the default of the other one too: 49 is below the default least.
+    expect(issuesOf({ FAQ_EVALUATION_MAX_QUESTIONS: "49" })).toEqual([refusal]);
+
+    // The same number for both is accepted.
+    const same = load({ FAQ_EVALUATION_MIN_QUESTIONS: "80", FAQ_EVALUATION_MAX_QUESTIONS: "80" });
+    expect(same.FAQ_EVALUATION_MIN_QUESTIONS).toBe(80);
+    expect(same.FAQ_EVALUATION_MAX_QUESTIONS).toBe(80);
+    const apart = load({ FAQ_EVALUATION_MIN_QUESTIONS: "10", FAQ_EVALUATION_MAX_QUESTIONS: "40" });
+    expect(apart.FAQ_EVALUATION_MIN_QUESTIONS).toBe(10);
+    expect(apart.FAQ_EVALUATION_MAX_QUESTIONS).toBe(40);
+  });
 });

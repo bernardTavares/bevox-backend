@@ -34,6 +34,31 @@ export const DispatchMessageSchema = z.object({
   message_id: z.string().optional(),
 });
 
+/**
+ * `agent_config` as a dispatch carries it: the prompt and the model, and the
+ * organization's agent profiles with the destination of each intent (harness
+ * contract 1.1.0), which are optional and always together. Without them the
+ * harness runs its built-in agent.
+ *
+ * An evaluation round carries the same object (`ai.evaluate`, harness
+ * contract 1.5.0, `knowledge-messages.schema.ts`): it answers with it as an
+ * execution would. It is read with this one schema in both places.
+ */
+export const DispatchAgentConfigSchema = z
+  .object({
+    default_model: z.string().min(1),
+    system_prompt: z.string(),
+    agents: z.record(z.string(), z.unknown()).optional(),
+    routing: z.record(z.string(), z.unknown()).optional(),
+  })
+  .superRefine((cfg, ctx) => {
+    if (cfg.agents === undefined && cfg.routing === undefined) return;
+    const { issues } = checkAgentProfiles({ agents: cfg.agents, routing: cfg.routing });
+    for (const issue of issues) {
+      ctx.addIssue({ code: "custom", message: issue.message, path: issue.path });
+    }
+  });
+
 export const DispatchPayloadSchema = z.object({
   execution_id: Uuid,
   execution_token: z.string().regex(/^[0-9a-f]{64}$/, "must be 64 hex chars"),
@@ -58,23 +83,7 @@ export const DispatchPayloadSchema = z.object({
     timezone: z.string().min(1),
     locale: z.string().min(1),
   }),
-  agent_config: z
-    .object({
-      default_model: z.string().min(1),
-      system_prompt: z.string(),
-      // Harness contract 1.1.0: the organization's agent profiles and the
-      // destination of each intent. Optional, and always together. Without
-      // them the harness runs its built-in agent.
-      agents: z.record(z.string(), z.unknown()).optional(),
-      routing: z.record(z.string(), z.unknown()).optional(),
-    })
-    .superRefine((cfg, ctx) => {
-      if (cfg.agents === undefined && cfg.routing === undefined) return;
-      const { issues } = checkAgentProfiles({ agents: cfg.agents, routing: cfg.routing });
-      for (const issue of issues) {
-        ctx.addIssue({ code: "custom", message: issue.message, path: issue.path });
-      }
-    }),
+  agent_config: DispatchAgentConfigSchema,
   skills: z.array(z.string()).default([]),
   // Dispatch-contract amendment (PRD §10.4, aceito 2026-06-03). Absolute
   // wall-clock deadline in epoch ms = dispatched_at(DB) + processing_timeout_ms.
@@ -88,3 +97,4 @@ export const DispatchPayloadSchema = z.object({
 });
 
 export type DispatchPayload = z.infer<typeof DispatchPayloadSchema>;
+export type DispatchAgentConfig = z.infer<typeof DispatchAgentConfigSchema>;
