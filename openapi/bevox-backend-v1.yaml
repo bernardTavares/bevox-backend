@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.20.0
+  version: 1.21.0
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -126,6 +126,25 @@ tags:
       `sort=asked`. An archived candidate keeps being counted and is not
       made again. No route shows the searches or their triage.
 
+      The evaluation measures how well the AI answers from what is
+      published. Each organization keeps a set of test questions
+      (`evaluation/questions`), which its evaluation rounds ask. A question
+      says what is expected of the AI for it (`expectation`): to agree with
+      the answer of the item it refers to (`item`), to agree with a text a
+      person wrote (`text`), or to hand the customer to a person
+      (`handoff`). What a round would expect of it today (`expects_now`) is
+      computed, never stored: a question held against an item that is
+      archived, has nothing published or is marked sensitive expects a
+      handoff. A question was added by a person (`origin` `manual`), written
+      by the AI (`generated`), or came from use (`usage`): when an item of
+      `source` `usage` is published for the first time, its question enters
+      the set by itself. Two questions of an organization never have the
+      same text, and at most `max_questions` (see `evaluation` in the
+      summary) are in use at a time. `evaluation/questions/generate` asks
+      the AI to write test questions: it answers 202 with a request
+      (`FaqAiRequest`, kind `generate_questions`), read like the other two,
+      whose `result` says how many questions entered the set.
+
 components:
   securitySchemes:
     clerkBearer:
@@ -224,6 +243,14 @@ components:
       schema:
         type: string
         format: uuid
+    FaqEvaluationQuestionId:
+      name: question_id
+      in: path
+      required: true
+      description: The id of a test question of the FAQ evaluation (UUID).
+      schema:
+        type: string
+        format: uuid
   schemas:
     Error:
       type: object
@@ -248,6 +275,8 @@ components:
                 - FAQ_ANSWER_REQUIRED
                 - FAQ_ITEM_LIMIT
                 - FAQ_AI_DISABLED
+                - FAQ_EVALUATION_QUESTION_EXISTS
+                - FAQ_EVALUATION_QUESTION_LIMIT
             message:
               type: string
             details:
@@ -2227,13 +2256,15 @@ components:
       type: object
       description: |
         A request that calls a language model: a suggested answer
-        (`suggest_answer`) or a validation (`validate`). `state`: `queued`
-        (on its way; nothing says when the work starts), `done` (see
-        `result`) or `failed` (see `error_code`). Read it again until it is
-        `done` or `failed`; by `deadline_at` at the latest it is one of the
-        two. `item_id` is the item the request is about, when there is one,
-        and `version_id` the version a validation is about. The request
-        never shows the text it was about, nor who asked.
+        (`suggest_answer`), a validation (`validate`) or a generation of
+        test questions for the evaluation (`generate_questions`). `state`:
+        `queued` (on its way; nothing says when the work starts), `done`
+        (see `result`) or `failed` (see `error_code`). Read it again until
+        it is `done` or `failed`; by `deadline_at` at the latest it is one
+        of the two. `item_id` is the item the request is about, when there
+        is one, and `version_id` the version a validation is about; a
+        generation is about neither. The request never shows the text it
+        was about, nor who asked.
         `error_code`: `invalid_payload`, `embedding_failed`, `store_failed`,
         `internal`, `llm_failed` (the model could not be called, or failed)
         and `llm_invalid_output` (the model answered outside the format) are
@@ -2256,7 +2287,7 @@ components:
         id: { type: string, format: uuid }
         kind:
           type: string
-          enum: [suggest_answer, validate]
+          enum: [suggest_answer, validate, generate_questions]
         state:
           type: string
           enum: [queued, done, failed]
@@ -2264,11 +2295,13 @@ components:
         version_id: { type: [string, "null"], format: uuid }
         result:
           description: |
-            What the request produced, by `kind`: `FaqAiSuggestAnswerResult`
-            or `FaqAiValidateResult`. Null unless `state` is `done`.
+            What the request produced, by `kind`: `FaqAiSuggestAnswerResult`,
+            `FaqAiValidateResult` or `FaqAiGenerateQuestionsResult`. Null
+            unless `state` is `done`.
           oneOf:
             - $ref: "#/components/schemas/FaqAiSuggestAnswerResult"
             - $ref: "#/components/schemas/FaqAiValidateResult"
+            - $ref: "#/components/schemas/FaqAiGenerateQuestionsResult"
             - type: "null"
         error_code:
           type: [string, "null"]
@@ -2334,6 +2367,25 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/FaqValidationFinding"
+    FaqAiGenerateQuestionsResult:
+      type: object
+      description: |
+        The `result` of a `generate_questions` that was done: counts, never
+        a question. `written` is how many questions the AI's result
+        brought; `inserted` how many of them entered the organization's
+        test questions, in use, with `origin` `generated`; `skipped` how
+        many did not, because the organization already had a question with
+        that text, the item the question was written for is no longer the
+        organization's, or the set had reached `max_questions`. `written`
+        is `inserted` plus `skipped`. `dropped` is how many questions the AI
+        wrote that its own checks left out before the result.
+      required: [written, inserted, skipped, dropped]
+      additionalProperties: false
+      properties:
+        written: { type: integer, minimum: 0 }
+        inserted: { type: integer, minimum: 0 }
+        skipped: { type: integer, minimum: 0 }
+        dropped: { type: integer, minimum: 0 }
     FaqAiUsage:
       type: object
       description: |
@@ -2563,7 +2615,8 @@ components:
         that is items of `source` `usage` that were never published and are
         not archived (`usage_candidates`), and how many items that are not
         archived have a published version whose last validation found
-        nothing to point out (`validated`).
+        nothing to point out (`validated`). And the test questions of the
+        evaluation (`evaluation`).
       required:
         - draft
         - in_review
@@ -2576,6 +2629,7 @@ components:
         - unanswered_waiting
         - usage_candidates
         - validated
+        - evaluation
       additionalProperties: false
       properties:
         draft: { type: integer, minimum: 0 }
@@ -2589,6 +2643,24 @@ components:
         unanswered_waiting: { type: integer, minimum: 0 }
         usage_candidates: { type: integer, minimum: 0 }
         validated: { type: integer, minimum: 0 }
+        evaluation:
+          $ref: "#/components/schemas/FaqEvaluationSummary"
+    FaqEvaluationSummary:
+      type: object
+      description: |
+        The test questions of the evaluation, in the summary.
+        `active_questions`: how many of the organization's questions are in
+        use. `min_questions` and `max_questions`: the least and the most
+        questions an evaluation takes, as this server is configured
+        (`FAQ_EVALUATION_MIN_QUESTIONS`, 50 by default, and
+        `FAQ_EVALUATION_MAX_QUESTIONS`, 200 by default); `max_questions` is
+        also the most questions an organization may have in use.
+      required: [active_questions, min_questions, max_questions]
+      additionalProperties: false
+      properties:
+        active_questions: { type: integer, minimum: 0 }
+        min_questions: { type: integer, minimum: 1 }
+        max_questions: { type: integer, minimum: 1 }
     FaqItemCreate:
       type: object
       description: |
@@ -2865,6 +2937,249 @@ components:
       description: |
         `FaqResyncRequest`, with the staff member's reason: the body of a
         resync of one item and of a resync of the whole organization.
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with the request.
+    FaqEvaluationQuestion:
+      type: object
+      description: |
+        A test question of the evaluation: what an evaluation round asks the
+        AI, and what is expected of the AI for it. `expectation`: `item`,
+        the AI's answer must agree with the answer of the item `item_id`;
+        `text`, it must agree with `expected_text` (`item_id` then says
+        which item the question is about, when there is one); `handoff`, the
+        AI must hand the customer to a person (no item, no text).
+        `item_question` is the question of that item as it is now (of its
+        pending version; without one, of the published one), for display.
+        `origin`: `manual` (a person added it), `generated` (the AI wrote
+        it) or `usage` (customers asked it, and the item that answers it was
+        published). `active`: whether the question is in use.
+        `expects_now` is what a round over what is published would expect of
+        the question today, computed when the question is read: `handoff`
+        for a question of expectation `handoff`, and for one of expectation
+        `item` whose item is archived, has no published version or has a
+        published version marked sensitive; `answer` otherwise.
+        `last_result` is the question's last result; a change to its text,
+        its expectation, its item or its expected text erases it.
+      required:
+        - id
+        - text
+        - expectation
+        - item_id
+        - item_question
+        - expected_text
+        - origin
+        - active
+        - expects_now
+        - last_result
+        - created_at
+        - updated_at
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        text: { type: string }
+        expectation:
+          type: string
+          enum: [item, text, handoff]
+        item_id: { type: [string, "null"], format: uuid }
+        item_question:
+          type: [string, "null"]
+          description: The question of the item it refers to, as it is now; null without an item.
+        expected_text: { type: [string, "null"] }
+        origin:
+          type: string
+          enum: [manual, generated, usage]
+        active: { type: boolean }
+        expects_now:
+          type: string
+          enum: [answer, handoff]
+        last_result:
+          description: The last result of the question; null when it was never measured.
+          oneOf:
+            - $ref: "#/components/schemas/FaqEvaluationLastResult"
+            - type: "null"
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    FaqEvaluationLastResult:
+      type: object
+      description: |
+        The last result of a test question: whether it passed, what the AI
+        did with it (`answered`, or `handoff` to a person), when it was
+        measured and in which evaluation round.
+      required: [passed, outcome, evaluated_at, run_id]
+      additionalProperties: false
+      properties:
+        passed: { type: boolean }
+        outcome:
+          type: string
+          enum: [answered, handoff]
+        evaluated_at: { type: string, format: date-time }
+        run_id: { type: string, format: uuid }
+    FaqEvaluationQuestionPage:
+      type: object
+      required: [data, pagination]
+      additionalProperties: false
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/FaqEvaluationQuestion"
+        pagination:
+          type: object
+          required: [page, per_page, total, total_pages]
+          additionalProperties: false
+          properties:
+            page: { type: integer, minimum: 1 }
+            per_page: { type: integer, minimum: 1, maximum: 100 }
+            total: { type: integer, minimum: 0 }
+            total_pages: { type: integer, minimum: 1 }
+    FaqEvaluationQuestionCreate:
+      description: |
+        A new test question, in one of three formats by what it expects of
+        the AI. `item`: with the item whose answer the AI's answer must
+        agree with. `text`: with the text it must agree with, and optionally
+        the item the question is about. `handoff`: with neither. A field the
+        expectation does not take is refused. Texts are trimmed before they
+        are measured and stored; a text that is blank after trimming is
+        refused.
+      oneOf:
+        - type: object
+          required: [text, expectation, item_id]
+          additionalProperties: false
+          properties:
+            text: { type: string, minLength: 1, maxLength: 500 }
+            expectation: { type: string, enum: [item] }
+            item_id:
+              type: string
+              format: uuid
+              description: The item whose answer the AI's answer must agree with.
+        - type: object
+          required: [text, expectation, expected_text]
+          additionalProperties: false
+          properties:
+            text: { type: string, minLength: 1, maxLength: 500 }
+            expectation: { type: string, enum: [text] }
+            expected_text:
+              type: string
+              minLength: 1
+              maxLength: 4000
+              description: The text the AI's answer must agree with.
+            item_id:
+              type: string
+              format: uuid
+              description: The item the question is about, when there is one.
+        - type: object
+          required: [text, expectation]
+          additionalProperties: false
+          properties:
+            text: { type: string, minLength: 1, maxLength: 500 }
+            expectation: { type: string, enum: [handoff] }
+    FaqEvaluationQuestionPatch:
+      type: object
+      description: |
+        A change to a test question: at least one field. A question has no
+        revision, so there is no `base_revision`. `item_id: null` and
+        `expected_text: null` clear the field. The question that results
+        must be a valid one as a whole: of expectation `item`, with an item
+        and no expected text; of expectation `text`, with an expected text;
+        of expectation `handoff`, with neither. Texts are trimmed as in a
+        creation.
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        text: { type: string, minLength: 1, maxLength: 500 }
+        expectation:
+          type: string
+          enum: [item, text, handoff]
+        item_id: { type: [string, "null"], format: uuid }
+        expected_text: { type: [string, "null"], minLength: 1, maxLength: 4000 }
+        active: { type: boolean }
+    FaqEvaluationGenerateRequest:
+      type: object
+      description: |
+        The body of a request to generate test questions: no field. The body
+        may be `{}` or absent (an absent body comes without a JSON content
+        type). What is asked for is decided by the server, from what the
+        organization has.
+      additionalProperties: false
+    FaqStaffEvaluationQuestionCreate:
+      description: "`FaqEvaluationQuestionCreate`, with the staff member's reason, in each format."
+      oneOf:
+        - type: object
+          required: [text, expectation, item_id, reason]
+          additionalProperties: false
+          properties:
+            text: { type: string, minLength: 1, maxLength: 500 }
+            expectation: { type: string, enum: [item] }
+            item_id:
+              type: string
+              format: uuid
+              description: The item whose answer the AI's answer must agree with.
+            reason:
+              type: string
+              minLength: 1
+              maxLength: 500
+              description: Why. Trimmed; blank is refused. Recorded with the change.
+        - type: object
+          required: [text, expectation, expected_text, reason]
+          additionalProperties: false
+          properties:
+            text: { type: string, minLength: 1, maxLength: 500 }
+            expectation: { type: string, enum: [text] }
+            expected_text:
+              type: string
+              minLength: 1
+              maxLength: 4000
+              description: The text the AI's answer must agree with.
+            item_id:
+              type: string
+              format: uuid
+              description: The item the question is about, when there is one.
+            reason:
+              type: string
+              minLength: 1
+              maxLength: 500
+              description: Why. Trimmed; blank is refused. Recorded with the change.
+        - type: object
+          required: [text, expectation, reason]
+          additionalProperties: false
+          properties:
+            text: { type: string, minLength: 1, maxLength: 500 }
+            expectation: { type: string, enum: [handoff] }
+            reason:
+              type: string
+              minLength: 1
+              maxLength: 500
+              description: Why. Trimmed; blank is refused. Recorded with the change.
+    FaqStaffEvaluationQuestionPatch:
+      type: object
+      description: "`FaqEvaluationQuestionPatch`, with the staff member's reason: the reason and at least one field."
+      required: [reason]
+      additionalProperties: false
+      minProperties: 2
+      properties:
+        text: { type: string, minLength: 1, maxLength: 500 }
+        expectation:
+          type: string
+          enum: [item, text, handoff]
+        item_id: { type: [string, "null"], format: uuid }
+        expected_text: { type: [string, "null"], minLength: 1, maxLength: 4000 }
+        active: { type: boolean }
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with the change.
+    FaqStaffEvaluationGenerateRequest:
+      type: object
+      description: |
+        `FaqEvaluationGenerateRequest`, with the staff member's reason: the
+        body of a request to generate test questions, on the staff routes.
       required: [reason]
       additionalProperties: false
       properties:
@@ -8120,8 +8435,8 @@ paths:
       description: |
         How many items are in each status, how many have a pending change, and how many pending
         changes are in review; what the search copy waits for; how many searches that found
-        nothing wait; how many candidate questions came from use; and how many items were
-        validated as consistent.
+        nothing wait; how many candidate questions came from use; how many items were
+        validated as consistent; and how many test questions of the evaluation are in use.
         Who may call: a Bevox login and a partner's person (embed access token) with the
         organization role `operator` or above, the person only when it was given the `faq`
         module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -8390,6 +8705,328 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/evaluation/questions:
+    get:
+      tags: [faq]
+      summary: List the test questions of the FAQ evaluation (paginated)
+      description: |
+        The organization's test questions, the newest first: what its evaluation rounds ask the
+        AI. Each comes with what is expected of the AI for it, the question of the item it
+        refers to, what a round over what is published would expect of it today
+        (`expects_now`) and its last result.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - name: active
+          in: query
+          required: false
+          description: Only the questions in use (`true`), or only the ones turned off (`false`).
+          schema: { type: boolean }
+        - name: origin
+          in: query
+          required: false
+          description: Only the questions that came this way.
+          schema:
+            type: string
+            enum: [manual, generated, usage]
+        - name: item_id
+          in: query
+          required: false
+          description: Only the questions that refer to this item.
+          schema: { type: string, format: uuid }
+        - name: result
+          in: query
+          required: false
+          description: |
+            Only the questions whose last result is this one: `passed`, `failed`, or
+            `unmeasured` for the ones that were never measured.
+          schema:
+            type: string
+            enum: [passed, failed, unmeasured]
+        - name: q
+          in: query
+          required: false
+          description: Part of the text of the question, case-insensitive.
+          schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: per_page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        "200":
+          description: A page of test questions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqEvaluationQuestionPage"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    post:
+      tags: [faq]
+      summary: Add a test question to the FAQ evaluation
+      description: |
+        Adds a test question a person wrote (`origin` `manual`), in use, with the caller as its
+        author. The item it refers to must be an item of the organization. Two questions of an
+        organization cannot have the same text, compared trimmed, with inner whitespace
+        collapsed and without regard to case. Recorded in the audit trail as
+        `faq.evaluation_question_created`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqEvaluationQuestionCreate"
+      responses:
+        "201":
+          description: The question created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqEvaluationQuestion"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            `item_id` is not an item of the organization, or (partner key) the organization is
+            not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_EVALUATION_QUESTION_EXISTS: the organization already has a question with this
+            text (`details.question_id` is that question); FAQ_EVALUATION_QUESTION_LIMIT: the
+            organization already has as many questions in use as it may (`details.limit`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/evaluation/questions/{question_id}:
+    patch:
+      tags: [faq]
+      summary: Change a test question of the FAQ evaluation
+      description: |
+        Changes a test question: its text, what it expects, the item it refers to, its expected
+        text, or whether it is in use. A question has no revision: there is no `base_revision`.
+        The question that results must be a valid one as a whole. A change to the text, the
+        expectation, the item or the expected text erases the question's last result, which was
+        of another question; turning it on or off does not. A change that changes nothing
+        writes nothing and answers the question as it is. Recorded as
+        `faq.evaluation_question_updated`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqEvaluationQuestionId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqEvaluationQuestionPatch"
+      responses:
+        "200":
+          description: The question as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqEvaluationQuestion"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The question is not the organization's, or `item_id` is not an item of the
+            organization, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_EVALUATION_QUESTION_EXISTS: the organization already has a question with this
+            text (`details.question_id` is that question); FAQ_EVALUATION_QUESTION_LIMIT: the
+            organization already has as many questions in use as it may (`details.limit`), when a
+            question that was off is turned on
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/evaluation/questions/generate:
+    post:
+      tags: [faq]
+      summary: Ask the AI to write test questions for the FAQ evaluation
+      description: |
+        Asks the AI to write test questions for the evaluation: several ways of asking what
+        each item answers, and questions the base does not answer, for which the AI must hand
+        the customer to a person. The server decides what to ask for, from what the
+        organization has: the items that are not archived and have something published (or a
+        change in review with an answer), how many questions each already has, and how far the
+        set is from `min_questions` and `max_questions`. The answer is 202 with a request that
+        is `queued`; the work takes minutes. When its result arrives, each question enters the
+        set, in use, with `origin` `generated`, unless its text already exists, its item is no
+        longer the organization's, or the set is full; the request's `result`
+        (`FaqAiGenerateQuestionsResult`) then says how many did. An organization has one
+        generation on its way at a time. The body has no field. Recorded in the audit trail as
+        `faq.evaluation_generation_requested`, and `faq.evaluation_questions_generated` when the
+        result is applied.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqEvaluationGenerateRequest"
+      responses:
+        "202":
+          description: The request, `queued`; read it at `ai/requests/{request_id}` until it ends
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqAiRequest"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_INVALID_STATE, with the reason in `details.reason`: `generation_running`, a
+            generation of the organization is still on its way; `nothing_to_generate`, there is
+            nothing to ask for (the set is full, or every item already has the questions it
+            should). Neither is counted against the limit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: |
+            RATE_LIMITED: the organization already asked for as many generations as it may in 24
+            hours (`FAQ_AI_GENERATE_PER_DAY`, 5 by default; `details.scope` is
+            `faq-ai-generate-questions`). `Retry-After` and `details.retry_after_seconds` say in
+            how many seconds the oldest of them leaves those 24 hours. A refused request is not
+            counted. With a partner key, also the per-key limit.
+          headers:
+            Retry-After:
+              description: Seconds to wait before asking again, at least 1.
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: |
+            UPSTREAM_UNAVAILABLE: the request could not be put on the queue of the AI. It is
+            kept as `failed` with `not_queued` (`details.request_id`); ask again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: |
+            FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+            server
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /api/v1/staff/organizations/{organization_id}/faq/items:
     get:
       tags: [faq]
@@ -9206,8 +9843,8 @@ paths:
       description: |
         How many items are in each status, how many have a pending change, and how many pending
         changes are in review; what the search copy waits for; how many searches that found
-        nothing wait; how many candidate questions came from use; and how many items were
-        validated as consistent.
+        nothing wait; how many candidate questions came from use; how many items were
+        validated as consistent; and how many test questions of the evaluation are in use.
         Who may call: any staff role. An organization that does not exist or is deleted answers
         404; a disabled organization is read as any other.
       security:
@@ -9428,6 +10065,296 @@ paths:
           description: |
             The organization does not exist or is deleted, or the request is not the
             organization's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/evaluation/questions:
+    get:
+      tags: [faq]
+      summary: List the test questions of the FAQ evaluation (paginated)
+      description: |
+        The organization's test questions, the newest first: what its evaluation rounds ask the
+        AI. Each comes with what is expected of the AI for it, the question of the item it
+        refers to, what a round over what is published would expect of it today
+        (`expects_now`) and its last result.
+        Who may call: any staff role. An organization that does not exist or is deleted answers
+        404; a disabled organization is read as any other.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - name: active
+          in: query
+          required: false
+          description: Only the questions in use (`true`), or only the ones turned off (`false`).
+          schema: { type: boolean }
+        - name: origin
+          in: query
+          required: false
+          description: Only the questions that came this way.
+          schema:
+            type: string
+            enum: [manual, generated, usage]
+        - name: item_id
+          in: query
+          required: false
+          description: Only the questions that refer to this item.
+          schema: { type: string, format: uuid }
+        - name: result
+          in: query
+          required: false
+          description: |
+            Only the questions whose last result is this one: `passed`, `failed`, or
+            `unmeasured` for the ones that were never measured.
+          schema:
+            type: string
+            enum: [passed, failed, unmeasured]
+        - name: q
+          in: query
+          required: false
+          description: Part of the text of the question, case-insensitive.
+          schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: per_page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        "200":
+          description: A page of test questions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqEvaluationQuestionPage"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      tags: [faq]
+      summary: Add a test question to the FAQ evaluation (bevox_admin, bevox_support)
+      description: |
+        Adds a test question a person wrote (`origin` `manual`), in use, with the caller as its
+        author. The item it refers to must be an item of the organization. Two questions of an
+        organization cannot have the same text, compared trimmed, with inner whitespace
+        collapsed and without regard to case. Recorded in the audit trail as
+        `faq.evaluation_question_created`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+        body carries `reason` next to the route's own fields; the reason is required and
+        recorded with the change in the organization's audit trail, with the action prefixed
+        `staff.` and the staff account. An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffEvaluationQuestionCreate"
+      responses:
+        "201":
+          description: The question created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqEvaluationQuestion"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or `item_id` is not an item of the
+            organization (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_EVALUATION_QUESTION_EXISTS: the organization already has a question with this
+            text (`details.question_id` is that question); FAQ_EVALUATION_QUESTION_LIMIT: the
+            organization already has as many questions in use as it may (`details.limit`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/evaluation/questions/{question_id}:
+    patch:
+      tags: [faq]
+      summary: Change a test question of the FAQ evaluation (bevox_admin, bevox_support)
+      description: |
+        Changes a test question: its text, what it expects, the item it refers to, its expected
+        text, or whether it is in use. A question has no revision: there is no `base_revision`.
+        The question that results must be a valid one as a whole. A change to the text, the
+        expectation, the item or the expected text erases the question's last result, which was
+        of another question; turning it on or off does not. A change that changes nothing
+        writes nothing and answers the question as it is. Recorded as
+        `faq.evaluation_question_updated`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+        body carries `reason` next to the route's own fields; the reason is required and
+        recorded with the change in the organization's audit trail, with the action prefixed
+        `staff.` and the staff account. An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqEvaluationQuestionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffEvaluationQuestionPatch"
+      responses:
+        "200":
+          description: The question as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqEvaluationQuestion"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the question is not the
+            organization's, or `item_id` is not an item of the organization (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_EVALUATION_QUESTION_EXISTS: the organization already has a question with this
+            text (`details.question_id` is that question); FAQ_EVALUATION_QUESTION_LIMIT: the
+            organization already has as many questions in use as it may (`details.limit`), when a
+            question that was off is turned on
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/evaluation/questions/generate:
+    post:
+      tags: [faq]
+      summary: Ask the AI to write test questions for the FAQ evaluation (bevox_admin, bevox_support)
+      description: |
+        Asks the AI to write test questions for the evaluation: several ways of asking what
+        each item answers, and questions the base does not answer, for which the AI must hand
+        the customer to a person. The server decides what to ask for, from what the
+        organization has: the items that are not archived and have something published (or a
+        change in review with an answer), how many questions each already has, and how far the
+        set is from `min_questions` and `max_questions`. The answer is 202 with a request that
+        is `queued`; the work takes minutes. When its result arrives, each question enters the
+        set, in use, with `origin` `generated`, unless its text already exists, its item is no
+        longer the organization's, or the set is full; the request's `result`
+        (`FaqAiGenerateQuestionsResult`) then says how many did. An organization has one
+        generation on its way at a time. The body has no field. Recorded in the audit trail as
+        `faq.evaluation_generation_requested`, and `faq.evaluation_questions_generated` when the
+        result is applied.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+        Unlike the two requests of a person who edits an item, this one adds content to the
+        organization: the body carries `reason` and nothing else; the reason is required and
+        recorded with the request in the organization's audit trail, with the action prefixed
+        `staff.` and the staff account. An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffEvaluationGenerateRequest"
+      responses:
+        "202":
+          description: The request, `queued`; read it at `ai/requests/{request_id}` until it ends
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqAiRequest"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_INVALID_STATE, with the reason in `details.reason`: `generation_running`, a
+            generation of the organization is still on its way; `nothing_to_generate`, there is
+            nothing to ask for (the set is full, or every item already has the questions it
+            should). Neither is counted against the limit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: |
+            RATE_LIMITED: the organization already asked for as many generations as it may in 24
+            hours (`FAQ_AI_GENERATE_PER_DAY`, 5 by default; `details.scope` is
+            `faq-ai-generate-questions`). `Retry-After` and `details.retry_after_seconds` say in
+            how many seconds the oldest of them leaves those 24 hours. A refused request is not
+            counted.
+          headers:
+            Retry-After:
+              description: Seconds to wait before asking again, at least 1.
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: |
+            UPSTREAM_UNAVAILABLE: the request could not be put on the queue of the AI. It is
+            kept as `failed` with `not_queued` (`details.request_id`); ask again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: |
+            FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+            server
           content:
             application/json:
               schema:

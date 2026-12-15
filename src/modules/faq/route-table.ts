@@ -5,27 +5,31 @@
  * Each mount adds its own guards and builds the caller; the routes here are
  * the same on both sides.
  *
- * | Method and path                       | `FAQ_MINIMUM` of | Answer                  |
- * |---------------------------------------|------------------|-------------------------|
- * | GET   /items                          | read             | 200 page of summaries   |
- * | POST  /items                          | create           | 201 the item (`form`)   |
- * | GET   /items/:item_id                 | read             | 200 the item            |
- * | PATCH /items/:item_id                 | save             | 200 the item            |
- * | POST  /items/:item_id/submit          | submit           | 200 the item            |
- * | POST  /items/:item_id/return-to-draft | return_to_draft  | 200 the item            |
- * | POST  /items/:item_id/discard-change  | discard_change   | 200 the item            |
- * | POST  /items/:item_id/publish         | publish          | 200 the item            |
- * | POST  /items/:item_id/archive         | archive          | 200 the item            |
- * | POST  /items/:item_id/unarchive       | unarchive        | 200 the item            |
- * | POST  /items/:item_id/resync          | resync           | 200 the item            |
- * | GET   /items/:item_id/versions        | read             | 200 the versions        |
- * | POST  /items/import                   | import           | 200 the import's result |
- * | POST  /items/bulk                     | (see below)      | 200 each item's result  |
- * | GET   /categories                     | read             | 200 the categories      |
- * | GET   /summary                        | read             | 200 the counts          |
- * | POST  /ai/suggest-answer              | suggest_answer   | 202 the request         |
- * | POST  /items/:item_id/validate        | validate         | 202 the request         |
- * | GET   /ai/requests/:request_id        | read             | 200 the request         |
+ * | Method and path                          | `FAQ_MINIMUM` of  | Answer                  |
+ * |------------------------------------------|-------------------|-------------------------|
+ * | GET   /items                             | read              | 200 page of summaries   |
+ * | POST  /items                             | create            | 201 the item (`form`)   |
+ * | GET   /items/:item_id                    | read              | 200 the item            |
+ * | PATCH /items/:item_id                    | save              | 200 the item            |
+ * | POST  /items/:item_id/submit             | submit            | 200 the item            |
+ * | POST  /items/:item_id/return-to-draft    | return_to_draft   | 200 the item            |
+ * | POST  /items/:item_id/discard-change     | discard_change    | 200 the item            |
+ * | POST  /items/:item_id/publish            | publish           | 200 the item            |
+ * | POST  /items/:item_id/archive            | archive           | 200 the item            |
+ * | POST  /items/:item_id/unarchive          | unarchive         | 200 the item            |
+ * | POST  /items/:item_id/resync             | resync            | 200 the item            |
+ * | GET   /items/:item_id/versions           | read              | 200 the versions        |
+ * | POST  /items/import                      | import            | 200 the import's result |
+ * | POST  /items/bulk                        | (see below)       | 200 each item's result  |
+ * | GET   /categories                        | read              | 200 the categories      |
+ * | GET   /summary                           | read              | 200 the counts          |
+ * | POST  /ai/suggest-answer                 | suggest_answer    | 202 the request         |
+ * | POST  /items/:item_id/validate           | validate          | 202 the request         |
+ * | GET   /ai/requests/:request_id           | read              | 200 the request         |
+ * | GET   /evaluation/questions              | read              | 200 page of questions   |
+ * | POST  /evaluation/questions              | manage_evaluation | 201 the question        |
+ * | PATCH /evaluation/questions/:question_id | manage_evaluation | 200 the question        |
+ * | POST  /evaluation/questions/generate     | manage_evaluation | 202 the request         |
  *
  * `GET /items` takes the filters and the order of the page (`sort`: `updated`
  * or `asked`) from the query. The candidate questions that came from use are
@@ -36,13 +40,22 @@
  * action's own (`publish` and `archive` need admin). Only the import has its
  * own body limit (`FAQ_IMPORT_BODY_LIMIT`).
  *
- * The two requests that call a language model (`ai-requests.ts`) answer 202:
- * the request is on its way, and whoever asked reads it at
- * `/ai/requests/:request_id` until it is `done` or `failed`. They are writes
- * (the organization mount asks them for an `Idempotency-Key` like any other),
- * but they change nothing of the organization's content, so they are the only
- * writes that ask a staff member for no reason (`staffReason: false`): the
- * request row records the staff account that asked.
+ * The two requests that call a language model while a person edits
+ * (`ai-requests.ts`) answer 202: the request is on its way, and whoever asked
+ * reads it at `/ai/requests/:request_id` until it is `done` or `failed`. They
+ * are writes (the organization mount asks them for an `Idempotency-Key` like
+ * any other), but they change nothing of the organization's content, so they
+ * are the only writes that ask a staff member for no reason
+ * (`staffReason: false`): the request row records the staff account that
+ * asked.
+ *
+ * The test questions of the evaluation (`evaluation-questions.ts`): the list
+ * takes its filters from the query; a question added here is of origin
+ * `manual`; a question has no revision, so its `PATCH` carries no
+ * `base_revision`. `generate` asks the AI to write test
+ * questions and answers 202 with the request, read as the other two; it adds
+ * content to the organization, so a staff member gives a reason for it as for
+ * any other write.
  *
  * `FAQ_STAFF_ROUTES` holds what only the staff mount has, in the same form:
  *
@@ -59,8 +72,18 @@ import { z } from "zod";
 
 import { paginationSchema } from "@/modules/staff-ops/schemas.js";
 
-import { getAiRequest, requestSuggestion, requestValidation } from "./ai-requests.js";
+import {
+  getAiRequest,
+  requestQuestionGeneration,
+  requestSuggestion,
+  requestValidation,
+} from "./ai-requests.js";
 import { bulkTransition } from "./bulk.js";
+import {
+  createEvaluationQuestion,
+  listEvaluationQuestions,
+  updateEvaluationQuestion,
+} from "./evaluation-questions.js";
 import { importItems } from "./import.js";
 import { resyncAll, resyncItem } from "./index-sync.js";
 import { FAQ_MINIMUM, type FaqAction, type FaqCaller } from "./policy.js";
@@ -70,6 +93,10 @@ import {
   faqAiValidateSchema,
   faqBaseRevisionSchema,
   faqBulkSchema,
+  faqEvaluationGenerateSchema,
+  faqEvaluationQuestionCreateSchema,
+  faqEvaluationQuestionListQuerySchema,
+  faqEvaluationQuestionPatchSchema,
   faqImportSchema,
   faqItemCreateSchema,
   faqItemPatchSchema,
@@ -78,6 +105,8 @@ import {
   toFaqAiRequest,
   toFaqBulkResult,
   toFaqCategories,
+  toFaqEvaluationQuestion,
+  toFaqEvaluationQuestionPage,
   toFaqImportResult,
   toFaqItem,
   toFaqItemPage,
@@ -132,6 +161,7 @@ type Transition = Exclude<FaqAction, "save">;
 
 const itemParamsSchema = z.object({ item_id: z.string().uuid() });
 const requestParamsSchema = z.object({ request_id: z.string().uuid() });
+const questionParamsSchema = z.object({ question_id: z.string().uuid() });
 
 function itemIdOf(params: Record<string, string>): string {
   return itemParamsSchema.parse(params).item_id;
@@ -139,6 +169,10 @@ function itemIdOf(params: Record<string, string>): string {
 
 function requestIdOf(params: Record<string, string>): string {
   return requestParamsSchema.parse(params).request_id;
+}
+
+function questionIdOf(params: Record<string, string>): string {
+  return questionParamsSchema.parse(params).question_id;
 }
 
 function ok(body: unknown): { status: 200; body: unknown } {
@@ -319,6 +353,62 @@ export const FAQ_ROUTES: readonly FaqRoute[] = Object.freeze([
     async handle({ organizationId, params, caller }) {
       const requestId = requestIdOf(params);
       return ok(toFaqAiRequest(await getAiRequest(organizationId, requestId, caller)));
+    },
+  },
+  {
+    // The test questions of the evaluation, the newest first.
+    method: "GET",
+    path: "/evaluation/questions",
+    minimum: FAQ_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, query, caller }) {
+      const filters = faqEvaluationQuestionListQuerySchema.parse(query ?? {});
+      const { page, perPage } = paginationSchema.parse(query ?? {});
+      const { rows, total } = await listEvaluationQuestions(
+        organizationId,
+        filters,
+        page,
+        perPage,
+        caller,
+      );
+      return ok(toFaqEvaluationQuestionPage(rows, page, perPage, total));
+    },
+  },
+  {
+    method: "POST",
+    path: "/evaluation/questions",
+    minimum: FAQ_MINIMUM.manage_evaluation,
+    write: true,
+    async handle({ organizationId, body, caller }) {
+      const input = faqEvaluationQuestionCreateSchema.parse(body);
+      const question = await createEvaluationQuestion(organizationId, input, caller);
+      return { status: 201, body: toFaqEvaluationQuestion(question) };
+    },
+  },
+  {
+    // A question has no revision: no `base_revision`.
+    method: "PATCH",
+    path: "/evaluation/questions/:question_id",
+    minimum: FAQ_MINIMUM.manage_evaluation,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const questionId = questionIdOf(params);
+      const patch = faqEvaluationQuestionPatchSchema.parse(body);
+      const question = await updateEvaluationQuestion(organizationId, questionId, patch, caller);
+      return ok(toFaqEvaluationQuestion(question));
+    },
+  },
+  {
+    // Asks the AI to write test questions. The questions come later, into the
+    // organization's set; the request says how many. The body has no field
+    // (it may be absent).
+    method: "POST",
+    path: "/evaluation/questions/generate",
+    minimum: FAQ_MINIMUM.manage_evaluation,
+    write: true,
+    async handle({ organizationId, body, caller }) {
+      faqEvaluationGenerateSchema.parse(body ?? {});
+      return accepted(toFaqAiRequest(await requestQuestionGeneration(organizationId, caller)));
     },
   },
 ] satisfies FaqRoute[]);

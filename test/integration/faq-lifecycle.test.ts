@@ -1064,6 +1064,8 @@ describe("the list, categories, summary and versions", () => {
       unanswered_waiting: 0,
       usage_candidates: 0,
       validated: 0,
+      // No test question of the evaluation; the least and the most by default.
+      evaluation: { active_questions: 0, min_questions: 50, max_questions: 200 },
     });
     expect(await svc.summarize(await seedOrganization(), OPERATOR)).toEqual({
       draft: 0,
@@ -1077,6 +1079,7 @@ describe("the list, categories, summary and versions", () => {
       unanswered_waiting: 0,
       usage_candidates: 0,
       validated: 0,
+      evaluation: { active_questions: 0, min_questions: 50, max_questions: 200 },
     });
   });
 

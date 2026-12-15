@@ -5,9 +5,14 @@
  * commit; on publish, archive, a discarded change that archives the item and
  * unarchive, and on nothing else.
  *
- * The repository, the database handle, the audit trail and the two functions
- * of `index-sync.ts` are replaced by recorders; the real ones run in
- * test/integration/faq-index-sync.test.ts.
+ * And where it hands a question to the evaluation: a publication takes the
+ * organization's FAQ lock before the item's, and the first publication of an
+ * item that came from use calls `addUsageQuestion` inside the transaction.
+ *
+ * The repository, the database handle, the audit trail, the two functions
+ * of `index-sync.ts` and the one of `evaluation-questions.ts` are replaced by
+ * recorders; the real ones run in test/integration/faq-index-sync.test.ts and
+ * test/integration/faq-evaluation-questions.test.ts.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -22,6 +27,9 @@ const h = vi.hoisted(() => ({
   request: null as KnowledgeRequest | null,
   markArgs: [] as unknown[][],
   enqueued: [] as KnowledgeRequest[],
+  /** The item's last version ever published, as the repository would find it before the write. */
+  lastPublished: null as FaqVersionRow | null,
+  usageArgs: [] as unknown[][],
 }));
 
 vi.mock("@/config/env.js", () => ({ env: () => ({ FAQ_MAX_ITEMS_PER_ORGANIZATION: 2000 }) }));
@@ -58,6 +66,13 @@ vi.mock("@/modules/faq/index-sync.js", () => ({
     h.enqueued.push(request);
   },
 }));
+vi.mock("@/modules/faq/evaluation-questions.js", () => ({
+  addUsageQuestion: async (...args: unknown[]) => {
+    h.events.push("usage-question");
+    h.usageArgs.push(args);
+    return true;
+  },
+}));
 vi.mock("@/modules/faq/repository.js", () => {
   const recorded =
     (name: string, value: unknown = undefined) =>
@@ -71,7 +86,10 @@ vi.mock("@/modules/faq/repository.js", () => {
     lockFaqOrganization: recorded("lock-organization", true),
     countActiveFaqItems: async () => 0,
     maxFaqVersionNumber: async () => 1,
-    lastPublishedFaqVersion: async () => null,
+    lastPublishedFaqVersion: async () => {
+      h.events.push("last-published");
+      return h.lastPublished;
+    },
     insertFaqVersion: recorded("insert-version"),
     updateFaqDraftVersion: recorded("update-draft", true),
     setFaqVersionState: recorded("set-version-state"),
@@ -139,6 +157,7 @@ function setView(opts: {
   archived?: boolean;
   published?: boolean;
   pending?: "draft" | "in_review" | null;
+  source?: FaqItemView["item"]["source"];
 }): void {
   const published = opts.published ? version(V1, "published") : null;
   const pending = opts.pending ? version(V2, opts.pending) : null;
@@ -146,7 +165,7 @@ function setView(opts: {
     item: {
       id: ITEM,
       organization_id: ORG,
-      source: "form",
+      source: opts.source ?? "form",
       archived_at: opts.archived ? AT : null,
       archived_by_type: null,
       archived_by_id: null,
@@ -177,6 +196,8 @@ beforeEach(() => {
   h.enqueued.length = 0;
   h.view = null;
   h.request = REQUEST_TO_SEND;
+  h.lastPublished = null;
+  h.usageArgs.length = 0;
 });
 
 describe("a write that changes what is published", () => {
@@ -261,6 +282,122 @@ describe("a write that is refused", () => {
       code: "FAQ_VERSION_CONFLICT",
     });
 
-    expect(h.events).toEqual(["begin", "rollback"]);
+    // A publication takes the organization's lock before it reads the item.
+    expect(h.events).toEqual(["begin", "lock-organization", "rollback"]);
+  });
+});
+
+describe("the organization's FAQ lock", () => {
+  it("is taken by a publication and by an unarchive, before the item is read", async () => {
+    setView({ pending: "draft" });
+    await transitionItem(ORG, ITEM, "publish", 3, ADMIN);
+    expect(h.events.slice(0, 2)).toEqual(["begin", "lock-organization"]);
+
+    h.events.length = 0;
+    setView({ archived: true });
+    await transitionItem(ORG, ITEM, "unarchive", 3, ADMIN);
+    expect(h.events.slice(0, 2)).toEqual(["begin", "lock-organization"]);
+  });
+
+  it("is not taken by the other transitions, nor by a save", async () => {
+    const cases = [
+      ["submit", { pending: "draft" }],
+      ["return_to_draft", { pending: "in_review" }],
+      ["discard_change", { published: true, pending: "draft" }],
+      ["archive", { published: true }],
+    ] as const;
+    for (const [action, state] of cases) {
+      h.events.length = 0;
+      setView(state);
+      await transitionItem(ORG, ITEM, action, 3, ADMIN);
+      expect(h.events, action).not.toContain("lock-organization");
+    }
+    h.events.length = 0;
+    setView({ published: true });
+    await saveItem(ORG, ITEM, 3, { answer: "We open at ten." }, ADMIN);
+    expect(h.events).not.toContain("lock-organization");
+  });
+});
+
+describe("the first publication of an item that came from use", () => {
+  it("hands its question to the evaluation, inside the transaction, once it is published", async () => {
+    setView({ source: "usage", pending: "in_review" });
+
+    await transitionItem(ORG, ITEM, "publish", 3, ADMIN);
+
+    // The question of the version that was published, and the item it is about.
+    expect(h.usageArgs).toEqual([
+      [getDb(), ORG, { itemId: ITEM, text: "What are your opening hours?" }],
+    ]);
+    const order = (name: string) => h.events.indexOf(name);
+    expect(order("lock-organization")).toBeGreaterThan(order("begin"));
+    // Whether it is the first one is read before the version becomes published.
+    expect(order("last-published")).toBeGreaterThan(order("lock-organization"));
+    expect(order("set-version-state")).toBeGreaterThan(order("last-published"));
+    expect(order("usage-question")).toBeGreaterThan(order("set-version-state"));
+    expect(order("commit")).toBeGreaterThan(order("usage-question"));
+    expect(h.events.filter((e) => e === "usage-question")).toHaveLength(1);
+  });
+
+  it("an item of any other source hands nothing, and does not even look", async () => {
+    for (const source of ["form", "import", "preset"] as const) {
+      h.events.length = 0;
+      setView({ source, pending: "draft" });
+
+      await transitionItem(ORG, ITEM, "publish", 3, ADMIN);
+
+      expect(h.events, source).toContain("commit");
+      expect(h.events, source).not.toContain("last-published");
+      expect(h.events, source).not.toContain("usage-question");
+    }
+    expect(h.usageArgs).toEqual([]);
+  });
+
+  it("a later publication hands nothing: the change of a published item, or one that was published once", async () => {
+    // A change to an item that is published.
+    setView({ source: "usage", published: true, pending: "in_review" });
+    h.lastPublished = version(V1, "published");
+    await transitionItem(ORG, ITEM, "publish", 3, ADMIN);
+    expect(h.events).toContain("commit");
+
+    // Published once, archived, brought back and published again.
+    h.events.length = 0;
+    setView({ source: "usage", pending: "draft" });
+    h.lastPublished = version(V1, "superseded");
+    await transitionItem(ORG, ITEM, "publish", 3, ADMIN);
+    expect(h.events).toContain("commit");
+
+    expect(h.usageArgs).toEqual([]);
+  });
+
+  it("no other transition of such an item hands anything", async () => {
+    const cases = [
+      ["submit", { pending: "draft" }],
+      ["return_to_draft", { pending: "in_review" }],
+      ["archive", { pending: "in_review" }],
+      ["discard_change", { pending: "in_review" }],
+    ] as const;
+    for (const [action, state] of cases) {
+      setView({ source: "usage", ...state });
+      await transitionItem(ORG, ITEM, action, 3, ADMIN);
+    }
+    expect(h.usageArgs).toEqual([]);
+  });
+
+  it("when the question cannot be handed over the publication is undone", async () => {
+    setView({ source: "usage", pending: "in_review" });
+    h.lastPublished = null;
+    const failing = vi.spyOn(h.usageArgs, "push").mockImplementationOnce(() => {
+      throw new Error("the database is not there");
+    });
+
+    await expect(transitionItem(ORG, ITEM, "publish", 3, ADMIN)).rejects.toThrow(
+      "the database is not there",
+    );
+
+    failing.mockRestore();
+    expect(h.events).toContain("rollback");
+    expect(h.events).not.toContain("commit");
+    expect(h.events).not.toContain("enqueue");
   });
 });

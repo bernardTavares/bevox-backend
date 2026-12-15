@@ -4,7 +4,9 @@
  * again, what each request carries, the request row and its job, the result
  * of the harness, the validation written on a version, and the deadline.
  * Then the triage, which the system opens: one in flight per organization,
- * the day's limit, its job, its result, and the next one after it.
+ * the day's limit, its job, its result, and the next one after it. Then the
+ * generation of test questions, which a person asks for: the day's limit,
+ * one in flight per organization, its job on the batch queue, its result.
  *
  * The repository is replaced by a small store in memory with the same
  * functions, the database handle by one whose transaction puts the store back
@@ -16,7 +18,10 @@
  * The triage's own part (`triage.ts`: which search is next, and what a done
  * result changes) is replaced too: here only the request is checked, and
  * that the two are called where they must be. What they do is in
- * test/unit/faq-triage.test.ts.
+ * test/unit/faq-triage.test.ts. The same goes for the generator's own part
+ * (`evaluation-questions.ts`: what a generation asks for, the audit event of
+ * whoever asked, and what a done result adds), checked in
+ * test/unit/faq-evaluation-questions.test.ts.
  *
  * All texts are invented. `MARKER` stands for content: it is in every
  * question, answer, instruction and result, and no request row, log line or
@@ -26,6 +31,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  aiGenerateQuestionsResultSchema,
   aiSuggestAnswerPayloadSchema,
   aiSuggestAnswerResultSchema,
   aiTriageResultSchema,
@@ -65,6 +71,13 @@ const h = vi.hoisted(() => ({
   log: vi.fn(),
   add: vi.fn(),
   ready: true,
+  /** The batch queue, of the long requests: its own stand-in. */
+  batchAdd: vi.fn(),
+  batchReady: true,
+  /** The generator's own part (`evaluation-questions.ts`). */
+  prepareGeneration: vi.fn(),
+  recordGenerationRequested: vi.fn(),
+  applyGeneratedQuestions: vi.fn(),
   /** The triage's own part (`triage.ts`). */
   takeNextTriage: vi.fn(),
   applyTriageOutcome: vi.fn(),
@@ -79,6 +92,8 @@ const h = vi.hoisted(() => ({
     FAQ_AI_TRIAGE_PER_DAY: 300,
     FAQ_AI_TRIAGE_TIMEOUT_SECONDS: 600,
     FAQ_AI_TRIAGE_MAX_ATTEMPTS: 2,
+    FAQ_AI_GENERATE_PER_DAY: 5,
+    FAQ_AI_GENERATE_TIMEOUT_SECONDS: 900,
   },
 }));
 
@@ -93,6 +108,15 @@ vi.mock("@/lib/queues.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   getKnowledgeRequestsQueue: () => ({ add: h.add }),
   knowledgeRequestsQueueReady: () => h.ready,
+  getKnowledgeBatchQueue: () => ({ add: h.batchAdd }),
+  knowledgeBatchQueueReady: () => h.batchReady,
+}));
+vi.mock("@/modules/faq/evaluation-questions.js", () => ({
+  prepareGeneration: (_tx: unknown, organizationId: string) => h.prepareGeneration(organizationId),
+  recordGenerationRequested: (_tx: unknown, row: unknown, asked: unknown, caller: unknown) =>
+    h.recordGenerationRequested(row, asked, caller),
+  applyGeneratedQuestions: (_tx: unknown, request: unknown, result: unknown) =>
+    h.applyGeneratedQuestions(request, result),
 }));
 vi.mock("@/modules/faq/triage.js", () => ({
   takeNextTriage: (_tx: unknown, organizationId: string) => h.takeNextTriage(organizationId),
@@ -354,6 +378,7 @@ import {
   buildSuggestAnswerPayload,
   buildValidatePayload,
   closeOverdueAiRequests,
+  FAQ_AI_GENERATE_WINDOW_SECONDS,
   FAQ_AI_LOCALE_FALLBACK,
   FAQ_AI_SWEEP_BATCH_SIZE,
   FAQ_AI_SWEEP_MAX_BATCHES,
@@ -361,6 +386,7 @@ import {
   FAQ_AI_TRIAGE_WINDOW_SECONDS,
   getAiRequest,
   readAiResult,
+  requestQuestionGeneration,
   requestSuggestion,
   requestValidation,
   startDueTriages,
@@ -368,6 +394,7 @@ import {
   validationTarget,
 } from "@/modules/faq/ai-requests.js";
 import { __resetIndexEnqueueForTests } from "@/modules/faq/request-queue.js";
+import { errors } from "@/shared/errors.js";
 
 const ORG = "01890a5d-ac96-774b-bcce-b302099f5000";
 const OTHER_ORG = "01890a5d-ac96-774b-bcce-b302099f5999";
@@ -546,6 +573,19 @@ function jobs(): Array<{ name: string; data: KnowledgeRequest; opts: Record<stri
   }));
 }
 
+/** The jobs put on the batch queue, of the long requests. */
+function batchJobs(): Array<{
+  name: string;
+  data: KnowledgeRequest;
+  opts: Record<string, unknown>;
+}> {
+  return h.batchAdd.mock.calls.map(([name, data, opts]) => ({
+    name: name as string,
+    data: data as KnowledgeRequest,
+    opts: opts as Record<string, unknown>,
+  }));
+}
+
 /** Everything the logger received, errors included, as one text. */
 function everythingLogged(): string {
   const seen = new Set<unknown>();
@@ -592,8 +632,10 @@ const usage = {
   model: "example/model",
 };
 
+type AiWireKind = "ai.suggest_answer" | "ai.validate" | "ai.triage" | "ai.generate_questions";
+
 function done(
-  kind: "ai.suggest_answer" | "ai.validate" | "ai.triage",
+  kind: AiWireKind,
   requestId: string,
   result: Record<string, unknown>,
   over: Record<string, unknown> = {},
@@ -609,7 +651,7 @@ function done(
 }
 
 function failed(
-  kind: "ai.suggest_answer" | "ai.validate" | "ai.triage",
+  kind: AiWireKind,
   requestId: string,
   code: string,
   over: Record<string, unknown> = {},
@@ -672,6 +714,39 @@ beforeEach(() => {
   );
   h.due = [];
   h.dueAsked.length = 0;
+  h.batchReady = true;
+  h.batchAdd.mockReset();
+  h.batchAdd.mockImplementation(async (name: string) => {
+    h.events.push(`add-batch:${name}`);
+    return { id: "job" };
+  });
+  h.prepareGeneration.mockReset();
+  // Nothing to ask for, unless a case says so.
+  h.prepareGeneration.mockImplementation(async (organizationId: string) => {
+    h.events.push(`prepare-generation:${organizationId}`);
+    throw errors.faqNothingToGenerate();
+  });
+  h.recordGenerationRequested.mockReset();
+  h.recordGenerationRequested.mockImplementation(async () => {
+    h.events.push("record-generation");
+  });
+  h.applyGeneratedQuestions.mockReset();
+  // As the real one: what was inserted, written on the request it was called for.
+  h.applyGeneratedQuestions.mockImplementation(
+    async (request: FaqAiRequestRow, result: { questions: unknown[]; dropped: number }) => {
+      h.events.push("apply-generated");
+      const applied = {
+        written: result.questions.length,
+        inserted: result.questions.length,
+        skipped: 0,
+        dropped: result.dropped,
+      };
+      h.requests.get(request.id)!.result_json = applied;
+      return applied;
+    },
+  );
+  h.env.FAQ_AI_GENERATE_PER_DAY = 5;
+  h.env.FAQ_AI_GENERATE_TIMEOUT_SECONDS = 900;
   h.env.FAQ_AI_ENABLED = true;
   h.env.FAQ_AI_SUGGEST_PER_MINUTE = 10;
   h.env.FAQ_AI_VALIDATE_PER_MINUTE = 10;
@@ -2859,5 +2934,794 @@ describe("applyAiResult, a triage", () => {
     expect(h.log.mock.calls[0]![1]).toMatchObject({ request_id: overdue.id, kind: "ai.triage" });
     expect(await applyAiResult(done("ai.triage", overdue.id, match))).toBe("already_closed");
     expect(h.applyTriageOutcome).not.toHaveBeenCalled();
+  });
+});
+
+// ----- The generation of test questions: a long request a person asks for -----
+
+const GENERATED_ITEM_QUESTION = { text: `Do you bring orders home? ${MARKER}`, item_id: ITEM };
+const GENERATED_OFF_BASE_QUESTION = { text: `Do you sell gift cards? ${MARKER}`, item_id: null };
+const generateResult = {
+  questions: [GENERATED_ITEM_QUESTION, GENERATED_OFF_BASE_QUESTION],
+  dropped: 1,
+};
+
+/** What `prepareGeneration` hands the opening: what the job carries, and the counts of it. */
+function generation(over: Record<string, unknown> = {}) {
+  return {
+    payload: {
+      locale: "pt-BR",
+      items: [
+        {
+          item_id: ITEM,
+          question: QUESTION,
+          answer: ANSWER,
+          sensitive: false,
+          want: 3,
+          existing: [`Do you deliver on Sundays? ${MARKER}`],
+        },
+      ],
+      off_base: { want: 10, existing: [] },
+    },
+    asked: { items: 1, item_questions: 3, off_base_questions: 10, questions: 13 },
+    ...over,
+  };
+}
+
+/** The organization has something to ask a generation for. */
+function somethingToGenerate(over: Record<string, unknown> = {}): void {
+  h.prepareGeneration.mockImplementation(async (organizationId: string) => {
+    h.events.push(`prepare-generation:${organizationId}`);
+    return generation(over);
+  });
+}
+
+/** A generation on its way, as `requestQuestionGeneration` leaves it. */
+function seedGeneration(over: Partial<StoredRequest> = {}): StoredRequest {
+  return seedRequest({
+    kind: "generate_questions",
+    deadline_at: new Date(DB_NOW.getTime() + 900_000),
+    ...over,
+  });
+}
+
+describe("readAiResult, a generation", () => {
+  it("reads the questions the harness wrote and how many it left out", () => {
+    expect(readAiResult("generate_questions", generateResult)).toEqual({
+      ok: true,
+      value: generateResult,
+    });
+    // It may bring none: everything the model wrote was left out.
+    expect(readAiResult("generate_questions", { questions: [], dropped: 7 })).toEqual({
+      ok: true,
+      value: { questions: [], dropped: 7 },
+    });
+  });
+
+  it("ignores a key this version does not know, in the result and in each question", () => {
+    const read = readAiResult("generate_questions", {
+      ...generateResult,
+      notes: MARKER,
+      questions: [
+        { ...GENERATED_ITEM_QUESTION, style: "informal" },
+        { ...GENERATED_OFF_BASE_QUESTION, reason: MARKER },
+      ],
+    });
+    expect(read).toEqual({ ok: true, value: generateResult });
+  });
+
+  it("still requires every field, within its limits", () => {
+    for (const result of [
+      { questions: [GENERATED_ITEM_QUESTION] },
+      { dropped: 0 },
+      { questions: "none", dropped: 0 },
+      { questions: [GENERATED_ITEM_QUESTION], dropped: -1 },
+      { questions: [GENERATED_ITEM_QUESTION], dropped: 1.5 },
+      { questions: [{ text: GENERATED_ITEM_QUESTION.text }], dropped: 0 },
+      { questions: [{ item_id: ITEM }], dropped: 0 },
+      { questions: [{ text: "", item_id: null }], dropped: 0 },
+      { questions: [{ text: "q".repeat(501), item_id: null }], dropped: 0 },
+      { questions: [{ text: "Do you deliver?", item_id: "abc" }], dropped: 0 },
+      { questions: ["Do you deliver?"], dropped: 0 },
+      { questions: Array.from({ length: 301 }, () => GENERATED_OFF_BASE_QUESTION), dropped: 0 },
+      {},
+    ]) {
+      expect(
+        readAiResult("generate_questions", { ...result, extra: 1 }).ok,
+        JSON.stringify(result).slice(0, 60),
+      ).toBe(false);
+    }
+    // As many as one request can ask for.
+    expect(
+      readAiResult("generate_questions", {
+        questions: Array.from({ length: 300 }, () => GENERATED_OFF_BASE_QUESTION),
+        dropped: 0,
+      }).ok,
+    ).toBe(true);
+  });
+
+  it("says where a result does not fit, by field, never with its content", () => {
+    const read = readAiResult("generate_questions", {
+      questions: [GENERATED_ITEM_QUESTION, { text: `${"q".repeat(500)}${MARKER}`, item_id: null }],
+      dropped: 0,
+    });
+    expect(read).toEqual({ ok: false, issue: "too_big", field: "questions.1.text" });
+    const badItem = readAiResult("generate_questions", {
+      questions: [{ text: "Do you deliver?", item_id: MARKER }],
+      dropped: 0,
+    });
+    expect(badItem).toMatchObject({ ok: false, field: "questions.0.item_id" });
+    expect(JSON.stringify(badItem)).not.toContain(MARKER);
+  });
+
+  it("agrees with the contract's own schema on a result that has no unknown key", () => {
+    const results: unknown[] = [
+      generateResult,
+      { questions: [], dropped: 0 },
+      { questions: [{ text: "q".repeat(500), item_id: null }], dropped: 300 },
+      { questions: [{ text: 7, item_id: null }], dropped: 0 },
+      { questions: [GENERATED_ITEM_QUESTION], dropped: null },
+    ];
+    for (const result of results) {
+      expect(readAiResult("generate_questions", result as Record<string, unknown>).ok).toBe(
+        aiGenerateQuestionsResultSchema.safeParse(result).success,
+      );
+    }
+  });
+});
+
+describe("requestQuestionGeneration", () => {
+  it("inserts the request queued and puts its job on the batch queue after the commit", async () => {
+    somethingToGenerate();
+
+    const row = await requestQuestionGeneration(ORG, callerOf("admin"));
+
+    expect(row).toMatchObject({
+      organization_id: ORG,
+      kind: "generate_questions",
+      state: "queued",
+      requested_by_type: "user",
+      requested_by_id: USER_ID,
+      // About no item, no version and no search.
+      item_id: null,
+      version_id: null,
+      unanswered_id: null,
+      result_json: null,
+      error_code: null,
+      created_at: DB_NOW,
+      // Fifteen minutes to answer, by default.
+      deadline_at: new Date(DB_NOW.getTime() + 900_000),
+      finished_at: null,
+    });
+    expect(row.id).toMatch(UUID_V7);
+    expect(onlyRequest().id).toBe(row.id);
+
+    const [job] = batchJobs();
+    expect(batchJobs()).toHaveLength(1);
+    expect(job!.name).toBe("ai.generate_questions");
+    expect(job!.data).toEqual({
+      request_id: row.id,
+      organization_id: ORG,
+      kind: "ai.generate_questions",
+      payload: generation().payload,
+    });
+    expect(knowledgeRequestSchema.safeParse(job!.data).success).toBe(true);
+    // The request id is the job's id; a long request is tried once, and kept one hour either way.
+    expect(job!.opts).toEqual({
+      jobId: row.id,
+      attempts: 1,
+      removeOnComplete: { age: 3600 },
+      removeOnFail: { age: 3600 },
+    });
+    // Never on the queue of the short requests.
+    expect(h.add).not.toHaveBeenCalled();
+    // Under the organization's FAQ lock; recorded once the row exists; queued only after the commit.
+    expect(h.events).toEqual([
+      "begin",
+      "lock-organization",
+      `prepare-generation:${ORG}`,
+      "record-generation",
+      "commit",
+      "add-batch:ai.generate_questions",
+    ]);
+    expect(h.log).not.toHaveBeenCalled();
+  });
+
+  it("records who asked and what was asked for, with the row that was inserted", async () => {
+    somethingToGenerate();
+    const caller = callerOf(
+      "admin",
+      { kind: "staff", staffId: STAFF_ID, role: "bevox_support" },
+      "Example reason",
+    );
+
+    const row = await requestQuestionGeneration(ORG, caller);
+
+    expect(row).toMatchObject({ requested_by_type: "staff", requested_by_id: STAFF_ID });
+    expect(h.recordGenerationRequested).toHaveBeenCalledTimes(1);
+    const [recorded, asked, by] = h.recordGenerationRequested.mock.calls[0]! as [
+      FaqAiRequestRow,
+      unknown,
+      unknown,
+    ];
+    expect(recorded).toMatchObject({
+      id: row.id,
+      organization_id: ORG,
+      kind: "generate_questions",
+    });
+    expect(asked).toEqual({ items: 1, item_questions: 3, off_base_questions: 10, questions: 13 });
+    // The caller as it came: the audit trail takes its author and its reason from it.
+    expect(by).toBe(caller);
+  });
+
+  it("the deadline is the generation's own, not the one of a short request", async () => {
+    h.env.FAQ_AI_GENERATE_TIMEOUT_SECONDS = 1200;
+    h.env.FAQ_AI_REQUEST_TIMEOUT_SECONDS = 45;
+    somethingToGenerate();
+    const row = await requestQuestionGeneration(ORG, callerOf("admin"));
+    expect(row.deadline_at).toEqual(new Date(DB_NOW.getTime() + 1_200_000));
+  });
+
+  it("needs an admin: an operator is refused before anything is read", async () => {
+    somethingToGenerate();
+    const err = await rejection(requestQuestionGeneration(ORG, callerOf("operator")));
+    expect(err).toMatchObject({
+      code: "FORBIDDEN",
+      httpStatus: 403,
+      details: { required_role: "admin" },
+    });
+    expect(h.events).toEqual([]);
+    expect(h.requests.size).toBe(0);
+  });
+
+  it("with the requests turned off: 503 FAQ_AI_DISABLED, and nothing is read or written", async () => {
+    h.env.FAQ_AI_ENABLED = false;
+    somethingToGenerate();
+    const err = await rejection(requestQuestionGeneration(ORG, callerOf("admin")));
+    expect(err).toMatchObject({ code: "FAQ_AI_DISABLED", httpStatus: 503 });
+    expect(h.events).toEqual([]);
+    expect(h.requests.size).toBe(0);
+    expect(h.batchAdd).not.toHaveBeenCalled();
+  });
+
+  it("an organization that does not exist is not found", async () => {
+    somethingToGenerate();
+    const err = await rejection(requestQuestionGeneration(UNKNOWN_ID, callerOf("admin")));
+    expect(err).toMatchObject({ code: "NOT_FOUND", httpStatus: 404 });
+    expect(h.prepareGeneration).not.toHaveBeenCalled();
+    expect(h.requests.size).toBe(0);
+  });
+
+  describe("the day's limit", () => {
+    it("refuses past it with 429 and when to try again; no row is written and nothing is prepared", async () => {
+      h.env.FAQ_AI_GENERATE_PER_DAY = 2;
+      seedGeneration({
+        state: "done",
+        result_json: { written: 0, inserted: 0, skipped: 0, dropped: 0 },
+        finished_at: DB_NOW,
+        created_at: new Date(DB_NOW.getTime() - 80_000_000),
+      });
+      seedGeneration({
+        state: "failed",
+        error_code: "not_queued",
+        finished_at: DB_NOW,
+        created_at: new Date(DB_NOW.getTime() - 3_600_000),
+      });
+      somethingToGenerate();
+
+      const err = await rejection(requestQuestionGeneration(ORG, callerOf("admin")));
+
+      expect(FAQ_AI_GENERATE_WINDOW_SECONDS).toBe(86_400);
+      expect(err).toMatchObject({
+        code: "RATE_LIMITED",
+        httpStatus: 429,
+        // The oldest one leaves the 24 hours in 6 400 seconds.
+        details: { retry_after_seconds: 6400, scope: "faq-ai-generate-questions" },
+      });
+      expect(h.requests.size).toBe(2);
+      expect(h.prepareGeneration).not.toHaveBeenCalled();
+      expect(h.recordGenerationRequested).not.toHaveBeenCalled();
+      expect(h.batchAdd).not.toHaveBeenCalled();
+      expect(h.events).toEqual(["begin", "lock-organization", "rollback"]);
+    });
+
+    it("counts the generations of the last 24 hours, whatever became of them", async () => {
+      h.env.FAQ_AI_GENERATE_PER_DAY = 1;
+      seedGeneration({
+        state: "failed",
+        error_code: "timeout",
+        finished_at: DB_NOW,
+        created_at: new Date(DB_NOW.getTime() - 86_399_000),
+      });
+      somethingToGenerate();
+      expect((await rejection(requestQuestionGeneration(ORG, callerOf("admin")))).code).toBe(
+        "RATE_LIMITED",
+      );
+    });
+
+    it("one older than a day, another organization's and the other kinds do not count", async () => {
+      h.env.FAQ_AI_GENERATE_PER_DAY = 1;
+      seedGeneration({
+        state: "done",
+        result_json: { written: 0, inserted: 0, skipped: 0, dropped: 0 },
+        finished_at: DB_NOW,
+        created_at: new Date(DB_NOW.getTime() - 86_400_000),
+      });
+      seedGeneration({
+        organization_id: OTHER_ORG,
+        state: "failed",
+        error_code: "timeout",
+        finished_at: DB_NOW,
+      });
+      seedRequest({ kind: "suggest_answer" });
+      seedRequest({ kind: "validate" });
+      seedTriage();
+      somethingToGenerate();
+
+      await expect(requestQuestionGeneration(ORG, callerOf("admin"))).resolves.toMatchObject({
+        kind: "generate_questions",
+        state: "queued",
+      });
+    });
+
+    it("the generations do not count against what a person who edits may ask for", async () => {
+      h.env.FAQ_AI_SUGGEST_PER_MINUTE = 1;
+      seedGeneration();
+      await expect(
+        requestSuggestion(ORG, { question: QUESTION }, callerOf()),
+      ).resolves.toMatchObject({ kind: "suggest_answer", state: "queued" });
+    });
+  });
+
+  describe("one at a time per organization", () => {
+    it("asked while another is queued: 409 FAQ_INVALID_STATE, generation_running, and no row", async () => {
+      const running = { ...seedGeneration() };
+      somethingToGenerate();
+
+      const err = await rejection(requestQuestionGeneration(ORG, callerOf("admin")));
+
+      expect(err).toMatchObject({
+        code: "FAQ_INVALID_STATE",
+        httpStatus: 409,
+        details: { action: "generate_questions", reason: "generation_running" },
+      });
+      expect(h.requests.size).toBe(1);
+      expect(stored(running.id)).toEqual(running);
+      // Nothing was prepared, recorded or queued.
+      expect(h.prepareGeneration).not.toHaveBeenCalled();
+      expect(h.recordGenerationRequested).not.toHaveBeenCalled();
+      expect(h.batchAdd).not.toHaveBeenCalled();
+      expect(h.events).toEqual(["begin", "lock-organization", "rollback"]);
+    });
+
+    it("two asked one after the other: the second finds the first on its way", async () => {
+      somethingToGenerate();
+
+      const first = await requestQuestionGeneration(ORG, callerOf("admin"));
+      const second = await rejection(requestQuestionGeneration(ORG, callerOf("admin")));
+
+      expect(first.state).toBe("queued");
+      expect(second).toMatchObject({
+        code: "FAQ_INVALID_STATE",
+        details: { reason: "generation_running" },
+      });
+      expect(h.requests.size).toBe(1);
+      expect(batchJobs()).toHaveLength(1);
+    });
+
+    it("a generation that ended, another organization's, and a request of another kind do not hold it back", async () => {
+      seedGeneration({
+        state: "done",
+        result_json: { written: 2, inserted: 2, skipped: 0, dropped: 0 },
+        finished_at: DB_NOW,
+      });
+      seedGeneration({ state: "failed", error_code: "timeout", finished_at: DB_NOW });
+      seedGeneration({ organization_id: OTHER_ORG });
+      seedRequest({ kind: "suggest_answer" });
+      seedRequest({ kind: "validate" });
+      seedTriage();
+      somethingToGenerate();
+
+      await expect(requestQuestionGeneration(ORG, callerOf("admin"))).resolves.toMatchObject({
+        state: "queued",
+      });
+    });
+
+    it("the limit is judged first: at the limit with one on its way, the answer is the limit's", async () => {
+      h.env.FAQ_AI_GENERATE_PER_DAY = 1;
+      seedGeneration();
+      somethingToGenerate();
+      const err = await rejection(requestQuestionGeneration(ORG, callerOf("admin")));
+      expect(err).toMatchObject({ code: "RATE_LIMITED", details: { retry_after_seconds: 86_400 } });
+    });
+  });
+
+  it("with nothing to ask for: 409 FAQ_INVALID_STATE, nothing_to_generate, and no row", async () => {
+    // The default of this file: `prepareGeneration` finds nothing to ask for.
+    const err = await rejection(requestQuestionGeneration(ORG, callerOf("admin")));
+
+    expect(err).toMatchObject({
+      code: "FAQ_INVALID_STATE",
+      httpStatus: 409,
+      details: { action: "generate_questions", reason: "nothing_to_generate" },
+    });
+    expect(h.requests.size).toBe(0);
+    expect(h.recordGenerationRequested).not.toHaveBeenCalled();
+    expect(h.batchAdd).not.toHaveBeenCalled();
+    expect(h.events).toEqual([
+      "begin",
+      "lock-organization",
+      `prepare-generation:${ORG}`,
+      "rollback",
+    ]);
+  });
+
+  it("a refusal does not count against the day's limit: the next one that has something goes through", async () => {
+    h.env.FAQ_AI_GENERATE_PER_DAY = 1;
+    await rejection(requestQuestionGeneration(ORG, callerOf("admin")));
+    somethingToGenerate();
+    await expect(requestQuestionGeneration(ORG, callerOf("admin"))).resolves.toMatchObject({
+      state: "queued",
+    });
+  });
+
+  it("a payload the contract does not take is a server fault: no row, no job, no text in the error", async () => {
+    const payload = generation().payload;
+    somethingToGenerate({
+      payload: { ...payload, items: [{ ...payload.items[0]!, want: 9 }] },
+    });
+
+    const err = await rejection(requestQuestionGeneration(ORG, callerOf("admin")));
+
+    expect(err).toMatchObject({ code: "INTERNAL", httpStatus: 500 });
+    expect(err.message).toContain("payload.items.0.want");
+    expect(`${err.message} ${JSON.stringify(err.details ?? {})}`).not.toContain(MARKER);
+    expect(h.requests.size).toBe(0);
+    expect(h.recordGenerationRequested).not.toHaveBeenCalled();
+    expect(h.batchAdd).not.toHaveBeenCalled();
+  });
+
+  describe("a batch queue that is down", () => {
+    it("answers 502 naming the batch queue, and the row is failed with not_queued", async () => {
+      somethingToGenerate();
+      h.batchAdd.mockRejectedValueOnce(new Error(`ERR job data too large: ${ANSWER}`));
+
+      const err = await rejection(requestQuestionGeneration(ORG, callerOf("admin")));
+
+      const row = onlyRequest();
+      expect(err).toMatchObject({
+        code: "UPSTREAM_UNAVAILABLE",
+        httpStatus: 502,
+        details: { dependency: "knowledge_batch_queue", request_id: row.id },
+      });
+      expect(row).toMatchObject({
+        kind: "generate_questions",
+        state: "failed",
+        error_code: "not_queued",
+        finished_at: DB_NOW,
+        result_json: null,
+      });
+      // One line: the ids, the kind and the class of the error.
+      expect(h.log).toHaveBeenCalledTimes(1);
+      const [level, fields] = h.log.mock.calls[0]! as [string, Record<string, unknown>];
+      expect(level).toBe("warn");
+      expect(fields).toEqual({
+        request_id: row.id,
+        organization_id: ORG,
+        kind: "ai.generate_questions",
+        error: "Error",
+      });
+      expect(everythingLogged()).not.toContain(MARKER);
+      expect(`${err.message} ${JSON.stringify(err.details)} ${err.stack}`).not.toContain(MARKER);
+    });
+
+    it("no longer holds the organization back: the next one asked opens another", async () => {
+      somethingToGenerate();
+      h.batchAdd.mockRejectedValueOnce(new Error("Connection is closed."));
+      await rejection(requestQuestionGeneration(ORG, callerOf("admin")));
+
+      await expect(requestQuestionGeneration(ORG, callerOf("admin"))).resolves.toMatchObject({
+        state: "queued",
+      });
+      expect(h.requests.size).toBe(2);
+    });
+
+    it("a requests queue that is down does not stop a generation: each queue has its own pause", async () => {
+      h.ready = false;
+      h.add.mockRejectedValue(new Error("Connection is closed."));
+      await rejection(requestSuggestion(ORG, { question: QUESTION }, callerOf()));
+      somethingToGenerate();
+
+      await expect(requestQuestionGeneration(ORG, callerOf("admin"))).resolves.toMatchObject({
+        state: "queued",
+      });
+      expect(batchJobs()).toHaveLength(1);
+    });
+  });
+
+  it("when the insert fails nothing is recorded or queued, and the error is thrown", async () => {
+    somethingToGenerate();
+    h.failing = "insertFaqAiRequest";
+    await expect(requestQuestionGeneration(ORG, callerOf("admin"))).rejects.toThrow(
+      "the database is not there",
+    );
+    expect(h.requests.size).toBe(0);
+    expect(h.recordGenerationRequested).not.toHaveBeenCalled();
+    expect(h.batchAdd).not.toHaveBeenCalled();
+  });
+
+  it("when the audit event cannot be written the request is not opened", async () => {
+    somethingToGenerate();
+    h.recordGenerationRequested.mockRejectedValueOnce(new Error("the database is not there"));
+    await expect(requestQuestionGeneration(ORG, callerOf("admin"))).rejects.toThrow(
+      "the database is not there",
+    );
+    expect(h.requests.size).toBe(0);
+    expect(h.batchAdd).not.toHaveBeenCalled();
+    expect(h.events.at(-1)).toBe("rollback");
+  });
+
+  it("stores no text of the request", async () => {
+    somethingToGenerate();
+    await requestQuestionGeneration(ORG, callerOf("admin"));
+    expect(JSON.stringify([...h.requests.values()])).not.toContain(MARKER);
+    expect(everythingLogged()).not.toContain(MARKER);
+    // The job is the only place the text goes to.
+    expect(JSON.stringify(batchJobs()[0]!.data)).toContain(MARKER);
+  });
+
+  it("whoever asked reads it as any request a person asked for", async () => {
+    somethingToGenerate();
+    const row = await requestQuestionGeneration(ORG, callerOf("admin"));
+    // Reading asks for what reading the FAQ asks for.
+    await expect(getAiRequest(ORG, row.id, callerOf("operator"))).resolves.toMatchObject({
+      id: row.id,
+      kind: "generate_questions",
+      state: "queued",
+    });
+    expect((await rejection(getAiRequest(OTHER_ORG, row.id, callerOf("admin")))).code).toBe(
+      "NOT_FOUND",
+    );
+  });
+});
+
+describe("applyAiResult, a generation", () => {
+  it("done: the request is closed and the questions applied in the same transaction", async () => {
+    const request = seedGeneration();
+
+    expect(
+      await applyAiResult(done("ai.generate_questions", request.id, generateResult, { usage })),
+    ).toBe("applied");
+
+    expect(stored(request.id)).toMatchObject({
+      state: "done",
+      error_code: null,
+      input_tokens: 1200,
+      output_tokens: 85,
+      cost_usd_micros: 231,
+      model: "example/model",
+      finished_at: DB_NOW,
+    });
+    expect(h.applyGeneratedQuestions).toHaveBeenCalledTimes(1);
+    const [closed, result] = h.applyGeneratedQuestions.mock.calls[0]! as [FaqAiRequestRow, unknown];
+    expect(closed).toMatchObject({
+      id: request.id,
+      organization_id: ORG,
+      kind: "generate_questions",
+      state: "done",
+    });
+    // The whole result is what the questions are applied with.
+    expect(result).toEqual(generateResult);
+    expect(h.events).toEqual(["begin", "apply-generated", "commit"]);
+    expect(h.batchAdd).not.toHaveBeenCalled();
+    expect(h.add).not.toHaveBeenCalled();
+  });
+
+  it("the request is closed with counts, never a question, before the questions are applied", async () => {
+    const request = seedGeneration();
+    let closedWith: unknown = null;
+    h.applyGeneratedQuestions.mockImplementationOnce(async (closed: FaqAiRequestRow) => {
+      closedWith = closed.result_json;
+      return { written: 2, inserted: 1, skipped: 1, dropped: 1 };
+    });
+
+    await applyAiResult(done("ai.generate_questions", request.id, generateResult));
+
+    // What the result brought, with nothing inserted yet.
+    expect(closedWith).toEqual({ written: 2, inserted: 0, skipped: 2, dropped: 1 });
+    expect(JSON.stringify([...h.requests.values()])).not.toContain(MARKER);
+  });
+
+  it("the request keeps what the applying wrote on it: the counts of what entered the set", async () => {
+    const request = seedGeneration();
+    await applyAiResult(done("ai.generate_questions", request.id, generateResult));
+    expect(stored(request.id).result_json).toEqual({
+      written: 2,
+      inserted: 2,
+      skipped: 0,
+      dropped: 1,
+    });
+  });
+
+  it("logs ids, tokens and the counts, and nothing of a question", async () => {
+    const request = seedGeneration();
+    h.applyGeneratedQuestions.mockImplementationOnce(async () => ({
+      written: 2,
+      inserted: 1,
+      skipped: 1,
+      dropped: 1,
+    }));
+
+    await applyAiResult(done("ai.generate_questions", request.id, generateResult, { usage }));
+
+    expect(h.log).toHaveBeenCalledTimes(1);
+    const [level, fields] = h.log.mock.calls[0]! as [string, Record<string, unknown>];
+    expect(level).toBe("info");
+    expect(fields).toEqual({
+      request_id: request.id,
+      organization_id: ORG,
+      kind: "ai.generate_questions",
+      state: "done",
+      input_tokens: 1200,
+      output_tokens: 85,
+      written: 2,
+      inserted: 1,
+      skipped: 1,
+      dropped: 1,
+    });
+    expect(everythingLogged()).not.toContain(MARKER);
+    expect(everythingLogged()).not.toContain("gift cards");
+  });
+
+  it("ignores a key this version does not know", async () => {
+    const request = seedGeneration();
+
+    expect(
+      await applyAiResult(
+        done("ai.generate_questions", request.id, {
+          ...generateResult,
+          model_notes: "x",
+          questions: generateResult.questions.map((question) => ({ ...question, score: 0.4 })),
+        }),
+      ),
+    ).toBe("applied");
+
+    expect(h.applyGeneratedQuestions.mock.calls[0]![1]).toEqual(generateResult);
+  });
+
+  it("a done result that does not fit closes the request as failed, internal, and applies nothing", async () => {
+    for (const result of [
+      { questions: [GENERATED_ITEM_QUESTION] },
+      { questions: [{ text: `${"q".repeat(500)}${MARKER}`, item_id: null }], dropped: 0 },
+      { questions: [{ text: "Do you deliver?", item_id: "abc" }], dropped: 0 },
+      { questions: "none", dropped: 0 },
+    ]) {
+      h.requests.clear();
+      const request = seedGeneration();
+
+      expect(
+        await applyAiResult(done("ai.generate_questions", request.id, result, { usage })),
+      ).toBe("applied");
+
+      expect(stored(request.id), JSON.stringify(result).slice(0, 40)).toMatchObject({
+        state: "failed",
+        error_code: "internal",
+        result_json: null,
+        input_tokens: 1200,
+      });
+    }
+    expect(h.applyGeneratedQuestions).not.toHaveBeenCalled();
+    expect(h.log.mock.calls.every(([level]) => level === "warn")).toBe(true);
+    expect(everythingLogged()).not.toContain(MARKER);
+  });
+
+  it("failed: the request is closed with the harness's code, and nothing is applied", async () => {
+    for (const code of ["llm_failed", "llm_invalid_output", "invalid_payload", "internal"]) {
+      h.requests.clear();
+      const request = seedGeneration();
+
+      expect(
+        await applyAiResult(failed("ai.generate_questions", request.id, code, { usage })),
+      ).toBe("applied");
+
+      expect(stored(request.id), code).toMatchObject({
+        state: "failed",
+        error_code: code,
+        result_json: null,
+        model: "example/model",
+      });
+    }
+    expect(h.applyGeneratedQuestions).not.toHaveBeenCalled();
+    expect(everythingLogged()).not.toContain(MARKER);
+  });
+
+  it("repeated, late or for nobody: concluded without effect, and nothing is applied twice", async () => {
+    const request = seedGeneration();
+    const result = done("ai.generate_questions", request.id, generateResult);
+
+    expect(await applyAiResult(result)).toBe("applied");
+    const after = { ...stored(request.id) };
+    expect(await applyAiResult(result)).toBe("already_closed");
+    expect(await applyAiResult(failed("ai.generate_questions", request.id, "internal"))).toBe(
+      "already_closed",
+    );
+    expect(await applyAiResult(done("ai.generate_questions", UNKNOWN_ID, generateResult))).toBe(
+      "unknown",
+    );
+    expect(
+      await applyAiResult(
+        done("ai.generate_questions", request.id, generateResult, { organization_id: OTHER_ORG }),
+      ),
+    ).toBe("unknown");
+
+    expect(stored(request.id)).toEqual(after);
+    expect(h.applyGeneratedQuestions).toHaveBeenCalledTimes(1);
+  });
+
+  it("a result of another kind than the request's is unknown, and changes nothing", async () => {
+    const request = { ...seedGeneration() };
+    expect(await applyAiResult(done("ai.suggest_answer", request.id, suggestResult))).toBe(
+      "unknown",
+    );
+    expect(stored(request.id)).toEqual(request);
+    expect(h.applyGeneratedQuestions).not.toHaveBeenCalled();
+  });
+
+  it("when applying the questions fails, the request stays queued for the result to be tried again", async () => {
+    const request = { ...seedGeneration() };
+    h.applyGeneratedQuestions.mockRejectedValueOnce(new Error("the database is not there"));
+
+    await expect(
+      applyAiResult(done("ai.generate_questions", request.id, generateResult)),
+    ).rejects.toThrow("the database is not there");
+
+    expect(stored(request.id)).toEqual(request);
+    expect(h.events).toEqual(["begin", "rollback"]);
+  });
+
+  it("starts no triage: a generation is not one", async () => {
+    const request = seedGeneration();
+    await applyAiResult(done("ai.generate_questions", request.id, generateResult));
+    expect(h.takeNextTriage).not.toHaveBeenCalled();
+  });
+
+  it("once it ended the organization may ask for another", async () => {
+    const request = seedGeneration();
+    await applyAiResult(done("ai.generate_questions", request.id, generateResult));
+    somethingToGenerate();
+    await expect(requestQuestionGeneration(ORG, callerOf("admin"))).resolves.toMatchObject({
+      state: "queued",
+    });
+  });
+
+  it("the deadline closes a generation as any request, and names its kind", async () => {
+    const overdue = seedGeneration({ deadline_at: new Date(DB_NOW.getTime() - 1000) });
+    const waiting = { ...seedGeneration({ organization_id: OTHER_ORG }) };
+
+    expect(await closeOverdueAiRequests(DB_NOW)).toBe(1);
+
+    expect(stored(overdue.id)).toMatchObject({
+      state: "failed",
+      error_code: "timeout",
+      finished_at: DB_NOW,
+      result_json: null,
+    });
+    expect(stored(waiting.id)).toEqual(waiting);
+    expect(h.log.mock.calls[0]![1]).toEqual({
+      request_id: overdue.id,
+      organization_id: ORG,
+      kind: "ai.generate_questions",
+      state: "failed",
+      error_code: "timeout",
+    });
+    // The result that arrives afterwards adds nothing; and the organization is free again.
+    expect(await applyAiResult(done("ai.generate_questions", overdue.id, generateResult))).toBe(
+      "already_closed",
+    );
+    expect(h.applyGeneratedQuestions).not.toHaveBeenCalled();
+    somethingToGenerate();
+    await expect(requestQuestionGeneration(ORG, callerOf("admin"))).resolves.toMatchObject({
+      state: "queued",
+    });
   });
 });

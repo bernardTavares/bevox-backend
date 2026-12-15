@@ -13,7 +13,6 @@ import {
   KNOWLEDGE_RESULT_ERROR_CODES,
   KNOWLEDGE_TRIAGE_DISCARD_REASONS,
   KNOWLEDGE_VALIDATE_VERDICTS,
-  isKnowledgeBatchKind,
 } from "@/integration/knowledge-messages.schema.js";
 import {
   FAQ_AI_ASKED_KINDS,
@@ -28,6 +27,7 @@ import {
   FAQ_TRIAGE_DISCARD_REASONS,
   FAQ_UNANSWERED_STATUSES,
   FAQ_VALIDATION_STATES,
+  cutText,
   faqAiLocale,
   faqAuthorRef,
   headVersionId,
@@ -375,7 +375,7 @@ describe("planAction", () => {
 });
 
 describe("FAQ_MINIMUM", () => {
-  it("reading, importing and the editing actions need an operator; publishing, archiving and resyncing an admin", () => {
+  it("reading, importing and the editing actions need an operator; publishing, archiving, resyncing and managing the evaluation an admin", () => {
     expect(FAQ_MINIMUM).toEqual({
       read: "operator",
       create: "operator",
@@ -390,7 +390,13 @@ describe("FAQ_MINIMUM", () => {
       resync: "admin",
       suggest_answer: "operator",
       validate: "operator",
+      manage_evaluation: "admin",
     });
+  });
+
+  it("managing the evaluation needs what publishing needs; reading its questions, what reading needs", () => {
+    expect(FAQ_MINIMUM.manage_evaluation).toBe(FAQ_MINIMUM.publish);
+    expect(FAQ_MINIMUM.read).toBe("operator");
   });
 
   it("asking for a suggestion or a validation needs what editing needs", () => {
@@ -404,7 +410,16 @@ describe("FAQ_MINIMUM", () => {
 
   it("has no role for the triage: no person asks for one", () => {
     expect(Object.keys(FAQ_MINIMUM)).not.toContain("triage");
-    for (const kind of FAQ_AI_ASKED_KINDS) expect(FAQ_MINIMUM[kind]).toBe("operator");
+  });
+
+  it("has no role of its own for a generation: it is part of managing the evaluation", () => {
+    expect(Object.keys(FAQ_MINIMUM)).not.toContain("generate_questions");
+    // The two a person asks for while editing an item each have their own.
+    const minimums: Record<string, string> = FAQ_MINIMUM;
+    expect(FAQ_AI_ASKED_KINDS.filter((kind) => minimums[kind] !== undefined)).toEqual([
+      "suggest_answer",
+      "validate",
+    ]);
   });
 });
 
@@ -436,21 +451,30 @@ describe("the states of an item in the search copy", () => {
 });
 
 describe("the requests that call a model", () => {
-  it("are of the three short kinds of the contract, by the same names", () => {
-    expect(FAQ_AI_KINDS).toEqual(["suggest_answer", "validate", "triage"]);
-    // The two long kinds of the batch queue (contract 1.5.0) are not kinds
-    // of a request here yet.
+  it("are of the three short kinds of the contract and the generation of test questions, by the same names", () => {
+    expect(FAQ_AI_KINDS).toEqual(["suggest_answer", "validate", "triage", "generate_questions"]);
+    // An evaluation round, the other long kind of the batch queue (contract
+    // 1.5.0), is not a kind of a request here yet.
     expect(FAQ_AI_KINDS.map((kind) => `ai.${kind}`)).toEqual(
-      KNOWLEDGE_AI_REQUEST_KINDS.filter((kind) => !isKnowledgeBatchKind(kind)),
+      KNOWLEDGE_AI_REQUEST_KINDS.filter((kind) => kind !== "ai.evaluate"),
     );
   });
 
-  it("a person asks for two of them; the triage is opened by the system", () => {
-    expect(FAQ_AI_ASKED_KINDS).toEqual(["suggest_answer", "validate"]);
+  it("a person asks for three of them; the triage is opened by the system", () => {
+    expect(FAQ_AI_ASKED_KINDS).toEqual(["suggest_answer", "validate", "generate_questions"]);
     for (const kind of FAQ_AI_ASKED_KINDS) expect(FAQ_AI_KINDS).toContain(kind);
     expect(
       FAQ_AI_KINDS.filter((kind) => !FAQ_AI_ASKED_KINDS.some((asked) => asked === kind)),
     ).toEqual(["triage"]);
+  });
+
+  it("carry a text the contract takes only up to a length cut to it, never in the middle of a character", () => {
+    expect(cutText("abc", 3)).toBe("abc");
+    expect(cutText("abcd", 3)).toBe("abc");
+    expect(cutText("", 3)).toBe("");
+    // A character that takes two units is left out whole, not cut in half.
+    expect(cutText(`ab\u{1F600}tail`, 3)).toBe("ab");
+    expect(cutText(`ab\u{1F600}tail`, 4)).toBe(`ab\u{1F600}`);
   });
 
   it("are written in the organization's language, or in pt-BR without a usable one", () => {

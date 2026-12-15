@@ -27,6 +27,13 @@
  * the queue (`enqueueIndexRequest`, which never fails the write). See
  * `index-sync.ts`. A save, a submission and a return to draft change nothing
  * that is published, and send nothing.
+ *
+ * A publication also takes the organization's FAQ lock, before the item's:
+ * when an item that came from use (`source` `usage`: a question customers
+ * asked that the AI could not answer) is published for the first time, its
+ * question enters the test questions of the evaluation, in the same
+ * transaction (`addUsageQuestion`, `evaluation-questions.ts`), and the
+ * ceiling of those questions is counted under that lock.
  */
 
 import { env } from "@/config/env.js";
@@ -36,6 +43,7 @@ import { writeAuditEvent } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
+import { addUsageQuestion, summarizeEvaluation } from "./evaluation-questions.js";
 import { enqueueIndexRequest, markIndexPending } from "./index-sync.js";
 import {
   FAQ_SOURCES,
@@ -84,12 +92,18 @@ import {
   type FaqItemInput,
   type FaqItemPatch,
   type FaqListFilters,
-  type FaqSummary,
+  type FaqSummaryView,
 } from "./schemas.js";
 
 export type { FaqAction, FaqCaller, FaqSource } from "./policy.js";
 export type { FaqItemSummaryRow, FaqItemView, FaqVersionRow } from "./repository.js";
-export type { FaqItemInput, FaqItemPatch, FaqListFilters, FaqSummary } from "./schemas.js";
+export type {
+  FaqItemInput,
+  FaqItemPatch,
+  FaqListFilters,
+  FaqSummary,
+  FaqSummaryView,
+} from "./schemas.js";
 
 type Json = Record<string, unknown>;
 type Transition = Exclude<FaqAction, "save">;
@@ -283,13 +297,19 @@ export async function listCategories(organizationId: string, caller: FaqCaller):
 /**
  * How many items are in each status, with a pending change and pending in
  * review; what the search copy waits for; the searches that wait; the
- * candidate questions that came from use; and the items validated as
- * consistent.
+ * candidate questions that came from use; the items validated as
+ * consistent; and, of the evaluation, how many test questions are in use
+ * and the least and the most an evaluation takes.
  */
-export async function summarize(organizationId: string, caller: FaqCaller): Promise<FaqSummary> {
+export async function summarize(
+  organizationId: string,
+  caller: FaqCaller,
+): Promise<FaqSummaryView> {
   requireFaqMinimum(caller, "read");
   checkOrganizationId(organizationId);
-  return summarizeFaq(getDb(), organizationId);
+  const db = getDb();
+  const counts = await summarizeFaq(db, organizationId);
+  return { ...counts, evaluation: await summarizeEvaluation(db, organizationId) };
 }
 
 // ----- Writes -----
@@ -455,6 +475,11 @@ export async function saveItem(
  * When the action changes what is published, the item is marked as waiting
  * for the search copy in the same transaction and the request is put on the
  * queue after the commit. The item returned shows that state.
+ *
+ * The first publication of an item that came from use adds its question to
+ * the test questions of the evaluation, in the same transaction; it is
+ * skipped, with nothing said, when that text is already a test question or
+ * the organization has as many in use as it may.
  */
 export async function transitionItem(
   organizationId: string,
@@ -476,7 +501,11 @@ export async function transitionItem(
 
   const { view: changed, request } = await getDb().transaction(async (tx) => {
     // The organization's FAQ lock comes before the item's, as in a creation.
-    if (action === "unarchive") await lockFaqOrganization(tx, organizationId);
+    // An unarchive counts the items under it; a publication may add a test
+    // question, and counts those.
+    if (action === "unarchive" || action === "publish") {
+      await lockFaqOrganization(tx, organizationId);
+    }
     const view = await readFaqItem(tx, organizationId, itemId, { forUpdate: true });
     if (!view) throw itemNotFound(itemId);
     const plan = planAction(faqItemStateOf(view), action, base_revision);
@@ -491,13 +520,25 @@ export async function transitionItem(
         if (plan.archiveItem) await archiveFaqItemRow(tx, organizationId, itemId, author);
         break;
 
-      case "publish":
+      case "publish": {
+        // A question customers asked, answered in public for the first time:
+        // no version of the item was ever published before this one.
+        const firstOfUsage =
+          view.item.source === "usage" &&
+          (await lastPublishedFaqVersion(tx, organizationId, itemId)) === null;
         // Superseded first: an item holds at most one published version.
         if (plan.supersede !== null) {
           await setFaqVersionState(tx, organizationId, plan.supersede, "superseded", author);
         }
         await setFaqVersionState(tx, organizationId, plan.versionId, "published", author);
+        if (firstOfUsage) {
+          await addUsageQuestion(tx, organizationId, {
+            itemId,
+            text: headVersion(view).question,
+          });
+        }
         break;
+      }
 
       case "archive":
         if (plan.supersede !== null) {

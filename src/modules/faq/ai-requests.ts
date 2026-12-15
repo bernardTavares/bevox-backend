@@ -4,7 +4,10 @@
  * version of an item that is being edited against the published items, and
  * triaging a search that found nothing. They travel on the same two queues
  * as the requests of the search copy (`index-sync.ts`), and do not touch
- * that copy.
+ * that copy. Since contract 1.5.0 there is a fourth, which takes minutes:
+ * writing test questions for the evaluation of the FAQ. Its request travels
+ * on the batch queue (the kind chooses the queue, `request-queue.ts`), and
+ * its result comes back as every other.
  *
  * A request is a row of `faq_ai_requests` and a job on the requests queue;
  * the row's id is the job's `request_id`. It is `queued` until the harness
@@ -18,6 +21,11 @@
  *    read, and the row is inserted. After the commit the job goes on the
  *    queue; a job that cannot be queued leaves the row `failed` with
  *    `not_queued` and is answered `UPSTREAM_UNAVAILABLE`.
+ *  - `requestQuestionGeneration`: a person asks for test questions, the
+ *    same way, with two things of its own: an organization has at most one
+ *    generation on its way, and asking is recorded in the audit trail (it
+ *    adds content to the organization). What it asks for is decided by
+ *    `prepareGeneration` (`evaluation-questions.ts`).
  *  - `startTriage`, `startDueTriages`: the system asks, and nobody waits.
  *    An organization has at most one triage on its way: two searches that
  *    ask the same new thing must not become two candidates. In one
@@ -43,6 +51,11 @@
  * (`applyTriageOutcome`, `triage.ts`), in the transaction that closes the
  * request.
  *
+ * A done generation is also applied to the organization's test questions
+ * (`applyGeneratedQuestions`, `evaluation-questions.ts`), in the transaction
+ * that closes the request: the questions enter the set, and the request
+ * keeps counts only.
+ *
  * Each kind is one entry of `AI_KINDS`: its name on the queue, its limit,
  * its deadline, its job options, how its result is read, what of it the row
  * keeps and what a done request changes besides its own row. A new kind is
@@ -54,8 +67,10 @@
  * job and nowhere else: never to the request row, a log line, an audit event
  * or an error. A result's text is kept on the row (`result_json`) and on the
  * version. A triage is the exception: the question it writes comes from
- * customer speech, so its row keeps the decision and never that question. A
- * log line carries ids, the kind, the state, counts, tokens and short codes.
+ * customer speech, so its row keeps the decision and never that question.
+ * So is a generation: the questions it writes go to the organization's set,
+ * and its row keeps how many. A log line carries ids, the kind, the state,
+ * counts, tokens and short codes.
  */
 
 import type { JobsOptions } from "bullmq";
@@ -64,14 +79,17 @@ import type { z } from "zod";
 import { env } from "@/config/env.js";
 import { getDb } from "@/db/client.js";
 import {
+  aiGenerateQuestionsResultSchema,
   aiSuggestAnswerPayloadSchema,
   aiSuggestAnswerResultSchema,
   aiTriageResultSchema,
   aiValidateResultSchema,
+  isKnowledgeBatchKind,
   KNOWLEDGE_INSTRUCTIONS_MAX_LENGTH,
   KNOWLEDGE_SERVICE_NAME_MAX_LENGTH,
   KNOWLEDGE_SERVICES_MAX_ITEMS,
   knowledgeRequestSchema,
+  type AiGenerateQuestionsResult,
   type AiSuggestAnswerPayload,
   type AiSuggestAnswerResult,
   type AiTriageResult,
@@ -81,13 +99,23 @@ import {
   type KnowledgeRequest,
   type KnowledgeResult,
 } from "@/integration/knowledge-messages.schema.js";
-import { KNOWLEDGE_AI_REQUEST_JOB_OPTIONS, KNOWLEDGE_AI_TRIAGE_JOB_OPTIONS } from "@/lib/queues.js";
+import {
+  KNOWLEDGE_AI_REQUEST_JOB_OPTIONS,
+  KNOWLEDGE_AI_TRIAGE_JOB_OPTIONS,
+  KNOWLEDGE_BATCH_REQUEST_JOB_OPTIONS,
+} from "@/lib/queues.js";
 import { readAgentInstructions } from "@/modules/orchestration/agent-profiles.js";
 import { errors } from "@/shared/errors.js";
 import { logger } from "@/shared/logger.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 import {
+  applyGeneratedQuestions,
+  prepareGeneration,
+  recordGenerationRequested,
+} from "./evaluation-questions.js";
+import {
+  cutText,
   FAQ_AI_ASKED_KINDS,
   FAQ_AI_KINDS,
   faqAiLocale,
@@ -135,6 +163,8 @@ export type { FaqAiRequestRow } from "./repository.js";
 export const FAQ_AI_WINDOW_SECONDS = 60;
 /** The window the limit of the triages is counted in: one day. */
 export const FAQ_AI_TRIAGE_WINDOW_SECONDS = 86_400;
+/** The window the limit of the generations of test questions is counted in: one day. */
+export const FAQ_AI_GENERATE_WINDOW_SECONDS = 86_400;
 /** Organizations one run of the sweep starts a triage for at most; the next run takes the rest. */
 export const FAQ_AI_TRIAGE_SWEEP_BATCH_SIZE = 100;
 /** Overdue requests one statement of the sweep closes. */
@@ -170,14 +200,6 @@ export function aiRequestLimit(v: {
 
 // ----- What a request carries -----
 
-/** `text` cut to `max` units, never in the middle of a character that takes two. */
-function cut(text: string, max: number): string {
-  if (text.length <= max) return text;
-  const last = text.charCodeAt(max - 1);
-  const splitsPair = last >= 0xd800 && last <= 0xdbff;
-  return text.slice(0, splitsPair ? max - 1 : max);
-}
-
 const servicePayloadSchema = aiSuggestAnswerPayloadSchema.shape.services.element;
 
 /**
@@ -199,7 +221,7 @@ export function buildSuggestAnswerPayload(v: {
   for (const service of v.services) {
     if (services.length >= KNOWLEDGE_SERVICES_MAX_ITEMS) break;
     const candidate = servicePayloadSchema.safeParse({
-      name: cut(service.name.trim(), KNOWLEDGE_SERVICE_NAME_MAX_LENGTH),
+      name: cutText(service.name.trim(), KNOWLEDGE_SERVICE_NAME_MAX_LENGTH),
       duration_minutes: service.duration_minutes,
       price_amount: service.price_amount,
       currency: service.currency,
@@ -210,7 +232,7 @@ export function buildSuggestAnswerPayload(v: {
     question: v.question,
     category: v.category,
     locale: faqAiLocale(v.locale),
-    instructions: cut(v.instructions, KNOWLEDGE_INSTRUCTIONS_MAX_LENGTH),
+    instructions: cutText(v.instructions, KNOWLEDGE_INSTRUCTIONS_MAX_LENGTH),
     services,
   };
 }
@@ -314,6 +336,23 @@ function readTriageResult(result: Json): AiResultRead<AiTriageResult> {
   return readWith(aiTriageResultSchema, knownKeys(result, keys ?? ["outcome"]));
 }
 
+const GENERATE_RESULT_KEYS = Object.keys(aiGenerateQuestionsResultSchema.shape);
+const GENERATED_QUESTION_KEYS = Object.keys(
+  aiGenerateQuestionsResultSchema.shape.questions.element.shape,
+);
+
+/** The contract closes neither the result nor its questions: the known keys of both are read. */
+function readGenerateResult(result: Json): AiResultRead<AiGenerateQuestionsResult> {
+  const known = knownKeys(result, GENERATE_RESULT_KEYS);
+  const questions = known["questions"];
+  if (Array.isArray(questions)) {
+    known["questions"] = questions.map((entry: unknown) =>
+      isPlainObject(entry) ? knownKeys(entry, GENERATED_QUESTION_KEYS) : entry,
+    );
+  }
+  return readWith(aiGenerateQuestionsResultSchema, known);
+}
+
 // ----- The kinds -----
 
 /** What the module needs to know of one kind of request. `R` is its result. */
@@ -353,6 +392,7 @@ const AI_KINDS: {
   suggest_answer: AskedKindSpec<AiSuggestAnswerResult>;
   validate: AskedKindSpec<AiValidateResult>;
   triage: AiKindSpec<AiTriageResult>;
+  generate_questions: AskedKindSpec<AiGenerateQuestionsResult>;
 } = {
   suggest_answer: {
     wire: "ai.suggest_answer",
@@ -410,6 +450,30 @@ const AI_KINDS: {
       ...(await applyTriageOutcome(tx, request, result)),
     }),
   },
+  generate_questions: {
+    wire: "ai.generate_questions",
+    limit: () => env().FAQ_AI_GENERATE_PER_DAY,
+    windowSeconds: FAQ_AI_GENERATE_WINDOW_SECONDS,
+    scope: "faq-ai-generate-questions",
+    timeoutSeconds: () => env().FAQ_AI_GENERATE_TIMEOUT_SECONDS,
+    // A long request: it travels on the batch queue, and is tried once.
+    jobOptions: KNOWLEDGE_BATCH_REQUEST_JOB_OPTIONS,
+    readResult: readGenerateResult,
+    // What a log line says of a generation is what was done with it (`afterDone`).
+    counts: () => ({}),
+    // Counts, never a question. The row is closed with what the result
+    // brought and nothing inserted yet: `afterDone` writes what was.
+    kept: (result) => ({
+      written: result.questions.length,
+      inserted: 0,
+      skipped: result.questions.length,
+      dropped: result.dropped,
+    }),
+    // The questions enter the organization's set, and the row takes the counts.
+    afterDone: async (tx, request, result) => ({
+      ...(await applyGeneratedQuestions(tx, request, result)),
+    }),
+  },
 };
 
 /** The kind of a request row for a kind on the queue; null for one nothing here handles. */
@@ -437,13 +501,20 @@ interface AiSubject {
   versionId: string | null;
   /** The payload of the kind. Its text goes to the job only. */
   payload: unknown;
+  /**
+   * What asking records besides the request row, in the same transaction,
+   * once the row is inserted. Absent for the requests that change nothing of
+   * the organization's content: their row is the record.
+   */
+  opened?(row: FaqAiRequestRow): Promise<void>;
 }
 
 /**
  * Opens a request and sends it. In one transaction, under the organization's
  * FAQ lock: the limit of the kind (`RATE_LIMITED` at the limit, and no row),
- * then `subject`, then the row, `queued`. After the commit the job goes on
- * the queue, with the bounded wait every knowledge request has.
+ * then `subject`, then the row, `queued`, then what the subject records of
+ * it (`opened`). After the commit the job goes on the queue, with the
+ * bounded wait every knowledge request has.
  */
 async function openAiRequest<R>(
   kind: FaqAiAskedKind,
@@ -490,6 +561,7 @@ async function openAiRequest<R>(
       unansweredId: null,
       timeoutSeconds: spec.timeoutSeconds(),
     });
+    if (about.opened) await about.opened(inserted);
     return { row: inserted, request: parsed.data };
   });
 
@@ -542,7 +614,8 @@ async function queueAiRequest<R>(
 
 /**
  * The same for a request a person waits for: one that does not reach the
- * queue is answered `UPSTREAM_UNAVAILABLE`, naming the request.
+ * queue is answered `UPSTREAM_UNAVAILABLE`, naming the request and the queue
+ * of its kind.
  */
 async function sendAiRequest<R>(
   spec: AiKindSpec<R>,
@@ -551,7 +624,9 @@ async function sendAiRequest<R>(
 ): Promise<void> {
   if (await queueAiRequest(spec, row, request)) return;
   throw errors.upstreamUnavailable(undefined, {
-    dependency: "knowledge_requests_queue",
+    dependency: isKnowledgeBatchKind(request.kind)
+      ? "knowledge_batch_queue"
+      : "knowledge_requests_queue",
     request_id: row.id,
   });
 }
@@ -636,6 +711,56 @@ export async function requestValidation(
       payload: buildValidatePayload(version, locale),
     };
   });
+}
+
+/**
+ * Asks the AI to write test questions for the evaluation of the
+ * organization's FAQ. What is asked for is decided here, not by whoever
+ * asks (`prepareGeneration`): how many questions for which items, and how
+ * many that no item answers. The request is about no item and no version.
+ *
+ * Inside the transaction that opens it, after the limit of the kind:
+ *
+ *  - an organization has one generation on its way at a time: asked while
+ *    another is `queued`, it is refused with `FAQ_INVALID_STATE` and the
+ *    reason `generation_running`;
+ *  - with nothing to ask for (the set is full, or every item has what it
+ *    should), it is refused with `FAQ_INVALID_STATE` and the reason
+ *    `nothing_to_generate`. Neither refusal writes a row;
+ *  - once the row is inserted, `faq.evaluation_generation_requested` is
+ *    recorded by whoever asked, with the request and the counts of what was
+ *    asked for: a generation adds content to the organization.
+ *
+ * Refuses with `FAQ_AI_DISABLED` (503) when these requests are turned off,
+ * `RATE_LIMITED` (429) at `FAQ_AI_GENERATE_PER_DAY` in 24 hours, and
+ * `UPSTREAM_UNAVAILABLE` (502) when the job cannot be put on the batch
+ * queue. It has `FAQ_AI_GENERATE_TIMEOUT_SECONDS` to be answered.
+ */
+export async function requestQuestionGeneration(
+  organizationId: string,
+  caller: FaqCaller,
+): Promise<FaqAiRequestRow> {
+  requireFaqMinimum(caller, "manage_evaluation");
+  requireAiEnabled();
+
+  return openAiRequest(
+    "generate_questions",
+    AI_KINDS.generate_questions,
+    organizationId,
+    caller,
+    async (tx) => {
+      if (await hasQueuedFaqAiRequest(tx, organizationId, "generate_questions")) {
+        throw errors.faqGenerationRunning();
+      }
+      const generation = await prepareGeneration(tx, organizationId);
+      return {
+        itemId: null,
+        versionId: null,
+        payload: generation.payload,
+        opened: (row) => recordGenerationRequested(tx, row, generation.asked, caller),
+      };
+    },
+  );
 }
 
 /**
@@ -973,6 +1098,13 @@ async function applyWith<R>(
  * after (`startTriage`), so that a line of searches does not wait for the
  * sweep once each; a result that changed nothing starts nothing.
  *
+ * A generation of test questions that was done is applied to the
+ * organization's set in the same transaction (`applyGeneratedQuestions`):
+ * each question enters it, unless its text already exists, its item is no
+ * longer the organization's or the set is full. Of the result the row keeps
+ * the counts (`written`, `inserted`, `skipped`, `dropped`), never a
+ * question. A generation that failed adds nothing.
+ *
  * An unexpected error (the database is down) is thrown, with nothing half
  * applied: the queue tries the result again.
  */
@@ -1004,6 +1136,8 @@ export async function applyAiResult(result: KnowledgeResult): Promise<AiResultOu
       if (outcome === "applied") await startNextTriage(result.organization_id);
       return outcome;
     }
+    case "generate_questions":
+      return applyWith(kind, AI_KINDS.generate_questions, result);
   }
 }
 

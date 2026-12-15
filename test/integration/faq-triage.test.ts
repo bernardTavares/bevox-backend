@@ -1714,6 +1714,8 @@ describe("what came from use, in the list and the summary", () => {
       unanswered_waiting: 1,
       usage_candidates: 2,
       validated: 2,
+      // No test question of the evaluation; the least and the most by default.
+      evaluation: { active_questions: 0, min_questions: 50, max_questions: 200 },
     });
   });
 

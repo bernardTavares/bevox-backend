@@ -11,13 +11,16 @@
  * disabled, on a write), the reason taken out of the body; the caller each
  * side builds; the import's own body limit.
  *
- * The two requests that call a model are writes that ask a staff member for
- * no reason: on the staff mount their body is the route's own, and a reason
- * in it is refused as any unknown field. They answer 202.
+ * The two requests of a person who edits an item are writes that ask a staff
+ * member for no reason: on the staff mount their body is the route's own,
+ * and a reason in it is refused as any unknown field. They answer 202. The
+ * generation of test questions answers 202 too, and takes its reason as any
+ * other write.
  *
  * The service, the import, the bulk action, the two resyncs, the requests
- * that call a model and the organization's status read are replaced; the
- * real ones run in the integration tests.
+ * that call a model, the test questions of the evaluation and the
+ * organization's status read are replaced; the real ones run in the
+ * integration tests.
  */
 import Fastify, { type FastifyInstance, type preHandlerHookHandler } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -37,7 +40,11 @@ const svc = vi.hoisted(() => ({
   resyncAll: vi.fn(),
   requestSuggestion: vi.fn(),
   requestValidation: vi.fn(),
+  requestQuestionGeneration: vi.fn(),
   getAiRequest: vi.fn(),
+  listEvaluationQuestions: vi.fn(),
+  createEvaluationQuestion: vi.fn(),
+  updateEvaluationQuestion: vi.fn(),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
@@ -59,7 +66,13 @@ vi.mock("@/modules/faq/index-sync.js", () => ({
 vi.mock("@/modules/faq/ai-requests.js", () => ({
   requestSuggestion: svc.requestSuggestion,
   requestValidation: svc.requestValidation,
+  requestQuestionGeneration: svc.requestQuestionGeneration,
   getAiRequest: svc.getAiRequest,
+}));
+vi.mock("@/modules/faq/evaluation-questions.js", () => ({
+  listEvaluationQuestions: svc.listEvaluationQuestions,
+  createEvaluationQuestion: svc.createEvaluationQuestion,
+  updateEvaluationQuestion: svc.updateEvaluationQuestion,
 }));
 vi.mock("@/modules/organizations/repository.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -82,6 +95,7 @@ const PERSON_ID = "01890a5d-ac96-774b-bcce-b302099af003";
 const USER_ID = "01890a5d-ac96-774b-bcce-b302099af004";
 const STAFF_ID = "01890a5d-ac96-774b-bcce-b302099af005";
 const REQUEST = "01890a5d-ac96-774b-bcce-b302099af006";
+const QUESTION = "01890a5d-ac96-774b-bcce-b302099af007";
 const ISO = "2026-01-02T03:04:05.000Z";
 
 /** A request that calls a model, as the service hands it to a route. */
@@ -109,7 +123,30 @@ const REQUEST_ROW = {
 const ORG_PREFIX = `/api/v1/organizations/${ORG}/faq`;
 
 /** A concrete URL of a table path. */
-const concrete = (path: string) => path.replace(":item_id", ITEM).replace(":request_id", REQUEST);
+const concrete = (path: string) =>
+  path.replace(":item_id", ITEM).replace(":request_id", REQUEST).replace(":question_id", QUESTION);
+
+/** A test question of the evaluation, as the service hands it to a route. */
+const QUESTION_ROW = {
+  id: QUESTION,
+  organization_id: ORG,
+  text: "Are you open on Sundays?",
+  text_key: "are you open on sundays?",
+  expectation: "handoff",
+  item_id: null,
+  expected_text: null,
+  origin: "manual",
+  active: true,
+  last_run_id: null,
+  last_passed: null,
+  last_outcome: null,
+  last_evaluated_at: null,
+  created_by_type: "staff",
+  created_by_id: STAFF_ID,
+  created_at: new Date(ISO),
+  updated_at: new Date(ISO),
+  item: null,
+} as const;
 
 /** A body each route accepts, before the reason a staff write adds. */
 function bodyOf(route: FaqRoute): Record<string, unknown> | undefined {
@@ -118,6 +155,12 @@ function bodyOf(route: FaqRoute): Record<string, unknown> | undefined {
   if (route.path === "/ai/suggest-answer") return { question: "Do you deliver?" };
   // A validation takes no field.
   if (route.path === "/items/:item_id/validate") return {};
+  if (route.path === "/evaluation/questions") {
+    return { text: "Are you open on Sundays?", expectation: "handoff" };
+  }
+  if (route.path === "/evaluation/questions/:question_id") return { active: false };
+  // A generation takes no field: the server decides what to ask for.
+  if (route.path === "/evaluation/questions/generate") return {};
   if (route.path === "/items/:item_id" && route.method === "PATCH") {
     return { base_revision: 1, answer: "We open at nine." };
   }
@@ -155,7 +198,11 @@ beforeEach(() => {
     svc.resyncAll,
     svc.requestSuggestion,
     svc.requestValidation,
+    svc.requestQuestionGeneration,
     svc.getAiRequest,
+    svc.listEvaluationQuestions,
+    svc.createEvaluationQuestion,
+    svc.updateEvaluationQuestion,
   ]) {
     fn.mockRejectedValue(errors.notFound("FAQ item", ITEM));
   }
@@ -421,6 +468,141 @@ describe("the organization mount, the requests that call a model", () => {
     const badId = await app.inject({ method: "GET", url: `${ORG_PREFIX}/ai/requests/abc` });
     expect(badId.statusCode).toBe(400);
     expect(svc.getAiRequest).not.toHaveBeenCalled();
+  });
+});
+
+describe("the organization mount, the test questions of the evaluation", () => {
+  beforeEach(() => {
+    actor = { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: USER_ID };
+    role = "admin";
+  });
+
+  it("the list is a read for an operator; the three writes ask for an admin and the idempotency guard", async () => {
+    svc.listEvaluationQuestions.mockResolvedValue({ rows: [QUESTION_ROW], total: 1 });
+    svc.createEvaluationQuestion.mockResolvedValue(QUESTION_ROW);
+    svc.updateEvaluationQuestion.mockResolvedValue({ ...QUESTION_ROW, active: false });
+    svc.requestQuestionGeneration.mockResolvedValue({
+      ...REQUEST_ROW,
+      kind: "generate_questions",
+    });
+    app = await buildOrganizationApp();
+
+    const listed = await app.inject({
+      method: "GET",
+      url: `${ORG_PREFIX}/evaluation/questions?active=true&page=2&per_page=5`,
+    });
+    expect(listed.statusCode, listed.body).toBe(200);
+    expect(listed.json()).toMatchObject({
+      data: [{ id: QUESTION, expects_now: "handoff", last_result: null }],
+      pagination: { page: 2, per_page: 5, total: 1 },
+    });
+    expect(calls).toEqual(["actor", "scope", "role:operator"]);
+    expect(svc.listEvaluationQuestions.mock.calls[0]!.slice(0, 4)).toEqual([
+      ORG,
+      { active: true },
+      2,
+      5,
+    ]);
+
+    calls = [];
+    const created = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/evaluation/questions`,
+      payload: { text: "Are you open on Sundays?", expectation: "handoff" },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    expect(created.json()).toMatchObject({ id: QUESTION, origin: "manual" });
+    expect(calls).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+
+    calls = [];
+    const patched = await app.inject({
+      method: "PATCH",
+      url: `${ORG_PREFIX}/evaluation/questions/${QUESTION}`,
+      payload: { active: false },
+    });
+    expect(patched.statusCode, patched.body).toBe(200);
+    expect(patched.json()).toMatchObject({ id: QUESTION, active: false });
+    expect(calls).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+    const [org, questionId, patch, caller] = svc.updateEvaluationQuestion.mock.calls[0]!;
+    expect([org, questionId, patch]).toEqual([ORG, QUESTION, { active: false }]);
+    expect(caller.author).toEqual({ kind: "user", userId: USER_ID });
+    expect(caller.reason).toBeNull();
+
+    calls = [];
+    // No body at all: a generation takes no field.
+    const generated = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/evaluation/questions/generate`,
+    });
+    expect(generated.statusCode, generated.body).toBe(202);
+    expect(generated.json()).toMatchObject({ id: REQUEST, kind: "generate_questions" });
+    expect(calls).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+    expect(svc.requestQuestionGeneration.mock.calls[0]![0]).toBe(ORG);
+  });
+
+  it("passes the refusals on: the two of a question, the two of a generation, the limit of the day", async () => {
+    app = await buildOrganizationApp();
+    const create = () =>
+      app!.inject({
+        method: "POST",
+        url: `${ORG_PREFIX}/evaluation/questions`,
+        payload: { text: "Are you open on Sundays?", expectation: "handoff" },
+      });
+    const generate = () =>
+      app!.inject({ method: "POST", url: `${ORG_PREFIX}/evaluation/questions/generate` });
+
+    svc.createEvaluationQuestion.mockRejectedValueOnce(
+      errors.faqEvaluationQuestionExists(QUESTION),
+    );
+    const exists = await create();
+    expect(exists.statusCode).toBe(409);
+    expect(exists.json().error).toMatchObject({
+      code: "FAQ_EVALUATION_QUESTION_EXISTS",
+      details: { question_id: QUESTION },
+    });
+
+    svc.createEvaluationQuestion.mockRejectedValueOnce(errors.faqEvaluationQuestionLimit(200));
+    const full = await create();
+    expect(full.statusCode).toBe(409);
+    expect(full.json().error).toMatchObject({
+      code: "FAQ_EVALUATION_QUESTION_LIMIT",
+      details: { limit: 200 },
+    });
+
+    svc.requestQuestionGeneration.mockRejectedValueOnce(errors.faqGenerationRunning());
+    const running = await generate();
+    expect(running.statusCode).toBe(409);
+    expect(running.json().error).toMatchObject({
+      code: "FAQ_INVALID_STATE",
+      details: { action: "generate_questions", reason: "generation_running" },
+    });
+
+    svc.requestQuestionGeneration.mockRejectedValueOnce(errors.faqNothingToGenerate());
+    const nothing = await generate();
+    expect(nothing.statusCode).toBe(409);
+    expect(nothing.json().error).toMatchObject({
+      code: "FAQ_INVALID_STATE",
+      details: { action: "generate_questions", reason: "nothing_to_generate" },
+    });
+
+    svc.requestQuestionGeneration.mockRejectedValueOnce(
+      errors.rateLimited(3600, "faq-ai-generate-questions"),
+    );
+    const limited = await generate();
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers["retry-after"]).toBe("3600");
+    expect(limited.json().error).toMatchObject({
+      code: "RATE_LIMITED",
+      details: { retry_after_seconds: 3600, scope: "faq-ai-generate-questions" },
+    });
+
+    const badId = await app.inject({
+      method: "PATCH",
+      url: `${ORG_PREFIX}/evaluation/questions/abc`,
+      payload: { active: true },
+    });
+    expect(badId.statusCode).toBe(400);
+    expect(svc.updateEvaluationQuestion).not.toHaveBeenCalled();
   });
 });
 
@@ -801,6 +983,112 @@ describe("the staff mount, the requests that call a model", () => {
     expect(res.statusCode).toBe(429);
     expect(res.headers["retry-after"]).toBe("4");
     expect(errorCode(res.body)).toBe("RATE_LIMITED");
+  });
+});
+
+describe("the staff mount, the test questions of the evaluation", () => {
+  const list = () => routeOf("GET", "/evaluation/questions");
+  const create = () => routeOf("POST", "/evaluation/questions");
+  const patch = () => routeOf("PATCH", "/evaluation/questions/:question_id");
+  const generate = () => routeOf("POST", "/evaluation/questions/generate");
+
+  it("the three staff roles read the questions, of a disabled organization too", async () => {
+    svc.listEvaluationQuestions.mockResolvedValue({ rows: [QUESTION_ROW], total: 1 });
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    app = await buildStaffApp();
+    for (const staffRole of ["bevox_admin", "bevox_support", "bevox_observer"] as const) {
+      const res = await staffCall(list(), { staffRole });
+      expect(res.statusCode, `${staffRole}: ${res.body}`).toBe(200);
+      expect(res.json()).toMatchObject({ data: [{ id: QUESTION }] });
+    }
+  });
+
+  it("admin and support write with a reason, taken out of the body and passed to the service", async () => {
+    svc.createEvaluationQuestion.mockResolvedValue(QUESTION_ROW);
+    svc.updateEvaluationQuestion.mockResolvedValue({ ...QUESTION_ROW, active: false });
+    svc.requestQuestionGeneration.mockResolvedValue({
+      ...REQUEST_ROW,
+      kind: "generate_questions",
+    });
+    app = await buildStaffApp();
+
+    for (const staffRole of ["bevox_admin", "bevox_support"] as const) {
+      const created = await staffCall(create(), {
+        staffRole,
+        body: {
+          text: "Are you open on Sundays?",
+          expectation: "handoff",
+          reason: "  Example reason  ",
+        },
+      });
+      expect(created.statusCode, created.body).toBe(201);
+      const patched = await staffCall(patch(), {
+        staffRole,
+        body: { active: false, reason: "Example reason" },
+      });
+      expect(patched.statusCode, patched.body).toBe(200);
+      // A generation's body is the reason and nothing else.
+      const generated = await staffCall(generate(), {
+        staffRole,
+        body: { reason: "Example reason" },
+      });
+      expect(generated.statusCode, generated.body).toBe(202);
+      expect(generated.json()).toMatchObject({ id: REQUEST, kind: "generate_questions" });
+    }
+
+    const [org, input, caller] = svc.createEvaluationQuestion.mock.calls[1]!;
+    expect(org).toBe(ORG);
+    // The route sees only its own fields.
+    expect(input).toEqual({ text: "Are you open on Sundays?", expectation: "handoff" });
+    expect(caller.author).toEqual({ kind: "staff", staffId: STAFF_ID, role: "bevox_support" });
+    expect(caller.reason).toBe("Example reason");
+    expect(svc.updateEvaluationQuestion.mock.calls[0]!.slice(0, 3)).toEqual([
+      ORG,
+      QUESTION,
+      { active: false },
+    ]);
+    const [generatedOrg, generateCaller] = svc.requestQuestionGeneration.mock.calls[1]!;
+    expect(generatedOrg).toBe(ORG);
+    expect(generateCaller.author).toEqual({
+      kind: "staff",
+      staffId: STAFF_ID,
+      role: "bevox_support",
+    });
+    expect(generateCaller.reason).toBe("Example reason");
+  });
+
+  it("refuses each of the three writes without a reason, the generation included", async () => {
+    app = await buildStaffApp();
+    for (const r of [create(), patch(), generate()]) {
+      const res = await staffCall(r, { body: { ...bodyOf(r) } });
+      expect(res.statusCode, `${r.method} ${r.path}`).toBe(400);
+      expect(errorCode(res.body)).toBe("INVALID_INPUT");
+    }
+    // No body at all is no reason either.
+    expect((await staffCall(generate())).statusCode).toBe(400);
+    // A generation takes the reason, and no other field.
+    const extra = await staffCall(generate(), { body: { reason: "Example reason", want: 5 } });
+    expect(extra.statusCode).toBe(400);
+    expect(svc.createEvaluationQuestion).not.toHaveBeenCalled();
+    expect(svc.updateEvaluationQuestion).not.toHaveBeenCalled();
+    expect(svc.requestQuestionGeneration).not.toHaveBeenCalled();
+  });
+
+  it("refuses the observer, and a disabled organization, on the three writes", async () => {
+    app = await buildStaffApp();
+    for (const r of [create(), patch(), generate()]) {
+      const res = await staffCall(r, { staffRole: "bevox_observer", body: staffBodyOf(r) });
+      expect(res.statusCode, r.path).toBe(403);
+      expect(errorCode(res.body)).toBe("FORBIDDEN");
+    }
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    for (const r of [create(), patch(), generate()]) {
+      const res = await staffCall(r, { body: staffBodyOf(r) });
+      expect(res.statusCode, r.path).toBe(403);
+      expect(errorCode(res.body)).toBe("ORGANIZATION_DISABLED");
+    }
+    expect(svc.createEvaluationQuestion).not.toHaveBeenCalled();
+    expect(svc.requestQuestionGeneration).not.toHaveBeenCalled();
   });
 });
 

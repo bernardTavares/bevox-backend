@@ -1,0 +1,376 @@
+/**
+ * The rules of the evaluation of an organization's FAQ that need no
+ * database. Pure functions; `evaluation-questions.ts` applies them.
+ *
+ * The evaluation measures how well the AI answers from what the organization
+ * has published. Each organization keeps a set of test questions; an
+ * evaluation round answers each one from the published FAQ and judges the
+ * answer.
+ *
+ * A test question says what is expected of the AI for it (`expectation`):
+ *
+ *  - `item`: its answer must agree with the answer of the item the question
+ *    refers to;
+ *  - `text`: it must agree with a text a person wrote;
+ *  - `handoff`: it must hand the customer to a person.
+ *
+ * What a round expects of a question is not written on the question when
+ * its item changes: it is computed when it is needed (`questionExpects`),
+ * from the question and from the item in the state being evaluated. Today
+ * that state is what is published; a caller may hand another version of the
+ * item instead (a pending change laid over what is published).
+ *
+ * The test questions can be written by the AI (`ai.generate_questions`).
+ * What a generation asks for is decided here (`planGeneration`), from how
+ * many questions the organization has and what each item already has.
+ */
+
+import {
+  KNOWLEDGE_EVALUATE_EXPECTATIONS,
+  KNOWLEDGE_EVALUATE_OUTCOMES,
+  KNOWLEDGE_GENERATE_ITEM_EXISTING_MAX_ITEMS,
+  KNOWLEDGE_GENERATE_ITEM_WANT_MAX,
+  KNOWLEDGE_GENERATE_ITEM_WANT_MIN,
+  KNOWLEDGE_GENERATE_ITEMS_MAX_ITEMS,
+  KNOWLEDGE_GENERATE_OFF_BASE_EXISTING_MAX_ITEMS,
+  KNOWLEDGE_GENERATE_OFF_BASE_WANT_MAX,
+  KNOWLEDGE_GENERATE_WANT_TOTAL_MAX,
+} from "@/integration/knowledge-messages.schema.js";
+import { errors } from "@/shared/errors.js";
+
+/** What the AI's answer to a test question is held against. */
+export type FaqEvaluationExpectation = "item" | "text" | "handoff";
+export const FAQ_EVALUATION_EXPECTATIONS: readonly FaqEvaluationExpectation[] = [
+  "item",
+  "text",
+  "handoff",
+];
+
+/**
+ * Where a test question came from: a person added it (`manual`), the
+ * generator wrote it (`generated`), or it is a question customers asked that
+ * the organization then answered (`usage`).
+ */
+export type FaqEvaluationOrigin = "manual" | "generated" | "usage";
+export const FAQ_EVALUATION_ORIGINS: readonly FaqEvaluationOrigin[] = [
+  "manual",
+  "generated",
+  "usage",
+];
+
+/** What a round expects of a test question: an answer, or the customer handed to a person. */
+export type FaqEvaluationExpect = (typeof KNOWLEDGE_EVALUATE_EXPECTATIONS)[number];
+export const FAQ_EVALUATION_EXPECTS: readonly FaqEvaluationExpect[] = [
+  ...KNOWLEDGE_EVALUATE_EXPECTATIONS,
+];
+
+/** What the AI did with a test question in the round that measured it. */
+export type FaqEvaluationOutcome = (typeof KNOWLEDGE_EVALUATE_OUTCOMES)[number];
+export const FAQ_EVALUATION_OUTCOMES: readonly FaqEvaluationOutcome[] = [
+  ...KNOWLEDGE_EVALUATE_OUTCOMES,
+];
+
+/**
+ * A filter of the list by the last result of a question: it passed, it
+ * failed, or it was never measured.
+ */
+export type FaqEvaluationResultFilter = "passed" | "failed" | "unmeasured";
+export const FAQ_EVALUATION_RESULT_FILTERS: readonly FaqEvaluationResultFilter[] = [
+  "passed",
+  "failed",
+  "unmeasured",
+];
+
+// ----- A question as a whole -----
+
+/** What decides whether a question is a valid one as a whole. */
+export interface FaqEvaluationQuestionShape {
+  expectation: FaqEvaluationExpectation;
+  item_id: string | null;
+  expected_text: string | null;
+}
+
+/**
+ * The first thing wrong with a question as a whole, by its field; null when
+ * the question is a valid one.
+ *
+ * | Expectation | `item_id`   | `expected_text` |
+ * |-------------|-------------|-----------------|
+ * | `item`      | required    | not allowed     |
+ * | `text`      | optional    | required        |
+ * | `handoff`   | not allowed | not allowed     |
+ */
+export function questionShapeFault(
+  question: FaqEvaluationQuestionShape,
+): { field: "item_id" | "expected_text"; message: string } | null {
+  const { expectation, item_id, expected_text } = question;
+  const required = (field: "item_id" | "expected_text") => ({
+    field,
+    message: `required when the expectation is ${expectation}`,
+  });
+  const notAllowed = (field: "item_id" | "expected_text") => ({
+    field,
+    message: `not allowed when the expectation is ${expectation}`,
+  });
+  switch (expectation) {
+    case "item":
+      if (item_id === null) return required("item_id");
+      if (expected_text !== null) return notAllowed("expected_text");
+      return null;
+    case "text":
+      if (expected_text === null) return required("expected_text");
+      return null;
+    case "handoff":
+      if (item_id !== null) return notAllowed("item_id");
+      if (expected_text !== null) return notAllowed("expected_text");
+      return null;
+  }
+}
+
+/**
+ * The fields that make a question the question it is. A change to one of
+ * them erases the question's last result: that result was of another
+ * question. Turning a question on or off is not such a change.
+ */
+export const FAQ_EVALUATION_QUESTION_CONTENT_FIELDS = [
+  "text",
+  "expectation",
+  "item_id",
+  "expected_text",
+] as const;
+
+/** Whether a change to these fields makes the question another question. */
+export function changesTheQuestion(fields: readonly string[]): boolean {
+  return fields.some((field) =>
+    (FAQ_EVALUATION_QUESTION_CONTENT_FIELDS as readonly string[]).includes(field),
+  );
+}
+
+// ----- What a question expects -----
+
+/**
+ * An item in the state being evaluated: whether it is archived, and its
+ * version in that state. For what is published that is the item's published
+ * version; a caller that evaluates a pending change hands the pending
+ * version instead. `version` is null when the item has none in that state.
+ */
+export interface FaqEvaluatedItem {
+  archived: boolean;
+  version: { answer: string | null; sensitive: boolean } | null;
+}
+
+/**
+ * What a round expects of a question: an answer, with the text the answer is
+ * judged against, or the customer handed to a person.
+ */
+export type FaqQuestionExpects =
+  | { expect: "answer"; reference: string }
+  | { expect: "handoff"; reference: null };
+
+const EXPECTS_HANDOFF: FaqQuestionExpects = Object.freeze({ expect: "handoff", reference: null });
+
+/**
+ * What is expected of a question, from the question and from the item it
+ * refers to in the state being evaluated (`item`; null when the question
+ * refers to no item).
+ *
+ * | Expectation | The item, in that state                     | Expected                             |
+ * |-------------|---------------------------------------------|--------------------------------------|
+ * | `handoff`   |                                             | a handoff                            |
+ * | `text`      |                                             | an answer, against the expected text |
+ * | `item`      | archived, or with no version there          | a handoff                            |
+ * | `item`      | its version there is marked sensitive       | a handoff                            |
+ * | `item`      | its version there has an answer             | an answer, against that answer       |
+ *
+ * A version with no answer is one the AI has nothing to answer from: the
+ * same as no version. A question held against a text that has none, and one
+ * with an expectation that is none of the three, are not questions the
+ * tables accept: a server fault.
+ */
+export function questionExpects(
+  question: { expectation: FaqEvaluationExpectation; expected_text: string | null },
+  item: FaqEvaluatedItem | null,
+): FaqQuestionExpects {
+  switch (question.expectation) {
+    case "handoff":
+      return EXPECTS_HANDOFF;
+
+    case "text":
+      if (!question.expected_text) {
+        throw errors.internal("faq evaluation: a question held against a text has none");
+      }
+      return { expect: "answer", reference: question.expected_text };
+
+    case "item": {
+      const version = item === null || item.archived ? null : item.version;
+      if (version === null || version.sensitive || !version.answer) return EXPECTS_HANDOFF;
+      return { expect: "answer", reference: version.answer };
+    }
+
+    default:
+      // Not one of the three the tables accept.
+      throw errors.internal("faq evaluation: unexpected expectation of a question");
+  }
+}
+
+// ----- What a generation asks for -----
+
+/** The active questions an organization should have that no item answers, at least. */
+export const FAQ_GENERATION_OFF_BASE_MIN = 10;
+/** The questions no item answers that one generation asks for, at most. */
+export const FAQ_GENERATION_OFF_BASE_MAX = KNOWLEDGE_GENERATE_OFF_BASE_WANT_MAX;
+/** The active questions an item should have: never below this target, nor above. */
+export const FAQ_GENERATION_ITEM_TARGET_MIN = KNOWLEDGE_GENERATE_ITEM_WANT_MIN;
+export const FAQ_GENERATION_ITEM_TARGET_MAX = KNOWLEDGE_GENERATE_ITEM_WANT_MAX;
+/** The items one generation writes about, at most. */
+export const FAQ_GENERATION_ITEMS_MAX = KNOWLEDGE_GENERATE_ITEMS_MAX_ITEMS;
+/** The questions one generation asks for in all, at most. */
+export const FAQ_GENERATION_TOTAL_MAX = KNOWLEDGE_GENERATE_WANT_TOTAL_MAX;
+/** The questions an item already has that a generation is told about, at most. */
+export const FAQ_GENERATION_ITEM_EXISTING_MAX = KNOWLEDGE_GENERATE_ITEM_EXISTING_MAX_ITEMS;
+/** The questions no item answers that a generation is told about, at most. */
+export const FAQ_GENERATION_OFF_BASE_EXISTING_MAX = KNOWLEDGE_GENERATE_OFF_BASE_EXISTING_MAX_ITEMS;
+
+/** What says whether a generation may write about an item, and from which version. */
+export interface FaqGenerationItemState {
+  archived: boolean;
+  /** The item's published version, when it has one. */
+  publishedVersionId: string | null;
+  /** The item's pending version: its state, and whether it has an answer. */
+  pending: { versionId: string; state: "draft" | "in_review"; hasAnswer: boolean } | null;
+}
+
+/**
+ * The version of an item a generation writes about, or null when the item
+ * is not eligible: the pending version when it is in review and has an
+ * answer (it is what the organization is about to publish), otherwise the
+ * published version. An archived item, and one with neither, is not
+ * eligible. A draft is ignored: nobody sent it to review yet.
+ */
+export function generationVersionId(item: FaqGenerationItemState): string | null {
+  if (item.archived) return null;
+  const { pending } = item;
+  if (pending !== null && pending.state === "in_review" && pending.hasAnswer) {
+    return pending.versionId;
+  }
+  return item.publishedVersionId;
+}
+
+/** A test question as a generation counts it and is told about it. */
+export interface FaqGenerationQuestion {
+  text: string;
+  active: boolean;
+}
+
+export interface FaqGenerationPlanInput {
+  /** The least and the most test questions of an evaluation. */
+  least: number;
+  most: number;
+  /** How many active questions the organization has, whatever they refer to. */
+  activeQuestions: number;
+  /**
+   * The eligible items, each with when it was last changed and the questions
+   * that refer to it, active or not, in the order a generation is told about
+   * them.
+   */
+  items: ReadonlyArray<{
+    itemId: string;
+    updatedAt: Date;
+    questions: readonly FaqGenerationQuestion[];
+  }>;
+  /** The questions that refer to no item and expect a handoff ("off base"), active or not. */
+  offBase: readonly FaqGenerationQuestion[];
+}
+
+/** What a generation asks for. `total` is every `want` added up: 0 asks for nothing. */
+export interface FaqGenerationPlan {
+  /** In the order they are sent: each with how many questions to write, and the ones it has. */
+  items: Array<{ itemId: string; want: number; existing: string[] }>;
+  offBase: { want: number; existing: string[] };
+  total: number;
+}
+
+const activeOf = (questions: readonly FaqGenerationQuestion[]) =>
+  questions.reduce((count, question) => count + (question.active ? 1 : 0), 0);
+
+const textsOf = (questions: readonly FaqGenerationQuestion[], max: number) =>
+  questions.slice(0, max).map((question) => question.text);
+
+/**
+ * What a generation asks for, with no database.
+ *
+ *  1. Room: the most minus the active questions. Without room, nothing is
+ *     asked for.
+ *  2. Per item: a target of `ceil((least − 10) / eligible items)` active
+ *     questions, never below 1 nor above 8. Each item wants the target minus
+ *     its active questions, never below 0.
+ *  3. Off base: the organization should have 10 active ones, and off base
+ *     wants what is missing. If the active questions plus everything wanted
+ *     so far, by every item and by off base, still do not reach the least,
+ *     off base wants the difference as well. Never above 30.
+ *  4. Order: the items with the fewest active questions first, then the most
+ *     recently changed, then by id. The ones that want nothing are left out,
+ *     and at most 100 are sent.
+ *  5. Caps: every `want` added up cannot pass the room nor 300. Off base is
+ *     served first, then the items in order, each getting what is left up to
+ *     what it wants; an item left with nothing is not sent.
+ *  6. `existing`: of each item sent, the first 10 texts of the questions that
+ *     refer to it, active or not, so that a question someone turned off is
+ *     not written again; of off base, the first 60.
+ */
+export function planGeneration(input: FaqGenerationPlanInput): FaqGenerationPlan {
+  const offBaseExisting = textsOf(input.offBase, FAQ_GENERATION_OFF_BASE_EXISTING_MAX);
+  const room = input.most - input.activeQuestions;
+  if (room <= 0) return { items: [], offBase: { want: 0, existing: offBaseExisting }, total: 0 };
+
+  const eligible = input.items.length;
+  const target =
+    eligible === 0
+      ? 0
+      : Math.min(
+          FAQ_GENERATION_ITEM_TARGET_MAX,
+          Math.max(
+            FAQ_GENERATION_ITEM_TARGET_MIN,
+            Math.ceil((input.least - FAQ_GENERATION_OFF_BASE_MIN) / eligible),
+          ),
+        );
+  const wanting = input.items
+    .map((item) => {
+      const active = activeOf(item.questions);
+      return { item, active, want: Math.max(0, target - active) };
+    })
+    .filter((entry) => entry.want > 0);
+
+  let offBaseWant = Math.max(0, FAQ_GENERATION_OFF_BASE_MIN - activeOf(input.offBase));
+  const wantedSoFar = wanting.reduce((sum, entry) => sum + entry.want, offBaseWant);
+  const short = input.least - (input.activeQuestions + wantedSoFar);
+  if (short > 0) offBaseWant += short;
+  offBaseWant = Math.min(offBaseWant, FAQ_GENERATION_OFF_BASE_MAX);
+
+  wanting.sort(
+    (a, b) =>
+      a.active - b.active ||
+      b.item.updatedAt.getTime() - a.item.updatedAt.getTime() ||
+      (a.item.itemId < b.item.itemId ? -1 : a.item.itemId > b.item.itemId ? 1 : 0),
+  );
+
+  let left = Math.min(room, FAQ_GENERATION_TOTAL_MAX);
+  const offBase = Math.min(offBaseWant, left);
+  left -= offBase;
+  const items: FaqGenerationPlan["items"] = [];
+  for (const entry of wanting.slice(0, FAQ_GENERATION_ITEMS_MAX)) {
+    if (left <= 0) break;
+    const want = Math.min(entry.want, left);
+    left -= want;
+    items.push({
+      itemId: entry.item.itemId,
+      want,
+      existing: textsOf(entry.item.questions, FAQ_GENERATION_ITEM_EXISTING_MAX),
+    });
+  }
+  return {
+    items,
+    offBase: { want: offBase, existing: offBaseExisting },
+    total: items.reduce((sum, item) => sum + item.want, offBase),
+  };
+}

@@ -694,12 +694,48 @@ describe("toFaqVersionList, toFaqCategories, toFaqSummary", () => {
       unanswered_waiting: 5,
       usage_candidates: 2,
       validated: 1,
+      evaluation: { active_questions: 12, min_questions: 50, max_questions: 200 },
     };
     expect(toFaqSummary(counts)).toEqual(counts);
     expect(thrown(() => toFaqSummary({ ...counts, draft: 1.5 }))?.code).toBe("INTERNAL");
     expect(thrown(() => toFaqSummary({ ...counts, index_failed: 0.5 }))?.code).toBe("INTERNAL");
     expect(thrown(() => toFaqSummary({ ...counts, usage_candidates: 0.5 }))?.code).toBe("INTERNAL");
     expect(thrown(() => toFaqSummary({ ...counts, validated: Number.NaN }))?.code).toBe("INTERNAL");
+  });
+
+  it("says of the evaluation how many questions are in use, and the least and the most", () => {
+    const counts = {
+      draft: 0,
+      in_review: 0,
+      published: 0,
+      archived: 0,
+      with_pending_change: 0,
+      pending_in_review: 0,
+      index_pending: 0,
+      index_failed: 0,
+      unanswered_waiting: 0,
+      usage_candidates: 0,
+      validated: 0,
+      evaluation: { active_questions: 0, min_questions: 50, max_questions: 200 },
+    };
+    expect(toFaqSummary(counts).evaluation).toEqual({
+      active_questions: 0,
+      min_questions: 50,
+      max_questions: 200,
+    });
+    // Only the declared keys leave.
+    const extra = { ...counts.evaluation, running: true };
+    expect(toFaqSummary({ ...counts, evaluation: extra }).evaluation).toEqual(counts.evaluation);
+    for (const evaluation of [
+      { ...counts.evaluation, active_questions: 0.5 },
+      { active_questions: 0, min_questions: 50 },
+      null,
+    ]) {
+      expect(
+        thrown(() => toFaqSummary({ ...counts, evaluation: evaluation as never }))?.code,
+        JSON.stringify(evaluation),
+      ).toBe("INTERNAL");
+    }
   });
 });
 

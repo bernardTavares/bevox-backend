@@ -822,6 +822,8 @@ describe("reads", () => {
       unanswered_waiting: 0,
       usage_candidates: 0,
       validated: 0,
+      // No test question of the evaluation; the least and the most by default.
+      evaluation: { active_questions: 0, min_questions: 50, max_questions: 200 },
     });
 
     const rows = (await call("GET", faqUrl(org, "/items?status=published"), me)).json() as PageBody;

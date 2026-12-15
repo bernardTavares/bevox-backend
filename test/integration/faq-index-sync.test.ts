@@ -1684,6 +1684,8 @@ describe("the summary", () => {
       unanswered_waiting: 2,
       usage_candidates: 0,
       validated: 0,
+      // No test question of the evaluation; the least and the most by default.
+      evaluation: { active_questions: 0, min_questions: 50, max_questions: 200 },
     };
     const summary = await call("GET", orgUrl(org, "/summary"), login(org));
     expect(summary.statusCode, summary.body).toBe(200);

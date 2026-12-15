@@ -16,6 +16,10 @@
  *  - what came from use: the list takes `sort` on both sides, an item and a
  *    line of the list show how much they were asked, the summary counts the
  *    candidates and the validated items, and a request never shows a triage;
+ *  - the test questions of the evaluation: the four routes on both sides,
+ *    the filters of the list, the two refusals of a question and the two of a
+ *    generation, the staff forms with their reason, and what the summary and
+ *    a request say of them;
  *  - compile time: the zod wire formats of src/modules/faq/schemas.ts and the
  *    contract's components describe the same types.
  *
@@ -36,6 +40,14 @@ import type {
   KnowledgeUsage,
 } from "@/integration/knowledge-messages.schema.js";
 import type {
+  FaqEvaluationExpect,
+  FaqEvaluationExpectation,
+  FaqEvaluationOrigin,
+  FaqEvaluationOutcome,
+  FaqEvaluationResultFilter,
+} from "@/modules/faq/evaluation-policy.js";
+import type { FaqGenerationApplied } from "@/modules/faq/evaluation-questions.js";
+import type {
   FaqAiAskedKind,
   FaqAiErrorCode,
   FaqAiState,
@@ -46,6 +58,7 @@ import type {
 } from "@/modules/faq/policy.js";
 import { FAQ_ROUTES, FAQ_STAFF_ROUTES, type FaqRoute } from "@/modules/faq/route-table.js";
 import type {
+  FaqAiGenerateQuestionsResultSchema,
   faqAiSuggestAnswerSchema,
   faqAiValidateSchema,
   FaqAiRequestSchema,
@@ -56,6 +69,14 @@ import type {
   faqBaseRevisionSchema,
   faqBulkSchema,
   FaqCategoriesSchema,
+  faqEvaluationGenerateSchema,
+  FaqEvaluationLastResultSchema,
+  faqEvaluationQuestionCreateSchema,
+  faqEvaluationQuestionListQuerySchema,
+  FaqEvaluationQuestionPageSchema,
+  faqEvaluationQuestionPatchSchema,
+  FaqEvaluationQuestionSchema,
+  FaqEvaluationSummarySchema,
   faqImportSchema,
   FaqImportResultSchema,
   faqItemCreateSchema,
@@ -120,14 +141,19 @@ function answerBlock(operation: string, status: string): string | null {
   return lines.slice(start, end === -1 ? lines.length : end).join("\n");
 }
 
-/** The two requests that call a language model: taken now, answered later. */
+/** The two requests of a person who edits an item: taken now, answered later, with no reason from the staff. */
 const AI_POSTS = ["/ai/suggest-answer", "/items/:item_id/validate"];
 const isAiPost = (route: FaqRoute) => route.method === "POST" && AI_POSTS.includes(route.path);
 
-/** The success status of a route: 201 for the creation, 202 for a request that calls a model, 200 otherwise. */
+/** The generation of test questions: taken now, answered later, with the staff's reason. */
+const GENERATE = "/evaluation/questions/generate";
+/** The two creations: an item, and a test question. */
+const CREATIONS = ["/items", "/evaluation/questions"];
+
+/** The success status of a route: 201 for a creation, 202 for a request that calls a model, 200 otherwise. */
 const successOf = (route: FaqRoute) => {
-  if (route.method === "POST" && route.path === "/items") return "201";
-  return isAiPost(route) ? "202" : "200";
+  if (route.method === "POST" && CREATIONS.includes(route.path)) return "201";
+  return isAiPost(route) || (route.method === "POST" && route.path === GENERATE) ? "202" : "200";
 };
 
 /** Every route the staff has: the table, and what only the staff has. */
@@ -139,14 +165,20 @@ const sides = [
 ] as const;
 
 describe("openapi contract — FAQ routes", () => {
-  it("has the nineteen routes to check, and the one only the staff has", () => {
-    expect(FAQ_ROUTES).toHaveLength(19);
+  it("has the twenty-three routes to check, and the one only the staff has", () => {
+    expect(FAQ_ROUTES).toHaveLength(23);
     expect(FAQ_STAFF_ROUTES.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /resync-all"]);
     expect(FAQ_ROUTES.filter(isAiPost)).toHaveLength(2);
+    // The three that answer 202: the two of a person who edits, and the generation.
+    expect(FAQ_ROUTES.filter((r) => successOf(r) === "202").map((r) => r.path)).toEqual([
+      ...AI_POSTS,
+      GENERATE,
+    ]);
+    expect(FAQ_ROUTES.filter((r) => successOf(r) === "201").map((r) => r.path)).toEqual(CREATIONS);
   });
 
-  it("is contract 1.20.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.20\.0$/m);
+  it("is contract 1.21.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.21\.0$/m);
   });
 
   it("declares nothing under the organization prefix that only the staff has", () => {
@@ -292,6 +324,17 @@ describe("openapi contract — FAQ routes", () => {
       "FaqAiSuggestAnswerResult",
       "FaqAiValidateResult",
       "FaqAiUsage",
+      "FaqAiGenerateQuestionsResult",
+      "FaqEvaluationSummary",
+      "FaqEvaluationQuestion",
+      "FaqEvaluationLastResult",
+      "FaqEvaluationQuestionPage",
+      "FaqEvaluationQuestionCreate",
+      "FaqEvaluationQuestionPatch",
+      "FaqEvaluationGenerateRequest",
+      "FaqStaffEvaluationQuestionCreate",
+      "FaqStaffEvaluationQuestionPatch",
+      "FaqStaffEvaluationGenerateRequest",
     ]) {
       expect(yaml, name).toMatch(new RegExp(`^ {4}${name}:\\s*$`, "m"));
     }
@@ -396,10 +439,17 @@ describe("openapi contract — FAQ routes", () => {
     }
   });
 
-  it("lists FAQ_AI_DISABLED among the error codes", () => {
+  it("lists FAQ_AI_DISABLED and the two codes of a test question among the error codes", () => {
     const start = yamlLines.findIndex((line) => line === "    Error:");
     const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
-    expect(yamlLines.slice(start, end).join("\n")).toMatch(/^ {16}- FAQ_AI_DISABLED$/m);
+    const component = yamlLines.slice(start, end).join("\n");
+    for (const code of [
+      "FAQ_AI_DISABLED",
+      "FAQ_EVALUATION_QUESTION_EXISTS",
+      "FAQ_EVALUATION_QUESTION_LIMIT",
+    ]) {
+      expect(component, code).toMatch(new RegExp(`^ {16}- ${code}$`, "m"));
+    }
   });
 
   it("a version shows its validation, or null", () => {
@@ -458,15 +508,196 @@ describe("openapi contract — FAQ routes", () => {
     }
   });
 
-  it("a request never shows a triage: the kinds are the two a person asks for", () => {
+  it("a request never shows a triage: the kinds are the three a person asks for", () => {
     const component = componentBlock("FaqAiRequest");
     expect(component).toMatch(
-      /^ {8}kind:\n {10}type: string\n {10}enum: \[suggest_answer, validate\]$/m,
+      /^ {8}kind:\n {10}type: string\n {10}enum: \[suggest_answer, validate, generate_questions\]$/m,
     );
     expect(component).not.toContain("triage");
     for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
       expect(pathBlock(`${prefix}/ai/requests/{request_id}`) ?? "", prefix).not.toContain("triage");
     }
+  });
+
+  // ----- The test questions of the evaluation -----
+
+  const QUESTIONS = "/evaluation/questions";
+  const QUESTION = "/evaluation/questions/{question_id}";
+
+  it("the list of test questions takes its filters on both sides", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${QUESTIONS}`, "GET") ?? "";
+      expect(operation, prefix).toMatch(
+        /^ {8}- name: active\n {10}in: query\n {10}required: false\n {10}description: .*\n {10}schema: \{ type: boolean \}$/m,
+      );
+      expect(operation, prefix).toMatch(
+        /^ {8}- name: origin\n {10}in: query\n {10}required: false\n {10}description: .*\n {10}schema:\n {12}type: string\n {12}enum: \[manual, generated, usage\]$/m,
+      );
+      expect(operation, prefix).toMatch(
+        /^ {8}- name: item_id\n {10}in: query\n {10}required: false\n {10}description: .*\n {10}schema: \{ type: string, format: uuid \}$/m,
+      );
+      expect(operation, prefix).toMatch(
+        /^ {8}- name: result\n {10}in: query\n {10}required: false\n {10}description: \|\n(?: {12}.*\n)+ {10}schema:\n {12}type: string\n {12}enum: \[passed, failed, unmeasured\]$/m,
+      );
+      expect(operation, prefix).toMatch(/^ {8}- name: q\n {10}in: query\n {10}required: false$/m);
+      for (const name of ["page", "per_page"]) {
+        expect(operation, `${prefix} ${name}`).toMatch(new RegExp(`^ {8}- name: ${name}$`, "m"));
+      }
+      expect(answerBlock(operation, "200") ?? "", prefix).toContain(
+        '$ref: "#/components/schemas/FaqEvaluationQuestionPage"',
+      );
+    }
+  });
+
+  it("adding and changing a test question answer the question, and declare their refusals", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const create = operationBlock(`${prefix}${QUESTIONS}`, "POST") ?? "";
+      const patch = operationBlock(`${prefix}${QUESTION}`, "PATCH") ?? "";
+      expect(answerBlock(create, "201") ?? "", prefix).toContain(
+        '$ref: "#/components/schemas/FaqEvaluationQuestion"',
+      );
+      expect(answerBlock(patch, "200") ?? "", prefix).toContain(
+        '$ref: "#/components/schemas/FaqEvaluationQuestion"',
+      );
+      expect(patch, prefix).toContain('$ref: "#/components/parameters/FaqEvaluationQuestionId"');
+      for (const [label, operation] of [
+        ["create", create],
+        ["patch", patch],
+      ] as const) {
+        const conflict = answerBlock(operation, "409") ?? "";
+        expect(conflict, `${prefix} ${label}`).toContain("FAQ_EVALUATION_QUESTION_EXISTS");
+        expect(conflict, `${prefix} ${label}`).toContain("`details.question_id`");
+        expect(conflict, `${prefix} ${label}`).toContain("FAQ_EVALUATION_QUESTION_LIMIT");
+        expect(conflict, `${prefix} ${label}`).toContain("`details.limit`");
+        expect(answerBlock(operation, "404") ?? "", `${prefix} ${label}`).toContain("`item_id`");
+        // A question has no revision to conflict with.
+        expect(operation, `${prefix} ${label}`).not.toContain("FAQ_VERSION_CONFLICT");
+        expect(operation, `${prefix} ${label}`).toMatch(/^ {6}requestBody:\n {8}required: true$/m);
+      }
+      expect(patch, prefix).toContain("erases the question's last result");
+    }
+    // The two audit actions are named where the write is described.
+    const organization = pathBlock(`${ORGANIZATION_PREFIX}${QUESTIONS}`) ?? "";
+    expect(organization).toContain("`faq.evaluation_question_created`");
+    expect(pathBlock(`${ORGANIZATION_PREFIX}${QUESTION}`) ?? "").toContain(
+      "`faq.evaluation_question_updated`",
+    );
+  });
+
+  it("the bodies of a test question: three formats to add one, any field to change one", () => {
+    for (const name of ["FaqEvaluationQuestionCreate", "FaqStaffEvaluationQuestionCreate"]) {
+      const component = componentBlock(name);
+      expect(component.match(/^ {8}- type: object$/gm), name).toHaveLength(3);
+      expect(component.match(/^ {10}additionalProperties: false$/gm), name).toHaveLength(3);
+      for (const expectation of ["item", "text", "handoff"]) {
+        expect(component, `${name} ${expectation}`).toContain(
+          `expectation: { type: string, enum: [${expectation}] }`,
+        );
+      }
+    }
+    const reason = (name: string) => (componentBlock(name).match(/^ {12}reason:$/gm) ?? []).length;
+    expect(reason("FaqEvaluationQuestionCreate")).toBe(0);
+    expect(reason("FaqStaffEvaluationQuestionCreate")).toBe(3);
+
+    const patch = componentBlock("FaqEvaluationQuestionPatch");
+    expect(patch).toMatch(/^ {6}additionalProperties: false\n {6}minProperties: 1$/m);
+    expect(patch).not.toContain("base_revision:");
+    expect(patch).not.toMatch(/^ {8}reason:/m);
+    const staffPatch = componentBlock("FaqStaffEvaluationQuestionPatch");
+    expect(staffPatch).toMatch(
+      /^ {6}required: \[reason\]\n {6}additionalProperties: false\n {6}minProperties: 2$/m,
+    );
+    expect(staffPatch).toMatch(/^ {8}reason:/m);
+  });
+
+  it("a generation answers 202 with the request on both sides; the staff gives its reason", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${GENERATE}`, "POST") ?? "";
+      expect(answerBlock(operation, "202") ?? "", prefix).toContain(
+        '$ref: "#/components/schemas/FaqAiRequest"',
+      );
+      const conflict = answerBlock(operation, "409") ?? "";
+      expect(conflict, prefix).toContain("FAQ_INVALID_STATE");
+      expect(conflict, prefix).toContain("`generation_running`");
+      expect(conflict, prefix).toContain("`nothing_to_generate`");
+      const limited = answerBlock(operation, "429") ?? "";
+      expect(limited, prefix).toContain("RATE_LIMITED");
+      expect(limited, prefix).toContain("FAQ_AI_GENERATE_PER_DAY");
+      expect(limited, prefix).toContain("retry_after_seconds");
+      expect(limited, prefix).toMatch(/^ {10}headers:\n {12}Retry-After:/m);
+      expect(answerBlock(operation, "503") ?? "", prefix).toContain("FAQ_AI_DISABLED");
+      expect(answerBlock(operation, "502") ?? "", prefix).toContain("UPSTREAM_UNAVAILABLE");
+      expect(operation, prefix).toContain("`faq.evaluation_generation_requested`");
+      expect(operation, prefix).toContain("`faq.evaluation_questions_generated`");
+    }
+    // The organization's body has no field and may be absent; the staff's is the reason.
+    const organization = operationBlock(`${ORGANIZATION_PREFIX}${GENERATE}`, "POST") ?? "";
+    expect(organization).toMatch(/^ {6}requestBody:\n {8}required: false$/m);
+    expect(organization).toContain('$ref: "#/components/schemas/FaqEvaluationGenerateRequest"');
+    const staff = operationBlock(`${STAFF_PREFIX}${GENERATE}`, "POST") ?? "";
+    expect(staff).toMatch(/^ {6}requestBody:\n {8}required: true$/m);
+    expect(staff).toContain('$ref: "#/components/schemas/FaqStaffEvaluationGenerateRequest"');
+    expect(componentBlock("FaqEvaluationGenerateRequest")).not.toMatch(/^ {8}reason:/m);
+    expect(componentBlock("FaqStaffEvaluationGenerateRequest")).toMatch(
+      /^ {6}required: \[reason\]$/m,
+    );
+  });
+
+  it("a request shows what a generation produced: counts, and nothing else", () => {
+    const request = componentBlock("FaqAiRequest");
+    expect(request).toContain('- $ref: "#/components/schemas/FaqAiGenerateQuestionsResult"');
+    const result = componentBlock("FaqAiGenerateQuestionsResult");
+    expect(result).toMatch(/^ {6}required: \[written, inserted, skipped, dropped\]$/m);
+    expect(result).toMatch(/^ {6}additionalProperties: false$/m);
+    for (const field of ["written", "inserted", "skipped", "dropped"]) {
+      expect(result, field).toMatch(
+        new RegExp(`^ {8}${field}: \\{ type: integer, minimum: 0 \\}$`, "m"),
+      );
+    }
+    expect(result).not.toMatch(/type: (string|array)/);
+  });
+
+  it("a test question shows what it expects today, and its last result or null", () => {
+    const component = componentBlock("FaqEvaluationQuestion");
+    for (const field of [
+      "id",
+      "text",
+      "expectation",
+      "item_id",
+      "item_question",
+      "expected_text",
+      "origin",
+      "active",
+      "expects_now",
+      "last_result",
+      "created_at",
+      "updated_at",
+    ]) {
+      expect(component, field).toMatch(new RegExp(`^ {8}- ${field}$`, "m"));
+    }
+    expect(component).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(component).toMatch(
+      /^ {8}expects_now:\n {10}type: string\n {10}enum: \[answer, handoff\]$/m,
+    );
+    expect(component).toContain('$ref: "#/components/schemas/FaqEvaluationLastResult"');
+    expect(component).toMatch(/^ {8}last_result:[\s\S]*- type: "null"/m);
+    expect(componentBlock("FaqEvaluationLastResult")).toMatch(
+      /^ {6}required: \[passed, outcome, evaluated_at, run_id\]$/m,
+    );
+  });
+
+  it("the summary says of the evaluation how many questions are in use, and the least and the most", () => {
+    const summary = componentBlock("FaqSummary");
+    expect(summary).toMatch(/^ {8}- evaluation$/m);
+    expect(summary).toMatch(
+      /^ {8}evaluation:\n {10}\$ref: "#\/components\/schemas\/FaqEvaluationSummary"$/m,
+    );
+    const evaluation = componentBlock("FaqEvaluationSummary");
+    expect(evaluation).toMatch(
+      /^ {6}required: \[active_questions, min_questions, max_questions\]$/m,
+    );
+    expect(evaluation).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(evaluation).toMatch(/^ {8}active_questions: \{ type: integer, minimum: 0 \}$/m);
   });
 
   it("documents knowledge_gaps as an optional field of the /complete callback", () => {
@@ -506,6 +737,27 @@ describe("openapi contract — FAQ routes", () => {
     expect(types).toContain("usage_candidates: number;");
     expect(types).toContain("validated: number;");
     expect(types).toContain('sort?: "updated" | "asked";');
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      expect(types).toContain(`"${prefix}/evaluation/questions"`);
+      expect(types).toContain(`"${prefix}/evaluation/questions/{question_id}"`);
+      expect(types).toContain(`"${prefix}/evaluation/questions/generate"`);
+    }
+    for (const name of [
+      "FaqEvaluationQuestion",
+      "FaqEvaluationQuestionPage",
+      "FaqEvaluationQuestionCreate",
+      "FaqEvaluationQuestionPatch",
+      "FaqStaffEvaluationQuestionCreate",
+      "FaqStaffEvaluationQuestionPatch",
+      "FaqStaffEvaluationGenerateRequest",
+      "FaqAiGenerateQuestionsResult",
+      "FaqEvaluationSummary",
+    ]) {
+      expect(types, name).toContain(`${name}: `);
+    }
+    expect(types).toContain('expects_now: "answer" | "handoff";');
+    expect(types).toContain('kind: "suggest_answer" | "validate" | "generate_questions";');
+    expect(types).toContain('result?: "passed" | "failed" | "unmeasured";');
   });
 });
 
@@ -545,6 +797,18 @@ type ListFilters<T> = Omit<T, "page" | "per_page">;
 
 type CreateInput = z.input<typeof faqItemCreateSchema>;
 type ImportInput = z.input<typeof faqImportSchema>;
+
+/** The query of the list of test questions as the contract declares it, on both sides. */
+type OrganizationQuestionQuery = NonNullable<
+  paths["/api/v1/organizations/{organization_id}/faq/evaluation/questions"]["get"]["parameters"]["query"]
+>;
+type StaffQuestionQuery = NonNullable<
+  paths["/api/v1/staff/organizations/{organization_id}/faq/evaluation/questions"]["get"]["parameters"]["query"]
+>;
+/** The filters as the service receives them: a yes or no of the query string is read as one. */
+type QuestionFilters = z.output<typeof faqEvaluationQuestionListQuerySchema>;
+type QuestionCreateInput = z.input<typeof faqEvaluationQuestionCreateSchema>;
+type QuestionPatchInput = z.input<typeof faqEvaluationQuestionPatchSchema>;
 
 // Whole formats: a field added, removed, renamed, retyped or made nullable on
 // one side only breaks the build.
@@ -619,4 +883,34 @@ export type FaqContractAssertions = [
   Expect<AiSuggestAnswerResult extends Api["FaqAiSuggestAnswerResult"] ? true : false>,
   Expect<AiValidateResult extends Api["FaqAiValidateResult"] ? true : false>,
   Expect<KnowledgeUsage extends Api["FaqAiUsage"] ? true : false>,
+
+  // The test questions of the evaluation: the answers.
+  Expect<Same<Api["FaqEvaluationQuestion"], z.infer<typeof FaqEvaluationQuestionSchema>>>,
+  Expect<Same<Api["FaqEvaluationLastResult"], z.infer<typeof FaqEvaluationLastResultSchema>>>,
+  Expect<Same<Api["FaqEvaluationQuestionPage"], z.infer<typeof FaqEvaluationQuestionPageSchema>>>,
+  Expect<Same<Api["FaqEvaluationSummary"], z.infer<typeof FaqEvaluationSummarySchema>>>,
+  Expect<Same<Api["FaqSummary"]["evaluation"], z.infer<typeof FaqEvaluationSummarySchema>>>,
+  // What a generation produced, as a request shows it and as the module keeps it.
+  Expect<
+    Same<Api["FaqAiGenerateQuestionsResult"], z.infer<typeof FaqAiGenerateQuestionsResultSchema>>
+  >,
+  Expect<Same<Api["FaqAiGenerateQuestionsResult"], FaqGenerationApplied>>,
+  // The bodies of the organization routes. A generation's has no field.
+  Expect<Same<Api["FaqEvaluationQuestionCreate"], QuestionCreateInput>>,
+  Expect<Same<Api["FaqEvaluationQuestionPatch"], QuestionPatchInput>>,
+  Expect<Same<Api["FaqEvaluationGenerateRequest"], z.input<typeof faqEvaluationGenerateSchema>>>,
+  Expect<Same<Api["FaqEvaluationGenerateRequest"], Record<string, never>>>,
+  // The bodies of the staff routes: the same, plus the reason, the generation's included.
+  Expect<Same<Api["FaqStaffEvaluationQuestionCreate"], WithReason<QuestionCreateInput>>>,
+  Expect<Same<Api["FaqStaffEvaluationQuestionPatch"], WithReason<QuestionPatchInput>>>,
+  Expect<Same<Api["FaqStaffEvaluationGenerateRequest"], z.input<typeof staffReasonSchema>>>,
+  // The filters of the list, on both sides.
+  Expect<Same<ListFilters<OrganizationQuestionQuery>, QuestionFilters>>,
+  Expect<Same<ListFilters<StaffQuestionQuery>, QuestionFilters>>,
+  // What the module's rules name is what an answer can show.
+  Expect<Same<Api["FaqEvaluationQuestion"]["expectation"], FaqEvaluationExpectation>>,
+  Expect<Same<Api["FaqEvaluationQuestion"]["origin"], FaqEvaluationOrigin>>,
+  Expect<Same<Api["FaqEvaluationQuestion"]["expects_now"], FaqEvaluationExpect>>,
+  Expect<Same<Api["FaqEvaluationLastResult"]["outcome"], FaqEvaluationOutcome>>,
+  Expect<Same<NonNullable<OrganizationQuestionQuery["result"]>, FaqEvaluationResultFilter>>,
 ];

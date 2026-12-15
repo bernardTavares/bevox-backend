@@ -22,6 +22,16 @@
  *  - `faqAiSuggestAnswerSchema`: the question to suggest an answer for, with
  *    an optional category and the item it is for.
  *  - `faqAiValidateSchema`: the body of a validation: no field.
+ *  - `faqEvaluationQuestionCreateSchema`: a new test question of the
+ *    evaluation, in one of three formats by what it expects of the AI.
+ *  - `faqEvaluationQuestionPatchSchema`: a change to a test question, at
+ *    least one field; `item_id: null` and `expected_text: null` clear the
+ *    field. Whether the result is a valid question as a whole is judged by
+ *    the service, against the question as it is stored.
+ *  - `faqEvaluationQuestionListQuerySchema`: the filters of the list of test
+ *    questions (not strict, as the list of items).
+ *  - `faqEvaluationGenerateSchema`: the body of a request to generate test
+ *    questions: no field.
  *
  * Every text is trimmed before it is measured and stored, and a text that is
  * empty after trimming is refused.
@@ -36,6 +46,8 @@ import { z } from "zod";
 import { paginated } from "@/modules/staff-ops/schemas.js";
 import { errors } from "@/shared/errors.js";
 
+import { questionExpects, type FaqEvaluatedItem } from "./evaluation-policy.js";
+import type { FaqEvaluationQuestionRow } from "./evaluation.repository.js";
 import type { FaqImportLine } from "./import.js";
 import { headVersionId, itemStatus, type FaqItemState } from "./policy.js";
 import type {
@@ -52,6 +64,8 @@ export const FAQ_CATEGORY_MAX = 80;
 export const FAQ_KEYWORDS_MAX = 20;
 export const FAQ_KEYWORD_MAX = 60;
 export const FAQ_QUERY_MAX = 200;
+/** The text a test question is held against: it has the limit of an answer. */
+export const FAQ_EXPECTED_TEXT_MAX = FAQ_ANSWER_MAX;
 
 const ITEM_STATUSES = ["draft", "in_review", "published", "archived"] as const;
 const PENDING_STATES = ["draft", "in_review"] as const;
@@ -70,7 +84,7 @@ const VALIDATION_STATES = ["consistent", "findings"] as const;
 const FINDING_TYPES = ["contradiction", "overlap", "ambiguity"] as const;
 const LIST_SORTS = ["updated", "asked"] as const;
 // The kinds a person asks for. A triage, which the system opens, is not shown.
-const AI_KINDS = ["suggest_answer", "validate"] as const;
+const AI_KINDS = ["suggest_answer", "validate", "generate_questions"] as const;
 const AI_STATES = ["queued", "done", "failed"] as const;
 const AI_ERRORS = [
   "invalid_payload",
@@ -82,6 +96,11 @@ const AI_ERRORS = [
   "timeout",
   "not_queued",
 ] as const;
+const EVALUATION_EXPECTATIONS = ["item", "text", "handoff"] as const;
+const EVALUATION_ORIGINS = ["manual", "generated", "usage"] as const;
+const EVALUATION_EXPECTS = ["answer", "handoff"] as const;
+const EVALUATION_OUTCOMES = ["answered", "handoff"] as const;
+const EVALUATION_RESULT_FILTERS = ["passed", "failed", "unmeasured"] as const;
 
 // ----- Inputs -----
 
@@ -204,6 +223,92 @@ export type FaqAiSuggestAnswerRequest = z.infer<typeof faqAiSuggestAnswerSchema>
  */
 export const faqAiValidateSchema = z.strictObject({});
 export type FaqAiValidateRequest = z.infer<typeof faqAiValidateSchema>;
+
+const expectedTextField = text(FAQ_EXPECTED_TEXT_MAX);
+
+/**
+ * A new test question of the evaluation, in one of three formats by what it
+ * expects of the AI: the answer of an item (`item`, with the item), a text a
+ * person wrote (`text`, with the text; the item it is about is optional), or
+ * the customer handed to a person (`handoff`, with neither). Each format is
+ * strict: a field the expectation does not take is refused as any unknown
+ * key.
+ */
+export const faqEvaluationQuestionCreateSchema = z.discriminatedUnion("expectation", [
+  z.strictObject({
+    text: questionField,
+    expectation: z.literal("item"),
+    item_id: z.string().uuid(),
+  }),
+  z.strictObject({
+    text: questionField,
+    expectation: z.literal("text"),
+    expected_text: expectedTextField,
+    item_id: z.string().uuid().optional(),
+  }),
+  z.strictObject({
+    text: questionField,
+    expectation: z.literal("handoff"),
+  }),
+]);
+export type FaqEvaluationQuestionInput = z.infer<typeof faqEvaluationQuestionCreateSchema>;
+
+const QUESTION_PATCH_FIELDS = [
+  "text",
+  "expectation",
+  "item_id",
+  "expected_text",
+  "active",
+] as const;
+
+/**
+ * A change to a test question: at least one field. A question has no
+ * revision, so the body carries no `base_revision`. `item_id: null` and
+ * `expected_text: null` clear the field. The question that results must be a
+ * valid one as a whole: the service judges it, against the question as it is
+ * stored.
+ */
+export const faqEvaluationQuestionPatchSchema = z
+  .strictObject({
+    text: questionField.optional(),
+    expectation: z.enum(EVALUATION_EXPECTATIONS).optional(),
+    item_id: z.string().uuid().nullable().optional(),
+    expected_text: expectedTextField.nullable().optional(),
+    active: z.boolean().optional(),
+  })
+  .refine((body) => QUESTION_PATCH_FIELDS.some((field) => body[field] !== undefined), {
+    message: "at least one field to change",
+  });
+export type FaqEvaluationQuestionPatch = z.infer<typeof faqEvaluationQuestionPatchSchema>;
+
+/** A yes or no of a query string, or the value it was already read as. */
+const booleanParam = z.union([
+  z.boolean(),
+  z.enum(["true", "false"]).transform((value) => value === "true"),
+]);
+
+/**
+ * The filters of the list of test questions. Not strict: `page` and
+ * `per_page` sit next to them. `result` filters by the last result of a
+ * question: it passed, it failed, or it was never measured.
+ */
+export const faqEvaluationQuestionListQuerySchema = z.object({
+  active: booleanParam.optional(),
+  origin: z.enum(EVALUATION_ORIGINS).optional(),
+  item_id: z.string().uuid().optional(),
+  result: z.enum(EVALUATION_RESULT_FILTERS).optional(),
+  q: text(FAQ_QUERY_MAX).optional(),
+});
+export type FaqEvaluationQuestionListFilters = z.output<
+  typeof faqEvaluationQuestionListQuerySchema
+>;
+
+/**
+ * The body of a request to generate test questions: no field. What is asked
+ * for is decided by the server, from what the organization has.
+ */
+export const faqEvaluationGenerateSchema = z.strictObject({});
+export type FaqEvaluationGenerateRequest = z.infer<typeof faqEvaluationGenerateSchema>;
 
 /**
  * Parses `value`, or throws `INVALID_INPUT` naming the first field at fault
@@ -334,6 +439,17 @@ export type FaqVersionList = z.infer<typeof FaqVersionListSchema>;
 export const FaqCategoriesSchema = z.strictObject({ categories: z.array(z.string()) });
 export type FaqCategories = z.infer<typeof FaqCategoriesSchema>;
 
+/**
+ * The test questions of the evaluation, in the summary: how many are in use,
+ * and the least and the most an evaluation takes.
+ */
+export const FaqEvaluationSummarySchema = z.strictObject({
+  active_questions: z.number().int(),
+  min_questions: z.number().int(),
+  max_questions: z.number().int(),
+});
+export type FaqEvaluationSummary = z.infer<typeof FaqEvaluationSummarySchema>;
+
 export const FaqSummarySchema = z.strictObject({
   draft: z.number().int(),
   in_review: z.number().int(),
@@ -348,8 +464,14 @@ export const FaqSummarySchema = z.strictObject({
   usage_candidates: z.number().int(),
   /** Items whose published version was validated with nothing to point out. */
   validated: z.number().int(),
+  evaluation: FaqEvaluationSummarySchema,
 });
 export type FaqSummary = z.infer<typeof FaqSummarySchema>;
+
+/** What the summary is built from: the counts of the items, and the evaluation's. */
+export interface FaqSummaryView extends FaqSummaryCounts {
+  evaluation: FaqEvaluationSummary;
+}
 
 /** What a resync of the whole organization did. */
 export const FaqResyncAllResultSchema = z.strictObject({
@@ -385,6 +507,21 @@ export const FaqAiValidateResultSchema = z.strictObject({
 export type FaqAiValidateResult = z.infer<typeof FaqAiValidateResultSchema>;
 
 /**
+ * What a generation of test questions produced, as counts: how many
+ * questions the result brought (`written`), how many of them entered the
+ * organization's set (`inserted`) and how many did not (`skipped`: the text
+ * already existed, the item is no longer the organization's, or the set was
+ * full), and how many the harness itself left out (`dropped`). Never a text.
+ */
+export const FaqAiGenerateQuestionsResultSchema = z.strictObject({
+  written: z.number().int(),
+  inserted: z.number().int(),
+  skipped: z.number().int(),
+  dropped: z.number().int(),
+});
+export type FaqAiGenerateQuestionsResult = z.infer<typeof FaqAiGenerateQuestionsResultSchema>;
+
+/**
  * A request that calls a language model, as an answer shows it: where it
  * stands, what it is about, and, once it ended, what it produced or why it
  * failed. Never who asked, and never the text the request was about.
@@ -396,7 +533,13 @@ export const FaqAiRequestSchema = z.strictObject({
   item_id: z.string().uuid().nullable(),
   version_id: z.string().uuid().nullable(),
   /** The result of the kind; null unless `state` is `done`. */
-  result: z.union([FaqAiSuggestAnswerResultSchema, FaqAiValidateResultSchema]).nullable(),
+  result: z
+    .union([
+      FaqAiSuggestAnswerResultSchema,
+      FaqAiValidateResultSchema,
+      FaqAiGenerateQuestionsResultSchema,
+    ])
+    .nullable(),
   /** Null unless `state` is `failed`. */
   error_code: z.enum(AI_ERRORS).nullable(),
   /** Null when no model was called, or not yet. */
@@ -406,6 +549,49 @@ export const FaqAiRequestSchema = z.strictObject({
   finished_at: isoDate.nullable(),
 });
 export type FaqAiRequest = z.infer<typeof FaqAiRequestSchema>;
+
+/** The last result of a test question: whether it passed, what the AI did, when, and in which round. */
+export const FaqEvaluationLastResultSchema = z.strictObject({
+  passed: z.boolean(),
+  outcome: z.enum(EVALUATION_OUTCOMES),
+  evaluated_at: isoDate,
+  run_id: z.string().uuid(),
+});
+export type FaqEvaluationLastResult = z.infer<typeof FaqEvaluationLastResultSchema>;
+
+/**
+ * A test question of the evaluation, as an answer shows it. `item_question`
+ * is the question of the item it refers to, as it is now, for display.
+ * `expects_now` is what a round over what is published would expect of it
+ * today (`questionExpects`): it is computed, never stored.
+ */
+export const FaqEvaluationQuestionSchema = z.strictObject({
+  id: z.string().uuid(),
+  text: z.string(),
+  expectation: z.enum(EVALUATION_EXPECTATIONS),
+  item_id: z.string().uuid().nullable(),
+  item_question: z.string().nullable(),
+  expected_text: z.string().nullable(),
+  origin: z.enum(EVALUATION_ORIGINS),
+  active: z.boolean(),
+  expects_now: z.enum(EVALUATION_EXPECTS),
+  /** Null when the question was never measured. */
+  last_result: FaqEvaluationLastResultSchema.nullable(),
+  created_at: isoDate,
+  updated_at: isoDate,
+});
+export type FaqEvaluationQuestion = z.infer<typeof FaqEvaluationQuestionSchema>;
+
+export const FaqEvaluationQuestionPageSchema = z.strictObject({
+  data: z.array(FaqEvaluationQuestionSchema),
+  pagination: z.strictObject({
+    page: z.number().int(),
+    per_page: z.number().int(),
+    total: z.number().int(),
+    total_pages: z.number().int(),
+  }),
+});
+export type FaqEvaluationQuestionPage = z.infer<typeof FaqEvaluationQuestionPageSchema>;
 
 export const FaqImportResultSchema = z.strictObject({
   created: z.number().int().min(0),
@@ -546,6 +732,17 @@ function aiResultOf(row: FaqAiRequestRow): unknown {
           findings: findingsOf(stored["findings"]),
         },
         "validation",
+      );
+    case "generate_questions":
+      return parseOrFault(
+        FaqAiGenerateQuestionsResultSchema,
+        {
+          written: stored["written"],
+          inserted: stored["inserted"],
+          skipped: stored["skipped"],
+          dropped: stored["dropped"],
+        },
+        "generation",
       );
     default:
       // A kind no answer shows: a triage, which the system opens.
@@ -703,7 +900,8 @@ export function toFaqBulkResult(result: {
   );
 }
 
-export function toFaqSummary(counts: FaqSummaryCounts): FaqSummary {
+export function toFaqSummary(counts: FaqSummaryView): FaqSummary {
+  const evaluation = objectOf(counts.evaluation);
   return parseOrFault(
     FaqSummarySchema,
     {
@@ -718,8 +916,65 @@ export function toFaqSummary(counts: FaqSummaryCounts): FaqSummary {
       unanswered_waiting: counts.unanswered_waiting,
       usage_candidates: counts.usage_candidates,
       validated: counts.validated,
+      evaluation: {
+        active_questions: evaluation["active_questions"],
+        min_questions: evaluation["min_questions"],
+        max_questions: evaluation["max_questions"],
+      },
     },
     "summary",
+  );
+}
+
+/**
+ * The item a test question refers to, in the state that is published: what a
+ * round over what is published evaluates. Null when the question refers to
+ * no item.
+ */
+export function faqEvaluatedItemOf(row: FaqEvaluationQuestionRow): FaqEvaluatedItem | null {
+  return row.item === null ? null : { archived: row.item.archived, version: row.item.published };
+}
+
+export function toFaqEvaluationQuestion(row: FaqEvaluationQuestionRow): FaqEvaluationQuestion {
+  return parseOrFault(
+    FaqEvaluationQuestionSchema,
+    {
+      id: row.id,
+      text: row.text,
+      expectation: row.expectation,
+      item_id: row.item_id,
+      item_question: row.item === null ? null : row.item.question,
+      expected_text: row.expected_text,
+      origin: row.origin,
+      active: row.active,
+      expects_now: questionExpects(row, faqEvaluatedItemOf(row)).expect,
+      // Whether it passed and when it was measured come together.
+      last_result:
+        row.last_passed === null
+          ? null
+          : {
+              passed: row.last_passed,
+              outcome: row.last_outcome,
+              evaluated_at: iso(row.last_evaluated_at),
+              run_id: row.last_run_id,
+            },
+      created_at: iso(row.created_at),
+      updated_at: iso(row.updated_at),
+    },
+    "evaluation question",
+  );
+}
+
+export function toFaqEvaluationQuestionPage(
+  rows: readonly FaqEvaluationQuestionRow[],
+  page: number,
+  perPage: number,
+  total: number,
+): FaqEvaluationQuestionPage {
+  return parseOrFault(
+    FaqEvaluationQuestionPageSchema,
+    paginated(rows.map(toFaqEvaluationQuestion), page, perPage, total),
+    "evaluation question page",
   );
 }
 
