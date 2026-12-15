@@ -20,7 +20,8 @@
  *    and is handed over to `ai-requests.ts`.
  *  - `runFaqSweep`: sends again what got no answer, gives up after
  *    `FAQ_INDEX_MAX_ATTEMPTS`, erases the old text of the unanswered
- *    searches, and closes the requests that call a model at their deadline.
+ *    searches, closes the requests that call a model at their deadline, and
+ *    starts the triage of the searches that wait.
  *  - `resyncItem`, `resyncAll`: a person asks for a resend. A resend of a
  *    whole organization goes in two rounds: the items right away, and once
  *    more when the harness confirms the reconcile that came with them.
@@ -63,7 +64,12 @@ import { errors } from "@/shared/errors.js";
 import { logger } from "@/shared/logger.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
-import { applyAiResult, closeOverdueAiRequests, type AiResultOutcome } from "./ai-requests.js";
+import {
+  applyAiResult,
+  closeOverdueAiRequests,
+  startDueTriages,
+  type AiResultOutcome,
+} from "./ai-requests.js";
 import {
   faqCallerReason,
   requireFaqMinimum,
@@ -543,7 +549,7 @@ async function applyReconcileResult(result: KnowledgeResult): Promise<IndexResul
  * (`ai-requests.ts`), which closes its request and answers what became of
  * it: `applied`, `unknown` (nobody made that request), `already_closed` (a
  * repeated result, or one that came after the deadline) or `unhandled` (a
- * kind nothing handles yet, `ai.triage`). Nothing here logs such a result.
+ * kind nothing handles yet). Nothing here logs such a result.
  *
  * | Result                                  | Item afterwards         | Audit action            |
  * |-----------------------------------------|-------------------------|-------------------------|
@@ -661,6 +667,7 @@ export interface FaqSweepResult {
   failed: number;
   erased: number;
   ai_timed_out: number;
+  triage_started: number;
 }
 
 /**
@@ -678,15 +685,21 @@ export interface FaqSweepResult {
  *     `FAQ_INDEX_MAX_ATTEMPTS` times is marked `failed` with `timeout`. Any
  *     other gets a new request for what the item needs now, with one more
  *     attempt, put on the queue after the batch's commit.
+ *  4. Whatever `FAQ_INDEX_ENABLED` says: a triage is started for every
+ *     organization that has a search to send and none on its way
+ *     (`startDueTriages`, which does nothing with `FAQ_AI_ENABLED` off).
+ *     After the deadlines, so that an organization whose triage just ran out
+ *     gets its next one in the same run; last, so that what is sent to the
+ *     search copy never waits on it.
  *
  * Batches of `FAQ_SWEEP_BATCH_SIZE`, at most `FAQ_SWEEP_MAX_BATCHES` per
  * run, each its own transaction with the rows locked and the locked ones
  * skipped: two worker processes never send the same item.
  *
  * Returns how many requests were sent again (`resent`), how many items were
- * given up on (`failed`), how many searches lost their text (`erased`) and
- * how many requests that call a model were closed at their deadline
- * (`ai_timed_out`).
+ * given up on (`failed`), how many searches lost their text (`erased`), how
+ * many requests that call a model were closed at their deadline
+ * (`ai_timed_out`) and how many triages were started (`triage_started`).
  */
 export async function runFaqSweep(now: Date): Promise<FaqSweepResult> {
   const cfg = env();
@@ -709,7 +722,8 @@ export async function runFaqSweep(now: Date): Promise<FaqSweepResult> {
       if (done.seen < FAQ_SWEEP_BATCH_SIZE) break;
     }
   }
-  return { resent, failed, erased, ai_timed_out: aiTimedOut };
+  const triageStarted = await startDueTriages();
+  return { resent, failed, erased, ai_timed_out: aiTimedOut, triage_started: triageStarted };
 }
 
 // ----- Asking for a resend -----

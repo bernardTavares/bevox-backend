@@ -219,9 +219,10 @@ async function checkItemLimit(tx: FaqDbOrTx, organizationId: string): Promise<vo
 // ----- Reads -----
 
 /**
- * A page of the organization's items (most recently changed first) and how
- * many there are with the same filters. Without a `status` filter, archived
- * items are left out.
+ * A page of the organization's items and how many there are with the same
+ * filters. Without a `status` filter, archived items are left out. The order
+ * is `filters.sort`: the most recently changed first (`updated`, also when
+ * it is left out), or the most asked first (`asked`).
  */
 export async function listItems(
   organizationId: string,
@@ -279,7 +280,12 @@ export async function listCategories(organizationId: string, caller: FaqCaller):
   return listFaqCategories(getDb(), organizationId);
 }
 
-/** How many items are in each status, with a pending change, and pending in review. */
+/**
+ * How many items are in each status, with a pending change and pending in
+ * review; what the search copy waits for; the searches that wait; the
+ * candidate questions that came from use; and the items validated as
+ * consistent.
+ */
 export async function summarize(organizationId: string, caller: FaqCaller): Promise<FaqSummary> {
   requireFaqMinimum(caller, "read");
   checkOrganizationId(organizationId);

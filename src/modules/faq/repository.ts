@@ -3,7 +3,8 @@
  * import — flat-dist alias gate). Every query filters by `organization_id`,
  * but the ones of the sweep, which is the platform's and says so where it
  * reads (`lockDueFaqIndexItems`, `publishedFaqVersionsOf`,
- * `expireFaqUnanswered`, `expireFaqAiRequests`).
+ * `expireFaqUnanswered`, `expireFaqAiRequests`,
+ * `listFaqTriageDueOrganizations`).
  *
  * The functions take a database or transaction handle first: the service
  * runs every write inside one transaction, with the item row locked
@@ -26,7 +27,10 @@ import type {
   FaqIndexError,
   FaqIndexState,
   FaqItemStatus,
+  FaqListSort,
   FaqSource,
+  FaqTriageDiscardReason,
+  FaqUnansweredStatus,
   FaqValidationState,
   FaqVersionState,
 } from "./policy.js";
@@ -68,6 +72,9 @@ export interface FaqItemRow {
   /** The version the search copy holds, and since when. */
   indexed_version_id: string | null;
   indexed_at: Date | null;
+  /** How many times customers asked what the item asks, and when last. */
+  asked_count: number;
+  last_asked_at: Date | null;
 }
 
 export interface FaqVersionRow {
@@ -156,6 +163,8 @@ export interface FaqItemSummaryRow {
   revision: number;
   updated_at: Date;
   index_state: FaqIndexState;
+  asked_count: number;
+  last_asked_at: Date | null;
 }
 
 export interface FaqSummaryCounts {
@@ -171,6 +180,10 @@ export interface FaqSummaryCounts {
   index_failed: number;
   /** Searches that found nothing and still wait in the line. */
   unanswered_waiting: number;
+  /** Candidate questions that came from use: source `usage`, never published, not archived. */
+  usage_candidates: number;
+  /** Items not archived whose published version was validated with nothing to point out. */
+  validated: number;
 }
 
 export interface FaqListFilterValues {
@@ -179,6 +192,8 @@ export interface FaqListFilterValues {
   category?: string;
   source?: FaqSource;
   q?: string;
+  /** The order of the page; `updated` when absent. */
+  sort?: FaqListSort;
 }
 
 /** The fields of a version that a creation or a save writes. */
@@ -260,6 +275,8 @@ function toItemRow(row: unknown): FaqItemRow | null {
     index_error: textOrNull(r["index_error"]),
     indexed_version_id: textOrNull(r["indexed_version_id"]),
     indexed_at: asDateOrNull(r["indexed_at"]),
+    asked_count: Number(r["asked_count"]),
+    last_asked_at: asDateOrNull(r["last_asked_at"]),
   };
 }
 
@@ -339,13 +356,15 @@ function toSummaryRow(row: unknown): FaqItemSummaryRow {
     revision: Number(r["revision"]),
     updated_at: asDate(r["updated_at"]),
     index_state: String(r["index_state"]) as FaqIndexState,
+    asked_count: Number(r["asked_count"]),
+    last_asked_at: asDateOrNull(r["last_asked_at"]),
   };
 }
 
 const ITEM_SELECT = sql`id, organization_id, source, archived_at, archived_by_type, archived_by_id,
                         revision, created_by_type, created_by_id, created_at, updated_at,
                         index_state, index_request_id, index_requested_at, index_attempts,
-                        index_error, indexed_version_id, indexed_at`;
+                        index_error, indexed_version_id, indexed_at, asked_count, last_asked_at`;
 
 const VERSION_SELECT = sql`id, item_id, organization_id, number, state, question, question_key,
                            answer, category, keywords, sensitive, created_by_type, created_by_id,
@@ -374,6 +393,33 @@ function uuidArray(values: readonly string[]): SQL {
     values.map((value) => sql`${value}`),
     sql`, `,
   )}]::uuid[]`;
+}
+
+/**
+ * No version of the item was ever published. `alias` is the alias the
+ * statement gives `faq_items`. A version that was published keeps its
+ * `published_at` when it is superseded, so this is true of an item for good
+ * or never again.
+ */
+function neverPublished(alias: "i" | "c"): SQL {
+  const item = sql.raw(alias);
+  return sql`NOT EXISTS (SELECT 1 FROM faq_item_versions p
+                          WHERE p.item_id = ${item}.id
+                            AND p.organization_id = ${item}.organization_id
+                            AND p.published_at IS NOT NULL)`;
+}
+
+/**
+ * The order that puts an item's head version first among its versions `v`:
+ * the pending one; without one, the published one; without one, the one with
+ * the highest number.
+ */
+function headFirst(alias: "v" | "h"): SQL {
+  const version = sql.raw(alias);
+  return sql`CASE WHEN ${version}.state IN ('draft', 'in_review') THEN 0
+                  WHEN ${version}.state = 'published' THEN 1
+                  ELSE 2 END,
+             ${version}.number DESC`;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -708,10 +754,13 @@ export async function touchFaqItem(
  * policy's `itemStatus`, in SQL) and its head version (pending; else
  * published; else the highest number). The unique indexes allow at most one
  * published and one pending version per item, so the joins never multiply
- * rows.
+ * rows. With how much the item was asked, and what the last validation of
+ * its published version concluded.
  */
 function itemStates(organizationId: string): SQL {
   return sql`SELECT i.id, i.organization_id, i.source, i.revision, i.updated_at, i.index_state,
+                    i.asked_count, i.last_asked_at,
+                    pub.validation_state AS published_validation_state,
                     CASE WHEN i.archived_at IS NOT NULL THEN 'archived'
                          WHEN pub.id IS NOT NULL THEN 'published'
                          WHEN pen.id IS NOT NULL THEN pen.state
@@ -741,10 +790,14 @@ function itemStates(organizationId: string): SQL {
 }
 
 /**
- * A page of the organization's items, most recently changed first, and how
- * many there are in all with the same filters. Without a `status` filter,
- * archived items are left out. `q` matches the head version's question or
- * answer, case-insensitively, with `%`, `_` and `\` taken literally.
+ * A page of the organization's items and how many there are in all with the
+ * same filters. Without a `status` filter, archived items are left out. `q`
+ * matches the head version's question or answer, case-insensitively, with
+ * `%`, `_` and `\` taken literally.
+ *
+ * The order is `filters.sort`: `updated` (the default) puts the most
+ * recently changed first; `asked` the most asked first, then the most
+ * recently asked (an item nobody asked about last), then the id.
  */
 export async function listFaqItemsPage(
   db: FaqDbOrTx,
@@ -767,14 +820,18 @@ export async function listFaqItemsPage(
     );
   }
   const where = sql.join(conditions, sql` AND `);
+  const order =
+    filters.sort === "asked"
+      ? sql`s.asked_count DESC, s.last_asked_at DESC NULLS LAST, s.id`
+      : sql`s.updated_at DESC, s.id DESC`;
 
   const res = await db.execute(
     sql`SELECT s.id, s.organization_id, s.source, s.status, s.has_pending_change,
                s.pending_state, s.head_version_id, s.question, s.category, s.sensitive,
-               s.revision, s.updated_at, s.index_state
+               s.revision, s.updated_at, s.index_state, s.asked_count, s.last_asked_at
           FROM (${itemStates(organizationId)}) s
          WHERE ${where}
-         ORDER BY s.updated_at DESC, s.id DESC
+         ORDER BY ${order}
          LIMIT ${page.limit} OFFSET ${page.offset}`,
   );
   const counted = await db.execute(
@@ -821,7 +878,11 @@ export async function listFaqCategories(db: FaqDbOrTx, organizationId: string): 
  * have a pending change, how many items not archived have their pending
  * version in review (published or not), how many items (archived ones
  * included) await a result of the search copy or had their last request
- * fail, and how many unanswered searches still wait in the line.
+ * fail, and how many unanswered searches still wait in the line. Then what
+ * came from use and what was checked: how many candidate questions there are
+ * (source `usage`, never published, not archived), and how many items not
+ * archived have a published version whose last validation found nothing to
+ * point out.
  */
 export async function summarizeFaq(
   db: FaqDbOrTx,
@@ -836,9 +897,17 @@ export async function summarizeFaq(
                count(*) FILTER (WHERE s.pending_state = 'in_review')::int AS pending_in_review,
                count(*) FILTER (WHERE s.index_state = 'pending')::int AS index_pending,
                count(*) FILTER (WHERE s.index_state = 'failed')::int AS index_failed,
+               count(*) FILTER (WHERE s.status = 'published'
+                                  AND s.published_validation_state = 'consistent')::int
+                 AS validated,
                (SELECT count(*) FROM faq_unanswered u
                  WHERE u.organization_id = ${organizationId}
-                   AND u.status = 'waiting')::int AS unanswered_waiting
+                   AND u.status = 'waiting')::int AS unanswered_waiting,
+               (SELECT count(*) FROM faq_items c
+                 WHERE c.organization_id = ${organizationId}
+                   AND c.source = 'usage'
+                   AND c.archived_at IS NULL
+                   AND ${neverPublished("c")})::int AS usage_candidates
           FROM (${itemStates(organizationId)}) s`,
   );
   const r = (res.rows[0] ?? {}) as Raw;
@@ -852,6 +921,8 @@ export async function summarizeFaq(
     index_pending: Number(r["index_pending"] ?? 0),
     index_failed: Number(r["index_failed"] ?? 0),
     unanswered_waiting: Number(r["unanswered_waiting"] ?? 0),
+    usage_candidates: Number(r["usage_candidates"] ?? 0),
+    validated: Number(r["validated"] ?? 0),
   };
 }
 
@@ -1100,6 +1171,254 @@ export async function expireFaqUnanswered(db: FaqDbOrTx, before: Date, now: Date
   return Number((res.rows[0] as { n: number } | undefined)?.n ?? 0);
 }
 
+// ----- The triage of the unanswered searches -----
+//
+// A candidate is an item of source `usage` no version of which was ever
+// published, archived or not: a question customers asked that the
+// organization has not answered yet, or one it discarded. The three
+// statements that look for candidates share that condition.
+
+/** A search taken for its triage: its text is customer speech. */
+export interface FaqUnansweredTaken {
+  id: string;
+  query_text: string;
+  /** How many times its triage was tried, this one included. */
+  triage_attempts: number;
+}
+
+/** A candidate question as a triage is told about it. */
+export interface FaqTriageCandidateRow {
+  item_id: string;
+  question: string;
+}
+
+/**
+ * Up to `limit` organizations a triage can start for now: with a search that
+ * waits, has its text and was tried fewer than `maxAttempts` times; with no
+ * triage on the queue; and with fewer than `perWindow` triages in the last
+ * `windowSeconds`, by the database's clock. The one whose search waits
+ * longest comes first. Not of one organization: the sweep is the platform's.
+ * Nothing is locked here: each start takes its own organization's lock and
+ * checks again.
+ */
+export async function listFaqTriageDueOrganizations(
+  db: FaqDbOrTx,
+  v: { maxAttempts: number; perWindow: number; windowSeconds: number; limit: number },
+): Promise<string[]> {
+  const res = await db.execute(
+    sql`SELECT w.organization_id
+          FROM (SELECT organization_id, min(created_at) AS oldest
+                  FROM faq_unanswered
+                 WHERE status = 'waiting'
+                   AND query_text IS NOT NULL
+                   AND triage_attempts < ${v.maxAttempts}
+                 GROUP BY organization_id) w
+         WHERE NOT EXISTS (SELECT 1 FROM faq_ai_requests q
+                            WHERE q.organization_id = w.organization_id
+                              AND q.kind = 'triage'
+                              AND q.state = 'queued')
+           AND (SELECT count(*) FROM faq_ai_requests d
+                 WHERE d.organization_id = w.organization_id
+                   AND d.kind = 'triage'
+                   AND d.created_at > now() - make_interval(secs => ${v.windowSeconds}))
+               < ${v.perWindow}
+         ORDER BY w.oldest, w.organization_id
+         LIMIT ${v.limit}`,
+  );
+  return res.rows.map((row) => String((row as Raw)["organization_id"]));
+}
+
+/**
+ * Takes the organization's next search for its triage and counts the
+ * attempt, in one statement: among the ones that wait, have their text and
+ * were tried fewer than `maxAttempts` times, the one tried least, then the
+ * oldest. Its row is locked until the caller's transaction ends; a row
+ * another transaction holds is skipped. The search still waits, with its
+ * text. Returns null when there is none.
+ */
+export async function takeNextFaqUnanswered(
+  db: FaqDbOrTx,
+  organizationId: string,
+  maxAttempts: number,
+): Promise<FaqUnansweredTaken | null> {
+  if (!isFaqId(organizationId)) return null;
+  const res = await db.execute(
+    sql`WITH next AS (
+          SELECT id FROM faq_unanswered
+           WHERE organization_id = ${organizationId}
+             AND status = 'waiting'
+             AND query_text IS NOT NULL
+             AND triage_attempts < ${maxAttempts}
+           ORDER BY triage_attempts, created_at, id
+           LIMIT 1
+             FOR UPDATE SKIP LOCKED)
+        UPDATE faq_unanswered u
+           SET triage_attempts = u.triage_attempts + 1
+          FROM next
+         WHERE u.id = next.id AND u.status = 'waiting'
+     RETURNING u.id, u.query_text, u.triage_attempts`,
+  );
+  const row = res.rows[0] as Raw | undefined;
+  if (!row) return null;
+  return {
+    id: String(row["id"]),
+    query_text: String(row["query_text"]),
+    triage_attempts: Number(row["triage_attempts"]),
+  };
+}
+
+/**
+ * The organization's candidates, each with the question of its head version:
+ * the most asked first, then the most recently asked, at most `limit`.
+ */
+export async function listFaqTriageCandidates(
+  db: FaqDbOrTx,
+  organizationId: string,
+  limit: number,
+): Promise<FaqTriageCandidateRow[]> {
+  const res = await db.execute(
+    sql`SELECT i.id AS item_id, h.question
+          FROM faq_items i
+          JOIN LATERAL (
+            SELECT v.question
+              FROM faq_item_versions v
+             WHERE v.item_id = i.id AND v.organization_id = i.organization_id
+             ORDER BY ${headFirst("v")}
+             LIMIT 1
+          ) h ON true
+         WHERE i.organization_id = ${organizationId}
+           AND i.source = 'usage'
+           AND ${neverPublished("i")}
+         ORDER BY i.asked_count DESC, i.last_asked_at DESC NULLS LAST, i.id
+         LIMIT ${limit}`,
+  );
+  return res.rows.map((row) => {
+    const r = row as Raw;
+    return { item_id: String(r["item_id"]), question: String(r["question"]) };
+  });
+}
+
+/**
+ * Whether the item is a candidate of the organization. When it is, its row is
+ * locked until the caller's transaction ends, so that it stays one.
+ */
+export async function lockFaqTriageCandidate(
+  db: FaqDbOrTx,
+  organizationId: string,
+  itemId: string,
+): Promise<boolean> {
+  if (!isFaqId(organizationId) || !isFaqId(itemId)) return false;
+  const res = await db.execute(
+    sql`SELECT i.id
+          FROM faq_items i
+         WHERE i.organization_id = ${organizationId}
+           AND i.id = ${itemId}
+           AND i.source = 'usage'
+           AND ${neverPublished("i")}
+           FOR UPDATE OF i`,
+  );
+  return res.rows.length > 0;
+}
+
+/**
+ * The organization's candidate whose head version has this `question_key`,
+ * its row locked until the caller's transaction ends, or null. When several
+ * ask the same, one that is not archived comes before an archived one, then
+ * the most asked.
+ */
+export async function lockFaqTriageCandidateByKey(
+  db: FaqDbOrTx,
+  organizationId: string,
+  questionKey: string,
+): Promise<string | null> {
+  if (!isFaqId(organizationId)) return null;
+  const res = await db.execute(
+    sql`SELECT i.id
+          FROM faq_item_versions v
+          JOIN faq_items i ON i.id = v.item_id AND i.organization_id = v.organization_id
+         WHERE v.organization_id = ${organizationId}
+           AND v.question_key = ${questionKey}
+           AND i.source = 'usage'
+           AND ${neverPublished("i")}
+           AND v.id = (SELECT h.id FROM faq_item_versions h
+                        WHERE h.item_id = i.id AND h.organization_id = i.organization_id
+                        ORDER BY ${headFirst("h")}
+                        LIMIT 1)
+         ORDER BY (i.archived_at IS NOT NULL), i.asked_count DESC, i.id
+         LIMIT 1
+           FOR UPDATE OF i`,
+  );
+  const row = res.rows[0] as Raw | undefined;
+  return row ? String(row["id"]) : null;
+}
+
+/**
+ * Counts one more asking of the item, now. Not a content write: the item's
+ * `revision` and `updated_at` are left alone, so a caller's `base_revision`
+ * stays valid and the list keeps its order by the last change.
+ */
+export async function countFaqItemAsked(
+  db: FaqDbOrTx,
+  organizationId: string,
+  itemId: string,
+): Promise<void> {
+  await db.execute(
+    sql`UPDATE faq_items
+           SET asked_count = asked_count + 1, last_asked_at = now()
+         WHERE organization_id = ${organizationId} AND id = ${itemId}`,
+  );
+}
+
+/**
+ * Whether the organization's search still waits. When it does, its row is
+ * locked until the caller's transaction ends: nothing else takes it out of
+ * `waiting` meanwhile.
+ */
+export async function lockWaitingFaqUnanswered(
+  db: FaqDbOrTx,
+  organizationId: string,
+  unansweredId: string,
+): Promise<boolean> {
+  if (!isFaqId(organizationId) || !isFaqId(unansweredId)) return false;
+  const res = await db.execute(
+    sql`SELECT id FROM faq_unanswered
+         WHERE organization_id = ${organizationId}
+           AND id = ${unansweredId}
+           AND status = 'waiting'
+           FOR UPDATE`,
+  );
+  return res.rows.length > 0;
+}
+
+/**
+ * Records what the triage decided about a search, in one statement: its new
+ * status, the candidate it matched or created, the reason of a discard, and
+ * its text erased, with when. Only a search that still waits is changed.
+ * Returns whether one was.
+ */
+export async function closeFaqUnanswered(
+  db: FaqDbOrTx,
+  v: {
+    organizationId: string;
+    unansweredId: string;
+    /** What a triage can make of a search; `expired` is the sweep's. */
+    status: Exclude<FaqUnansweredStatus, "waiting" | "expired">;
+    itemId: string | null;
+    discardReason: FaqTriageDiscardReason | null;
+  },
+): Promise<boolean> {
+  const res = await db.execute(
+    sql`UPDATE faq_unanswered
+           SET status = ${v.status}, query_text = NULL, text_erased_at = now(),
+               item_id = ${v.itemId}, discard_reason = ${v.discardReason}
+         WHERE organization_id = ${v.organizationId}
+           AND id = ${v.unansweredId}
+           AND status = 'waiting'
+     RETURNING id`,
+  );
+  return res.rows.length > 0;
+}
+
 // ----- Requests that call a language model -----
 //
 // One row of `faq_ai_requests` per request put on the knowledge requests
@@ -1166,6 +1485,20 @@ export async function insertFaqAiRequest(
   const row = toAiRequestRow(res.rows[0]);
   if (!row) throw errors.internal("faq: the request that was inserted did not come back");
   return row;
+}
+
+/** Whether the organization has a request of the kind that is still on the queue. */
+export async function hasQueuedFaqAiRequest(
+  db: FaqDbOrTx,
+  organizationId: string,
+  kind: FaqAiKind,
+): Promise<boolean> {
+  const res = await db.execute(
+    sql`SELECT 1 AS ok FROM faq_ai_requests
+         WHERE organization_id = ${organizationId} AND kind = ${kind} AND state = 'queued'
+         LIMIT 1`,
+  );
+  return res.rows.length > 0;
 }
 
 /** The organization's request with this id, or null. */

@@ -275,6 +275,19 @@ describe("faqListQuerySchema", () => {
   it("leaves page and per_page to the pagination schema", () => {
     expect(faqListQuerySchema.parse({ page: "2", per_page: "10" })).toEqual({});
   });
+
+  it("sort: by the last change or by the askings, and nothing else", () => {
+    expect(faqListQuerySchema.parse({ sort: "updated" })).toEqual({ sort: "updated" });
+    expect(faqListQuerySchema.parse({ sort: "asked", source: "usage" })).toEqual({
+      sort: "asked",
+      source: "usage",
+    });
+    // Left out, the list keeps the order it always had: nothing is filled in.
+    expect(faqListQuerySchema.parse({ source: "usage" })).toEqual({ source: "usage" });
+    for (const sort of ["created", "asked_count", "ASKED", "", "-asked"]) {
+      expect(parses(faqListQuerySchema, { sort }), sort).toBe(false);
+    }
+  });
 });
 
 describe("checkFaqInput", () => {
@@ -345,6 +358,8 @@ function itemRow(overrides: Partial<FaqItemRow> = {}): FaqItemRow {
     index_error: null,
     indexed_version_id: null,
     indexed_at: null,
+    asked_count: 0,
+    last_asked_at: null,
     ...overrides,
   };
 }
@@ -453,6 +468,26 @@ describe("faqItemStateOf and toFaqItem", () => {
       indexed_at: null,
       error: null,
     });
+  });
+
+  it("shows how many times customers asked it, and when last", () => {
+    // An item nobody asked about.
+    expect(toFaqItem(view)).toMatchObject({ asked_count: 0, last_asked_at: null });
+
+    const asked = toFaqItem({
+      ...view,
+      item: itemRow({ source: "usage", asked_count: 12, last_asked_at: new Date(ISO) }),
+    });
+    expect(asked).toMatchObject({ source: "usage", asked_count: 12, last_asked_at: ISO });
+    expect(
+      toFaqItem({
+        ...view,
+        item: asText(itemRow({ asked_count: 12, last_asked_at: new Date(ISO) })),
+      }).last_asked_at,
+    ).toBe(ISO);
+
+    const bad: FaqItemView = { ...view, item: itemRow({ asked_count: 1.5 }) };
+    expect(thrown(() => toFaqItem(bad))?.code).toBe("INTERNAL");
   });
 
   it("shows where the item stands in the search copy, and nothing of the request", () => {
@@ -577,6 +612,8 @@ describe("toFaqItemSummary and toFaqItemPage", () => {
     revision: 2,
     updated_at: new Date(ISO),
     index_state: "pending",
+    asked_count: 0,
+    last_asked_at: null,
   };
 
   it("leaves the declared fields only", () => {
@@ -593,8 +630,30 @@ describe("toFaqItemSummary and toFaqItemPage", () => {
       category: null,
       sensitive: true,
       index_state: "pending",
+      asked_count: 0,
+      last_asked_at: null,
     });
     expect(toFaqItemSummary(asText(row))).toEqual(toFaqItemSummary(row));
+  });
+
+  it("a candidate that came from use shows its askings", () => {
+    const candidate: FaqItemSummaryRow = {
+      ...row,
+      source: "usage",
+      status: "in_review",
+      pending_state: "in_review",
+      asked_count: 7,
+      last_asked_at: new Date(ISO),
+    };
+    expect(toFaqItemSummary(candidate)).toMatchObject({
+      source: "usage",
+      status: "in_review",
+      asked_count: 7,
+      last_asked_at: ISO,
+    });
+    expect(toFaqItemSummary(asText(candidate)).last_asked_at).toBe(ISO);
+    const bad = { ...candidate, asked_count: "7" } as unknown as FaqItemSummaryRow;
+    expect(thrown(() => toFaqItemSummary(bad))?.code).toBe("INTERNAL");
   });
 
   it("wraps the page in the paginated envelope", () => {
@@ -633,10 +692,14 @@ describe("toFaqVersionList, toFaqCategories, toFaqSummary", () => {
       index_pending: 3,
       index_failed: 1,
       unanswered_waiting: 5,
+      usage_candidates: 2,
+      validated: 1,
     };
     expect(toFaqSummary(counts)).toEqual(counts);
     expect(thrown(() => toFaqSummary({ ...counts, draft: 1.5 }))?.code).toBe("INTERNAL");
     expect(thrown(() => toFaqSummary({ ...counts, index_failed: 0.5 }))?.code).toBe("INTERNAL");
+    expect(thrown(() => toFaqSummary({ ...counts, usage_candidates: 0.5 }))?.code).toBe("INTERNAL");
+    expect(thrown(() => toFaqSummary({ ...counts, validated: Number.NaN }))?.code).toBe("INTERNAL");
   });
 });
 

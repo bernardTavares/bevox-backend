@@ -10,8 +10,9 @@
  *  - `faqItemPatchSchema`: a save, with `base_revision` and at least one
  *    field; `answer: null` and `category: null` clear the field.
  *  - `faqBaseRevisionSchema`: the body of a transition, `{ base_revision }`.
- *  - `faqListQuerySchema`: the list's filters (not strict: `page` and
- *    `per_page` sit next to them and go through the pagination schema).
+ *  - `faqListQuerySchema`: the list's filters and its order (not strict:
+ *    `page` and `per_page` sit next to them and go through the pagination
+ *    schema).
  *  - `faqImportSchema`: an import, a CSV text or a list of items (each
  *    line is judged in `import.ts` with `faqItemCreateSchema`).
  *  - `faqBulkSchema`: a bulk action, 1 to 500 items with their
@@ -67,6 +68,8 @@ const INDEX_ERRORS = [
 ] as const;
 const VALIDATION_STATES = ["consistent", "findings"] as const;
 const FINDING_TYPES = ["contradiction", "overlap", "ambiguity"] as const;
+const LIST_SORTS = ["updated", "asked"] as const;
+// The kinds a person asks for. A triage, which the system opens, is not shown.
 const AI_KINDS = ["suggest_answer", "validate"] as const;
 const AI_STATES = ["queued", "done", "failed"] as const;
 const AI_ERRORS = [
@@ -129,13 +132,18 @@ export type FaqItemPatch = Omit<FaqItemPatchRequest, "base_revision">;
 export const faqBaseRevisionSchema = z.strictObject({ base_revision: baseRevisionField });
 export type FaqBaseRevisionRequest = z.infer<typeof faqBaseRevisionSchema>;
 
-/** Not strict: `page` and `per_page` sit next to the filters. */
+/**
+ * Not strict: `page` and `per_page` sit next to the filters. `sort` is the
+ * order of the page: `updated` (the most recently changed first) when it is
+ * left out, or `asked` (the most asked first).
+ */
 export const faqListQuerySchema = z.object({
   status: z.enum(ITEM_STATUSES).optional(),
   pending_state: z.enum(PENDING_STATES).optional(),
   category: categoryField.optional(),
   source: z.enum(SOURCES).optional(),
   q: text(FAQ_QUERY_MAX).optional(),
+  sort: z.enum(LIST_SORTS).optional(),
 });
 export type FaqListFilters = z.infer<typeof faqListQuerySchema>;
 
@@ -282,6 +290,9 @@ export const FaqItemSchema = z.strictObject({
   published: FaqVersionSchema.nullable(),
   pending: FaqVersionSchema.nullable(),
   index: FaqItemIndexSchema,
+  /** How many times customers asked what the item asks, and when last. */
+  asked_count: z.number().int(),
+  last_asked_at: isoDate.nullable(),
   archived_at: isoDate.nullable(),
   created_at: isoDate,
   updated_at: isoDate,
@@ -301,6 +312,8 @@ export const FaqItemSummarySchema = z.strictObject({
   category: z.string().nullable(),
   sensitive: z.boolean(),
   index_state: z.enum(INDEX_STATES),
+  asked_count: z.number().int(),
+  last_asked_at: isoDate.nullable(),
 });
 export type FaqItemSummary = z.infer<typeof FaqItemSummarySchema>;
 
@@ -331,6 +344,10 @@ export const FaqSummarySchema = z.strictObject({
   index_pending: z.number().int(),
   index_failed: z.number().int(),
   unanswered_waiting: z.number().int(),
+  /** Candidate questions that came from use: never published, not archived. */
+  usage_candidates: z.number().int(),
+  /** Items whose published version was validated with nothing to point out. */
+  validated: z.number().int(),
 });
 export type FaqSummary = z.infer<typeof FaqSummarySchema>;
 
@@ -531,7 +548,7 @@ function aiResultOf(row: FaqAiRequestRow): unknown {
         "validation",
       );
     default:
-      // A kind this version does not show.
+      // A kind no answer shows: a triage, which the system opens.
       throw errors.internal("faq: unexpected ai request shape");
   }
 }
@@ -587,6 +604,8 @@ export function toFaqItem(view: FaqItemView): FaqItem {
         indexed_at: iso(view.item.indexed_at),
         error: view.item.index_error,
       },
+      asked_count: view.item.asked_count,
+      last_asked_at: iso(view.item.last_asked_at),
       archived_at: iso(view.item.archived_at),
       created_at: iso(view.item.created_at),
       updated_at: iso(view.item.updated_at),
@@ -611,6 +630,8 @@ export function toFaqItemSummary(row: FaqItemSummaryRow): FaqItemSummary {
       category: row.category,
       sensitive: row.sensitive,
       index_state: row.index_state,
+      asked_count: row.asked_count,
+      last_asked_at: iso(row.last_asked_at),
     },
     "item summary",
   );
@@ -695,6 +716,8 @@ export function toFaqSummary(counts: FaqSummaryCounts): FaqSummary {
       index_pending: counts.index_pending,
       index_failed: counts.index_failed,
       unanswered_waiting: counts.unanswered_waiting,
+      usage_candidates: counts.usage_candidates,
+      validated: counts.validated,
     },
     "summary",
   );

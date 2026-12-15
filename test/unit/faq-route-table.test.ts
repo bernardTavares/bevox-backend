@@ -171,6 +171,8 @@ function view(): FaqItemView {
       index_error: null,
       indexed_version_id: null,
       indexed_at: null,
+      asked_count: 0,
+      last_asked_at: null,
     },
     published: null,
     pending: draft,
@@ -404,6 +406,16 @@ describe("the item routes", () => {
     expect(svc.resyncItem).not.toHaveBeenCalled();
   });
 
+  it("the item an answer shows carries how much it was asked", async () => {
+    const asked = view();
+    asked.item.source = "usage";
+    asked.item.asked_count = 3;
+    asked.item.last_asked_at = new Date(ISO);
+    svc.getItem.mockResolvedValue(asked);
+    const res = await route("GET", "/items/:item_id").handle(ctx({ params: { item_id: ITEM } }));
+    expect(res.body).toMatchObject({ source: "usage", asked_count: 3, last_asked_at: ISO });
+  });
+
   it("the item an answer shows carries its place in the search copy", async () => {
     const indexed = view();
     indexed.item.index_state = "failed";
@@ -457,6 +469,57 @@ describe("the list", () => {
     expect(err).toBeInstanceOf(ZodError);
     expect(svc.listItems).not.toHaveBeenCalled();
   });
+
+  it("passes the order asked for next to the filters, and none when none is asked", async () => {
+    svc.listItems.mockResolvedValue({ rows: [], total: 0 });
+    await route("GET", "/items").handle(ctx({ query: { source: "usage", sort: "asked" } }));
+    expect(svc.listItems).toHaveBeenLastCalledWith(
+      ORG,
+      { source: "usage", sort: "asked" },
+      1,
+      20,
+      CALLER,
+    );
+    await route("GET", "/items").handle(ctx({ query: { sort: "updated" } }));
+    expect(svc.listItems).toHaveBeenLastCalledWith(ORG, { sort: "updated" }, 1, 20, CALLER);
+    await route("GET", "/items").handle(ctx({ query: { source: "usage" } }));
+    expect(svc.listItems).toHaveBeenLastCalledWith(ORG, { source: "usage" }, 1, 20, CALLER);
+  });
+
+  it("refuses an order it does not know", async () => {
+    const err = await thrown(route("GET", "/items").handle(ctx({ query: { sort: "newest" } })));
+    expect(err).toBeInstanceOf(ZodError);
+    expect(svc.listItems).not.toHaveBeenCalled();
+  });
+
+  it("each line of the page shows how much the item was asked", async () => {
+    svc.listItems.mockResolvedValue({
+      rows: [
+        {
+          id: ITEM,
+          organization_id: ORG,
+          source: "usage",
+          status: "in_review",
+          has_pending_change: false,
+          pending_state: "in_review",
+          head_version_id: V1,
+          question: "Do you accept cards?",
+          category: null,
+          sensitive: false,
+          revision: 1,
+          updated_at: new Date(ISO),
+          index_state: "not_indexed",
+          asked_count: 7,
+          last_asked_at: new Date(ISO),
+        },
+      ],
+      total: 1,
+    });
+    const res = await route("GET", "/items").handle(ctx({ query: { sort: "asked" } }));
+    expect((res.body as { data: unknown[] }).data).toEqual([
+      expect.objectContaining({ source: "usage", asked_count: 7, last_asked_at: ISO }),
+    ]);
+  });
 });
 
 describe("import, bulk, categories and summary", () => {
@@ -505,6 +568,8 @@ describe("import, bulk, categories and summary", () => {
       index_pending: 2,
       index_failed: 1,
       unanswered_waiting: 3,
+      usage_candidates: 4,
+      validated: 2,
     });
     expect(await route("GET", "/categories").handle(ctx())).toEqual({
       status: 200,
@@ -519,6 +584,8 @@ describe("import, bulk, categories and summary", () => {
       index_pending: 2,
       index_failed: 1,
       unanswered_waiting: 3,
+      usage_candidates: 4,
+      validated: 2,
     });
     expect(svc.summarize).toHaveBeenCalledWith(ORG, CALLER);
   });

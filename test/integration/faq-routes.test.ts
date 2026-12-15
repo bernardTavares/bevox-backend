@@ -820,6 +820,8 @@ describe("reads", () => {
       index_pending: 1,
       index_failed: 0,
       unanswered_waiting: 0,
+      usage_candidates: 0,
+      validated: 0,
     });
 
     const rows = (await call("GET", faqUrl(org, "/items?status=published"), me)).json() as PageBody;

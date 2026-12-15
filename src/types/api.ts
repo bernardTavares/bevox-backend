@@ -6767,9 +6767,11 @@ export interface paths {
         };
         /**
          * List the FAQ items (paginated)
-         * @description The organization's items, most recently changed first, each with its status and the
-         *     fields of its head version (the pending version; without one, the published one).
-         *     Without `status`, archived items are left out.
+         * @description The organization's items, each with its status and the fields of its head version (the
+         *     pending version; without one, the published one). Without `status`, archived items are
+         *     left out. The most recently changed come first, or the most asked with `sort=asked`.
+         *     The candidate questions that came from use are the items of `source=usage`; the ones a
+         *     person discarded are the archived ones (`status=archived`).
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, the person only when it was given the `faq`
          *     module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -6786,9 +6788,20 @@ export interface paths {
                     pending_state?: "draft" | "in_review";
                     /** @description Only the items whose head version has this category. */
                     category?: string;
+                    /**
+                     * @description Only the items that came this way. `usage`: the questions customers asked that the
+                     *     AI found no answer for.
+                     */
                     source?: "form" | "import" | "usage" | "preset";
                     /** @description Part of the question or the answer of the head version, case-insensitive. */
                     q?: string;
+                    /**
+                     * @description The order of the page. `updated`: the most recently changed first. `asked`: the most
+                     *     asked first (`asked_count`), then the most recently asked (`last_asked_at`, an item
+                     *     nobody asked about last), then the `id`. With `source=usage` it lists the candidate
+                     *     questions that came from use by how much customers ask them.
+                     */
+                    sort?: "updated" | "asked";
                     page?: number;
                     per_page?: number;
                 };
@@ -8142,7 +8155,9 @@ export interface paths {
         /**
          * Count the FAQ items
          * @description How many items are in each status, how many have a pending change, and how many pending
-         *     changes are in review.
+         *     changes are in review; what the search copy waits for; how many searches that found
+         *     nothing wait; how many candidate questions came from use; and how many items were
+         *     validated as consistent.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, the person only when it was given the `faq`
          *     module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -8562,9 +8577,11 @@ export interface paths {
         };
         /**
          * List the FAQ items (paginated)
-         * @description The organization's items, most recently changed first, each with its status and the
-         *     fields of its head version (the pending version; without one, the published one).
-         *     Without `status`, archived items are left out.
+         * @description The organization's items, each with its status and the fields of its head version (the
+         *     pending version; without one, the published one). Without `status`, archived items are
+         *     left out. The most recently changed come first, or the most asked with `sort=asked`.
+         *     The candidate questions that came from use are the items of `source=usage`; the ones a
+         *     person discarded are the archived ones (`status=archived`).
          *     Who may call: any staff role. An organization that does not exist or is deleted answers
          *     404; a disabled organization is read as any other.
          */
@@ -8577,9 +8594,20 @@ export interface paths {
                     pending_state?: "draft" | "in_review";
                     /** @description Only the items whose head version has this category. */
                     category?: string;
+                    /**
+                     * @description Only the items that came this way. `usage`: the questions customers asked that the
+                     *     AI found no answer for.
+                     */
                     source?: "form" | "import" | "usage" | "preset";
                     /** @description Part of the question or the answer of the head version, case-insensitive. */
                     q?: string;
+                    /**
+                     * @description The order of the page. `updated`: the most recently changed first. `asked`: the most
+                     *     asked first (`asked_count`), then the most recently asked (`last_asked_at`, an item
+                     *     nobody asked about last), then the `id`. With `source=usage` it lists the candidate
+                     *     questions that came from use by how much customers ask them.
+                     */
+                    sort?: "updated" | "asked";
                     page?: number;
                     per_page?: number;
                 };
@@ -9798,7 +9826,9 @@ export interface paths {
         /**
          * Count the FAQ items
          * @description How many items are in each status, how many have a pending change, and how many pending
-         *     changes are in review.
+         *     changes are in review; what the search copy waits for; how many searches that found
+         *     nothing wait; how many candidate questions came from use; and how many items were
+         *     validated as consistent.
          *     Who may call: any staff role. An organization that does not exist or is deleted answers
          *     404; a disabled organization is read as any other.
          */
@@ -11668,7 +11698,11 @@ export interface components {
          *     latest. `revision` goes up by one on every write to the item: a write
          *     sends it back as `base_revision`. `index` says where the item stands
          *     in the search copy the AI uses; it changes without a change of
-         *     `revision` or of `updated_at`.
+         *     `revision` or of `updated_at`. So do `asked_count` and
+         *     `last_asked_at`, which say how much customers asked what the item
+         *     asks. An item of `source` `usage` that was never published is a
+         *     candidate question that came from use; archived, it is one a person
+         *     discarded, and it is still counted.
          */
         FaqItem: {
             /** Format: uuid */
@@ -11690,6 +11724,17 @@ export interface components {
             /** @description The change waiting to be published; null when there is none. */
             pending: components["schemas"]["FaqVersion"] | null;
             index: components["schemas"]["FaqItemIndex"];
+            /**
+             * @description How many times customers asked what the item asks, counted from
+             *     the searches of the AI that found nothing. Zero for an item
+             *     nobody asked about.
+             */
+            asked_count: number;
+            /**
+             * Format: date-time
+             * @description When it was last asked; null when it never was.
+             */
+            last_asked_at: string | null;
             /** Format: date-time */
             archived_at: string | null;
             /** Format: date-time */
@@ -11736,9 +11781,10 @@ export interface components {
             error: "invalid_payload" | "embedding_failed" | "store_failed" | "internal" | "timeout" | "superseded" | null;
         };
         /**
-         * @description One line of the FAQ list, with the fields of the item's head version
-         *     and the item's state in the search copy (`index_state`, as
-         *     `FaqItemIndex.state`).
+         * @description One line of the FAQ list, with the fields of the item's head version,
+         *     the item's state in the search copy (`index_state`, as
+         *     `FaqItemIndex.state`) and how much customers asked what it asks
+         *     (`asked_count`, `last_asked_at`, as on `FaqItem`).
          */
         FaqItemSummary: {
             /** Format: uuid */
@@ -11760,6 +11806,13 @@ export interface components {
             sensitive: boolean;
             /** @enum {string} */
             index_state: "not_indexed" | "pending" | "indexed" | "failed";
+            /** @description How many times customers asked what the item asks. */
+            asked_count: number;
+            /**
+             * Format: date-time
+             * @description When it was last asked; null when it never was.
+             */
+            last_asked_at: string | null;
         };
         FaqItemPage: {
             data: components["schemas"]["FaqItemSummary"][];
@@ -11784,7 +11837,12 @@ export interface components {
          *     search copy: how many items, archived ones included, wait for its
          *     answer (`index_pending`) and how many had their last request fail
          *     (`index_failed`). And how many searches of the AI that found nothing
-         *     still wait in the line (`unanswered_waiting`).
+         *     still wait in the line (`unanswered_waiting`). Then what came from
+         *     use and what was checked: how many candidate questions there are,
+         *     that is items of `source` `usage` that were never published and are
+         *     not archived (`usage_candidates`), and how many items that are not
+         *     archived have a published version whose last validation found
+         *     nothing to point out (`validated`).
          */
         FaqSummary: {
             draft: number;
@@ -11796,6 +11854,8 @@ export interface components {
             index_pending: number;
             index_failed: number;
             unanswered_waiting: number;
+            usage_candidates: number;
+            validated: number;
         };
         /**
          * @description A new FAQ item. Every text is trimmed before it is measured and

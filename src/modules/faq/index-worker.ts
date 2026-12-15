@@ -11,7 +11,8 @@
  *    awaits, or already closed, completes its job too.
  *  - the sweep (`bevox.faq.sweep`, one schedule with a fixed id, every 60
  *    seconds): `runFaqSweep`, which also closes the requests that call a
- *    model at their deadline.
+ *    model at their deadline and starts the triage of the searches that
+ *    found nothing.
  *
  * An unexpected error (the database is down) fails the job, so the queue
  * tries it again. The error that leaves a handler is a new one that carries
@@ -72,10 +73,16 @@ export async function handleFaqSweep(): Promise<void> {
     log.error(fields, "faq: the sweep failed; the next run tries again");
     throw errors.internal(`faq: the sweep failed (${summary(fields)})`);
   }
-  if (result.resent > 0 || result.failed > 0 || result.erased > 0 || result.ai_timed_out > 0) {
+  if (
+    result.resent > 0 ||
+    result.failed > 0 ||
+    result.erased > 0 ||
+    result.ai_timed_out > 0 ||
+    result.triage_started > 0
+  ) {
     log.info(
       result,
-      "faq: the sweep sent requests again, gave up on some, erased old text or closed requests at their deadline",
+      "faq: the sweep sent requests again, gave up on some, erased old text, closed requests at their deadline or started triages",
     );
     return;
   }

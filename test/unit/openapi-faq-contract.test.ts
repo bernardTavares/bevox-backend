@@ -13,6 +13,9 @@
  *  - the two requests that call a language model answer 202, take no reason
  *    from the staff (the same body component on both sides) and declare
  *    their refusals: the limit with `Retry-After`, turned off, the queue down;
+ *  - what came from use: the list takes `sort` on both sides, an item and a
+ *    line of the list show how much they were asked, the summary counts the
+ *    candidates and the validated items, and a request never shows a triage;
  *  - compile time: the zod wire formats of src/modules/faq/schemas.ts and the
  *    contract's components describe the same types.
  *
@@ -33,11 +36,12 @@ import type {
   KnowledgeUsage,
 } from "@/integration/knowledge-messages.schema.js";
 import type {
+  FaqAiAskedKind,
   FaqAiErrorCode,
-  FaqAiKind,
   FaqAiState,
   FaqIndexError,
   FaqIndexState,
+  FaqListSort,
   FaqValidationState,
 } from "@/modules/faq/policy.js";
 import { FAQ_ROUTES, FAQ_STAFF_ROUTES, type FaqRoute } from "@/modules/faq/route-table.js";
@@ -60,6 +64,7 @@ import type {
   faqItemPatchSchema,
   FaqItemSchema,
   FaqItemSummarySchema,
+  faqListQuerySchema,
   FaqResyncAllResultSchema,
   faqResyncSchema,
   FaqSummarySchema,
@@ -69,7 +74,7 @@ import type {
   FaqVersionValidationSchema,
 } from "@/modules/faq/schemas.js";
 import type { staffReasonSchema } from "@/modules/organizations/staff.schemas.js";
-import type { components } from "@/types/api.js";
+import type { components, paths } from "@/types/api.js";
 
 const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
 const yaml = readFileSync(resolve(root, "openapi/bevox-backend-v1.yaml"), "utf8");
@@ -406,6 +411,64 @@ describe("openapi contract — FAQ routes", () => {
     expect(component).toMatch(/^ {8}validation:[\s\S]*- type: "null"/m);
   });
 
+  /** The text of one component, from its line to the next one. */
+  function componentBlock(name: string): string {
+    const start = yamlLines.findIndex((line) => line === `    ${name}:`);
+    expect(start, name).toBeGreaterThan(-1);
+    const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
+    return yamlLines.slice(start, end).join("\n");
+  }
+
+  it("the list takes sort on both sides: updated by default, or asked", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}/items`, "GET") ?? "";
+      expect(operation, prefix).toMatch(
+        /^ {8}- name: sort\n {10}in: query\n {10}required: false\n {10}description: \|\n(?: {12}.*\n)+ {10}schema:\n {12}type: string\n {12}enum: \[updated, asked\]\n {12}default: updated$/m,
+      );
+      // What each order is, and what selects the candidates that came from use.
+      expect(operation, prefix).toContain("`asked_count`");
+      expect(operation, prefix).toContain("`source=usage`");
+    }
+  });
+
+  it("an item and a line of the list show how much they were asked", () => {
+    for (const name of ["FaqItem", "FaqItemSummary"]) {
+      const component = componentBlock(name);
+      expect(component, name).toMatch(/^ {8}- asked_count$/m);
+      expect(component, name).toMatch(/^ {8}- last_asked_at$/m);
+      expect(component, name).toMatch(/^ {8}asked_count:\n {10}type: integer\n {10}minimum: 0$/m);
+      expect(component, name).toMatch(
+        /^ {8}last_asked_at:\n {10}type: \[string, "null"\]\n {10}format: date-time$/m,
+      );
+    }
+    // Counting an asking is not a write to the item.
+    expect(componentBlock("FaqItem")).toMatch(
+      /without a change of\s+`revision` or of `updated_at`/,
+    );
+  });
+
+  it("the summary counts the candidates that came from use and the validated items", () => {
+    const component = componentBlock("FaqSummary");
+    for (const field of ["usage_candidates", "validated"]) {
+      expect(component, field).toMatch(new RegExp(`^ {8}- ${field}$`, "m"));
+      expect(component, field).toMatch(
+        new RegExp(`^ {8}${field}: \\{ type: integer, minimum: 0 \\}$`, "m"),
+      );
+      expect(component, field).toContain(`(\`${field}\`)`);
+    }
+  });
+
+  it("a request never shows a triage: the kinds are the two a person asks for", () => {
+    const component = componentBlock("FaqAiRequest");
+    expect(component).toMatch(
+      /^ {8}kind:\n {10}type: string\n {10}enum: \[suggest_answer, validate\]$/m,
+    );
+    expect(component).not.toContain("triage");
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      expect(pathBlock(`${prefix}/ai/requests/{request_id}`) ?? "", prefix).not.toContain("triage");
+    }
+  });
+
   it("documents knowledge_gaps as an optional field of the /complete callback", () => {
     const start = yamlLines.findIndex((line) => line === "    ExecutionCompleteCallback:");
     const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
@@ -438,6 +501,11 @@ describe("openapi contract — FAQ routes", () => {
     }
     expect(types).toContain("FaqAiRequest");
     expect(types).toContain("FaqVersionValidation");
+    expect(types).toContain("asked_count: number;");
+    expect(types).toContain("last_asked_at: string | null;");
+    expect(types).toContain("usage_candidates: number;");
+    expect(types).toContain("validated: number;");
+    expect(types).toContain('sort?: "updated" | "asked";');
   });
 });
 
@@ -465,6 +533,15 @@ type WithReason<T> = T extends unknown ? T & { reason: string } : never;
  */
 type ImportEnvelope<T> = T extends { items: unknown } ? Omit<T, "items"> & { items: unknown[] } : T;
 type ImportEntry<T> = T extends { items: readonly (infer E)[] } ? E : never;
+
+/** The query of the list as the contract declares it, without the page. */
+type OrganizationListQuery = NonNullable<
+  paths["/api/v1/organizations/{organization_id}/faq/items"]["get"]["parameters"]["query"]
+>;
+type StaffListQuery = NonNullable<
+  paths["/api/v1/staff/organizations/{organization_id}/faq/items"]["get"]["parameters"]["query"]
+>;
+type ListFilters<T> = Omit<T, "page" | "per_page">;
 
 type CreateInput = z.input<typeof faqItemCreateSchema>;
 type ImportInput = z.input<typeof faqImportSchema>;
@@ -526,11 +603,17 @@ export type FaqContractAssertions = [
   Expect<KnowledgeIndexErrorCode extends FaqIndexError ? true : false>,
   // What the module records about a request that calls a model is what an
   // answer can show; every code the harness can fail one with is among them.
-  Expect<Same<Api["FaqAiRequest"]["kind"], FaqAiKind>>,
+  // Only the kinds a person asks for: a triage is never shown.
+  Expect<Same<Api["FaqAiRequest"]["kind"], FaqAiAskedKind>>,
   Expect<Same<Api["FaqAiRequest"]["state"], FaqAiState>>,
   Expect<Same<NonNullable<Api["FaqAiRequest"]["error_code"]>, FaqAiErrorCode>>,
   Expect<KnowledgeResultErrorCode extends FaqAiErrorCode ? true : false>,
   Expect<Same<Api["FaqVersionValidation"]["state"], FaqValidationState>>,
+
+  // The query of the list, on both sides: the filters and the order.
+  Expect<Same<ListFilters<OrganizationListQuery>, ListFilters<z.input<typeof faqListQuerySchema>>>>,
+  Expect<Same<ListFilters<StaffListQuery>, ListFilters<z.input<typeof faqListQuerySchema>>>>,
+  Expect<Same<NonNullable<OrganizationListQuery["sort"]>, FaqListSort>>,
   // What the harness answers is what the routes show: a result the contract
   // of the harness accepts fits the backend's own format, field by field.
   Expect<AiSuggestAnswerResult extends Api["FaqAiSuggestAnswerResult"] ? true : false>,

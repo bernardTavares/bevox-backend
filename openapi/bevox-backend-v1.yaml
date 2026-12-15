@@ -111,6 +111,21 @@ tags:
       the version it was about (`validation`), until that version is saved
       again.
 
+      Questions also come from use. When the AI searches the published items
+      for a customer and finds nothing, the search waits in a line
+      (`unanswered_waiting` in the summary) and is triaged by the AI, one at
+      a time per organization: it is counted on a candidate question that
+      already asks the same, becomes a new candidate, or is dropped. Either
+      way the customer's words are erased; a new candidate carries a question
+      written again, with no personal data. A candidate is an item of
+      `source` `usage` that was never published: it is created in review,
+      with no answer, for a person to answer and publish, or to archive.
+      `asked_count` and `last_asked_at` say how many times customers asked
+      it and when last; they change without a change of `revision`. The list
+      shows the candidates with `source=usage`, the most asked first with
+      `sort=asked`. An archived candidate keeps being counted and is not
+      made again. No route shows the searches or their triage.
+
 components:
   securitySchemes:
     clerkBearer:
@@ -2344,7 +2359,11 @@ components:
         latest. `revision` goes up by one on every write to the item: a write
         sends it back as `base_revision`. `index` says where the item stands
         in the search copy the AI uses; it changes without a change of
-        `revision` or of `updated_at`.
+        `revision` or of `updated_at`. So do `asked_count` and
+        `last_asked_at`, which say how much customers asked what the item
+        asks. An item of `source` `usage` that was never published is a
+        candidate question that came from use; archived, it is one a person
+        discarded, and it is still counted.
       required:
         - id
         - organization_id
@@ -2357,6 +2376,8 @@ components:
         - published
         - pending
         - index
+        - asked_count
+        - last_asked_at
         - archived_at
         - created_at
         - updated_at
@@ -2388,6 +2409,17 @@ components:
             - type: "null"
         index:
           $ref: "#/components/schemas/FaqItemIndex"
+        asked_count:
+          type: integer
+          minimum: 0
+          description: |
+            How many times customers asked what the item asks, counted from
+            the searches of the AI that found nothing. Zero for an item
+            nobody asked about.
+        last_asked_at:
+          type: [string, "null"]
+          format: date-time
+          description: When it was last asked; null when it never was.
         archived_at: { type: [string, "null"], format: date-time }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
@@ -2432,9 +2464,10 @@ components:
     FaqItemSummary:
       type: object
       description: |
-        One line of the FAQ list, with the fields of the item's head version
-        and the item's state in the search copy (`index_state`, as
-        `FaqItemIndex.state`).
+        One line of the FAQ list, with the fields of the item's head version,
+        the item's state in the search copy (`index_state`, as
+        `FaqItemIndex.state`) and how much customers asked what it asks
+        (`asked_count`, `last_asked_at`, as on `FaqItem`).
       required:
         - id
         - status
@@ -2448,6 +2481,8 @@ components:
         - category
         - sensitive
         - index_state
+        - asked_count
+        - last_asked_at
       additionalProperties: false
       properties:
         id: { type: string, format: uuid }
@@ -2470,6 +2505,14 @@ components:
         index_state:
           type: string
           enum: [not_indexed, pending, indexed, failed]
+        asked_count:
+          type: integer
+          minimum: 0
+          description: How many times customers asked what the item asks.
+        last_asked_at:
+          type: [string, "null"]
+          format: date-time
+          description: When it was last asked; null when it never was.
     FaqItemPage:
       type: object
       required: [data, pagination]
@@ -2515,7 +2558,12 @@ components:
         search copy: how many items, archived ones included, wait for its
         answer (`index_pending`) and how many had their last request fail
         (`index_failed`). And how many searches of the AI that found nothing
-        still wait in the line (`unanswered_waiting`).
+        still wait in the line (`unanswered_waiting`). Then what came from
+        use and what was checked: how many candidate questions there are,
+        that is items of `source` `usage` that were never published and are
+        not archived (`usage_candidates`), and how many items that are not
+        archived have a published version whose last validation found
+        nothing to point out (`validated`).
       required:
         - draft
         - in_review
@@ -2526,6 +2574,8 @@ components:
         - index_pending
         - index_failed
         - unanswered_waiting
+        - usage_candidates
+        - validated
       additionalProperties: false
       properties:
         draft: { type: integer, minimum: 0 }
@@ -2537,6 +2587,8 @@ components:
         index_pending: { type: integer, minimum: 0 }
         index_failed: { type: integer, minimum: 0 }
         unanswered_waiting: { type: integer, minimum: 0 }
+        usage_candidates: { type: integer, minimum: 0 }
+        validated: { type: integer, minimum: 0 }
     FaqItemCreate:
       type: object
       description: |
@@ -7126,9 +7178,11 @@ paths:
       tags: [faq]
       summary: List the FAQ items (paginated)
       description: |
-        The organization's items, most recently changed first, each with its status and the
-        fields of its head version (the pending version; without one, the published one).
-        Without `status`, archived items are left out.
+        The organization's items, each with its status and the fields of its head version (the
+        pending version; without one, the published one). Without `status`, archived items are
+        left out. The most recently changed come first, or the most asked with `sort=asked`.
+        The candidate questions that came from use are the items of `source=usage`; the ones a
+        person discarded are the archived ones (`status=archived`).
         Who may call: a Bevox login and a partner's person (embed access token) with the
         organization role `operator` or above, the person only when it was given the `faq`
         module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -7163,6 +7217,9 @@ paths:
         - name: source
           in: query
           required: false
+          description: |
+            Only the items that came this way. `usage`: the questions customers asked that the
+            AI found no answer for.
           schema:
             type: string
             enum: [form, import, usage, preset]
@@ -7171,6 +7228,18 @@ paths:
           required: false
           description: Part of the question or the answer of the head version, case-insensitive.
           schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: sort
+          in: query
+          required: false
+          description: |
+            The order of the page. `updated`: the most recently changed first. `asked`: the most
+            asked first (`asked_count`), then the most recently asked (`last_asked_at`, an item
+            nobody asked about last), then the `id`. With `source=usage` it lists the candidate
+            questions that came from use by how much customers ask them.
+          schema:
+            type: string
+            enum: [updated, asked]
+            default: updated
         - name: page
           in: query
           required: false
@@ -8050,7 +8119,9 @@ paths:
       summary: Count the FAQ items
       description: |
         How many items are in each status, how many have a pending change, and how many pending
-        changes are in review.
+        changes are in review; what the search copy waits for; how many searches that found
+        nothing wait; how many candidate questions came from use; and how many items were
+        validated as consistent.
         Who may call: a Bevox login and a partner's person (embed access token) with the
         organization role `operator` or above, the person only when it was given the `faq`
         module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -8324,9 +8395,11 @@ paths:
       tags: [faq]
       summary: List the FAQ items (paginated)
       description: |
-        The organization's items, most recently changed first, each with its status and the
-        fields of its head version (the pending version; without one, the published one).
-        Without `status`, archived items are left out.
+        The organization's items, each with its status and the fields of its head version (the
+        pending version; without one, the published one). Without `status`, archived items are
+        left out. The most recently changed come first, or the most asked with `sort=asked`.
+        The candidate questions that came from use are the items of `source=usage`; the ones a
+        person discarded are the archived ones (`status=archived`).
         Who may call: any staff role. An organization that does not exist or is deleted answers
         404; a disabled organization is read as any other.
       security:
@@ -8355,6 +8428,9 @@ paths:
         - name: source
           in: query
           required: false
+          description: |
+            Only the items that came this way. `usage`: the questions customers asked that the
+            AI found no answer for.
           schema:
             type: string
             enum: [form, import, usage, preset]
@@ -8363,6 +8439,18 @@ paths:
           required: false
           description: Part of the question or the answer of the head version, case-insensitive.
           schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: sort
+          in: query
+          required: false
+          description: |
+            The order of the page. `updated`: the most recently changed first. `asked`: the most
+            asked first (`asked_count`), then the most recently asked (`last_asked_at`, an item
+            nobody asked about last), then the `id`. With `source=usage` it lists the candidate
+            questions that came from use by how much customers ask them.
+          schema:
+            type: string
+            enum: [updated, asked]
+            default: updated
         - name: page
           in: query
           required: false
@@ -9117,7 +9205,9 @@ paths:
       summary: Count the FAQ items
       description: |
         How many items are in each status, how many have a pending change, and how many pending
-        changes are in review.
+        changes are in review; what the search copy waits for; how many searches that found
+        nothing wait; how many candidate questions came from use; and how many items were
+        validated as consistent.
         Who may call: any staff role. An organization that does not exist or is deleted answers
         404; a disabled organization is read as any other.
       security:

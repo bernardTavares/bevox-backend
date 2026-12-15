@@ -20,7 +20,10 @@
  */
 
 import {
+  KNOWLEDGE_LOCALE_MAX_LENGTH,
+  KNOWLEDGE_LOCALE_MIN_LENGTH,
   KNOWLEDGE_RESULT_ERROR_CODES,
+  KNOWLEDGE_TRIAGE_DISCARD_REASONS,
   KNOWLEDGE_VALIDATE_VERDICTS,
   type KnowledgeResultErrorCode,
 } from "@/integration/knowledge-messages.schema.js";
@@ -100,13 +103,31 @@ export const FAQ_INDEX_ERRORS: readonly FaqIndexError[] = [
 
 /**
  * A request that calls a language model on the harness (`ai-requests.ts`):
- * suggesting an answer for a question, or validating a version against the
- * published items. The table (`faq_ai_requests.kind`) also takes `triage`,
- * which this module does not ask for yet. On the queue the kind is `ai.`
- * and this name.
+ * suggesting an answer for a question, validating a version against the
+ * published items, or triaging a search that found nothing (`triage.ts`). On
+ * the queue the kind is `ai.` and this name.
  */
-export type FaqAiKind = "suggest_answer" | "validate";
-export const FAQ_AI_KINDS: readonly FaqAiKind[] = ["suggest_answer", "validate"];
+export type FaqAiKind = "suggest_answer" | "validate" | "triage";
+export const FAQ_AI_KINDS: readonly FaqAiKind[] = ["suggest_answer", "validate", "triage"];
+
+/**
+ * The kinds a person asks for, and reads afterwards. A triage is opened by
+ * the system and nobody waits for it: it has no minimum role and no answer
+ * shows it.
+ */
+export type FaqAiAskedKind = Exclude<FaqAiKind, "triage">;
+export const FAQ_AI_ASKED_KINDS: readonly FaqAiAskedKind[] = ["suggest_answer", "validate"];
+
+/** The language a request is written in when the organization has no usable one. */
+export const FAQ_AI_LOCALE_FALLBACK = "pt-BR";
+
+/** The organization's language tag when the contract takes it, otherwise the fallback. */
+export function faqAiLocale(locale: string | null): string {
+  const tag = (locale ?? "").trim();
+  return tag.length >= KNOWLEDGE_LOCALE_MIN_LENGTH && tag.length <= KNOWLEDGE_LOCALE_MAX_LENGTH
+    ? tag
+    : FAQ_AI_LOCALE_FALLBACK;
+}
 
 /**
  * Where such a request stands: on the queue, done with its result, or failed
@@ -133,6 +154,50 @@ export type FaqValidationState = (typeof KNOWLEDGE_VALIDATE_VERDICTS)[number];
 export const FAQ_VALIDATION_STATES: readonly FaqValidationState[] = [
   ...KNOWLEDGE_VALIDATE_VERDICTS,
 ];
+
+/**
+ * Where a search that found nothing stands (`faq_unanswered.status`): it
+ * waits for its triage, asked what a candidate asks (`matched`), became a
+ * candidate (`created`), was dropped (`discarded`), or waited too long
+ * (`expired`). Only a search that waits has its text.
+ */
+export type FaqUnansweredStatus = "waiting" | "matched" | "created" | "discarded" | "expired";
+export const FAQ_UNANSWERED_STATUSES: readonly FaqUnansweredStatus[] = [
+  "waiting",
+  "matched",
+  "created",
+  "discarded",
+  "expired",
+];
+
+/**
+ * Why a search was discarded (`faq_unanswered.discard_reason`): one of the
+ * harness's reasons, or one of the backend's own, `invalid_match` (the triage
+ * named an item that is not a candidate of the organization),
+ * `invalid_question` (the new question is blank), `already_exists` (an item
+ * that is not a candidate already asks it) and `item_limit` (the organization
+ * holds as many items as it may).
+ */
+export type FaqTriageDiscardReason =
+  | (typeof KNOWLEDGE_TRIAGE_DISCARD_REASONS)[number]
+  | "invalid_match"
+  | "invalid_question"
+  | "already_exists"
+  | "item_limit";
+export const FAQ_TRIAGE_DISCARD_REASONS: readonly FaqTriageDiscardReason[] = [
+  ...KNOWLEDGE_TRIAGE_DISCARD_REASONS,
+  "invalid_match",
+  "invalid_question",
+  "already_exists",
+  "item_limit",
+];
+
+/**
+ * The order of the list: by the last change (`updated`, the most recent
+ * first), or by how much customers asked (`asked`, the most asked first).
+ */
+export type FaqListSort = "updated" | "asked";
+export const FAQ_LIST_SORTS: readonly FaqListSort[] = ["updated", "asked"];
 
 /** Who is calling, whatever the way in. Built by the routes; the service only reads it. */
 export interface FaqCaller {
@@ -182,7 +247,7 @@ export function faqAuthorRef(author: AuditAuthor): { type: FaqAuthorType; id: st
 
 /** The lowest organization role for each thing the module does. */
 export const FAQ_MINIMUM: Readonly<
-  Record<"read" | "create" | "import" | "resync" | FaqAiKind | FaqAction, "operator" | "admin">
+  Record<"read" | "create" | "import" | "resync" | FaqAiAskedKind | FaqAction, "operator" | "admin">
 > = Object.freeze({
   read: "operator",
   create: "operator",

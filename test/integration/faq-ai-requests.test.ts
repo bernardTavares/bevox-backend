@@ -1644,6 +1644,7 @@ describe("the deadline", () => {
       failed: 0,
       erased: 0,
       ai_timed_out: 0,
+      triage_started: 0,
     });
     // A little more than two minutes after them.
     const now = new Date(Date.now() + 121_000);
@@ -1652,6 +1653,7 @@ describe("the deadline", () => {
       failed: 0,
       erased: 0,
       ai_timed_out: 2,
+      triage_started: 0,
     });
 
     for (const request of [suggestion, validation]) {

@@ -13,8 +13,9 @@
  * Postgres and Redis in test/integration/faq-index-sync.test.ts.
  *
  * The requests that call a model (`ai-requests.ts`) are replaced too: here
- * only the handing over is checked, of a result of theirs and of their
- * deadline in the sweep. What they do is in test/unit/faq-ai-requests.test.ts.
+ * only the handing over is checked, of a result of theirs, of their deadline
+ * in the sweep and of the triages the sweep starts. What they do is in
+ * test/unit/faq-ai-requests.test.ts.
  *
  * All texts are invented. `MARKER` stands for content: it is in the question
  * and the answer of every item, and no log line or audit event may carry it.
@@ -46,9 +47,10 @@ const h = vi.hoisted(() => ({
   add: vi.fn(),
   waitUntilReady: vi.fn(),
   ready: true,
-  /** The two functions of the requests that call a model. */
+  /** The three functions of the requests that call a model. */
   applyAiResult: vi.fn(),
   closeOverdueAiRequests: vi.fn(),
+  startDueTriages: vi.fn(),
   env: {
     FAQ_INDEX_ENABLED: true,
     FAQ_INDEX_RETRY_SECONDS: 120,
@@ -80,6 +82,7 @@ vi.mock("@/lib/queues.js", async (importOriginal) => ({
 vi.mock("@/modules/faq/ai-requests.js", () => ({
   applyAiResult: (...args: unknown[]) => h.applyAiResult(...args),
   closeOverdueAiRequests: (now: Date) => h.closeOverdueAiRequests(now),
+  startDueTriages: (...args: unknown[]) => h.startDueTriages(...args),
 }));
 vi.mock("@/db/client.js", () => {
   const handle = {
@@ -324,6 +327,8 @@ function seedItem(over: Partial<FaqItemRow> = {}): FaqItemRow {
     index_error: null,
     indexed_version_id: null,
     indexed_at: null,
+    asked_count: 0,
+    last_asked_at: null,
     ...over,
   };
   h.items.set(item.id, item);
@@ -470,6 +475,8 @@ beforeEach(() => {
   h.applyAiResult.mockResolvedValue("applied");
   h.closeOverdueAiRequests.mockReset();
   h.closeOverdueAiRequests.mockResolvedValue(0);
+  h.startDueTriages.mockReset();
+  h.startDueTriages.mockResolvedValue(0);
   h.env.FAQ_INDEX_ENABLED = true;
   h.env.FAQ_INDEX_RETRY_SECONDS = 120;
   h.env.FAQ_INDEX_MAX_ATTEMPTS = 5;
@@ -1569,7 +1576,7 @@ describe("runFaqSweep", () => {
 
     const result = await runFaqSweep(NOW);
 
-    expect(result).toEqual({ resent: 1, failed: 0, erased: 0, ai_timed_out: 0 });
+    expect(result).toEqual({ resent: 1, failed: 0, erased: 0, ai_timed_out: 0, triage_started: 0 });
     const [job] = jobs();
     expect(job!.name).toBe("index.upsert");
     expect(job!.data.request_id).toMatch(UUID_V7);
@@ -1635,7 +1642,7 @@ describe("runFaqSweep", () => {
 
     const result = await runFaqSweep(NOW);
 
-    expect(result).toEqual({ resent: 0, failed: 1, erased: 0, ai_timed_out: 0 });
+    expect(result).toEqual({ resent: 0, failed: 1, erased: 0, ai_timed_out: 0, triage_started: 0 });
     expect(h.add).not.toHaveBeenCalled();
     expect(stored()).toMatchObject({
       index_state: "failed",
@@ -1663,7 +1670,13 @@ describe("runFaqSweep", () => {
     seedPublished(itemId(1));
     seedPublished(itemId(2));
 
-    expect(await runFaqSweep(NOW)).toEqual({ resent: 1, failed: 1, erased: 0, ai_timed_out: 0 });
+    expect(await runFaqSweep(NOW)).toEqual({
+      resent: 1,
+      failed: 1,
+      erased: 0,
+      ai_timed_out: 0,
+      triage_started: 0,
+    });
     expect(stored(itemId(1))).toMatchObject({ index_state: "pending", index_attempts: 2 });
     expect(stored(itemId(2))).toMatchObject({ index_state: "failed", index_error: "timeout" });
   });
@@ -1690,7 +1703,13 @@ describe("runFaqSweep", () => {
     const never = { ...seedItem({ id: itemId(5) }) };
     for (const n of [1, 2, 3, 4, 5]) seedPublished(itemId(n));
 
-    expect(await runFaqSweep(NOW)).toEqual({ resent: 0, failed: 0, erased: 0, ai_timed_out: 0 });
+    expect(await runFaqSweep(NOW)).toEqual({
+      resent: 0,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 0,
+      triage_started: 0,
+    });
 
     expect(h.add).not.toHaveBeenCalled();
     expect(stored(itemId(1))).toEqual(fresh);
@@ -1713,7 +1732,7 @@ describe("runFaqSweep", () => {
 
     const result = await runFaqSweep(NOW);
 
-    expect(result).toEqual({ resent: 0, failed: 0, erased: 7, ai_timed_out: 0 });
+    expect(result).toEqual({ resent: 0, failed: 0, erased: 7, ai_timed_out: 0, triage_started: 0 });
     expect(h.expire).toEqual([{ before: new Date(NOW.getTime() - 6 * 3_600_000), now: NOW }]);
   });
 
@@ -1726,7 +1745,7 @@ describe("runFaqSweep", () => {
 
     const result = await runFaqSweep(NOW);
 
-    expect(result).toEqual({ resent: 0, failed: 0, erased: 2, ai_timed_out: 0 });
+    expect(result).toEqual({ resent: 0, failed: 0, erased: 2, ai_timed_out: 0, triage_started: 0 });
     expect(h.add).not.toHaveBeenCalled();
     expect(stored()).toEqual(before);
     // The due items were not even read.
@@ -1748,7 +1767,7 @@ describe("runFaqSweep", () => {
 
     const result = await runFaqSweep(NOW);
 
-    expect(result).toEqual({ resent: 0, failed: 0, erased: 0, ai_timed_out: 3 });
+    expect(result).toEqual({ resent: 0, failed: 0, erased: 0, ai_timed_out: 3, triage_started: 0 });
     expect(h.closeOverdueAiRequests).toHaveBeenCalledTimes(1);
     expect(h.closeOverdueAiRequests).toHaveBeenCalledWith(NOW);
   });
@@ -1759,7 +1778,13 @@ describe("runFaqSweep", () => {
     seedPending(600);
     seedPublished();
 
-    expect(await runFaqSweep(NOW)).toEqual({ resent: 0, failed: 0, erased: 0, ai_timed_out: 2 });
+    expect(await runFaqSweep(NOW)).toEqual({
+      resent: 0,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 2,
+      triage_started: 0,
+    });
     expect(h.add).not.toHaveBeenCalled();
   });
 
@@ -1796,6 +1821,83 @@ describe("runFaqSweep", () => {
     expect(h.expire).toHaveLength(1);
   });
 
+  it("starts the triages of the searches that found nothing, and says how many", async () => {
+    h.startDueTriages.mockResolvedValue(3);
+
+    const result = await runFaqSweep(NOW);
+
+    expect(result).toEqual({
+      resent: 0,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 0,
+      triage_started: 3,
+    });
+    expect(h.startDueTriages).toHaveBeenCalledTimes(1);
+    // By the database's clock: the run's own is not handed over.
+    expect(h.startDueTriages).toHaveBeenCalledWith();
+  });
+
+  it("starts them whatever the synchronization of the search copy says", async () => {
+    h.env.FAQ_INDEX_ENABLED = false;
+    h.startDueTriages.mockResolvedValue(2);
+    seedPending(600);
+    seedPublished();
+
+    expect(await runFaqSweep(NOW)).toMatchObject({ resent: 0, triage_started: 2 });
+    expect(h.add).not.toHaveBeenCalled();
+  });
+
+  it("starts them after the deadlines: an organization whose triage just ran out gets its next one in the same run", async () => {
+    const order: string[] = [];
+    h.closeOverdueAiRequests.mockImplementation(async () => {
+      order.push("deadlines");
+      return 1;
+    });
+    h.startDueTriages.mockImplementation(async () => {
+      order.push("triages");
+      return 1;
+    });
+
+    expect(await runFaqSweep(NOW)).toMatchObject({ ai_timed_out: 1, triage_started: 1 });
+    expect(order).toEqual(["deadlines", "triages"]);
+  });
+
+  it("starts them last: what is sent to the search copy again never waits on them", async () => {
+    seedPending(121);
+    seedPublished();
+    let seen: { erased: number; events: string[] } | null = null;
+    h.startDueTriages.mockImplementation(async () => {
+      seen = { erased: h.expire.length, events: [...h.events] };
+      return 0;
+    });
+
+    await runFaqSweep(NOW);
+
+    expect(seen).toEqual({ erased: 1, events: ["begin", "commit", "add:index.upsert"] });
+  });
+
+  it("when starting them fails the error is thrown, after everything else was done", async () => {
+    seedPending(121);
+    seedPublished();
+    h.closeOverdueAiRequests.mockResolvedValue(1);
+    h.startDueTriages.mockRejectedValue(new Error("the database is not there"));
+
+    await expect(runFaqSweep(NOW)).rejects.toThrow("the database is not there");
+
+    expect(h.expire).toHaveLength(1);
+    expect(h.closeOverdueAiRequests).toHaveBeenCalledTimes(1);
+    expect(h.events).toEqual(["begin", "commit", "add:index.upsert"]);
+  });
+
+  it("a resend that fails starts no triage in that run", async () => {
+    h.failing = "lockDueFaqIndexItems";
+
+    await expect(runFaqSweep(NOW)).rejects.toThrow("the database is not there");
+
+    expect(h.startDueTriages).not.toHaveBeenCalled();
+  });
+
   it("works in batches, each its own transaction, and stops at the limit of a run", async () => {
     const total = FAQ_SWEEP_BATCH_SIZE + 5;
     for (let n = 1; n <= total; n++) {
@@ -1808,6 +1910,7 @@ describe("runFaqSweep", () => {
       failed: 0,
       erased: 0,
       ai_timed_out: 0,
+      triage_started: 0,
     });
 
     expect(h.events.filter((e) => e === "begin")).toHaveLength(2);
@@ -1826,7 +1929,13 @@ describe("runFaqSweep", () => {
     seedPending(121);
     seedPublished(ITEM, { answer: null });
 
-    expect(await runFaqSweep(NOW)).toEqual({ resent: 0, failed: 1, erased: 0, ai_timed_out: 0 });
+    expect(await runFaqSweep(NOW)).toEqual({
+      resent: 0,
+      failed: 1,
+      erased: 0,
+      ai_timed_out: 0,
+      triage_started: 0,
+    });
     expect(h.add).not.toHaveBeenCalled();
     expect(stored()).toMatchObject({ index_state: "failed", index_error: "invalid_payload" });
   });

@@ -3,6 +3,8 @@
  * (src/modules/faq/ai-requests.ts): the limit of a kind and when to try
  * again, what each request carries, the request row and its job, the result
  * of the harness, the validation written on a version, and the deadline.
+ * Then the triage, which the system opens: one in flight per organization,
+ * the day's limit, its job, its result, and the next one after it.
  *
  * The repository is replaced by a small store in memory with the same
  * functions, the database handle by one whose transaction puts the store back
@@ -11,15 +13,22 @@
  * and all of it against a real Postgres and Redis in
  * test/integration/faq-ai-requests.test.ts.
  *
+ * The triage's own part (`triage.ts`: which search is next, and what a done
+ * result changes) is replaced too: here only the request is checked, and
+ * that the two are called where they must be. What they do is in
+ * test/unit/faq-triage.test.ts.
+ *
  * All texts are invented. `MARKER` stands for content: it is in every
  * question, answer, instruction and result, and no request row, log line or
- * error may carry it.
+ * error may carry it. `SPOKEN` stands for customer speech: it is in the text
+ * of a search, and only the job of its triage may carry it.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   aiSuggestAnswerPayloadSchema,
   aiSuggestAnswerResultSchema,
+  aiTriageResultSchema,
   aiValidatePayloadSchema,
   aiValidateResultSchema,
   knowledgeRequestSchema,
@@ -56,11 +65,20 @@ const h = vi.hoisted(() => ({
   log: vi.fn(),
   add: vi.fn(),
   ready: true,
+  /** The triage's own part (`triage.ts`). */
+  takeNextTriage: vi.fn(),
+  applyTriageOutcome: vi.fn(),
+  /** The organizations the sweep is told a triage can start for, and what it asked. */
+  due: [] as string[],
+  dueAsked: [] as unknown[],
   env: {
     FAQ_AI_ENABLED: true,
     FAQ_AI_SUGGEST_PER_MINUTE: 10,
     FAQ_AI_VALIDATE_PER_MINUTE: 10,
     FAQ_AI_REQUEST_TIMEOUT_SECONDS: 120,
+    FAQ_AI_TRIAGE_PER_DAY: 300,
+    FAQ_AI_TRIAGE_TIMEOUT_SECONDS: 600,
+    FAQ_AI_TRIAGE_MAX_ATTEMPTS: 2,
   },
 }));
 
@@ -75,6 +93,11 @@ vi.mock("@/lib/queues.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   getKnowledgeRequestsQueue: () => ({ add: h.add }),
   knowledgeRequestsQueueReady: () => h.ready,
+}));
+vi.mock("@/modules/faq/triage.js", () => ({
+  takeNextTriage: (_tx: unknown, organizationId: string) => h.takeNextTriage(organizationId),
+  applyTriageOutcome: (_tx: unknown, request: unknown, result: unknown) =>
+    h.applyTriageOutcome(request, result),
 }));
 vi.mock("@/modules/orchestration/agent-profiles.js", () => ({
   readAgentInstructions: async (organizationId: string) => {
@@ -223,6 +246,18 @@ vi.mock("@/modules/faq/repository.js", () => {
       h.requests.set(row.id, row);
       return shown(row);
     },
+    hasQueuedFaqAiRequest: async (_db: unknown, organizationId: string, kind: string) => {
+      fail("hasQueuedFaqAiRequest");
+      return [...h.requests.values()].some(
+        (row) =>
+          row.organization_id === organizationId && row.kind === kind && row.state === "queued",
+      );
+    },
+    listFaqTriageDueOrganizations: async (_db: unknown, asked: unknown) => {
+      fail("listFaqTriageDueOrganizations");
+      h.dueAsked.push(asked);
+      return [...h.due];
+    },
     findFaqAiRequest: async (_db: unknown, organizationId: string, requestId: string) => {
       fail("findFaqAiRequest");
       const row = h.requests.get(requestId);
@@ -322,10 +357,14 @@ import {
   FAQ_AI_LOCALE_FALLBACK,
   FAQ_AI_SWEEP_BATCH_SIZE,
   FAQ_AI_SWEEP_MAX_BATCHES,
+  FAQ_AI_TRIAGE_SWEEP_BATCH_SIZE,
+  FAQ_AI_TRIAGE_WINDOW_SECONDS,
   getAiRequest,
   readAiResult,
   requestSuggestion,
   requestValidation,
+  startDueTriages,
+  startTriage,
   validationTarget,
 } from "@/modules/faq/ai-requests.js";
 import { __resetIndexEnqueueForTests } from "@/modules/faq/request-queue.js";
@@ -341,6 +380,8 @@ const PARTNER_ID = "01890a5d-ac96-774b-bcce-b302099f5006";
 const PERSON_ID = "01890a5d-ac96-774b-bcce-b302099f5007";
 const STAFF_ID = "01890a5d-ac96-774b-bcce-b302099f5008";
 const UNKNOWN_ID = "01890a5d-ac96-774b-bcce-b302099f5009";
+const SEARCH = "01890a5d-ac96-774b-bcce-b302099f500a";
+const OTHER_SEARCH = "01890a5d-ac96-774b-bcce-b302099f500b";
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 const MARKER = "MARKER-delivery-area-7a3c";
@@ -349,6 +390,10 @@ const ANSWER = `We deliver on Saturdays. ${MARKER}`;
 const INSTRUCTIONS = `Be brief and kind. ${MARKER}`;
 const SUGGESTION = `Yes, on Saturdays until noon. ${MARKER}`;
 const EXPLANATION = `The published item says there is no delivery. ${MARKER}`;
+
+const SPOKEN = "SPOKEN-sunday-hours-9c1e";
+const SEARCH_TEXT = `hi, are you open this sunday?? ${SPOKEN}`;
+const CLEAN_QUESTION = `Do you open on Sundays? ${MARKER}`;
 
 const CREATED = new Date("2026-02-01T08:00:00.000Z");
 const UPDATED = new Date("2026-02-02T09:30:00.000Z");
@@ -419,6 +464,8 @@ function itemRow(over: Partial<FaqItemRow> = {}): FaqItemRow {
     index_error: null,
     indexed_version_id: null,
     indexed_at: null,
+    asked_count: 0,
+    last_asked_at: null,
     ...over,
   };
 }
@@ -605,10 +652,33 @@ beforeEach(() => {
     h.events.push(`add:${name}`);
     return { id: "job" };
   });
+  h.takeNextTriage.mockReset();
+  // No search waits, unless a case says so.
+  h.takeNextTriage.mockImplementation(async (organizationId: string) => {
+    h.events.push(`take-next:${organizationId}`);
+    return null;
+  });
+  h.applyTriageOutcome.mockReset();
+  h.applyTriageOutcome.mockImplementation(
+    async (request: FaqAiRequestRow, result: { outcome: string }) => {
+      h.events.push("apply-outcome");
+      return {
+        outcome: result.outcome,
+        unanswered_id: request.unanswered_id,
+        unanswered_status: "matched",
+        item_id: ITEM,
+      };
+    },
+  );
+  h.due = [];
+  h.dueAsked.length = 0;
   h.env.FAQ_AI_ENABLED = true;
   h.env.FAQ_AI_SUGGEST_PER_MINUTE = 10;
   h.env.FAQ_AI_VALIDATE_PER_MINUTE = 10;
   h.env.FAQ_AI_REQUEST_TIMEOUT_SECONDS = 120;
+  h.env.FAQ_AI_TRIAGE_PER_DAY = 300;
+  h.env.FAQ_AI_TRIAGE_TIMEOUT_SECONDS = 600;
+  h.env.FAQ_AI_TRIAGE_MAX_ATTEMPTS = 2;
   __resetIndexEnqueueForTests();
 });
 
@@ -1471,9 +1541,27 @@ describe("getAiRequest", () => {
     );
   });
 
-  it("a request of a kind this version does not show is not found", async () => {
-    const triage = seedRequest({ kind: "triage" as FaqAiRequestRow["kind"] });
-    expect((await rejection(getAiRequest(ORG, triage.id, callerOf()))).code).toBe("NOT_FOUND");
+  it("a triage is not found, queued or ended: no answer shows one", async () => {
+    const unknown = await rejection(getAiRequest(ORG, UNKNOWN_ID, callerOf("admin")));
+    for (const over of [
+      { state: "queued" },
+      { state: "done", result_json: { outcome: "new" }, finished_at: DB_NOW },
+      { state: "failed", error_code: "timeout", finished_at: DB_NOW },
+    ] as const) {
+      const triage = seedRequest({
+        kind: "triage",
+        requested_by_type: "system",
+        requested_by_id: null,
+        unanswered_id: SEARCH,
+        ...over,
+      });
+      const refusal = await rejection(getAiRequest(ORG, triage.id, callerOf("admin")));
+      expect(refusal, over.state).toMatchObject({ code: "NOT_FOUND", httpStatus: 404 });
+      // The same answer as for a request that does not exist.
+      expect(refusal.message!.replace(triage.id, "")).toBe(
+        unknown.message!.replace(UNKNOWN_ID, ""),
+      );
+    }
   });
 
   it("needs an operator, and works with the requests turned off", async () => {
@@ -1888,14 +1976,15 @@ describe("applyAiResult", () => {
     });
   });
 
-  describe("a kind nothing handles yet", () => {
+  describe("a kind the contract names before this module handles it", () => {
     for (const status of ["done", "failed"] as const) {
-      it(`concludes a ${status} ai.triage without effect, with one log line`, async () => {
+      it(`concludes a ${status} one without effect, with one log line`, async () => {
         const request = { ...seedRequest() };
+        const kind = "ai.summarize" as "ai.triage";
         const result =
           status === "done"
-            ? done("ai.triage", request.id, { outcome: "new", question: QUESTION, category: null })
-            : failed("ai.triage", request.id, "llm_failed");
+            ? done(kind, request.id, { summary: QUESTION })
+            : failed(kind, request.id, "llm_failed");
 
         expect(await applyAiResult(result)).toBe("unhandled");
 
@@ -1908,7 +1997,7 @@ describe("applyAiResult", () => {
         expect(fields).toEqual({
           request_id: request.id,
           organization_id: ORG,
-          kind: "ai.triage",
+          kind: "ai.summarize",
           status,
         });
         expect(everythingLogged()).not.toContain(MARKER);
@@ -2009,5 +2098,766 @@ describe("closeOverdueAiRequests", () => {
   it("an unexpected error is thrown", async () => {
     h.failing = "expireFaqAiRequests";
     await expect(closeOverdueAiRequests(NOW)).rejects.toThrow("the database is not there");
+  });
+});
+
+// ----- The triage: a request the system opens -----
+
+const CANDIDATES = [{ item_id: ITEM, question: `Do you accept cards? ${MARKER}` }];
+
+/** What `takeNextTriage` hands the opening: the search, the attempt and what the job carries. */
+function nextSearch(over: Record<string, unknown> = {}) {
+  return {
+    unansweredId: SEARCH,
+    attempt: 1,
+    payload: { text: SEARCH_TEXT, locale: "pt-BR", candidates: CANDIDATES },
+    ...over,
+  };
+}
+
+/** The organization has one search to send, then none. */
+function oneSearchWaits(over: Record<string, unknown> = {}): void {
+  h.takeNextTriage.mockImplementationOnce(async (organizationId: string) => {
+    h.events.push(`take-next:${organizationId}`);
+    return nextSearch(over);
+  });
+}
+
+/** A triage on its way, as `startTriage` leaves it. */
+function seedTriage(over: Partial<StoredRequest> = {}): StoredRequest {
+  return seedRequest({
+    kind: "triage",
+    requested_by_type: "system",
+    requested_by_id: null,
+    unanswered_id: SEARCH,
+    deadline_at: new Date(DB_NOW.getTime() + 600_000),
+    ...over,
+  });
+}
+
+describe("readAiResult, a triage", () => {
+  const match = { outcome: "match", item_id: ITEM };
+  const fresh = { outcome: "new", question: CLEAN_QUESTION, category: "Hours" };
+  const discard = { outcome: "discard", reason: "personal_data" };
+
+  it("reads each of the three outcomes", () => {
+    for (const result of [match, fresh, { ...fresh, category: null }, discard]) {
+      expect(readAiResult("triage", result)).toEqual({ ok: true, value: result });
+    }
+  });
+
+  it("ignores a key this version does not know, and does not keep it", () => {
+    expect(readAiResult("triage", { ...match, confidence: 0.9, notes: MARKER })).toEqual({
+      ok: true,
+      value: match,
+    });
+    expect(readAiResult("triage", { ...fresh, language: "en" })).toEqual({
+      ok: true,
+      value: fresh,
+    });
+    expect(readAiResult("triage", { ...discard, detail: SPOKEN })).toEqual({
+      ok: true,
+      value: discard,
+    });
+  });
+
+  it("keeps only the keys of the outcome it names: the ones of another outcome are dropped", () => {
+    expect(
+      readAiResult("triage", { ...match, question: CLEAN_QUESTION, reason: "unclear" }),
+    ).toEqual({ ok: true, value: match });
+    expect(readAiResult("triage", { ...discard, item_id: ITEM })).toEqual({
+      ok: true,
+      value: discard,
+    });
+  });
+
+  it("still requires every field of the outcome, within its limits", () => {
+    for (const result of [
+      { outcome: "match" },
+      { outcome: "match", item_id: "abc" },
+      { outcome: "new", category: null },
+      { outcome: "new", question: CLEAN_QUESTION },
+      { outcome: "new", question: "", category: null },
+      { outcome: "new", question: "q".repeat(501), category: null },
+      { outcome: "new", question: CLEAN_QUESTION, category: "" },
+      { outcome: "new", question: CLEAN_QUESTION, category: "c".repeat(81) },
+      { outcome: "discard" },
+      { outcome: "discard", reason: "spam" },
+      { outcome: "merge", item_id: ITEM },
+      { item_id: ITEM },
+      {},
+    ]) {
+      expect(readAiResult("triage", { ...result, extra: 1 }).ok, JSON.stringify(result)).toBe(
+        false,
+      );
+    }
+  });
+
+  it("says where a result does not fit, by field, never with its content", () => {
+    const read = readAiResult("triage", {
+      outcome: "new",
+      question: `${"q".repeat(500)}${SPOKEN}`,
+      category: null,
+    });
+    expect(read).toEqual({ ok: false, issue: "too_big", field: "question" });
+    const unknown = readAiResult("triage", { outcome: `merge ${SPOKEN}`, item_id: ITEM });
+    expect(unknown).toMatchObject({ ok: false, field: "outcome" });
+    expect(JSON.stringify(unknown)).not.toContain(SPOKEN);
+  });
+
+  it("agrees with the contract's own schema on a result that has no unknown key", () => {
+    const results: unknown[] = [
+      match,
+      fresh,
+      discard,
+      { outcome: "match", item_id: 7 },
+      { outcome: "new", question: "q".repeat(500), category: "c".repeat(80) },
+      { outcome: "new", question: 7, category: null },
+      { outcome: "discard", reason: "not_a_question" },
+      { outcome: "discard", reason: "unclear" },
+      { outcome: "discard", reason: null },
+    ];
+    for (const result of results) {
+      expect(readAiResult("triage", result as Record<string, unknown>).ok).toBe(
+        aiTriageResultSchema.safeParse(result).success,
+      );
+    }
+  });
+});
+
+describe("startTriage", () => {
+  it("opens the request by the system and puts its job on the queue after the commit", async () => {
+    oneSearchWaits();
+
+    const start = await startTriage(ORG);
+
+    const row = onlyRequest();
+    expect(start).toEqual({ started: true, request_id: row.id, unanswered_id: SEARCH });
+    expect(row.id).toMatch(UUID_V7);
+    expect(row).toMatchObject({
+      organization_id: ORG,
+      kind: "triage",
+      state: "queued",
+      // Opened by the system, about the search: no caller, no item, no version.
+      requested_by_type: "system",
+      requested_by_id: null,
+      unanswered_id: SEARCH,
+      item_id: null,
+      version_id: null,
+      version_updated_at: null,
+      result_json: null,
+      error_code: null,
+      created_at: DB_NOW,
+      // Ten minutes to answer, by default.
+      deadline_at: new Date(DB_NOW.getTime() + 600_000),
+      finished_at: null,
+    });
+
+    const [job] = jobs();
+    expect(jobs()).toHaveLength(1);
+    expect(job!.name).toBe("ai.triage");
+    expect(job!.data).toEqual({
+      request_id: row.id,
+      organization_id: ORG,
+      kind: "ai.triage",
+      payload: { text: SEARCH_TEXT, locale: "pt-BR", candidates: CANDIDATES },
+    });
+    expect(knowledgeRequestSchema.safeParse(job!.data).success).toBe(true);
+    // The request id is the job's id; tried three times; the job carries
+    // customer speech and is gone once it is done.
+    expect(job!.opts).toEqual({
+      jobId: row.id,
+      attempts: 3,
+      backoff: { type: "exponential", delay: 5000 },
+      removeOnComplete: true,
+      removeOnFail: { age: 3600 },
+    });
+    // One transaction under the organization's FAQ lock; the queue only after it.
+    expect(h.events).toEqual([
+      "begin",
+      "lock-organization",
+      `take-next:${ORG}`,
+      "commit",
+      "add:ai.triage",
+    ]);
+  });
+
+  it("says it in one log line: ids, the attempt and how many candidates, never a text", async () => {
+    oneSearchWaits({ attempt: 2 });
+
+    await startTriage(ORG);
+
+    expect(h.log).toHaveBeenCalledTimes(1);
+    const [level, fields] = h.log.mock.calls[0]! as [string, Record<string, unknown>];
+    expect(level).toBe("info");
+    expect(fields).toEqual({
+      request_id: onlyRequest().id,
+      organization_id: ORG,
+      kind: "ai.triage",
+      unanswered_id: SEARCH,
+      attempt: 2,
+      candidates: 1,
+    });
+    expect(everythingLogged()).not.toContain(SPOKEN);
+    expect(everythingLogged()).not.toContain(MARKER);
+  });
+
+  it("stores no text of the search on the request", async () => {
+    oneSearchWaits();
+    await startTriage(ORG);
+    const rows = JSON.stringify([...h.requests.values()]);
+    expect(rows).not.toContain(SPOKEN);
+    expect(rows).not.toContain(MARKER);
+    // The job is the only place the text goes to.
+    expect(JSON.stringify(jobs()[0]!.data)).toContain(SPOKEN);
+  });
+
+  it("the deadline is the triage's own, not the one of a request a person waits for", async () => {
+    h.env.FAQ_AI_TRIAGE_TIMEOUT_SECONDS = 900;
+    h.env.FAQ_AI_REQUEST_TIMEOUT_SECONDS = 45;
+    oneSearchWaits();
+    await startTriage(ORG);
+    expect(onlyRequest().deadline_at).toEqual(new Date(DB_NOW.getTime() + 900_000));
+  });
+
+  it("with the requests turned off nothing happens: nothing is read, nothing written", async () => {
+    h.env.FAQ_AI_ENABLED = false;
+    oneSearchWaits();
+
+    expect(await startTriage(ORG)).toEqual({ started: false, reason: "disabled" });
+
+    expect(h.events).toEqual([]);
+    expect(h.requests.size).toBe(0);
+    expect(h.add).not.toHaveBeenCalled();
+    expect(h.log).not.toHaveBeenCalled();
+  });
+
+  describe("one at a time per organization", () => {
+    it("while a triage of the organization is on the queue, no other starts and no search is taken", async () => {
+      seedTriage();
+      oneSearchWaits();
+
+      expect(await startTriage(ORG)).toEqual({ started: false, reason: "in_flight" });
+
+      expect(h.requests.size).toBe(1);
+      expect(h.events).toEqual(["begin", "lock-organization", "commit"]);
+      expect(h.add).not.toHaveBeenCalled();
+      expect(h.log).not.toHaveBeenCalled();
+    });
+
+    it("two starts for the same organization: the second finds the first in flight", async () => {
+      oneSearchWaits();
+      oneSearchWaits({ unansweredId: OTHER_SEARCH });
+
+      const [first, second] = [await startTriage(ORG), await startTriage(ORG)];
+
+      expect(first.started).toBe(true);
+      expect(second).toEqual({ started: false, reason: "in_flight" });
+      expect(h.requests.size).toBe(1);
+      expect(jobs()).toHaveLength(1);
+    });
+
+    it("a triage that ended, another organization's, and a request of another kind do not hold it back", async () => {
+      seedTriage({ state: "done", result_json: { outcome: "new" }, finished_at: DB_NOW });
+      seedTriage({ state: "failed", error_code: "timeout", finished_at: DB_NOW });
+      seedTriage({ organization_id: OTHER_ORG });
+      seedRequest({ kind: "suggest_answer" });
+      seedRequest({ kind: "validate" });
+      oneSearchWaits();
+
+      expect((await startTriage(ORG)).started).toBe(true);
+    });
+  });
+
+  describe("the day's limit", () => {
+    it("at the limit nothing starts and no search is taken", async () => {
+      h.env.FAQ_AI_TRIAGE_PER_DAY = 2;
+      seedTriage({ state: "done", result_json: { outcome: "new" }, finished_at: DB_NOW });
+      seedTriage({ state: "failed", error_code: "llm_failed", finished_at: DB_NOW });
+      oneSearchWaits();
+
+      expect(await startTriage(ORG)).toEqual({ started: false, reason: "limit" });
+
+      expect(h.requests.size).toBe(2);
+      expect(h.events).toEqual(["begin", "lock-organization", "commit"]);
+      expect(h.add).not.toHaveBeenCalled();
+      // Said once, with the organization and the limit.
+      expect(h.log).toHaveBeenCalledTimes(1);
+      expect(h.log.mock.calls[0]![0]).toBe("info");
+      expect(h.log.mock.calls[0]![1]).toEqual({
+        organization_id: ORG,
+        kind: "ai.triage",
+        limit: 2,
+      });
+    });
+
+    it("counts the triages of the last 24 hours, whatever became of them", async () => {
+      expect(FAQ_AI_TRIAGE_WINDOW_SECONDS).toBe(86_400);
+      h.env.FAQ_AI_TRIAGE_PER_DAY = 1;
+      seedTriage({
+        state: "failed",
+        error_code: "not_queued",
+        finished_at: DB_NOW,
+        created_at: new Date(DB_NOW.getTime() - 86_399_000),
+      });
+      oneSearchWaits();
+      expect(await startTriage(ORG)).toEqual({ started: false, reason: "limit" });
+    });
+
+    it("a triage older than a day, another organization's, and the other kinds do not count", async () => {
+      h.env.FAQ_AI_TRIAGE_PER_DAY = 1;
+      h.env.FAQ_AI_SUGGEST_PER_MINUTE = 1;
+      seedTriage({
+        state: "done",
+        result_json: { outcome: "new" },
+        finished_at: DB_NOW,
+        created_at: new Date(DB_NOW.getTime() - 86_400_000),
+      });
+      seedTriage({
+        organization_id: OTHER_ORG,
+        state: "done",
+        result_json: {},
+        finished_at: DB_NOW,
+      });
+      seedRequest({ kind: "suggest_answer" });
+      oneSearchWaits();
+
+      expect((await startTriage(ORG)).started).toBe(true);
+    });
+
+    it("the triages do not count against what a person may ask for", async () => {
+      h.env.FAQ_AI_SUGGEST_PER_MINUTE = 1;
+      seedTriage();
+      await expect(
+        requestSuggestion(ORG, { question: QUESTION }, callerOf()),
+      ).resolves.toMatchObject({ kind: "suggest_answer", state: "queued" });
+    });
+  });
+
+  it("with no search to send nothing is opened", async () => {
+    expect(await startTriage(ORG)).toEqual({ started: false, reason: "nothing" });
+
+    expect(h.requests.size).toBe(0);
+    expect(h.events).toEqual(["begin", "lock-organization", `take-next:${ORG}`, "commit"]);
+    expect(h.add).not.toHaveBeenCalled();
+    expect(h.log).not.toHaveBeenCalled();
+  });
+
+  it("an organization that does not exist has nothing to send", async () => {
+    oneSearchWaits();
+    expect(await startTriage(UNKNOWN_ID)).toEqual({ started: false, reason: "nothing" });
+    expect(h.takeNextTriage).not.toHaveBeenCalled();
+    expect(h.requests.size).toBe(0);
+  });
+
+  it("a search the contract does not take is not sent: its attempt stays counted, and no row is opened", async () => {
+    oneSearchWaits({ payload: { text: "", locale: "pt-BR", candidates: CANDIDATES } });
+
+    expect(await startTriage(ORG)).toEqual({ started: false, reason: "unsendable" });
+
+    expect(h.requests.size).toBe(0);
+    expect(h.add).not.toHaveBeenCalled();
+    // The transaction that counted the attempt was not undone.
+    expect(h.events).toEqual(["begin", "lock-organization", `take-next:${ORG}`, "commit"]);
+    expect(h.log).toHaveBeenCalledTimes(1);
+    const [level, fields] = h.log.mock.calls[0]! as [string, Record<string, unknown>];
+    expect(level).toBe("warn");
+    expect(fields).toEqual({
+      organization_id: ORG,
+      kind: "ai.triage",
+      unanswered_id: SEARCH,
+      attempt: 1,
+      field: "payload.text",
+    });
+    expect(everythingLogged()).not.toContain(MARKER);
+  });
+
+  describe("a queue that is down", () => {
+    it("is not an error: the row is failed with not_queued, and the start says so", async () => {
+      oneSearchWaits();
+      h.add.mockRejectedValueOnce(new Error(`ERR job data too large: ${SEARCH_TEXT}`));
+
+      const start = await startTriage(ORG);
+
+      const row = onlyRequest();
+      expect(start).toEqual({ started: false, reason: "not_queued", request_id: row.id });
+      expect(row).toMatchObject({
+        kind: "triage",
+        state: "failed",
+        error_code: "not_queued",
+        finished_at: DB_NOW,
+        result_json: null,
+      });
+      // One line: the ids, the kind and the class of the error.
+      expect(h.log).toHaveBeenCalledTimes(1);
+      const [level, fields] = h.log.mock.calls[0]! as [string, Record<string, unknown>];
+      expect(level).toBe("warn");
+      expect(fields).toEqual({
+        request_id: row.id,
+        organization_id: ORG,
+        kind: "ai.triage",
+        error: "Error",
+      });
+      expect(everythingLogged()).not.toContain(SPOKEN);
+    });
+
+    it("no longer holds the organization back: the next start opens another", async () => {
+      oneSearchWaits();
+      h.add.mockRejectedValueOnce(new Error("Connection is closed."));
+      await startTriage(ORG);
+      oneSearchWaits({ unansweredId: OTHER_SEARCH });
+
+      expect(await startTriage(ORG)).toMatchObject({ started: true, unanswered_id: OTHER_SEARCH });
+      expect(h.requests.size).toBe(2);
+    });
+
+    it("still says so when the row cannot be closed; its deadline closes it later", async () => {
+      oneSearchWaits();
+      h.add.mockRejectedValueOnce(new Error("Connection is closed."));
+      h.failing = "closeFaqAiRequest";
+
+      expect(await startTriage(ORG)).toMatchObject({ started: false, reason: "not_queued" });
+
+      expect(onlyRequest().state).toBe("queued");
+      expect(h.log).toHaveBeenCalledTimes(2);
+      expect(everythingLogged()).not.toContain("the database is not there");
+    });
+  });
+
+  it("when the insert fails nothing is queued, and the error is thrown", async () => {
+    oneSearchWaits();
+    h.failing = "insertFaqAiRequest";
+
+    await expect(startTriage(ORG)).rejects.toThrow("the database is not there");
+
+    expect(h.requests.size).toBe(0);
+    expect(h.add).not.toHaveBeenCalled();
+    expect(h.events).toEqual(["begin", "lock-organization", `take-next:${ORG}`, "rollback"]);
+  });
+});
+
+describe("startDueTriages", () => {
+  it("starts one triage for each organization the listing names, and says how many", async () => {
+    h.due = [ORG, OTHER_ORG];
+    oneSearchWaits();
+    oneSearchWaits({ unansweredId: OTHER_SEARCH });
+
+    expect(await startDueTriages()).toBe(2);
+
+    expect([...h.requests.values()].map((row) => [row.organization_id, row.unanswered_id])).toEqual(
+      [
+        [ORG, SEARCH],
+        [OTHER_ORG, OTHER_SEARCH],
+      ],
+    );
+    expect(jobs().map((job) => job.data.organization_id)).toEqual([ORG, OTHER_ORG]);
+    // Each start is its own transaction, and its job is on the queue before the next one begins.
+    expect(h.events).toEqual([
+      "begin",
+      "lock-organization",
+      `take-next:${ORG}`,
+      "commit",
+      "add:ai.triage",
+      "begin",
+      "lock-organization",
+      `take-next:${OTHER_ORG}`,
+      "commit",
+      "add:ai.triage",
+    ]);
+  });
+
+  it("asks for the organizations with a search to send, none in flight and room in the day's limit", async () => {
+    h.env.FAQ_AI_TRIAGE_MAX_ATTEMPTS = 3;
+    h.env.FAQ_AI_TRIAGE_PER_DAY = 40;
+
+    expect(await startDueTriages()).toBe(0);
+
+    expect(FAQ_AI_TRIAGE_SWEEP_BATCH_SIZE).toBe(100);
+    expect(h.dueAsked).toEqual([
+      { maxAttempts: 3, perWindow: 40, windowSeconds: 86_400, limit: 100 },
+    ]);
+  });
+
+  it("counts only what was started: an organization that has nothing by then is not counted", async () => {
+    h.due = [ORG, OTHER_ORG];
+    seedTriage({ organization_id: OTHER_ORG });
+    // ORG has no search any more; OTHER_ORG got a triage in flight meanwhile.
+
+    expect(await startDueTriages()).toBe(0);
+
+    expect(h.requests.size).toBe(1);
+    expect(h.add).not.toHaveBeenCalled();
+  });
+
+  it("with the requests turned off starts nothing, and does not even ask", async () => {
+    h.env.FAQ_AI_ENABLED = false;
+    h.due = [ORG];
+    oneSearchWaits();
+
+    expect(await startDueTriages()).toBe(0);
+
+    expect(h.dueAsked).toEqual([]);
+    expect(h.events).toEqual([]);
+  });
+
+  it("stops at the first request the queue does not take: the rest waits for the next run", async () => {
+    h.due = [ORG, OTHER_ORG];
+    oneSearchWaits();
+    oneSearchWaits({ unansweredId: OTHER_SEARCH });
+    h.add.mockRejectedValueOnce(new Error("Connection is closed."));
+
+    expect(await startDueTriages()).toBe(0);
+
+    expect(h.requests.size).toBe(1);
+    expect(onlyRequest()).toMatchObject({ organization_id: ORG, error_code: "not_queued" });
+    expect(h.takeNextTriage).toHaveBeenCalledTimes(1);
+  });
+
+  it("an unexpected error is thrown", async () => {
+    h.failing = "listFaqTriageDueOrganizations";
+    await expect(startDueTriages()).rejects.toThrow("the database is not there");
+  });
+});
+
+describe("applyAiResult, a triage", () => {
+  const match = { outcome: "match", item_id: OTHER_ITEM };
+  const fresh = { outcome: "new", question: CLEAN_QUESTION, category: `Hours ${MARKER}` };
+  const discard = { outcome: "discard", reason: "not_a_question" };
+
+  it("done: the request is closed and the outcome applied in the same transaction", async () => {
+    const request = seedTriage();
+
+    expect(await applyAiResult(done("ai.triage", request.id, match, { usage }))).toBe("applied");
+
+    expect(stored(request.id)).toMatchObject({
+      state: "done",
+      result_json: match,
+      error_code: null,
+      input_tokens: 1200,
+      output_tokens: 85,
+      cost_usd_micros: 231,
+      model: "example/model",
+      finished_at: DB_NOW,
+    });
+    expect(h.applyTriageOutcome).toHaveBeenCalledTimes(1);
+    const [closed, result] = h.applyTriageOutcome.mock.calls[0]! as [FaqAiRequestRow, unknown];
+    expect(closed).toMatchObject({
+      id: request.id,
+      organization_id: ORG,
+      kind: "triage",
+      state: "done",
+      unanswered_id: SEARCH,
+    });
+    expect(result).toEqual(match);
+    // Inside the transaction that closed the request; the next start comes after it.
+    expect(h.events.slice(0, 3)).toEqual(["begin", "apply-outcome", "commit"]);
+  });
+
+  it("keeps on the request what the harness decided, never the question it wrote", async () => {
+    const kept: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+      [match, { outcome: "match", item_id: OTHER_ITEM }],
+      [fresh, { outcome: "new" }],
+      [discard, { outcome: "discard", reason: "not_a_question" }],
+    ];
+    for (const [result, expected] of kept) {
+      const request = seedTriage({
+        id: `01890a5d-ac96-774b-bcce-${String(h.requests.size + 50).padStart(12, "0")}`,
+      });
+      await applyAiResult(done("ai.triage", request.id, result));
+      expect(stored(request.id).result_json, String(result["outcome"])).toEqual(expected);
+      // The whole result is what the outcome is applied with.
+      expect(h.applyTriageOutcome.mock.calls.at(-1)![1]).toEqual(result);
+    }
+    expect(JSON.stringify([...h.requests.values()])).not.toContain(MARKER);
+  });
+
+  it("logs ids, the outcome and what became of the search, and nothing of the question", async () => {
+    const request = seedTriage();
+    h.applyTriageOutcome.mockImplementationOnce(async () => ({
+      outcome: "new",
+      unanswered_id: SEARCH,
+      unanswered_status: "discarded",
+      reason: "item_limit",
+    }));
+
+    await applyAiResult(done("ai.triage", request.id, fresh, { usage }));
+
+    expect(h.log).toHaveBeenCalledTimes(1);
+    const [level, fields] = h.log.mock.calls[0]! as [string, Record<string, unknown>];
+    expect(level).toBe("info");
+    expect(fields).toEqual({
+      request_id: request.id,
+      organization_id: ORG,
+      kind: "ai.triage",
+      state: "done",
+      input_tokens: 1200,
+      output_tokens: 85,
+      outcome: "new",
+      unanswered_id: SEARCH,
+      unanswered_status: "discarded",
+      reason: "item_limit",
+    });
+    expect(everythingLogged()).not.toContain(MARKER);
+    expect(everythingLogged()).not.toContain("Sundays");
+  });
+
+  it("ignores a key this version does not know", async () => {
+    const request = seedTriage();
+
+    expect(await applyAiResult(done("ai.triage", request.id, { ...match, confidence: 0.4 }))).toBe(
+      "applied",
+    );
+
+    expect(stored(request.id)).toMatchObject({ state: "done", result_json: match });
+    expect(h.applyTriageOutcome.mock.calls[0]![1]).toEqual(match);
+  });
+
+  it("a done result that does not fit closes the request as failed, internal, and applies nothing", async () => {
+    for (const result of [
+      { outcome: "match" },
+      { outcome: "new", question: `${"q".repeat(500)}${MARKER}`, category: null },
+      { outcome: "discard", reason: "spam" },
+      { outcome: "merge", item_id: OTHER_ITEM },
+    ]) {
+      h.requests.clear();
+      const request = seedTriage();
+
+      expect(await applyAiResult(done("ai.triage", request.id, result, { usage }))).toBe("applied");
+
+      expect(stored(request.id), JSON.stringify(result).slice(0, 40)).toMatchObject({
+        state: "failed",
+        error_code: "internal",
+        result_json: null,
+        input_tokens: 1200,
+      });
+    }
+    expect(h.applyTriageOutcome).not.toHaveBeenCalled();
+    expect(h.log.mock.calls.every(([level]) => level === "warn")).toBe(true);
+    expect(everythingLogged()).not.toContain(MARKER);
+  });
+
+  it("failed: the request is closed with the harness's code, and nothing is applied", async () => {
+    for (const code of ["llm_failed", "llm_invalid_output", "invalid_payload", "internal"]) {
+      h.requests.clear();
+      const request = seedTriage();
+
+      expect(await applyAiResult(failed("ai.triage", request.id, code, { usage }))).toBe("applied");
+
+      expect(stored(request.id), code).toMatchObject({
+        state: "failed",
+        error_code: code,
+        result_json: null,
+        model: "example/model",
+      });
+    }
+    expect(h.applyTriageOutcome).not.toHaveBeenCalled();
+    expect(everythingLogged()).not.toContain(MARKER);
+  });
+
+  it("when applying the outcome fails, the request stays queued for the result to be tried again", async () => {
+    const request = { ...seedTriage() };
+    h.applyTriageOutcome.mockRejectedValueOnce(new Error("the database is not there"));
+
+    await expect(applyAiResult(done("ai.triage", request.id, match))).rejects.toThrow(
+      "the database is not there",
+    );
+
+    expect(stored(request.id)).toEqual(request);
+    // Nothing ended: no next triage is started.
+    expect(h.events).toEqual(["begin", "rollback"]);
+    expect(h.takeNextTriage).not.toHaveBeenCalled();
+  });
+
+  describe("the next one", () => {
+    it("starts right after a done result: the organization's next search goes out", async () => {
+      const request = seedTriage();
+      oneSearchWaits({ unansweredId: OTHER_SEARCH });
+
+      expect(await applyAiResult(done("ai.triage", request.id, match))).toBe("applied");
+
+      const next = [...h.requests.values()].find((row) => row.id !== request.id)!;
+      expect(next).toMatchObject({
+        organization_id: ORG,
+        kind: "triage",
+        state: "queued",
+        unanswered_id: OTHER_SEARCH,
+      });
+      expect(jobs().map((job) => job.data.request_id)).toEqual([next.id]);
+      expect(h.events).toEqual([
+        "begin",
+        "apply-outcome",
+        "commit",
+        "begin",
+        "lock-organization",
+        `take-next:${ORG}`,
+        "commit",
+        "add:ai.triage",
+      ]);
+    });
+
+    it("starts after a failed result, and after a done one that did not fit", async () => {
+      for (const result of [
+        (id: string) => failed("ai.triage", id, "llm_failed"),
+        (id: string) => done("ai.triage", id, { outcome: "match" }),
+      ]) {
+        h.requests.clear();
+        h.takeNextTriage.mockClear();
+        const request = seedTriage();
+        oneSearchWaits({ unansweredId: OTHER_SEARCH });
+
+        expect(await applyAiResult(result(request.id))).toBe("applied");
+
+        expect(h.takeNextTriage).toHaveBeenCalledTimes(1);
+        expect(h.takeNextTriage).toHaveBeenCalledWith(ORG);
+        expect(h.requests.size).toBe(2);
+      }
+    });
+
+    it("does not start for a result that changed nothing: repeated, late, or for nobody", async () => {
+      const ended = seedTriage({ state: "failed", error_code: "timeout", finished_at: DB_NOW });
+
+      expect(await applyAiResult(done("ai.triage", ended.id, match))).toBe("already_closed");
+      expect(await applyAiResult(done("ai.triage", UNKNOWN_ID, match))).toBe("unknown");
+
+      expect(h.takeNextTriage).not.toHaveBeenCalled();
+      expect(h.requests.size).toBe(1);
+    });
+
+    it("is of the organization of the result only", async () => {
+      const request = seedTriage({ organization_id: OTHER_ORG });
+      await applyAiResult(done("ai.triage", request.id, match, { organization_id: OTHER_ORG }));
+      expect(h.takeNextTriage).toHaveBeenCalledTimes(1);
+      expect(h.takeNextTriage).toHaveBeenCalledWith(OTHER_ORG);
+    });
+
+    it("when it cannot be started the result stays applied, and the sweep starts it", async () => {
+      const request = seedTriage();
+      h.takeNextTriage.mockRejectedValueOnce(new Error(`params: ${SEARCH_TEXT}`));
+
+      expect(await applyAiResult(done("ai.triage", request.id, match))).toBe("applied");
+
+      expect(stored(request.id).state).toBe("done");
+      const [level, fields] = h.log.mock.calls.at(-1)! as [string, Record<string, unknown>];
+      expect(level).toBe("error");
+      expect(fields).toEqual({ organization_id: ORG, kind: "ai.triage", error: "Error" });
+      expect(everythingLogged()).not.toContain(SPOKEN);
+    });
+
+    it("a suggestion or a validation that ends starts no triage", async () => {
+      const request = seedRequest();
+      await applyAiResult(done("ai.suggest_answer", request.id, suggestResult));
+      expect(h.takeNextTriage).not.toHaveBeenCalled();
+    });
+  });
+
+  it("the deadline closes a triage as any request, and names its kind", async () => {
+    const overdue = seedTriage({ deadline_at: new Date(DB_NOW.getTime() - 1000) });
+
+    expect(await closeOverdueAiRequests(DB_NOW)).toBe(1);
+
+    expect(stored(overdue.id)).toMatchObject({ state: "failed", error_code: "timeout" });
+    expect(h.log.mock.calls[0]![1]).toMatchObject({ request_id: overdue.id, kind: "ai.triage" });
+    expect(await applyAiResult(done("ai.triage", overdue.id, match))).toBe("already_closed");
+    expect(h.applyTriageOutcome).not.toHaveBeenCalled();
   });
 });

@@ -1,9 +1,10 @@
 /**
  * The FAQ requests that call a language model on the harness (harness
- * contract 1.4.0): suggesting an answer for a question, and validating the
- * version of an item that is being edited against the published items. They
- * travel on the same two queues as the requests of the search copy
- * (`index-sync.ts`), and do not touch that copy.
+ * contract 1.4.0): suggesting an answer for a question, validating the
+ * version of an item that is being edited against the published items, and
+ * triaging a search that found nothing. They travel on the same two queues
+ * as the requests of the search copy (`index-sync.ts`), and do not touch
+ * that copy.
  *
  * A request is a row of `faq_ai_requests` and a job on the requests queue;
  * the row's id is the job's `request_id`. It is `queued` until the harness
@@ -17,28 +18,44 @@
  *    read, and the row is inserted. After the commit the job goes on the
  *    queue; a job that cannot be queued leaves the row `failed` with
  *    `not_queued` and is answered `UPSTREAM_UNAVAILABLE`.
+ *  - `startTriage`, `startDueTriages`: the system asks, and nobody waits.
+ *    An organization has at most one triage on its way: two searches that
+ *    ask the same new thing must not become two candidates. In one
+ *    transaction, under the organization's FAQ lock: nothing happens while a
+ *    triage of the organization is `queued` or at the day's limit; otherwise
+ *    the next search is taken (`takeNextTriage`, `triage.ts`) and the row
+ *    inserted. After the commit the job goes on the queue; a job that cannot
+ *    be queued leaves the row `failed` with `not_queued`, and the function
+ *    says so instead of throwing.
  *  - `applyAiResult`: the harness's answer, handed over by
  *    `applyIndexResult`. One UPDATE closes the row, and only while it is
  *    `queued`: a repeated result, one that arrives after the deadline and one
- *    for a request nobody made conclude without effect.
+ *    for a request nobody made conclude without effect. A triage that ended
+ *    is followed at once by the organization's next one.
  *  - `closeOverdueAiRequests`: the deadline, run by the FAQ sweep.
- *  - `getAiRequest`: the row, for whoever waits.
+ *  - `getAiRequest`: the row, for whoever waits. A triage is never shown.
  *
  * A validation that was done is also written on the version it was about,
  * but only if that version is still as it was when the request was made. It
  * is not a content write: the item's `revision` and `updated_at` stay.
  *
+ * A done triage is also applied to the search it was about
+ * (`applyTriageOutcome`, `triage.ts`), in the transaction that closes the
+ * request.
+ *
  * Each kind is one entry of `AI_KINDS`: its name on the queue, its limit,
- * its deadline, its job options, how its result is read and what a done
- * request changes besides its own row. A new kind is its name in
- * `FAQ_AI_KINDS` (`policy.ts`), its entry here and its case in
+ * its deadline, its job options, how its result is read, what of it the row
+ * keeps and what a done request changes besides its own row. A new kind is
+ * its name in `FAQ_AI_KINDS` (`policy.ts`), its entry here and its case in
  * `applyAiResult`; until then its results are `unhandled`.
  *
  * The text a request is about (a question, an answer, the organization's
- * instructions, its services) goes to the job and nowhere else: never to the
- * request row, a log line, an audit event or an error. A result's text is
- * kept on the row (`result_json`) and on the version; a log line carries ids,
- * the kind, the state, counts, tokens and short codes.
+ * instructions, its services, the customer's words of a search) goes to the
+ * job and nowhere else: never to the request row, a log line, an audit event
+ * or an error. A result's text is kept on the row (`result_json`) and on the
+ * version. A triage is the exception: the question it writes comes from
+ * customer speech, so its row keeps the decision and never that question. A
+ * log line carries ids, the kind, the state, counts, tokens and short codes.
  */
 
 import type { JobsOptions } from "bullmq";
@@ -49,32 +66,35 @@ import { getDb } from "@/db/client.js";
 import {
   aiSuggestAnswerPayloadSchema,
   aiSuggestAnswerResultSchema,
+  aiTriageResultSchema,
   aiValidateResultSchema,
   KNOWLEDGE_INSTRUCTIONS_MAX_LENGTH,
-  KNOWLEDGE_LOCALE_MAX_LENGTH,
-  KNOWLEDGE_LOCALE_MIN_LENGTH,
   KNOWLEDGE_SERVICE_NAME_MAX_LENGTH,
   KNOWLEDGE_SERVICES_MAX_ITEMS,
   knowledgeRequestSchema,
   type AiSuggestAnswerPayload,
   type AiSuggestAnswerResult,
+  type AiTriageResult,
   type AiValidatePayload,
   type AiValidateResult,
   type KnowledgeAiRequestKind,
   type KnowledgeRequest,
   type KnowledgeResult,
 } from "@/integration/knowledge-messages.schema.js";
-import { KNOWLEDGE_AI_REQUEST_JOB_OPTIONS } from "@/lib/queues.js";
+import { KNOWLEDGE_AI_REQUEST_JOB_OPTIONS, KNOWLEDGE_AI_TRIAGE_JOB_OPTIONS } from "@/lib/queues.js";
 import { readAgentInstructions } from "@/modules/orchestration/agent-profiles.js";
 import { errors } from "@/shared/errors.js";
 import { logger } from "@/shared/logger.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 import {
+  FAQ_AI_ASKED_KINDS,
   FAQ_AI_KINDS,
+  faqAiLocale,
   faqAuthorRef,
   itemStatus,
   requireFaqMinimum,
+  type FaqAiAskedKind,
   type FaqAiErrorCode,
   type FaqAiKind,
   type FaqCaller,
@@ -84,8 +104,10 @@ import {
   countFaqAiRequestsInWindow,
   expireFaqAiRequests,
   findFaqAiRequest,
+  hasQueuedFaqAiRequest,
   insertFaqAiRequest,
   listFaqActiveServices,
+  listFaqTriageDueOrganizations,
   lockFaqOrganization,
   readFaqItem,
   readFaqOrganizationLocale,
@@ -103,14 +125,18 @@ import {
   faqItemStateOf,
   type FaqAiSuggestAnswerRequest,
 } from "./schemas.js";
+import { applyTriageOutcome, takeNextTriage } from "./triage.js";
 
-export type { FaqAiErrorCode, FaqAiKind, FaqAiState } from "./policy.js";
+export { FAQ_AI_LOCALE_FALLBACK } from "./policy.js";
+export type { FaqAiAskedKind, FaqAiErrorCode, FaqAiKind, FaqAiState } from "./policy.js";
 export type { FaqAiRequestRow } from "./repository.js";
 
-/** The language a request is written in when the organization has no usable one. */
-export const FAQ_AI_LOCALE_FALLBACK = "pt-BR";
 /** The window the limit of a suggestion and of a validation is counted in. */
 export const FAQ_AI_WINDOW_SECONDS = 60;
+/** The window the limit of the triages is counted in: one day. */
+export const FAQ_AI_TRIAGE_WINDOW_SECONDS = 86_400;
+/** Organizations one run of the sweep starts a triage for at most; the next run takes the rest. */
+export const FAQ_AI_TRIAGE_SWEEP_BATCH_SIZE = 100;
 /** Overdue requests one statement of the sweep closes. */
 export const FAQ_AI_SWEEP_BATCH_SIZE = 100;
 /** Statements one run of the sweep makes at most; the next run takes the rest. */
@@ -152,14 +178,6 @@ function cut(text: string, max: number): string {
   return text.slice(0, splitsPair ? max - 1 : max);
 }
 
-/** The organization's language tag when the contract takes it, otherwise the fallback. */
-function localeOf(locale: string | null): string {
-  const tag = (locale ?? "").trim();
-  return tag.length >= KNOWLEDGE_LOCALE_MIN_LENGTH && tag.length <= KNOWLEDGE_LOCALE_MAX_LENGTH
-    ? tag
-    : FAQ_AI_LOCALE_FALLBACK;
-}
-
 const servicePayloadSchema = aiSuggestAnswerPayloadSchema.shape.services.element;
 
 /**
@@ -191,7 +209,7 @@ export function buildSuggestAnswerPayload(v: {
   return {
     question: v.question,
     category: v.category,
-    locale: localeOf(v.locale),
+    locale: faqAiLocale(v.locale),
     instructions: cut(v.instructions, KNOWLEDGE_INSTRUCTIONS_MAX_LENGTH),
     services,
   };
@@ -210,7 +228,7 @@ export function buildValidatePayload(
     category: version.category,
     keywords: [...version.keywords],
     sensitive: version.sensitive,
-    locale: localeOf(locale),
+    locale: faqAiLocale(locale),
   };
 }
 
@@ -280,16 +298,31 @@ function readValidateResult(result: Json): AiResultRead<AiValidateResult> {
   return readWith(aiValidateResultSchema, known);
 }
 
+/** The keys of each of the three formats of a triage, by the outcome that names it. */
+const TRIAGE_RESULT_KEYS = new Map<string, string[]>(
+  aiTriageResultSchema.options.map((format) => [
+    format.shape.outcome.value,
+    Object.keys(format.shape),
+  ]),
+);
+
+function readTriageResult(result: Json): AiResultRead<AiTriageResult> {
+  const outcome = result["outcome"];
+  const keys = typeof outcome === "string" ? TRIAGE_RESULT_KEYS.get(outcome) : undefined;
+  // Without an outcome this version knows there is no format to read it by:
+  // only the outcome is looked at, and the schema refuses it.
+  return readWith(aiTriageResultSchema, knownKeys(result, keys ?? ["outcome"]));
+}
+
 // ----- The kinds -----
 
 /** What the module needs to know of one kind of request. `R` is its result. */
 interface AiKindSpec<R> {
   /** The kind on the queue. */
   wire: KnowledgeAiRequestKind;
-  /** How many an organization may ask for in one window, the window, and the scope a refusal names. */
+  /** How many of the kind an organization may have in one window, and the window. */
   limit(): number;
   windowSeconds: number;
-  scope: string;
   /** How long a result is awaited. */
   timeoutSeconds(): number;
   /** The job options, without the `jobId` (always the request id). */
@@ -302,6 +335,8 @@ interface AiKindSpec<R> {
   readResult(result: Json): AiResultRead<R>;
   /** What a log line may say of a result: counts, never its text. */
   counts(result: R): Json;
+  /** What of a done result the request row keeps; the whole result when absent. */
+  kept?(result: R): Json;
   /**
    * What a done request changes besides its own row, in the transaction that
    * closes it. Returns what a log line may say of it.
@@ -309,9 +344,15 @@ interface AiKindSpec<R> {
   afterDone?(tx: FaqDbOrTx, request: FaqAiRequestRow, result: R): Promise<Json>;
 }
 
+/** A kind a person asks for: past its limit the refusal names a scope. */
+interface AskedKindSpec<R> extends AiKindSpec<R> {
+  scope: string;
+}
+
 const AI_KINDS: {
-  suggest_answer: AiKindSpec<AiSuggestAnswerResult>;
-  validate: AiKindSpec<AiValidateResult>;
+  suggest_answer: AskedKindSpec<AiSuggestAnswerResult>;
+  validate: AskedKindSpec<AiValidateResult>;
+  triage: AiKindSpec<AiTriageResult>;
 } = {
   suggest_answer: {
     wire: "ai.suggest_answer",
@@ -346,6 +387,28 @@ const AI_KINDS: {
       });
       return { validation_written: written };
     },
+  },
+  triage: {
+    wire: "ai.triage",
+    limit: () => env().FAQ_AI_TRIAGE_PER_DAY,
+    windowSeconds: FAQ_AI_TRIAGE_WINDOW_SECONDS,
+    timeoutSeconds: () => env().FAQ_AI_TRIAGE_TIMEOUT_SECONDS,
+    jobOptions: KNOWLEDGE_AI_TRIAGE_JOB_OPTIONS,
+    readResult: readTriageResult,
+    // What a log line says of a triage is what was done with it (`afterDone`).
+    counts: () => ({}),
+    // The decision, never the question of a `new`: that question is written
+    // from customer speech, and belongs to the organization only once it is
+    // an item.
+    kept(result) {
+      if (result.outcome === "match") return { outcome: result.outcome, item_id: result.item_id };
+      if (result.outcome === "discard") return { outcome: result.outcome, reason: result.reason };
+      return { outcome: result.outcome };
+    },
+    // The search leaves the waiting line, and the candidate is counted or created.
+    afterDone: async (tx, request, result) => ({
+      ...(await applyTriageOutcome(tx, request, result)),
+    }),
   },
 };
 
@@ -383,8 +446,8 @@ interface AiSubject {
  * the queue, with the bounded wait every knowledge request has.
  */
 async function openAiRequest<R>(
-  kind: FaqAiKind,
-  spec: AiKindSpec<R>,
+  kind: FaqAiAskedKind,
+  spec: AskedKindSpec<R>,
   organizationId: string,
   caller: FaqCaller,
   subject: (tx: FaqDbOrTx) => Promise<AiSubject>,
@@ -436,20 +499,20 @@ async function openAiRequest<R>(
 
 /**
  * After the commit: puts the request on the queue, the request id as the
- * job's id. A request that does not reach the queue will never be answered:
- * its row is closed as `failed` with `not_queued` and `UPSTREAM_UNAVAILABLE`
- * is thrown, naming the request.
+ * job's id, and says whether the queue took it. A request that does not
+ * reach the queue will never be answered: its row is closed as `failed` with
+ * `not_queued`. Never throws.
  */
-async function sendAiRequest<R>(
+async function queueAiRequest<R>(
   spec: AiKindSpec<R>,
   row: FaqAiRequestRow,
   request: KnowledgeRequest,
-): Promise<void> {
+): Promise<boolean> {
   const outcome = await enqueueKnowledgeRequest(request, {
     ...spec.jobOptions,
     jobId: request.request_id,
   });
-  if (outcome.queued) return;
+  if (outcome.queued) return true;
 
   const fields = {
     request_id: row.id,
@@ -474,6 +537,19 @@ async function sendAiRequest<R>(
       "faq ai: a request that was not queued could not be closed; its deadline will close it",
     );
   }
+  return false;
+}
+
+/**
+ * The same for a request a person waits for: one that does not reach the
+ * queue is answered `UPSTREAM_UNAVAILABLE`, naming the request.
+ */
+async function sendAiRequest<R>(
+  spec: AiKindSpec<R>,
+  row: FaqAiRequestRow,
+  request: KnowledgeRequest,
+): Promise<void> {
+  if (await queueAiRequest(spec, row, request)) return;
   throw errors.upstreamUnavailable(undefined, {
     dependency: "knowledge_requests_queue",
     request_id: row.id,
@@ -564,8 +640,8 @@ export async function requestValidation(
 
 /**
  * The organization's request, for whoever waits for it. A request of
- * another organization, one that does not exist and one of a kind this
- * module does not show get the same `NOT_FOUND`.
+ * another organization, one that does not exist and one of a kind nobody
+ * asks for (a triage, which the system opens) get the same `NOT_FOUND`.
  */
 export async function getAiRequest(
   organizationId: string,
@@ -574,8 +650,210 @@ export async function getAiRequest(
 ): Promise<FaqAiRequestRow> {
   requireFaqMinimum(caller, "read");
   const row = await findFaqAiRequest(getDb(), organizationId, requestId);
-  if (!row || !FAQ_AI_KINDS.includes(row.kind)) throw errors.notFound("FAQ AI request", requestId);
+  if (!row || !FAQ_AI_ASKED_KINDS.some((kind) => kind === row.kind)) {
+    throw errors.notFound("FAQ AI request", requestId);
+  }
   return row;
+}
+
+// ----- The triage: the system asks -----
+
+/**
+ * What became of an attempt to start a triage:
+ *
+ *  - `started`: a request was opened for the organization's next search and
+ *    its job is on the queue;
+ *  - `disabled`: the requests that call a model are turned off;
+ *  - `in_flight`: a triage of the organization is still on its way;
+ *  - `limit`: the organization had its day's triages;
+ *  - `nothing`: no search of the organization can be sent now;
+ *  - `unsendable`: the next search does not fit the contract; its attempt
+ *    was counted and nothing was sent;
+ *  - `not_queued`: the request was opened and its job could not be queued;
+ *    the request is closed as `failed`.
+ */
+export type TriageStart =
+  | { started: true; request_id: string; unanswered_id: string }
+  | { started: false; reason: "disabled" | "in_flight" | "limit" | "nothing" | "unsendable" }
+  | { started: false; reason: "not_queued"; request_id: string };
+
+/** What the transaction of a start leaves to do after its commit. */
+type TriageOpening =
+  | { reason: "in_flight" | "limit" | "nothing" }
+  | { reason: "unsendable"; unansweredId: string; attempt: number; field: string }
+  | {
+      reason: null;
+      row: FaqAiRequestRow;
+      request: KnowledgeRequest;
+      unansweredId: string;
+      attempt: number;
+      candidates: number;
+    };
+
+/**
+ * Starts the triage of the organization's next search, when one may start.
+ * Nobody asked and nobody waits: it says what happened and never refuses.
+ *
+ * In one transaction, under the organization's FAQ lock: nothing happens
+ * while a triage of the organization is `queued` (one at a time, so two
+ * searches that ask the same new thing never become two candidates) or when
+ * the organization had `FAQ_AI_TRIAGE_PER_DAY` triages in the last 24 hours;
+ * otherwise the next search is taken and its attempt counted
+ * (`takeNextTriage`), and the request is inserted: by the system, about the
+ * search, with `FAQ_AI_TRIAGE_TIMEOUT_SECONDS` to be answered. After the
+ * commit the job goes on the queue, with the bounded wait every knowledge
+ * request has; one that cannot be queued leaves the request `failed` with
+ * `not_queued`, and the search waiting for a later attempt.
+ *
+ * The text of the search goes from its row to the job and nowhere else. An
+ * unexpected error (the database is down) is thrown, with nothing opened.
+ */
+export async function startTriage(organizationId: string): Promise<TriageStart> {
+  if (!env().FAQ_AI_ENABLED) return { started: false, reason: "disabled" };
+  const spec = AI_KINDS.triage;
+  const ids = { organization_id: organizationId, kind: spec.wire };
+
+  const opening = await getDb().transaction(async (tx): Promise<TriageOpening> => {
+    if (!(await lockFaqOrganization(tx, organizationId))) return { reason: "nothing" };
+    if (await hasQueuedFaqAiRequest(tx, organizationId, "triage")) return { reason: "in_flight" };
+    const window = await countFaqAiRequestsInWindow(
+      tx,
+      organizationId,
+      "triage",
+      spec.windowSeconds,
+    );
+    const verdict = aiRequestLimit({
+      ...window,
+      limit: spec.limit(),
+      windowSeconds: spec.windowSeconds,
+    });
+    if (!verdict.allowed) return { reason: "limit" };
+
+    const next = await takeNextTriage(tx, organizationId);
+    if (next === null) return { reason: "nothing" };
+    const parsed = knowledgeRequestSchema.safeParse({
+      request_id: uuidv7(),
+      organization_id: organizationId,
+      kind: spec.wire,
+      payload: next.payload,
+    });
+    if (!parsed.success) {
+      // By the field only: the message of an issue can quote the value. The
+      // attempt stays counted, so this search does not hold the line.
+      return {
+        reason: "unsendable",
+        unansweredId: next.unansweredId,
+        attempt: next.attempt,
+        field: (parsed.error.issues[0]?.path ?? []).map(String).join("."),
+      };
+    }
+    const row = await insertFaqAiRequest(tx, {
+      id: parsed.data.request_id,
+      organizationId,
+      kind: "triage",
+      requestedBy: { type: "system", id: null },
+      itemId: null,
+      versionId: null,
+      unansweredId: next.unansweredId,
+      timeoutSeconds: spec.timeoutSeconds(),
+    });
+    return {
+      reason: null,
+      row,
+      request: parsed.data,
+      unansweredId: next.unansweredId,
+      attempt: next.attempt,
+      candidates: next.payload.candidates.length,
+    };
+  });
+
+  if (opening.reason === "limit") {
+    logger().info(
+      { ...ids, limit: spec.limit() },
+      "faq triage: the organization had its day's triages; its searches wait",
+    );
+    return { started: false, reason: "limit" };
+  }
+  if (opening.reason === "unsendable") {
+    logger().warn(
+      {
+        ...ids,
+        unanswered_id: opening.unansweredId,
+        attempt: opening.attempt,
+        field: opening.field,
+      },
+      "faq triage: a search does not fit the contract; nothing was sent",
+    );
+    return { started: false, reason: "unsendable" };
+  }
+  if (opening.reason !== null) return { started: false, reason: opening.reason };
+
+  const { row, request } = opening;
+  if (!(await queueAiRequest(spec, row, request))) {
+    return { started: false, reason: "not_queued", request_id: row.id };
+  }
+  logger().info(
+    {
+      ...ids,
+      request_id: row.id,
+      unanswered_id: opening.unansweredId,
+      attempt: opening.attempt,
+      candidates: opening.candidates,
+    },
+    "faq triage: a search was sent to its triage",
+  );
+  return { started: true, request_id: row.id, unanswered_id: opening.unansweredId };
+}
+
+/**
+ * After a triage ended: the organization's next one, started without ever
+ * failing what came before it. When it cannot be started (the database is
+ * down) the sweep starts it, within a minute.
+ */
+async function startNextTriage(organizationId: string): Promise<void> {
+  try {
+    await startTriage(organizationId);
+  } catch (err) {
+    logger().error(
+      { organization_id: organizationId, kind: AI_KINDS.triage.wire, ...indexErrorFields(err) },
+      "faq triage: the next triage could not be started; the sweep starts it",
+    );
+  }
+}
+
+/**
+ * The sweep's part: starts a triage for every organization that has a search
+ * to send, none on its way and room in its day's limit, at most
+ * `FAQ_AI_TRIAGE_SWEEP_BATCH_SIZE` organizations per run. Each start is its
+ * own transaction under the organization's FAQ lock and checks again there,
+ * so two worker processes never start two for the same organization: the
+ * second finds the first one's request. With the requests that call a model
+ * turned off, nothing is read.
+ *
+ * It is what starts the first triage of an organization, the one after a
+ * triage that got no result by its deadline, and whatever a result could
+ * not start. When the queue does not take a request the run stops there:
+ * every further start would only open a request to close it.
+ *
+ * Returns how many triages were started.
+ */
+export async function startDueTriages(): Promise<number> {
+  const cfg = env();
+  if (!cfg.FAQ_AI_ENABLED) return 0;
+  const spec = AI_KINDS.triage;
+  const organizations = await listFaqTriageDueOrganizations(getDb(), {
+    maxAttempts: cfg.FAQ_AI_TRIAGE_MAX_ATTEMPTS,
+    perWindow: spec.limit(),
+    windowSeconds: spec.windowSeconds,
+    limit: FAQ_AI_TRIAGE_SWEEP_BATCH_SIZE,
+  });
+  let started = 0;
+  for (const organizationId of organizations) {
+    const start = await startTriage(organizationId);
+    if (start.started) started += 1;
+    else if (start.reason === "not_queued") break;
+  }
+  return started;
 }
 
 // ----- The harness's answer -----
@@ -587,7 +865,7 @@ export async function getAiRequest(
  *  - `unknown`: no request of that organization and kind has that id;
  *  - `already_closed`: the request ended before (a repeated result, or one
  *    that arrived after the deadline);
- *  - `unhandled`: a kind nothing here handles yet (`ai.triage`).
+ *  - `unhandled`: a kind of the contract nothing here handles yet.
  */
 export type AiResultOutcome = "applied" | "unknown" | "already_closed" | "unhandled";
 
@@ -624,7 +902,8 @@ async function applyWith<R>(
       requestId: result.request_id,
       kind,
       state: closing.state,
-      result: closing.state === "done" ? closing.result : null,
+      result:
+        closing.state === "done" ? (spec.kept ? spec.kept(closing.result) : closing.result) : null,
       errorCode: closing.state === "failed" ? closing.errorCode : null,
       usage,
     });
@@ -685,6 +964,15 @@ async function applyWith<R>(
  * made; otherwise the request is `done` all the same and the version is left
  * alone.
  *
+ * A triage that was done is applied to its search in the same transaction
+ * (`applyTriageOutcome`): the search leaves the waiting line and its text is
+ * erased. Of the result the row keeps the decision (the outcome, and the
+ * item of a match or the reason of a discard), never the question a `new`
+ * wrote. A triage that failed leaves its search waiting. Either way the
+ * organization's triage in flight ended, and its next one is started right
+ * after (`startTriage`), so that a line of searches does not wait for the
+ * sweep once each; a result that changed nothing starts nothing.
+ *
  * An unexpected error (the database is down) is thrown, with nothing half
  * applied: the queue tries the result again.
  */
@@ -711,6 +999,11 @@ export async function applyAiResult(result: KnowledgeResult): Promise<AiResultOu
       return applyWith(kind, AI_KINDS.suggest_answer, result);
     case "validate":
       return applyWith(kind, AI_KINDS.validate, result);
+    case "triage": {
+      const outcome = await applyWith(kind, AI_KINDS.triage, result);
+      if (outcome === "applied") await startNextTriage(result.organization_id);
+      return outcome;
+    }
   }
 }
 

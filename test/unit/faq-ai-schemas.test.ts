@@ -13,6 +13,7 @@ import {
 } from "@/integration/knowledge-messages.schema.js";
 import {
   FAQ_AI_ERRORS,
+  FAQ_AI_ASKED_KINDS,
   FAQ_AI_KINDS,
   FAQ_AI_STATES,
   FAQ_VALIDATION_STATES,
@@ -422,7 +423,9 @@ describe("toFaqAiRequest", () => {
 
   it("a row that does not fit is an error, not a silent pass", () => {
     const bad: Array<Partial<FaqAiRequestRow>> = [
-      { kind: "triage" as FaqAiRequestRow["kind"] },
+      // A triage is never shown: the system opens it, and nobody reads it.
+      { kind: "triage" },
+      { kind: "triage", state: "done", result_json: { outcome: "new" } },
       { state: "running" as FaqAiRequestRow["state"] },
       { state: "failed", error_code: "some_new_code" },
       { state: "done", result_json: null },
@@ -436,8 +439,13 @@ describe("toFaqAiRequest", () => {
     }
   });
 
-  it("names the kinds, the states and the codes the module uses", () => {
-    expect([...FaqAiRequestSchema.shape.kind.options].sort()).toEqual([...FAQ_AI_KINDS].sort());
+  it("names the kinds a person asks for, and the states and the codes the module uses", () => {
+    expect([...FaqAiRequestSchema.shape.kind.options].sort()).toEqual(
+      [...FAQ_AI_ASKED_KINDS].sort(),
+    );
+    // The triage is a kind of the module, and of no answer.
+    expect(FAQ_AI_KINDS).toContain("triage");
+    expect(FaqAiRequestSchema.shape.kind.options).not.toContain("triage");
     expect([...FaqAiRequestSchema.shape.state.options].sort()).toEqual([...FAQ_AI_STATES].sort());
     expect([...FaqAiRequestSchema.shape.error_code.unwrap().options].sort()).toEqual(
       [...FAQ_AI_ERRORS].sort(),

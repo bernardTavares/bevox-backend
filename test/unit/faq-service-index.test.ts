@@ -162,6 +162,8 @@ function setView(opts: {
       index_error: null,
       indexed_version_id: null,
       indexed_at: null,
+      asked_count: 0,
+      last_asked_at: null,
     },
     published,
     pending,

@@ -7,6 +7,7 @@
  *  - a job without options of its own gets the ones the contract recommends,
  *    and a reconcile is tried once;
  *  - a request that calls a model for a person who waits has its own options;
+ *  - a triage, which carries customer speech, is removed once it is done;
  *  - `knowledgeRequestsQueueReady` says whether the queue is connected now;
  *  - `closeQueues` closes it and its connection.
  */
@@ -65,6 +66,7 @@ import {
   closeQueues,
   getKnowledgeRequestsQueue,
   KNOWLEDGE_AI_REQUEST_JOB_OPTIONS,
+  KNOWLEDGE_AI_TRIAGE_JOB_OPTIONS,
   KNOWLEDGE_RECONCILE_JOB_OPTIONS,
   KNOWLEDGE_REQUEST_JOB_OPTIONS,
   knowledgeRequestsQueueReady,
@@ -101,6 +103,17 @@ describe("the job options of a knowledge request", () => {
       attempts: 2,
       backoff: { type: "exponential", delay: 2000 },
       removeOnComplete: { age: 3600 },
+      removeOnFail: { age: 3600 },
+    });
+  });
+
+  it("a triage is tried three times, and its job does not stay in Redis", () => {
+    // The job carries customer speech: gone as soon as it is done, and one
+    // hour after it failed.
+    expect(KNOWLEDGE_AI_TRIAGE_JOB_OPTIONS).toEqual({
+      attempts: 3,
+      backoff: { type: "exponential", delay: 5000 },
+      removeOnComplete: true,
       removeOnFail: { age: 3600 },
     });
   });

@@ -178,7 +178,13 @@ describe("handleKnowledgeResult", () => {
 
 describe("handleFaqSweep", () => {
   it("runs one sweep with the clock of now", async () => {
-    mocks.runFaqSweep.mockResolvedValue({ resent: 0, failed: 0, erased: 0, ai_timed_out: 0 });
+    mocks.runFaqSweep.mockResolvedValue({
+      resent: 0,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 0,
+      triage_started: 0,
+    });
     const before = Date.now();
 
     await expect(handleFaqSweep()).resolves.toBeUndefined();
@@ -191,7 +197,13 @@ describe("handleFaqSweep", () => {
   });
 
   it("says what it did when it did something", async () => {
-    mocks.runFaqSweep.mockResolvedValue({ resent: 2, failed: 1, erased: 4, ai_timed_out: 3 });
+    mocks.runFaqSweep.mockResolvedValue({
+      resent: 2,
+      failed: 1,
+      erased: 4,
+      ai_timed_out: 3,
+      triage_started: 0,
+    });
 
     await handleFaqSweep();
 
@@ -202,21 +214,57 @@ describe("handleFaqSweep", () => {
       failed: 1,
       erased: 4,
       ai_timed_out: 3,
+      triage_started: 0,
     });
   });
 
-  it("says so when all it did was close requests that call a model at their deadline", async () => {
-    mocks.runFaqSweep.mockResolvedValue({ resent: 0, failed: 0, erased: 0, ai_timed_out: 1 });
+  it("says so when all it did was start triages, with how many", async () => {
+    mocks.runFaqSweep.mockResolvedValue({
+      resent: 0,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 0,
+      triage_started: 5,
+    });
 
     await handleFaqSweep();
 
     expect(mocks.log).toHaveBeenCalledTimes(1);
     expect(mocks.log.mock.calls[0]![0]).toBe("info");
-    expect(mocks.log.mock.calls[0]![1]).toMatchObject({ ai_timed_out: 1 });
+    expect(mocks.log.mock.calls[0]![1]).toEqual({
+      resent: 0,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 0,
+      triage_started: 5,
+    });
+    expect(String(mocks.log.mock.calls[0]![2])).toContain("started triages");
+  });
+
+  it("says so when all it did was close requests that call a model at their deadline", async () => {
+    mocks.runFaqSweep.mockResolvedValue({
+      resent: 0,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 1,
+      triage_started: 0,
+    });
+
+    await handleFaqSweep();
+
+    expect(mocks.log).toHaveBeenCalledTimes(1);
+    expect(mocks.log.mock.calls[0]![0]).toBe("info");
+    expect(mocks.log.mock.calls[0]![1]).toMatchObject({ ai_timed_out: 1, triage_started: 0 });
   });
 
   it("stays quiet at info level when there was nothing to do", async () => {
-    mocks.runFaqSweep.mockResolvedValue({ resent: 0, failed: 0, erased: 0, ai_timed_out: 0 });
+    mocks.runFaqSweep.mockResolvedValue({
+      resent: 0,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 0,
+      triage_started: 0,
+    });
     await handleFaqSweep();
     expect(mocks.log.mock.calls.filter(([level]) => level !== "debug")).toEqual([]);
   });

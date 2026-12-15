@@ -27,6 +27,10 @@
  * | POST  /items/:item_id/validate        | validate         | 202 the request         |
  * | GET   /ai/requests/:request_id        | read             | 200 the request         |
  *
+ * `GET /items` takes the filters and the order of the page (`sort`: `updated`
+ * or `asked`) from the query. The candidate questions that came from use are
+ * the items of `source=usage`; `sort=asked` puts the most asked first.
+ *
  * Every minimum comes from `FAQ_MINIMUM` (`policy.ts`). The bulk route takes
  * the lowest minimum of the actions it may apply; the service then checks the
  * action's own (`publish` and `archive` need admin). Only the import has its

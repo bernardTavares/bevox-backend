@@ -181,9 +181,11 @@ async function main(): Promise<void> {
       removeOnFail: { age: 86_400, count: 1000 },
     }),
     // FAQ — the sweep: sends again the requests that got no result, gives up
-    // after the limit, and erases the old text of the unanswered searches.
-    // Rows are taken with FOR UPDATE SKIP LOCKED, so two worker processes
-    // never send the same item.
+    // after the limit, erases the old text of the unanswered searches, closes
+    // the requests that call a model at their deadline and starts the triage
+    // of the searches that wait. Rows are taken with FOR UPDATE SKIP LOCKED,
+    // so two worker processes never send the same item; a triage is started
+    // under its organization's lock, so they never start two for one.
     new Worker(FAQ_SWEEP_QUEUE, async () => handleFaqSweep(), {
       connection: createBullMQConnection(),
     }),
