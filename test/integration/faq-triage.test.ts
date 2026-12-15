@@ -768,12 +768,10 @@ describe("starting a triage", () => {
         async () => (await requests.getJob(row!.id)) === undefined,
         "the finished job to be removed",
       );
-      expect(await requests.getJobCounts("waiting", "active", "delayed", "completed")).toEqual({
-        waiting: 0,
-        active: 0,
-        delayed: 0,
-        completed: 0,
-      });
+      // The queue also counts `paused` when asked for `waiting`: only the four asked for are compared.
+      expect(
+        await requests.getJobCounts("waiting", "active", "delayed", "completed"),
+      ).toMatchObject({ waiting: 0, active: 0, delayed: 0, completed: 0 });
       // Not the job, and not what the queue keeps about it either.
       const keys = await requestsConnection.keys(`bull:${REQUESTS_QUEUE}:*`);
       expect(keys).not.toContain(`bull:${REQUESTS_QUEUE}:${row!.id}`);
