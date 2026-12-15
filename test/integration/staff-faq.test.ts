@@ -246,7 +246,10 @@ function sample(
 ): { url: string; body: unknown } {
   const url = faqUrl(
     organizationId,
-    route.path.replace(":item_id", itemId).replace(":request_id", newId()),
+    route.path
+      .replace(":item_id", itemId)
+      .replace(":request_id", newId())
+      .replace(":question_id", newId()),
   );
   if (!route.write) return { url, body: undefined };
   // A request that calls a model: its own fields, and no reason.
@@ -261,6 +264,10 @@ function sample(
   }
   // A resync takes the reason and no other field.
   if (route.path.endsWith("/resync")) body = {};
+  // The test questions of the evaluation; a generation takes the reason only.
+  if (route.path === "/evaluation/questions") body = { text: QUESTION, expectation: "handoff" };
+  if (route.path === "/evaluation/questions/:question_id") body = { active: false };
+  if (route.path === "/evaluation/questions/generate") body = {};
   return { url, body: { ...body, reason: REASON } };
 }
 
@@ -303,8 +310,8 @@ describe("writes", () => {
   it("the observer gets 403 on every write", async () => {
     const org = await seedOrganization();
     const writes = routes.filter((r) => r.write);
-    // Nineteen routes: six reads and thirteen writes.
-    expect(writes).toHaveLength(13);
+    // Twenty-three routes: seven reads and sixteen writes.
+    expect(writes).toHaveLength(16);
     for (const route of writes) {
       const { url, body } = sample(route, org);
       const res = await call(route.method, url, "observer", body);

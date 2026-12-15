@@ -397,10 +397,19 @@ function sample(
 ): { url: string; body: unknown } {
   const url = faqUrl(
     organizationId,
-    route.path.replace(":item_id", newId()).replace(":request_id", newId()),
+    route.path
+      .replace(":item_id", newId())
+      .replace(":request_id", newId())
+      .replace(":question_id", newId()),
   );
   if (!route.write) return { url, body: undefined };
   if (route.path === "/items") return { url, body: { question: QUESTION } };
+  // The test questions of the evaluation; a generation takes no field.
+  if (route.path === "/evaluation/questions") {
+    return { url, body: { text: QUESTION, expectation: "handoff" } };
+  }
+  if (route.path === "/evaluation/questions/:question_id") return { url, body: { active: false } };
+  if (route.path === "/evaluation/questions/generate") return { url, body: {} };
   if (route.path === "/ai/suggest-answer") return { url, body: { question: QUESTION } };
   // A validation takes no field.
   if (route.path.endsWith("/validate")) return { url, body: {} };
@@ -489,7 +498,7 @@ describe("a Bevox login", () => {
   it("a professional_viewer gets 403 on every route", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "professional_viewer");
-    expect(routes).toHaveLength(19);
+    expect(routes).toHaveLength(23);
     for (const route of routes) {
       const { url, body } = sample(route, org);
       const res = await call(
