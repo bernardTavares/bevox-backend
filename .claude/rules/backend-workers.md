@@ -41,7 +41,10 @@ priority: 1
 - `bevox.faq.sweep`: agenda de id fixo `faq-sweep`, a cada 60 s, handler `handleFaqSweep` → `runFaqSweep(new Date())`. Lotes com `FOR UPDATE SKIP LOCKED`, para dois processos de worker não reenviarem o mesmo item.
 - O backend **produz** em `bevox.knowledge.requests` (`getKnowledgeRequestsQueue()` em `src/lib/queues.ts`): 3 tentativas, espera exponencial a partir de 5 s, 1 h de retenção no sucesso e 24 h na falha; `index.reconcile` vai com 1 tentativa. O `jobId` é o id do pedido.
 - Um `reconcile` confirmado (`done`) dispara um segundo envio dos itens da organização, registrado em `info` com ids e contagem. Não acontece em `reconcile` com falha nem com `FAQ_INDEX_ENABLED=false`.
-- Nenhuma linha de log desses handlers leva pergunta, resposta, palavra-gatilho, categoria ou texto de busca. Só ids, tipo, estado, contagens e código.
+- Os resultados dos tipos `ai.*` (contrato 1.4.0) chegam pela mesma fila: `applyIndexResult` os entrega a `applyAiResult` (`src/modules/faq/ai-requests.ts`). Todo desfecho conclui o job (aplicado, desconhecido, já fechado); só erro inesperado o faz tentar de novo.
+- O backend também produz os pedidos `ai.*` em `bevox.knowledge.requests`: sugerir e validar com 2 tentativas e 1 h de retenção no sucesso e na falha; `ai.triage` com 3 tentativas, **apagado ao terminar** e 1 h na falha, porque leva fala de cliente (`KNOWLEDGE_AI_REQUEST_JOB_OPTIONS` e `KNOWLEDGE_AI_TRIAGE_JOB_OPTIONS` em `src/lib/queues.ts`).
+- Passos da varredura, nesta ordem: apagar o texto das buscas vencidas; fechar com `timeout` os pedidos de IA além do prazo; reenviar a sincronização pendente; começar uma triagem para cada organização que tem busca esperando e nenhuma em andamento. O resultado traz `resent`, `failed`, `erased`, `ai_timed_out` e `triage_started`.
+- Nenhuma linha de log desses handlers leva pergunta, resposta, palavra-gatilho, categoria, texto de busca, sugestão ou explicação do modelo. Só ids, tipo, estado, desfecho, contagens, tokens e código.
 
 ## Schema versionado
 

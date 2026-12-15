@@ -427,9 +427,10 @@ na porta.
 A FAQ é o conteúdo de perguntas e respostas de uma organização
 (`src/modules/faq/`). O backend é o dono do conteúdo; o harness guarda só
 uma cópia de busca dos itens publicados, mantida em dia por duas filas
-(ver "Cópia de busca" abaixo). Tabelas: `faq_items`, `faq_item_versions`
-e `faq_unanswered` (`db/schema/faq.ts`, migrations `0029_faq_core.sql`,
-`0030_faq_item_revision.sql` e `0031_faq_index_and_unanswered.sql`).
+(ver "Cópia de busca" abaixo). Tabelas: `faq_items`, `faq_item_versions`,
+`faq_unanswered` e `faq_ai_requests` (`db/schema/faq.ts`, migrations
+`0029_faq_core.sql`, `0030_faq_item_revision.sql`,
+`0031_faq_index_and_unanswered.sql` e `0032_faq_ai_requests.sql`).
 
 - **Item e versões:** o item guarda a origem (`form`, `import`, `usage`,
   `preset`), a autoria, o arquivamento e a revisão. O texto fica nas
@@ -551,8 +552,86 @@ resposta do callback.
 - Depois de `FAQ_UNANSWERED_TEXT_HOURS` (24) a varredura apaga o texto e
   marca a linha como `expired`, num `UPDATE` só. A linha some junto com a
   execução (chave estrangeira com cascata).
-- A triagem dessas linhas ainda não existe: hoje elas só são gravadas,
-  contadas no resumo (`unanswered_waiting`) e apagadas no prazo.
+- Cada linha que espera é mandada para a triagem (ver "Pedidos de IA"
+  abaixo), que a transforma em candidata, soma numa que já existe ou a
+  descarta. Em qualquer saída o texto é apagado no mesmo `UPDATE` que
+  tira a linha de `waiting` (estados: `waiting`, `matched`, `created`,
+  `discarded`, `expired`); uma conferência no banco garante que só a
+  linha que espera tem texto. O resumo conta as que esperam
+  (`unanswered_waiting`).
 - `handoff_reason: "sensitive_topic"` no `/complete` é o harness dizendo
   que uma busca achou um item marcado como sensível: resposta vazia e
   conversa para a fila humana, como qualquer `request-human`.
+
+### Pedidos de IA (sugerir, validar e a triagem; contrato do harness 1.4.0)
+
+Todo uso de modelo pela FAQ é um **pedido de IA**: uma linha em
+`faq_ai_requests` e um job na fila de pedidos do harness, pelas mesmas
+duas filas da cópia de busca. Quem chama o modelo é o harness; o backend
+não tem chave de modelo. Código em `src/modules/faq/ai-requests.ts`,
+`triage.ts` e `request-queue.ts`.
+
+- **Três tipos:** `suggest_answer` (uma resposta para uma pergunta, com os
+  itens publicados parecidos, os serviços ativos da organização e o texto
+  do agente dela), `validate` (a versão em edição contra os publicados
+  parecidos) e `triage` (uma busca sem resposta contra as candidatas). Na
+  fila os nomes são `ai.suggest_answer`, `ai.validate` e `ai.triage`.
+- **Estados:** `queued`, `done`, `failed`. Não há "rodando": o harness não
+  avisa quando começa. O `id` da linha é o `request_id` do job.
+- **Criar** (sugerir e validar): com `FAQ_AI_ENABLED=false`, 503
+  `FAQ_AI_DISABLED`. Depois, numa transação sob a trava da FAQ da
+  organização: o limite do tipo, contado nas linhas da janela
+  (`FAQ_AI_SUGGEST_PER_MINUTE`, `FAQ_AI_VALIDATE_PER_MINUTE`; no limite, 429
+  com `Retry-After` e `details.retry_after_seconds`, sem gravar linha), o
+  item, e a linha `queued` com quem pediu e o prazo. O job entra na fila
+  depois do commit, com a espera curta de `enqueueKnowledgeRequest`; se
+  não entra, a linha vira `failed` com `not_queued` e a rota responde 502
+  `UPSTREAM_UNAVAILABLE`.
+- **O texto de um pedido não é guardado** em `faq_ai_requests`, nem vai
+  para log, auditoria ou erro. A linha guarda ids, estado, o resultado, o
+  código do erro e o consumo (`usage`: tokens, modelo, custo estimado).
+- **Resultado** (`applyAiResult`, chamado por `applyIndexResult` para os
+  tipos `ai.*`): casado por id do pedido, organização e tipo, e só fecha
+  uma linha `queued`, num `UPDATE` só. Resultado desconhecido, repetido ou
+  atrasado conclui o job sem efeito. Chave que esta versão não conhece é
+  ignorada (o contrato declara os resultados abertos); um `done` fora do
+  contrato fecha o pedido como `failed` com `internal`.
+- **Prazo:** a varredura fecha como `failed` com `timeout` todo pedido
+  `queued` além de `deadline_at` (`FAQ_AI_REQUEST_TIMEOUT_SECONDS`, 120;
+  na triagem `FAQ_AI_TRIAGE_TIMEOUT_SECONDS`, 600).
+- **Validação na versão:** o resultado `done` de um `validate` é gravado
+  na versão (`validation_state`, `validation_json`, `validated_at`) só se
+  ela não mudou desde o pedido (comparado no SQL). Salvar o texto apaga a
+  validação. Não mexe em `revision` nem em `updated_at` do item.
+- **Staff:** `bevox_admin` e `bevox_support` pedem; os três papéis leem o
+  pedido. Sugerir e validar **não levam `reason`**: não mudam conteúdo da
+  organização, e a linha registra a conta de staff que pediu
+  (`staffReason: false` na tabela de rotas).
+- **Sem auditoria** para pedir e para o resultado: a linha é o registro.
+
+**A triagem** (`triage.ts`):
+
+- **Uma por organização de cada vez**, para duas buscas iguais não virarem
+  duas candidatas. Começar roda numa transação sob a trava da FAQ: nada
+  acontece com a IA desligada, com uma triagem `queued` da organização ou
+  no limite do dia (`FAQ_AI_TRIAGE_PER_DAY`, 300). A varredura começa
+  (último passo) e o resultado de uma dispara a próxima.
+- **Candidatas:** itens de origem `usage` nunca publicados, em rascunho, em
+  revisão ou arquivados (a que alguém descartou), até 200, as mais
+  perguntadas primeiro.
+- **Saídas:** casa com uma candidata (`asked_count` +1 e `last_asked_at`;
+  a arquivada continua arquivada); pergunta nova (item `usage` criado pelo
+  sistema, já em revisão, sem resposta, com o evento `faq.item_created` do
+  autor sistema); nova igual a uma candidata (casa com ela); nova igual a
+  um item de outra origem (`already_exists`); teto de itens
+  (`item_limit`); descarte com o motivo do harness (`not_a_question`,
+  `personal_data`, `unclear`).
+- **Contar não é escrever conteúdo:** não mexe em `revision` nem em
+  `updated_at`.
+- **Não terminou `done`:** a linha continua esperando, com a tentativa já
+  contada; em `FAQ_AI_TRIAGE_MAX_ATTEMPTS` (2) ela espera o vencimento de
+  24 horas.
+- **O job de `ai.triage` leva fala de cliente:** é apagado do Redis ao
+  terminar e fica no máximo 1 hora na falha.
+- Os pedidos de triagem não aparecem na API: a leitura de um pedido
+  responde 404 para eles.
