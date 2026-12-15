@@ -11,6 +11,7 @@ import { getDb } from "@/db/client.js";
 import {
   checkAgentProfiles,
   formatAgentProfilesIssue,
+  ROUTING_DEFAULT_KEY,
   type AgentConfigWire,
   type AgentProfiles,
 } from "@/integration/agent-profiles.schema.js";
@@ -108,6 +109,40 @@ export async function getAgentDispatchConfig(organizationId: string): Promise<Ag
   };
   const stored = await readAgentProfiles(organizationId);
   return stored ? { ...config, agents: stored.agents, routing: stored.routing } : config;
+}
+
+/**
+ * The text an organization wrote for its agent, for a task that is not a
+ * dispatch: the prompt of the profile its default route names, when it has
+ * profiles; otherwise its own prompt; otherwise nothing. A default route that
+ * goes to a person names no profile.
+ */
+export function agentInstructionsOf(
+  profiles: AgentProfiles | null,
+  ownPrompt: string | null,
+): string {
+  const destination = profiles?.routing[ROUTING_DEFAULT_KEY];
+  if (profiles && destination !== undefined && Object.hasOwn(profiles.agents, destination)) {
+    const profile = profiles.agents[destination];
+    if (profile) return profile.system_prompt;
+  }
+  return ownPrompt ?? "";
+}
+
+/**
+ * `agentInstructionsOf`, from what is stored for the organization. It only
+ * reads: an organization with no configuration row gets none (a dispatch
+ * creates it, with the default prompt). A stored set of profiles that is not
+ * valid counts as no profiles, as it is never dispatched either.
+ */
+export async function readAgentInstructions(organizationId: string): Promise<string> {
+  const stored = await inspectAgentProfiles(organizationId);
+  const config = await getDb().execute(
+    sql`SELECT system_prompt FROM agent_configs
+         WHERE organization_id = ${organizationId} LIMIT 1`,
+  );
+  const own = (config.rows[0] as { system_prompt: string | null } | undefined)?.system_prompt;
+  return agentInstructionsOf(stored.state === "valid" ? stored.profiles : null, own ?? null);
 }
 
 /**

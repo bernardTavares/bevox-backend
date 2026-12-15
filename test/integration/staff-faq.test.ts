@@ -10,6 +10,10 @@
  * is deleted, or is not a UUID) is 404; a disabled organization is read, and
  * refused a write with `ORGANIZATION_DISABLED`; support and admin publish.
  *
+ * The two requests that call a language model are the only writes that ask
+ * for no reason. Here only the guards every write shares see them; what they
+ * do is in test/integration/faq-ai-requests.test.ts.
+ *
  * The synchronization of the search copy is on, as by default: publishing
  * puts a request on the knowledge queue of this Redis, which nobody consumes
  * here. The resync routes and what happens to the requests are checked in
@@ -231,14 +235,23 @@ async function auditOf(organizationId: string): Promise<AuditRow[]> {
   return res.rows;
 }
 
-/** A concrete URL and a plausible body (with the reason, on a write) for a route. */
+/**
+ * A concrete URL and a plausible body for a route: with the reason on a
+ * write, but on the writes that ask for none.
+ */
 function sample(
   route: (typeof RouteTable.FAQ_ROUTES)[number],
   organizationId: string,
   itemId: string = newId(),
 ): { url: string; body: unknown } {
-  const url = faqUrl(organizationId, route.path.replace(":item_id", itemId));
+  const url = faqUrl(
+    organizationId,
+    route.path.replace(":item_id", itemId).replace(":request_id", newId()),
+  );
   if (!route.write) return { url, body: undefined };
+  // A request that calls a model: its own fields, and no reason.
+  if (route.path === "/ai/suggest-answer") return { url, body: { question: QUESTION } };
+  if (route.path.endsWith("/validate")) return { url, body: {} };
   let body: Record<string, unknown> = { base_revision: 1 };
   if (route.path === "/items") body = { question: QUESTION };
   if (route.method === "PATCH") body = { base_revision: 1, answer: ANSWER };
@@ -290,8 +303,8 @@ describe("writes", () => {
   it("the observer gets 403 on every write", async () => {
     const org = await seedOrganization();
     const writes = routes.filter((r) => r.write);
-    // Sixteen routes: five reads and eleven writes.
-    expect(writes).toHaveLength(11);
+    // Nineteen routes: six reads and thirteen writes.
+    expect(writes).toHaveLength(13);
     for (const route of writes) {
       const { url, body } = sample(route, org);
       const res = await call(route.method, url, "observer", body);

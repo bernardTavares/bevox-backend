@@ -74,6 +74,8 @@ function itemRow(over: Record<string, unknown> = {}): Record<string, unknown> {
     index_error: null,
     indexed_version_id: VERSION,
     indexed_at: PG_TEXT,
+    asked_count: 0,
+    last_asked_at: null,
     ...over,
   };
 }
@@ -412,6 +414,8 @@ describe("the reads that show the search copy", () => {
             revision: 4,
             updated_at: PG_TEXT,
             index_state: "indexed",
+            asked_count: 0,
+            last_asked_at: null,
           },
         ],
       })
@@ -437,6 +441,8 @@ describe("the reads that show the search copy", () => {
           index_pending: 3,
           index_failed: 1,
           unanswered_waiting: 6,
+          usage_candidates: 0,
+          validated: 0,
         },
       ],
     });
@@ -451,8 +457,8 @@ describe("the reads that show the search copy", () => {
     expect(sql).toContain(
       "(SELECT count(*) FROM faq_unanswered u WHERE u.organization_id = $1 AND u.status = 'waiting')::int AS unanswered_waiting",
     );
-    // The waiting line and the items are both the organization's.
-    expect(params).toEqual([ORG, ORG]);
+    // The waiting line, the candidates and the items are all the organization's.
+    expect(params).toEqual([ORG, ORG, ORG]);
     expect(counts).toEqual({
       draft: 1,
       in_review: 0,
@@ -463,6 +469,8 @@ describe("the reads that show the search copy", () => {
       index_pending: 3,
       index_failed: 1,
       unanswered_waiting: 6,
+      usage_candidates: 0,
+      validated: 0,
     });
   });
 
@@ -477,6 +485,8 @@ describe("the reads that show the search copy", () => {
       index_pending: 0,
       index_failed: 0,
       unanswered_waiting: 0,
+      usage_candidates: 0,
+      validated: 0,
     });
   });
 });

@@ -1,15 +1,17 @@
 /**
- * Unit — the FAQ route table (src/modules/faq/route-table.ts): the sixteen
+ * Unit — the FAQ route table (src/modules/faq/route-table.ts): the nineteen
  * routes, each once, and the one route only the staff has; each route's
  * minimum taken from `FAQ_MINIMUM` for what it does; writes are POST or
- * PATCH, reads GET; only the import has its own body limit. Then what each
- * `handle` does with its params, query and body:
+ * PATCH, reads GET; only the import has its own body limit; only the two
+ * requests that call a model ask a staff member for no reason. Then what
+ * each `handle` does with its params, query and body:
  * parsed with the module's schemas (a bad one throws the Zod error the error
  * handler turns into a 400, before the service runs), the service called
  * with the caller, the answer built by the `to*` builder.
  *
- * The service, the import, the bulk action and the two resyncs are replaced
- * here; the real ones run in the integration tests.
+ * The service, the import, the bulk action, the two resyncs and the requests
+ * that call a model are replaced here; the real ones run in the integration
+ * tests.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ZodError } from "zod";
@@ -27,6 +29,9 @@ const svc = vi.hoisted(() => ({
   bulkTransition: vi.fn(),
   resyncItem: vi.fn(),
   resyncAll: vi.fn(),
+  requestSuggestion: vi.fn(),
+  requestValidation: vi.fn(),
+  getAiRequest: vi.fn(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
   listItems: svc.listItems,
@@ -44,9 +49,14 @@ vi.mock("@/modules/faq/index-sync.js", () => ({
   resyncItem: svc.resyncItem,
   resyncAll: svc.resyncAll,
 }));
+vi.mock("@/modules/faq/ai-requests.js", () => ({
+  requestSuggestion: svc.requestSuggestion,
+  requestValidation: svc.requestValidation,
+  getAiRequest: svc.getAiRequest,
+}));
 
 import { FAQ_MINIMUM, type FaqCaller } from "@/modules/faq/policy.js";
-import type { FaqItemView, FaqVersionRow } from "@/modules/faq/repository.js";
+import type { FaqAiRequestRow, FaqItemView, FaqVersionRow } from "@/modules/faq/repository.js";
 import {
   FAQ_IMPORT_BODY_LIMIT,
   FAQ_ROUTES,
@@ -54,12 +64,13 @@ import {
   type FaqRoute,
   type FaqRouteContext,
 } from "@/modules/faq/route-table.js";
-import { FAQ_BULK_ACTIONS, toFaqItem } from "@/modules/faq/schemas.js";
+import { FAQ_BULK_ACTIONS, toFaqAiRequest, toFaqItem } from "@/modules/faq/schemas.js";
 
 const ORG = "01890a5d-ac96-774b-bcce-b302099ae000";
 const ITEM = "01890a5d-ac96-774b-bcce-b302099ae001";
 const V1 = "01890a5d-ac96-774b-bcce-b302099ae002";
 const USER_ID = "01890a5d-ac96-774b-bcce-b302099ae003";
+const REQUEST = "01890a5d-ac96-774b-bcce-b302099ae004";
 const ISO = "2026-01-02T03:04:05.000Z";
 
 const CALLER: FaqCaller = {
@@ -88,6 +99,9 @@ const EXPECTED: ReadonlyArray<
   ["POST", "/items/bulk", "bulk"],
   ["GET", "/categories", "read"],
   ["GET", "/summary", "read"],
+  ["POST", "/ai/suggest-answer", "suggest_answer"],
+  ["POST", "/items/:item_id/validate", "validate"],
+  ["GET", "/ai/requests/:request_id", "read"],
 ];
 
 const key = (r: { method: string; path: string }) => `${r.method} ${r.path}`;
@@ -127,6 +141,10 @@ function versionRow(over: Partial<FaqVersionRow> = {}): FaqVersionRow {
     published_at: null,
     published_by_type: null,
     published_by_id: null,
+    validation_state: null,
+    validation_json: null,
+    validated_at: null,
+    validation_request_id: null,
     ...over,
   };
 }
@@ -153,10 +171,37 @@ function view(): FaqItemView {
       index_error: null,
       indexed_version_id: null,
       indexed_at: null,
+      asked_count: 0,
+      last_asked_at: null,
     },
     published: null,
     pending: draft,
     latest: draft,
+  };
+}
+
+/** A request that calls a model, as the repository hands it. */
+function requestRow(over: Partial<FaqAiRequestRow> = {}): FaqAiRequestRow {
+  return {
+    id: REQUEST,
+    organization_id: ORG,
+    kind: "suggest_answer",
+    state: "queued",
+    requested_by_type: "user",
+    requested_by_id: USER_ID,
+    item_id: null,
+    version_id: null,
+    unanswered_id: null,
+    result_json: null,
+    error_code: null,
+    input_tokens: null,
+    output_tokens: null,
+    cost_usd_micros: null,
+    model: null,
+    deadline_at: new Date(ISO),
+    created_at: new Date(ISO),
+    finished_at: null,
+    ...over,
   };
 }
 
@@ -176,8 +221,8 @@ beforeEach(() => {
 // ----- The table -----
 
 describe("FAQ_ROUTES", () => {
-  it("has exactly the sixteen routes", () => {
-    expect(FAQ_ROUTES).toHaveLength(16);
+  it("has exactly the nineteen routes", () => {
+    expect(FAQ_ROUTES).toHaveLength(19);
     expect(FAQ_ROUTES.map(key).sort()).toEqual(EXPECTED.map(([m, p]) => `${m} ${p}`).sort());
   });
 
@@ -221,8 +266,18 @@ describe("FAQ_ROUTES", () => {
 
   it("writes paths after /faq, with Fastify params", () => {
     for (const r of [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES]) {
-      expect(r.path, key(r)).toMatch(/^\/[a-z-]+(\/(:item_id|[a-z-]+))*$/);
+      expect(r.path, key(r)).toMatch(/^\/[a-z-]+(\/(:item_id|:request_id|[a-z-]+))*$/);
     }
+  });
+
+  it("asks a staff member for no reason on the two requests that call a model, and only there", () => {
+    const noReason = [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES].filter((r) => r.staffReason === false);
+    expect(noReason.map(key).sort()).toEqual([
+      "POST /ai/suggest-answer",
+      "POST /items/:item_id/validate",
+    ]);
+    // Only a write can ask for a reason at all.
+    for (const r of noReason) expect(r.write, key(r)).toBe(true);
   });
 });
 
@@ -351,6 +406,16 @@ describe("the item routes", () => {
     expect(svc.resyncItem).not.toHaveBeenCalled();
   });
 
+  it("the item an answer shows carries how much it was asked", async () => {
+    const asked = view();
+    asked.item.source = "usage";
+    asked.item.asked_count = 3;
+    asked.item.last_asked_at = new Date(ISO);
+    svc.getItem.mockResolvedValue(asked);
+    const res = await route("GET", "/items/:item_id").handle(ctx({ params: { item_id: ITEM } }));
+    expect(res.body).toMatchObject({ source: "usage", asked_count: 3, last_asked_at: ISO });
+  });
+
   it("the item an answer shows carries its place in the search copy", async () => {
     const indexed = view();
     indexed.item.index_state = "failed";
@@ -404,6 +469,57 @@ describe("the list", () => {
     expect(err).toBeInstanceOf(ZodError);
     expect(svc.listItems).not.toHaveBeenCalled();
   });
+
+  it("passes the order asked for next to the filters, and none when none is asked", async () => {
+    svc.listItems.mockResolvedValue({ rows: [], total: 0 });
+    await route("GET", "/items").handle(ctx({ query: { source: "usage", sort: "asked" } }));
+    expect(svc.listItems).toHaveBeenLastCalledWith(
+      ORG,
+      { source: "usage", sort: "asked" },
+      1,
+      20,
+      CALLER,
+    );
+    await route("GET", "/items").handle(ctx({ query: { sort: "updated" } }));
+    expect(svc.listItems).toHaveBeenLastCalledWith(ORG, { sort: "updated" }, 1, 20, CALLER);
+    await route("GET", "/items").handle(ctx({ query: { source: "usage" } }));
+    expect(svc.listItems).toHaveBeenLastCalledWith(ORG, { source: "usage" }, 1, 20, CALLER);
+  });
+
+  it("refuses an order it does not know", async () => {
+    const err = await thrown(route("GET", "/items").handle(ctx({ query: { sort: "newest" } })));
+    expect(err).toBeInstanceOf(ZodError);
+    expect(svc.listItems).not.toHaveBeenCalled();
+  });
+
+  it("each line of the page shows how much the item was asked", async () => {
+    svc.listItems.mockResolvedValue({
+      rows: [
+        {
+          id: ITEM,
+          organization_id: ORG,
+          source: "usage",
+          status: "in_review",
+          has_pending_change: false,
+          pending_state: "in_review",
+          head_version_id: V1,
+          question: "Do you accept cards?",
+          category: null,
+          sensitive: false,
+          revision: 1,
+          updated_at: new Date(ISO),
+          index_state: "not_indexed",
+          asked_count: 7,
+          last_asked_at: new Date(ISO),
+        },
+      ],
+      total: 1,
+    });
+    const res = await route("GET", "/items").handle(ctx({ query: { sort: "asked" } }));
+    expect((res.body as { data: unknown[] }).data).toEqual([
+      expect.objectContaining({ source: "usage", asked_count: 7, last_asked_at: ISO }),
+    ]);
+  });
 });
 
 describe("import, bulk, categories and summary", () => {
@@ -452,6 +568,8 @@ describe("import, bulk, categories and summary", () => {
       index_pending: 2,
       index_failed: 1,
       unanswered_waiting: 3,
+      usage_candidates: 4,
+      validated: 2,
     });
     expect(await route("GET", "/categories").handle(ctx())).toEqual({
       status: 200,
@@ -466,6 +584,8 @@ describe("import, bulk, categories and summary", () => {
       index_pending: 2,
       index_failed: 1,
       unanswered_waiting: 3,
+      usage_candidates: 4,
+      validated: 2,
     });
     expect(svc.summarize).toHaveBeenCalledWith(ORG, CALLER);
   });
@@ -487,5 +607,111 @@ describe("import, bulk, categories and summary", () => {
     svc.resyncAll.mockResolvedValue({ requested: 0, reconciled: false, extra: "x" });
     const res = await route("POST", "/resync-all").handle(ctx({ body: {} }));
     expect(res.body).toEqual({ requested: 0, reconciled: false });
+  });
+});
+
+describe("the requests that call a model", () => {
+  it("POST /ai/suggest-answer asks for a suggestion and answers 202 with the request", async () => {
+    svc.requestSuggestion.mockResolvedValue(requestRow({ item_id: ITEM }));
+    const body = { question: "  Do you deliver?  ", category: "Delivery", item_id: ITEM };
+
+    const res = await route("POST", "/ai/suggest-answer").handle(ctx({ body }));
+
+    expect(svc.requestSuggestion).toHaveBeenCalledWith(
+      ORG,
+      { question: "Do you deliver?", category: "Delivery", item_id: ITEM },
+      CALLER,
+    );
+    expect(res).toEqual({ status: 202, body: toFaqAiRequest(requestRow({ item_id: ITEM })) });
+    expect(res.body).toMatchObject({ id: REQUEST, kind: "suggest_answer", state: "queued" });
+  });
+
+  it("POST /ai/suggest-answer refuses a body that does not fit, before the service", async () => {
+    for (const body of [
+      undefined,
+      {},
+      { question: "   " },
+      { question: "q".repeat(501) },
+      { question: "Do you deliver?", item_id: "not-a-uuid" },
+      { question: "Do you deliver?", reason: "Example reason" },
+      { question: "Do you deliver?", base_revision: 1 },
+    ]) {
+      const err = await thrown(route("POST", "/ai/suggest-answer").handle(ctx({ body })));
+      expect(err, JSON.stringify(body)).toBeInstanceOf(ZodError);
+    }
+    expect(svc.requestSuggestion).not.toHaveBeenCalled();
+  });
+
+  it("POST /items/:item_id/validate asks for a validation and answers 202 with the request", async () => {
+    const row = requestRow({ kind: "validate", item_id: ITEM, version_id: V1 });
+    svc.requestValidation.mockResolvedValue(row);
+
+    for (const body of [undefined, {}]) {
+      const res = await route("POST", "/items/:item_id/validate").handle(
+        ctx({ params: { item_id: ITEM }, body }),
+      );
+      expect(res).toEqual({ status: 202, body: toFaqAiRequest(row) });
+    }
+    expect(svc.requestValidation).toHaveBeenCalledTimes(2);
+    expect(svc.requestValidation).toHaveBeenLastCalledWith(ORG, ITEM, CALLER);
+  });
+
+  it("a validation takes no field: not a base revision, not a reason", async () => {
+    for (const body of [{ base_revision: 2 }, { reason: "Example reason" }, [], "x"]) {
+      const err = await thrown(
+        route("POST", "/items/:item_id/validate").handle(ctx({ params: { item_id: ITEM }, body })),
+      );
+      expect(err, JSON.stringify(body)).toBeInstanceOf(ZodError);
+    }
+    const badId = await thrown(
+      route("POST", "/items/:item_id/validate").handle(ctx({ params: { item_id: "x" }, body: {} })),
+    );
+    expect(badId).toBeInstanceOf(ZodError);
+    expect(svc.requestValidation).not.toHaveBeenCalled();
+  });
+
+  it("GET /ai/requests/:request_id reads the request and answers 200", async () => {
+    const row = requestRow({
+      state: "done",
+      result_json: { suggestion: "Yes.", missing: [], used_item_ids: [], compared: 2 },
+      input_tokens: 10,
+      output_tokens: 2,
+      cost_usd_micros: null,
+      model: "example/model",
+      finished_at: new Date(ISO),
+    });
+    svc.getAiRequest.mockResolvedValue(row);
+
+    const res = await route("GET", "/ai/requests/:request_id").handle(
+      ctx({ params: { request_id: REQUEST } }),
+    );
+
+    expect(svc.getAiRequest).toHaveBeenCalledWith(ORG, REQUEST, CALLER);
+    expect(res).toEqual({ status: 200, body: toFaqAiRequest(row) });
+    expect(res.body).toMatchObject({
+      state: "done",
+      result: { suggestion: "Yes.", missing: [], used_item_ids: [], compared: 2 },
+      usage: { input_tokens: 10, output_tokens: 2, cost_usd_micros: null, model: "example/model" },
+    });
+  });
+
+  it("refuses a request id that is not a UUID", async () => {
+    const err = await thrown(
+      route("GET", "/ai/requests/:request_id").handle(ctx({ params: { request_id: "abc" } })),
+    );
+    expect(err).toBeInstanceOf(ZodError);
+    expect(svc.getAiRequest).not.toHaveBeenCalled();
+  });
+
+  it("only these two routes answer 202", async () => {
+    svc.requestSuggestion.mockResolvedValue(requestRow());
+    svc.requestValidation.mockResolvedValue(requestRow({ kind: "validate", item_id: ITEM }));
+    const suggested = await route("POST", "/ai/suggest-answer").handle(
+      ctx({ body: { question: "Do you deliver?" } }),
+    );
+    const validated = await route("POST", "/items/:item_id/validate").handle(
+      ctx({ params: { item_id: ITEM } }),
+    );
+    expect([suggested.status, validated.status]).toEqual([202, 202]);
   });
 });

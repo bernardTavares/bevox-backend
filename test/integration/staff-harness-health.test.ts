@@ -208,7 +208,7 @@ async function plantInstance(opts: { instanceId?: string; contractVersion?: stri
   const value = {
     instance_id: instanceId,
     version: "0.1.0",
-    contract_version: opts.contractVersion ?? "1.3.0",
+    contract_version: opts.contractVersion ?? "1.4.0",
     started_at: new Date(now.getTime() - 300_000).toISOString(),
     beat_at: now.toISOString(),
   };
@@ -243,7 +243,7 @@ describe("staff harness health", () => {
       oldest_waiting_age_seconds: null,
     });
     expect(body.last_completed_at).toBeNull();
-    expect(body.expected_contract_version).toBe("1.3.0");
+    expect(body.expected_contract_version).toBe("1.4.0");
     expect(body.queue_wait_degraded_seconds).toBe(60);
     expect(Number.isNaN(Date.parse(body.checked_at))).toBe(false);
     // The read opened the dispatch queue without writing its meta hash, and
@@ -262,7 +262,7 @@ describe("staff harness health", () => {
     expect(instance).toEqual({
       instance_id: planted.instance_id,
       version: "0.1.0",
-      contract_version: "1.3.0",
+      contract_version: "1.4.0",
       contract_matches: true,
       started_at: planted.started_at,
       last_beat_at: planted.beat_at,
@@ -273,7 +273,7 @@ describe("staff harness health", () => {
     await plantInstance({ contractVersion: "1.1.0" });
     const body = await readHealth();
     expect(body.status).toBe("ok");
-    expect(body.expected_contract_version).toBe("1.3.0");
+    expect(body.expected_contract_version).toBe("1.4.0");
     expect(body.instances[0]?.contract_version).toBe("1.1.0");
     expect(body.instances[0]?.contract_matches).toBe(false);
   });

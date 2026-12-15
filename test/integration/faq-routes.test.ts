@@ -9,6 +9,11 @@
  *   …/items/import, …/items/bulk                                 POST
  *   …/categories, …/summary                                      GET
  *
+ * The three routes of the requests that call a language model
+ * (…/ai/suggest-answer, …/items/{item_id}/validate, …/ai/requests/{request_id})
+ * are of the same table: here only the guards every route shares see them;
+ * what they do is in test/integration/faq-ai-requests.test.ts.
+ *
  * With the three kinds of caller made the real way: a Bevox login through its
  * test seam (`x-test-clerk-organization`, honored only with
  * TEST_AUTH_BYPASS_ENABLED=true, as `test_clerk_user`, whose `users` row a
@@ -390,9 +395,15 @@ function sample(
   route: (typeof RouteTable.FAQ_ROUTES)[number],
   organizationId: string,
 ): { url: string; body: unknown } {
-  const url = faqUrl(organizationId, route.path.replace(":item_id", newId()));
+  const url = faqUrl(
+    organizationId,
+    route.path.replace(":item_id", newId()).replace(":request_id", newId()),
+  );
   if (!route.write) return { url, body: undefined };
   if (route.path === "/items") return { url, body: { question: QUESTION } };
+  if (route.path === "/ai/suggest-answer") return { url, body: { question: QUESTION } };
+  // A validation takes no field.
+  if (route.path.endsWith("/validate")) return { url, body: {} };
   if (route.method === "PATCH") return { url, body: { base_revision: 1, answer: ANSWER } };
   if (route.path === "/items/import") {
     return { url, body: { format: "csv", content: `question\n${QUESTION}\n` } };
@@ -478,7 +489,7 @@ describe("a Bevox login", () => {
   it("a professional_viewer gets 403 on every route", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "professional_viewer");
-    expect(routes).toHaveLength(16);
+    expect(routes).toHaveLength(19);
     for (const route of routes) {
       const { url, body } = sample(route, org);
       const res = await call(
@@ -809,6 +820,8 @@ describe("reads", () => {
       index_pending: 1,
       index_failed: 0,
       unanswered_waiting: 0,
+      usage_candidates: 0,
+      validated: 0,
     });
 
     const rows = (await call("GET", faqUrl(org, "/items?status=published"), me)).json() as PageBody;

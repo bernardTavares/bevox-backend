@@ -15,6 +15,10 @@ import {
  * And the synchronization of the search copy: whether it is on, how long a
  * request waits for its result before it is sent again, how many times it is
  * sent, and the names of the two knowledge queues.
+ *
+ * And the requests that call a model: whether they are on, how many an
+ * organization may make, how long one waits for its result, and how many
+ * times an unanswered search is triaged.
  */
 
 const base = {
@@ -167,4 +171,77 @@ describe("env schema — FAQ search copy", () => {
       }),
     ).toContain("KNOWLEDGE_RESULTS_QUEUE_NAME");
   });
+});
+
+describe("env schema — FAQ requests that call a model", () => {
+  const numbers = [
+    { name: "FAQ_AI_SUGGEST_PER_MINUTE", fallback: 10, min: 1, max: 1000 },
+    { name: "FAQ_AI_VALIDATE_PER_MINUTE", fallback: 10, min: 1, max: 1000 },
+    { name: "FAQ_AI_TRIAGE_PER_DAY", fallback: 300, min: 1, max: 100_000 },
+    { name: "FAQ_AI_REQUEST_TIMEOUT_SECONDS", fallback: 120, min: 30, max: 3600 },
+    { name: "FAQ_AI_TRIAGE_TIMEOUT_SECONDS", fallback: 600, min: 60, max: 7200 },
+    { name: "FAQ_AI_TRIAGE_MAX_ATTEMPTS", fallback: 2, min: 1, max: 10 },
+  ] as const;
+
+  it("are on by default, and an empty value counts as absent", () => {
+    expect(load({}).FAQ_AI_ENABLED).toBe(true);
+    expect(load({ FAQ_AI_ENABLED: "" }).FAQ_AI_ENABLED).toBe(true);
+    expect(load({ FAQ_AI_ENABLED: "  " }).FAQ_AI_ENABLED).toBe(true);
+  });
+
+  it("the text false turns them off", () => {
+    for (const value of ["false", "FALSE", " false ", "0", "no"]) {
+      expect(load({ FAQ_AI_ENABLED: value }).FAQ_AI_ENABLED, value).toBe(false);
+    }
+    for (const value of ["true", "TRUE", "1", "yes"]) {
+      expect(load({ FAQ_AI_ENABLED: value }).FAQ_AI_ENABLED, value).toBe(true);
+    }
+  });
+
+  it("refuses a value that is neither true nor false", () => {
+    for (const value of ["flase", "off", "2", "maybe"]) {
+      expect(issuePaths({ FAQ_AI_ENABLED: value }), value).toContain("FAQ_AI_ENABLED");
+    }
+  });
+
+  it("turning them off leaves the search copy on, and the other way round", () => {
+    const aiOff = load({ FAQ_AI_ENABLED: "false" });
+    expect(aiOff.FAQ_AI_ENABLED).toBe(false);
+    expect(aiOff.FAQ_INDEX_ENABLED).toBe(true);
+    const indexOff = load({ FAQ_INDEX_ENABLED: "false" });
+    expect(indexOff.FAQ_AI_ENABLED).toBe(true);
+    expect(indexOff.FAQ_INDEX_ENABLED).toBe(false);
+  });
+
+  it("defaults: 10 suggestions and 10 validations a minute, 300 triages a day, 120 and 600 seconds, 2 attempts", () => {
+    const cfg = load({});
+    expect({
+      suggest: cfg.FAQ_AI_SUGGEST_PER_MINUTE,
+      validate: cfg.FAQ_AI_VALIDATE_PER_MINUTE,
+      triage: cfg.FAQ_AI_TRIAGE_PER_DAY,
+      requestTimeout: cfg.FAQ_AI_REQUEST_TIMEOUT_SECONDS,
+      triageTimeout: cfg.FAQ_AI_TRIAGE_TIMEOUT_SECONDS,
+      triageAttempts: cfg.FAQ_AI_TRIAGE_MAX_ATTEMPTS,
+    }).toEqual({
+      suggest: 10,
+      validate: 10,
+      triage: 300,
+      requestTimeout: 120,
+      triageTimeout: 600,
+      triageAttempts: 2,
+    });
+  });
+
+  for (const { name, fallback, min, max } of numbers) {
+    it(`${name} is ${fallback} by default, from ${min} to ${max}, whole`, () => {
+      expect(load({})[name]).toBe(fallback);
+      expect(load({ [name]: "" })[name]).toBe(fallback);
+      expect(load({ [name]: " " })[name]).toBe(fallback);
+      expect(load({ [name]: String(min) })[name]).toBe(min);
+      expect(load({ [name]: String(max) })[name]).toBe(max);
+      for (const value of [String(min - 1), String(max + 1), "-1", `${min}.5`, "many"]) {
+        expect(issuePaths({ [name]: value }), value).toContain(name);
+      }
+    });
+  }
 });

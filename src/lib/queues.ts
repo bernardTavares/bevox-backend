@@ -163,6 +163,33 @@ export const KNOWLEDGE_RECONCILE_JOB_OPTIONS: JobsOptions = {
   attempts: 1,
 };
 
+/**
+ * A request that calls a language model for a person who waits for the
+ * answer (`ai.suggest_answer`, `ai.validate`, harness contract 1.4.0): tried
+ * twice, the second time soon, because the backend gives the request up at
+ * its own deadline. The job carries the organization's text, so it is kept
+ * one hour whether it was done or failed, not a day.
+ */
+export const KNOWLEDGE_AI_REQUEST_JOB_OPTIONS: JobsOptions = {
+  attempts: 2,
+  backoff: { type: "exponential", delay: 2_000 },
+  removeOnComplete: { age: 3600 },
+  removeOnFail: { age: 3600 },
+};
+
+/**
+ * The triage of a search that found nothing (`ai.triage`). Nobody waits for
+ * it, so it is tried as an index request is: three times, from 5 seconds.
+ * The job carries customer speech and must not sit in Redis: it is removed
+ * as soon as it is done, and one hour after it failed.
+ */
+export const KNOWLEDGE_AI_TRIAGE_JOB_OPTIONS: JobsOptions = {
+  attempts: 3,
+  backoff: { type: "exponential", delay: 5_000 },
+  removeOnComplete: true,
+  removeOnFail: { age: 3600 },
+};
+
 let knowledgeRequests: { queue: Queue; connection: Redis } | null = null;
 
 /**

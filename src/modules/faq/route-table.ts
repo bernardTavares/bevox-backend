@@ -23,11 +23,26 @@
  * | POST  /items/bulk                     | (see below)      | 200 each item's result  |
  * | GET   /categories                     | read             | 200 the categories      |
  * | GET   /summary                        | read             | 200 the counts          |
+ * | POST  /ai/suggest-answer              | suggest_answer   | 202 the request         |
+ * | POST  /items/:item_id/validate        | validate         | 202 the request         |
+ * | GET   /ai/requests/:request_id        | read             | 200 the request         |
+ *
+ * `GET /items` takes the filters and the order of the page (`sort`: `updated`
+ * or `asked`) from the query. The candidate questions that came from use are
+ * the items of `source=usage`; `sort=asked` puts the most asked first.
  *
  * Every minimum comes from `FAQ_MINIMUM` (`policy.ts`). The bulk route takes
  * the lowest minimum of the actions it may apply; the service then checks the
  * action's own (`publish` and `archive` need admin). Only the import has its
  * own body limit (`FAQ_IMPORT_BODY_LIMIT`).
+ *
+ * The two requests that call a language model (`ai-requests.ts`) answer 202:
+ * the request is on its way, and whoever asked reads it at
+ * `/ai/requests/:request_id` until it is `done` or `failed`. They are writes
+ * (the organization mount asks them for an `Idempotency-Key` like any other),
+ * but they change nothing of the organization's content, so they are the only
+ * writes that ask a staff member for no reason (`staffReason: false`): the
+ * request row records the staff account that asked.
  *
  * `FAQ_STAFF_ROUTES` holds what only the staff mount has, in the same form:
  *
@@ -44,12 +59,15 @@ import { z } from "zod";
 
 import { paginationSchema } from "@/modules/staff-ops/schemas.js";
 
+import { getAiRequest, requestSuggestion, requestValidation } from "./ai-requests.js";
 import { bulkTransition } from "./bulk.js";
 import { importItems } from "./import.js";
 import { resyncAll, resyncItem } from "./index-sync.js";
 import { FAQ_MINIMUM, type FaqAction, type FaqCaller } from "./policy.js";
 import {
   FAQ_BULK_ACTIONS,
+  faqAiSuggestAnswerSchema,
+  faqAiValidateSchema,
   faqBaseRevisionSchema,
   faqBulkSchema,
   faqImportSchema,
@@ -57,6 +75,7 @@ import {
   faqItemPatchSchema,
   faqListQuerySchema,
   faqResyncSchema,
+  toFaqAiRequest,
   toFaqBulkResult,
   toFaqCategories,
   toFaqImportResult,
@@ -91,9 +110,16 @@ export interface FaqRoute {
   path: string;
   minimum: "operator" | "admin";
   write: boolean;
+  /**
+   * For the staff mount. A staff write carries a `reason` next to the route's
+   * own fields, recorded with the change; `false` says this write asks for
+   * none. A reason sent to such a route is an unknown field of its body.
+   * Absent on a read, and on every write that does ask for one.
+   */
+  staffReason?: false;
   /** Only where the default body limit is too small. */
   bodyLimit?: number;
-  handle(ctx: FaqRouteContext): Promise<{ status: 200 | 201; body: unknown }>;
+  handle(ctx: FaqRouteContext): Promise<{ status: 200 | 201 | 202; body: unknown }>;
 }
 
 /** The module a partner's person must have been given to reach these routes. */
@@ -105,13 +131,23 @@ export const FAQ_IMPORT_BODY_LIMIT = 4 * 1024 * 1024;
 type Transition = Exclude<FaqAction, "save">;
 
 const itemParamsSchema = z.object({ item_id: z.string().uuid() });
+const requestParamsSchema = z.object({ request_id: z.string().uuid() });
 
 function itemIdOf(params: Record<string, string>): string {
   return itemParamsSchema.parse(params).item_id;
 }
 
+function requestIdOf(params: Record<string, string>): string {
+  return requestParamsSchema.parse(params).request_id;
+}
+
 function ok(body: unknown): { status: 200; body: unknown } {
   return { status: 200, body };
+}
+
+/** Taken, not done yet: the answer of a request that calls a model. */
+function accepted(body: unknown): { status: 202; body: unknown } {
+  return { status: 202, body };
 }
 
 /** The lowest minimum among the bulk actions: what the bulk route asks before the service. */
@@ -246,6 +282,43 @@ export const FAQ_ROUTES: readonly FaqRoute[] = Object.freeze([
     write: false,
     async handle({ organizationId, caller }) {
       return ok(toFaqSummary(await summarize(organizationId, caller)));
+    },
+  },
+  {
+    // Asks the AI for an answer to a question. The answer comes later, on the request.
+    method: "POST",
+    path: "/ai/suggest-answer",
+    minimum: FAQ_MINIMUM.suggest_answer,
+    write: true,
+    staffReason: false,
+    async handle({ organizationId, body, caller }) {
+      const input = faqAiSuggestAnswerSchema.parse(body);
+      return accepted(toFaqAiRequest(await requestSuggestion(organizationId, input, caller)));
+    },
+  },
+  {
+    // Asks the AI to compare what is being edited with the published items.
+    // Not a write to the item: no `base_revision`, and the body has no field
+    // (it may be absent).
+    method: "POST",
+    path: "/items/:item_id/validate",
+    minimum: FAQ_MINIMUM.validate,
+    write: true,
+    staffReason: false,
+    async handle({ organizationId, params, body, caller }) {
+      const itemId = itemIdOf(params);
+      faqAiValidateSchema.parse(body ?? {});
+      return accepted(toFaqAiRequest(await requestValidation(organizationId, itemId, caller)));
+    },
+  },
+  {
+    method: "GET",
+    path: "/ai/requests/:request_id",
+    minimum: FAQ_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, params, caller }) {
+      const requestId = requestIdOf(params);
+      return ok(toFaqAiRequest(await getAiRequest(organizationId, requestId, caller)));
     },
   },
 ] satisfies FaqRoute[]);

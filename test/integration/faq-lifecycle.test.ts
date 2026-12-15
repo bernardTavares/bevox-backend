@@ -1062,6 +1062,8 @@ describe("the list, categories, summary and versions", () => {
       index_pending: 2,
       index_failed: 0,
       unanswered_waiting: 0,
+      usage_candidates: 0,
+      validated: 0,
     });
     expect(await svc.summarize(await seedOrganization(), OPERATOR)).toEqual({
       draft: 0,
@@ -1073,6 +1075,8 @@ describe("the list, categories, summary and versions", () => {
       index_pending: 0,
       index_failed: 0,
       unanswered_waiting: 0,
+      usage_candidates: 0,
+      validated: 0,
     });
   });
 

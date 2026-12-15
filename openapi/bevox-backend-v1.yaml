@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.19.0
+  version: 1.20.0
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -99,6 +99,33 @@ tags:
       is marked `failed`; `resync` sends an item again on request. None of
       this changes an item's `revision`.
 
+      Two routes ask the AI for help while a person edits: `ai/suggest-answer`
+      suggests an answer to a question, and `items/{item_id}/validate`
+      compares what is being edited with the published items. Each answers
+      202 with a request (`FaqAiRequest`) that is `queued`; the person reads
+      it at `ai/requests/{request_id}` until it is `done`, with its result,
+      or `failed`, with a code. A request that gets no answer by its deadline
+      fails with `timeout`. An organization may ask for a limited number of
+      each in one minute (429 with `Retry-After` past it). Neither changes an
+      item's `revision` or content; a validation that was done also shows on
+      the version it was about (`validation`), until that version is saved
+      again.
+
+      Questions also come from use. When the AI searches the published items
+      for a customer and finds nothing, the search waits in a line
+      (`unanswered_waiting` in the summary) and is triaged by the AI, one at
+      a time per organization: it is counted on a candidate question that
+      already asks the same, becomes a new candidate, or is dropped. Either
+      way the customer's words are erased; a new candidate carries a question
+      written again, with no personal data. A candidate is an item of
+      `source` `usage` that was never published: it is created in review,
+      with no answer, for a person to answer and publish, or to archive.
+      `asked_count` and `last_asked_at` say how many times customers asked
+      it and when last; they change without a change of `revision`. The list
+      shows the candidates with `source=usage`, the most asked first with
+      `sort=asked`. An archived candidate keeps being counted and is not
+      made again. No route shows the searches or their triage.
+
 components:
   securitySchemes:
     clerkBearer:
@@ -189,6 +216,14 @@ components:
       schema:
         type: string
         format: uuid
+    FaqAiRequestId:
+      name: request_id
+      in: path
+      required: true
+      description: The id of a FAQ request that calls a language model (UUID), as its creation answered it.
+      schema:
+        type: string
+        format: uuid
   schemas:
     Error:
       type: object
@@ -212,6 +247,7 @@ components:
                 - FAQ_INVALID_STATE
                 - FAQ_ANSWER_REQUIRED
                 - FAQ_ITEM_LIMIT
+                - FAQ_AI_DISABLED
             message:
               type: string
             details:
@@ -2083,6 +2119,7 @@ components:
         - updated_at
         - submitted_at
         - published_at
+        - validation
       additionalProperties: false
       properties:
         id: { type: string, format: uuid }
@@ -2113,6 +2150,203 @@ components:
         updated_at: { type: string, format: date-time }
         submitted_at: { type: [string, "null"], format: date-time }
         published_at: { type: [string, "null"], format: date-time }
+        validation:
+          description: |
+            What the last validation of this version against the published
+            items concluded; null when the version was never validated, or
+            was saved since (saving a version's text clears its validation).
+          oneOf:
+            - $ref: "#/components/schemas/FaqVersionValidation"
+            - type: "null"
+    FaqVersionValidation:
+      type: object
+      description: |
+        What a validation of a version against the published items concluded
+        (`POST …/items/{item_id}/validate`). `state`: `consistent`, nothing
+        to point out, with no finding; or `findings`, with at least one.
+        `compared` is how many published items the version was compared
+        with. It is written on the version only when the version did not
+        change between the request and its result, and it does not change the
+        item's `revision` or `updated_at`.
+      required: [state, compared, findings, validated_at]
+      additionalProperties: false
+      properties:
+        state:
+          type: string
+          enum: [consistent, findings]
+        compared: { type: integer, minimum: 0 }
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/FaqValidationFinding"
+        validated_at: { type: string, format: date-time }
+    FaqValidationFinding:
+      type: object
+      description: |
+        One thing a validation points out about the version, against one
+        published item. `type`: `contradiction`, the version contradicts the
+        item; `overlap`, it repeats what the item already says; `ambiguity`,
+        the two can be mistaken for each other. `explanation` is written by
+        the AI, in the organization's language.
+      required: [type, item_id, explanation]
+      additionalProperties: false
+      properties:
+        type:
+          type: string
+          enum: [contradiction, overlap, ambiguity]
+        item_id:
+          type: string
+          format: uuid
+          description: The published item the finding is about.
+        explanation: { type: string }
+    FaqAiSuggestAnswerRequest:
+      type: object
+      description: |
+        The question to suggest an answer for. `category` is the one the
+        question would go under (null is the same as leaving it out).
+        `item_id`, when the suggestion is for an existing item, must be an
+        item of the organization; it is recorded on the request. Texts are
+        trimmed before they are measured. The same body on the organization
+        routes and on the staff routes: a staff member gives no `reason`
+        here, and one is refused as any unknown field.
+      required: [question]
+      additionalProperties: false
+      properties:
+        question: { type: string, minLength: 1, maxLength: 500 }
+        category: { type: [string, "null"], minLength: 1, maxLength: 80 }
+        item_id: { type: string, format: uuid }
+    FaqAiValidateRequest:
+      type: object
+      description: |
+        The body of a request to validate an item: no field. The body may be
+        `{}` or absent (an absent body comes without a JSON content type). It
+        is not a write to the item, so it carries no `base_revision`; on the
+        staff routes it carries no `reason` either.
+      additionalProperties: false
+    FaqAiRequest:
+      type: object
+      description: |
+        A request that calls a language model: a suggested answer
+        (`suggest_answer`) or a validation (`validate`). `state`: `queued`
+        (on its way; nothing says when the work starts), `done` (see
+        `result`) or `failed` (see `error_code`). Read it again until it is
+        `done` or `failed`; by `deadline_at` at the latest it is one of the
+        two. `item_id` is the item the request is about, when there is one,
+        and `version_id` the version a validation is about. The request
+        never shows the text it was about, nor who asked.
+        `error_code`: `invalid_payload`, `embedding_failed`, `store_failed`,
+        `internal`, `llm_failed` (the model could not be called, or failed)
+        and `llm_invalid_output` (the model answered outside the format) are
+        the harness's reasons; `timeout`: no result came by the deadline;
+        `not_queued`: the request never reached the queue.
+      required:
+        - id
+        - kind
+        - state
+        - item_id
+        - version_id
+        - result
+        - error_code
+        - usage
+        - created_at
+        - deadline_at
+        - finished_at
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        kind:
+          type: string
+          enum: [suggest_answer, validate]
+        state:
+          type: string
+          enum: [queued, done, failed]
+        item_id: { type: [string, "null"], format: uuid }
+        version_id: { type: [string, "null"], format: uuid }
+        result:
+          description: |
+            What the request produced, by `kind`: `FaqAiSuggestAnswerResult`
+            or `FaqAiValidateResult`. Null unless `state` is `done`.
+          oneOf:
+            - $ref: "#/components/schemas/FaqAiSuggestAnswerResult"
+            - $ref: "#/components/schemas/FaqAiValidateResult"
+            - type: "null"
+        error_code:
+          type: [string, "null"]
+          enum:
+            - invalid_payload
+            - embedding_failed
+            - store_failed
+            - internal
+            - llm_failed
+            - llm_invalid_output
+            - timeout
+            - not_queued
+            - null
+          description: Why the request failed; null unless `state` is `failed`.
+        usage:
+          description: What the model consumed; null when no model was called, or not yet.
+          oneOf:
+            - $ref: "#/components/schemas/FaqAiUsage"
+            - type: "null"
+        created_at: { type: string, format: date-time }
+        deadline_at:
+          type: string
+          format: date-time
+          description: Until when a result is awaited; past it the request fails with `timeout`.
+        finished_at:
+          type: [string, "null"]
+          format: date-time
+          description: When the request became `done` or `failed`; null while it is `queued`.
+    FaqAiSuggestAnswerResult:
+      type: object
+      description: |
+        The `result` of a `suggest_answer` that was done. `suggestion` is the
+        answer the AI suggests, in the organization's language: a text for a
+        person to read and edit, never saved by itself. `missing` says what
+        was not available to answer with (empty when nothing was missing),
+        `used_item_ids` the published items the suggestion relied on, and
+        `compared` how many published items were read.
+      required: [suggestion, missing, used_item_ids, compared]
+      additionalProperties: false
+      properties:
+        suggestion: { type: string }
+        missing:
+          type: array
+          items: { type: string }
+        used_item_ids:
+          type: array
+          items: { type: string, format: uuid }
+        compared: { type: integer, minimum: 0 }
+    FaqAiValidateResult:
+      type: object
+      description: |
+        The `result` of a `validate` that was done. `verdict`: `consistent`,
+        with no finding, or `findings`, with at least one. `compared` is how
+        many published items the version was compared with.
+      required: [verdict, compared, findings]
+      additionalProperties: false
+      properties:
+        verdict:
+          type: string
+          enum: [consistent, findings]
+        compared: { type: integer, minimum: 0 }
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/FaqValidationFinding"
+    FaqAiUsage:
+      type: object
+      description: |
+        What a request consumed of the language model. `cost_usd_micros` is
+        the harness's own estimate, in millionths of a dollar, not the
+        provider's bill; null when the model is not in its price table.
+      required: [input_tokens, output_tokens, cost_usd_micros, model]
+      additionalProperties: false
+      properties:
+        input_tokens: { type: integer, minimum: 0 }
+        output_tokens: { type: integer, minimum: 0 }
+        cost_usd_micros: { type: [integer, "null"], minimum: 0 }
+        model: { type: string }
     FaqItem:
       type: object
       description: |
@@ -2125,7 +2359,11 @@ components:
         latest. `revision` goes up by one on every write to the item: a write
         sends it back as `base_revision`. `index` says where the item stands
         in the search copy the AI uses; it changes without a change of
-        `revision` or of `updated_at`.
+        `revision` or of `updated_at`. So do `asked_count` and
+        `last_asked_at`, which say how much customers asked what the item
+        asks. An item of `source` `usage` that was never published is a
+        candidate question that came from use; archived, it is one a person
+        discarded, and it is still counted.
       required:
         - id
         - organization_id
@@ -2138,6 +2376,8 @@ components:
         - published
         - pending
         - index
+        - asked_count
+        - last_asked_at
         - archived_at
         - created_at
         - updated_at
@@ -2169,6 +2409,17 @@ components:
             - type: "null"
         index:
           $ref: "#/components/schemas/FaqItemIndex"
+        asked_count:
+          type: integer
+          minimum: 0
+          description: |
+            How many times customers asked what the item asks, counted from
+            the searches of the AI that found nothing. Zero for an item
+            nobody asked about.
+        last_asked_at:
+          type: [string, "null"]
+          format: date-time
+          description: When it was last asked; null when it never was.
         archived_at: { type: [string, "null"], format: date-time }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
@@ -2213,9 +2464,10 @@ components:
     FaqItemSummary:
       type: object
       description: |
-        One line of the FAQ list, with the fields of the item's head version
-        and the item's state in the search copy (`index_state`, as
-        `FaqItemIndex.state`).
+        One line of the FAQ list, with the fields of the item's head version,
+        the item's state in the search copy (`index_state`, as
+        `FaqItemIndex.state`) and how much customers asked what it asks
+        (`asked_count`, `last_asked_at`, as on `FaqItem`).
       required:
         - id
         - status
@@ -2229,6 +2481,8 @@ components:
         - category
         - sensitive
         - index_state
+        - asked_count
+        - last_asked_at
       additionalProperties: false
       properties:
         id: { type: string, format: uuid }
@@ -2251,6 +2505,14 @@ components:
         index_state:
           type: string
           enum: [not_indexed, pending, indexed, failed]
+        asked_count:
+          type: integer
+          minimum: 0
+          description: How many times customers asked what the item asks.
+        last_asked_at:
+          type: [string, "null"]
+          format: date-time
+          description: When it was last asked; null when it never was.
     FaqItemPage:
       type: object
       required: [data, pagination]
@@ -2296,7 +2558,12 @@ components:
         search copy: how many items, archived ones included, wait for its
         answer (`index_pending`) and how many had their last request fail
         (`index_failed`). And how many searches of the AI that found nothing
-        still wait in the line (`unanswered_waiting`).
+        still wait in the line (`unanswered_waiting`). Then what came from
+        use and what was checked: how many candidate questions there are,
+        that is items of `source` `usage` that were never published and are
+        not archived (`usage_candidates`), and how many items that are not
+        archived have a published version whose last validation found
+        nothing to point out (`validated`).
       required:
         - draft
         - in_review
@@ -2307,6 +2574,8 @@ components:
         - index_pending
         - index_failed
         - unanswered_waiting
+        - usage_candidates
+        - validated
       additionalProperties: false
       properties:
         draft: { type: integer, minimum: 0 }
@@ -2318,6 +2587,8 @@ components:
         index_pending: { type: integer, minimum: 0 }
         index_failed: { type: integer, minimum: 0 }
         unanswered_waiting: { type: integer, minimum: 0 }
+        usage_candidates: { type: integer, minimum: 0 }
+        validated: { type: integer, minimum: 0 }
     FaqItemCreate:
       type: object
       description: |
@@ -6907,9 +7178,11 @@ paths:
       tags: [faq]
       summary: List the FAQ items (paginated)
       description: |
-        The organization's items, most recently changed first, each with its status and the
-        fields of its head version (the pending version; without one, the published one).
-        Without `status`, archived items are left out.
+        The organization's items, each with its status and the fields of its head version (the
+        pending version; without one, the published one). Without `status`, archived items are
+        left out. The most recently changed come first, or the most asked with `sort=asked`.
+        The candidate questions that came from use are the items of `source=usage`; the ones a
+        person discarded are the archived ones (`status=archived`).
         Who may call: a Bevox login and a partner's person (embed access token) with the
         organization role `operator` or above, the person only when it was given the `faq`
         module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -6944,6 +7217,9 @@ paths:
         - name: source
           in: query
           required: false
+          description: |
+            Only the items that came this way. `usage`: the questions customers asked that the
+            AI found no answer for.
           schema:
             type: string
             enum: [form, import, usage, preset]
@@ -6952,6 +7228,18 @@ paths:
           required: false
           description: Part of the question or the answer of the head version, case-insensitive.
           schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: sort
+          in: query
+          required: false
+          description: |
+            The order of the page. `updated`: the most recently changed first. `asked`: the most
+            asked first (`asked_count`), then the most recently asked (`last_asked_at`, an item
+            nobody asked about last), then the `id`. With `source=usage` it lists the candidate
+            questions that came from use by how much customers ask them.
+          schema:
+            type: string
+            enum: [updated, asked]
+            default: updated
         - name: page
           in: query
           required: false
@@ -7831,7 +8119,9 @@ paths:
       summary: Count the FAQ items
       description: |
         How many items are in each status, how many have a pending change, and how many pending
-        changes are in review.
+        changes are in review; what the search copy waits for; how many searches that found
+        nothing wait; how many candidate questions came from use; and how many items were
+        validated as consistent.
         Who may call: a Bevox login and a partner's person (embed access token) with the
         organization role `operator` or above, the person only when it was given the `faq`
         module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -7869,14 +8159,247 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/ai/suggest-answer:
+    post:
+      tags: [faq]
+      summary: Ask the AI to suggest an answer to a question
+      description: |
+        Asks the AI for an answer to a question, for a person to read, edit and save as an item's
+        answer: nothing is saved by this route. The AI is given the question and its category,
+        the organization's language, the instructions the organization wrote for its agent and
+        its active services, and reads the published items that are close to the question. The
+        answer is 202 with a request that is `queued`; its `result` (`FaqAiSuggestAnswerResult`)
+        arrives later, on the request. The text of the question is not kept on the request.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqAiSuggestAnswerRequest"
+      responses:
+        "202":
+          description: The request, `queued`; read it at `ai/requests/{request_id}` until it ends
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqAiRequest"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            `item_id` is not an item of the organization, or (partner key) the organization is
+            not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: |
+            RATE_LIMITED: the organization already asked for as many suggestions as it may in one
+            minute (`FAQ_AI_SUGGEST_PER_MINUTE`, 10 by default; `details.scope` is
+            `faq-ai-suggest-answer`). `Retry-After` and `details.retry_after_seconds` say in how
+            many seconds the oldest of them leaves that minute. A refused request is not counted.
+            With a partner key, also the per-key limit.
+          headers:
+            Retry-After:
+              description: Seconds to wait before asking again, at least 1.
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: |
+            UPSTREAM_UNAVAILABLE: the request could not be put on the queue of the AI. It is
+            kept as `failed` with `not_queued` (`details.request_id`); ask again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: |
+            FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+            server
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/organizations/{organization_id}/faq/items/{item_id}/validate:
+    post:
+      tags: [faq]
+      summary: Ask the AI to validate what is being edited in a FAQ item
+      description: |
+        Asks the AI to compare the version of the item that is being edited with the published
+        items, and to point out what contradicts, repeats or can be mistaken for one of them. The
+        version is the pending one; without a pending change, the published one. The answer is 202
+        with a request that is `queued`; its `result` (`FaqAiValidateResult`) arrives later, on
+        the request, and is also written on the version (`validation`) when the version did not
+        change in the meantime. It is not a write to the item: no `base_revision`, and the item's
+        `revision`, content and `updated_at` do not change. The body has no field.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqAiValidateRequest"
+      responses:
+        "202":
+          description: The request, `queued`; read it at `ai/requests/{request_id}` until it ends
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqAiRequest"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The item is not the organization's, or (partner key) the organization is not the
+            partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_INVALID_STATE: the item is archived, or has no version to validate
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: |
+            RATE_LIMITED: the organization already asked for as many validations as it may in one
+            minute (`FAQ_AI_VALIDATE_PER_MINUTE`, 10 by default; `details.scope` is
+            `faq-ai-validate`). `Retry-After` and `details.retry_after_seconds` say in how many
+            seconds the oldest of them leaves that minute. A refused request is not counted. With
+            a partner key, also the per-key limit.
+          headers:
+            Retry-After:
+              description: Seconds to wait before asking again, at least 1.
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: |
+            UPSTREAM_UNAVAILABLE: the request could not be put on the queue of the AI. It is
+            kept as `failed` with `not_queued` (`details.request_id`); ask again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: |
+            FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+            server
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/organizations/{organization_id}/faq/ai/requests/{request_id}:
+    get:
+      tags: [faq]
+      summary: Read a FAQ request that calls a language model
+      description: |
+        A request that calls a language model, as it stands now: `queued`, `done` with its
+        `result`, or `failed` with its `error_code`. Read it again until it is `done` or `failed`.
+        A request of another organization and one that does not exist answer the same 404.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqAiRequestId"
+      responses:
+        "200":
+          description: The request as it stands now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqAiRequest"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The request is not the organization's, or (partner key) the organization is not the
+            partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
   /api/v1/staff/organizations/{organization_id}/faq/items:
     get:
       tags: [faq]
       summary: List the FAQ items (paginated)
       description: |
-        The organization's items, most recently changed first, each with its status and the
-        fields of its head version (the pending version; without one, the published one).
-        Without `status`, archived items are left out.
+        The organization's items, each with its status and the fields of its head version (the
+        pending version; without one, the published one). Without `status`, archived items are
+        left out. The most recently changed come first, or the most asked with `sort=asked`.
+        The candidate questions that came from use are the items of `source=usage`; the ones a
+        person discarded are the archived ones (`status=archived`).
         Who may call: any staff role. An organization that does not exist or is deleted answers
         404; a disabled organization is read as any other.
       security:
@@ -7905,6 +8428,9 @@ paths:
         - name: source
           in: query
           required: false
+          description: |
+            Only the items that came this way. `usage`: the questions customers asked that the
+            AI found no answer for.
           schema:
             type: string
             enum: [form, import, usage, preset]
@@ -7913,6 +8439,18 @@ paths:
           required: false
           description: Part of the question or the answer of the head version, case-insensitive.
           schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: sort
+          in: query
+          required: false
+          description: |
+            The order of the page. `updated`: the most recently changed first. `asked`: the most
+            asked first (`asked_count`), then the most recently asked (`last_asked_at`, an item
+            nobody asked about last), then the `id`. With `source=usage` it lists the candidate
+            questions that came from use by how much customers ask them.
+          schema:
+            type: string
+            enum: [updated, asked]
+            default: updated
         - name: page
           in: query
           required: false
@@ -8667,7 +9205,9 @@ paths:
       summary: Count the FAQ items
       description: |
         How many items are in each status, how many have a pending change, and how many pending
-        changes are in review.
+        changes are in review; what the search copy waits for; how many searches that found
+        nothing wait; how many candidate questions came from use; and how many items were
+        validated as consistent.
         Who may call: any staff role. An organization that does not exist or is deleted answers
         404; a disabled organization is read as any other.
       security:
@@ -8685,6 +9225,209 @@ paths:
         "404":
           description: |
             The organization does not exist or is deleted (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/ai/suggest-answer:
+    post:
+      tags: [faq]
+      summary: Ask the AI to suggest an answer to a question (bevox_admin, bevox_support)
+      description: |
+        Asks the AI for an answer to a question, for a person to read, edit and save as an item's
+        answer: nothing is saved by this route. The AI is given the question and its category,
+        the organization's language, the instructions the organization wrote for its agent and
+        its active services, and reads the published items that are close to the question. The
+        answer is 202 with a request that is `queued`; its `result` (`FaqAiSuggestAnswerResult`)
+        arrives later, on the request. The text of the question is not kept on the request.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. Unlike
+        the other staff writes, the body carries no `reason`: the request changes nothing of the
+        organization's content, and it records the staff account that asked. A `reason` is
+        refused as any unknown field (400). An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqAiSuggestAnswerRequest"
+      responses:
+        "202":
+          description: The request, `queued`; read it at `ai/requests/{request_id}` until it ends
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqAiRequest"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or `item_id` is not an item of the
+            organization (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: |
+            RATE_LIMITED: the organization already asked for as many suggestions as it may in one
+            minute (`FAQ_AI_SUGGEST_PER_MINUTE`, 10 by default; `details.scope` is
+            `faq-ai-suggest-answer`). `Retry-After` and `details.retry_after_seconds` say in how
+            many seconds the oldest of them leaves that minute. A refused request is not counted.
+          headers:
+            Retry-After:
+              description: Seconds to wait before asking again, at least 1.
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: |
+            UPSTREAM_UNAVAILABLE: the request could not be put on the queue of the AI. It is
+            kept as `failed` with `not_queued` (`details.request_id`); ask again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: |
+            FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+            server
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/validate:
+    post:
+      tags: [faq]
+      summary: Ask the AI to validate what is being edited in a FAQ item (bevox_admin, bevox_support)
+      description: |
+        Asks the AI to compare the version of the item that is being edited with the published
+        items, and to point out what contradicts, repeats or can be mistaken for one of them. The
+        version is the pending one; without a pending change, the published one. The answer is 202
+        with a request that is `queued`; its `result` (`FaqAiValidateResult`) arrives later, on
+        the request, and is also written on the version (`validation`) when the version did not
+        change in the meantime. It is not a write to the item: no `base_revision`, and the item's
+        `revision`, content and `updated_at` do not change. The body has no field.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. Unlike
+        the other staff writes, the body carries no `reason`: the request changes nothing of the
+        organization's content, and it records the staff account that asked. A `reason` is
+        refused as any unknown field (400). An organization that does not exist or is deleted
+        answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqItemId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqAiValidateRequest"
+      responses:
+        "202":
+          description: The request, `queued`; read it at `ai/requests/{request_id}` until it ends
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqAiRequest"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the item is not the organization's
+            (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_INVALID_STATE: the item is archived, or has no version to validate
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: |
+            RATE_LIMITED: the organization already asked for as many validations as it may in one
+            minute (`FAQ_AI_VALIDATE_PER_MINUTE`, 10 by default; `details.scope` is
+            `faq-ai-validate`). `Retry-After` and `details.retry_after_seconds` say in how many
+            seconds the oldest of them leaves that minute. A refused request is not counted.
+          headers:
+            Retry-After:
+              description: Seconds to wait before asking again, at least 1.
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: |
+            UPSTREAM_UNAVAILABLE: the request could not be put on the queue of the AI. It is
+            kept as `failed` with `not_queued` (`details.request_id`); ask again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: |
+            FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+            server
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/ai/requests/{request_id}:
+    get:
+      tags: [faq]
+      summary: Read a FAQ request that calls a language model
+      description: |
+        A request that calls a language model, as it stands now: `queued`, `done` with its
+        `result`, or `failed` with its `error_code`. Read it again until it is `done` or `failed`.
+        A request of another organization and one that does not exist answer the same 404.
+        Who may call: any staff role. An organization that does not exist or is deleted answers
+        404; a disabled organization is read as any other.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqAiRequestId"
+      responses:
+        "200":
+          description: The request as it stands now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqAiRequest"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the request is not the
+            organization's (`NOT_FOUND`)
           content:
             application/json:
               schema:

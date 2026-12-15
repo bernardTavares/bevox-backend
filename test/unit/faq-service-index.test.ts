@@ -127,6 +127,10 @@ function version(id: string, state: FaqVersionRow["state"]): FaqVersionRow {
     published_at: state === "published" ? AT : null,
     published_by_type: null,
     published_by_id: null,
+    validation_state: null,
+    validation_json: null,
+    validated_at: null,
+    validation_request_id: null,
   };
 }
 
@@ -158,6 +162,8 @@ function setView(opts: {
       index_error: null,
       indexed_version_id: null,
       indexed_at: null,
+      asked_count: 0,
+      last_asked_at: null,
     },
     published,
     pending,

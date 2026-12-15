@@ -6,11 +6,28 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { KNOWLEDGE_RESULT_ERROR_CODES } from "@/integration/knowledge-messages.schema.js";
 import {
+  KNOWLEDGE_AI_REQUEST_KINDS,
+  KNOWLEDGE_INDEX_ERROR_CODES,
+  KNOWLEDGE_LLM_ERROR_CODES,
+  KNOWLEDGE_RESULT_ERROR_CODES,
+  KNOWLEDGE_TRIAGE_DISCARD_REASONS,
+  KNOWLEDGE_VALIDATE_VERDICTS,
+} from "@/integration/knowledge-messages.schema.js";
+import {
+  FAQ_AI_ASKED_KINDS,
+  FAQ_AI_ERRORS,
+  FAQ_AI_KINDS,
+  FAQ_AI_LOCALE_FALLBACK,
+  FAQ_AI_STATES,
   FAQ_INDEX_ERRORS,
   FAQ_INDEX_STATES,
+  FAQ_LIST_SORTS,
   FAQ_MINIMUM,
+  FAQ_TRIAGE_DISCARD_REASONS,
+  FAQ_UNANSWERED_STATUSES,
+  FAQ_VALIDATION_STATES,
+  faqAiLocale,
   faqAuthorRef,
   headVersionId,
   itemStatus,
@@ -370,11 +387,23 @@ describe("FAQ_MINIMUM", () => {
       archive: "admin",
       unarchive: "admin",
       resync: "admin",
+      suggest_answer: "operator",
+      validate: "operator",
     });
+  });
+
+  it("asking for a suggestion or a validation needs what editing needs", () => {
+    expect(FAQ_MINIMUM.suggest_answer).toBe(FAQ_MINIMUM.save);
+    expect(FAQ_MINIMUM.validate).toBe(FAQ_MINIMUM.save);
   });
 
   it("cannot be changed at run time", () => {
     expect(Object.isFrozen(FAQ_MINIMUM)).toBe(true);
+  });
+
+  it("has no role for the triage: no person asks for one", () => {
+    expect(Object.keys(FAQ_MINIMUM)).not.toContain("triage");
+    for (const kind of FAQ_AI_ASKED_KINDS) expect(FAQ_MINIMUM[kind]).toBe("operator");
   });
 });
 
@@ -389,8 +418,10 @@ describe("the states of an item in the search copy", () => {
       "timeout",
       "superseded",
     ]);
-    // The harness's own reasons are all among them.
-    for (const code of KNOWLEDGE_RESULT_ERROR_CODES) expect(FAQ_INDEX_ERRORS).toContain(code);
+    // The harness's own reasons for an index request are all among them.
+    for (const code of KNOWLEDGE_INDEX_ERROR_CODES) expect(FAQ_INDEX_ERRORS).toContain(code);
+    // The two of a model call are not: no index request calls a model.
+    for (const code of KNOWLEDGE_LLM_ERROR_CODES) expect(FAQ_INDEX_ERRORS).not.toContain(code);
   });
 
   it("are the ones an item's answer can show", () => {
@@ -400,6 +431,73 @@ describe("the states of an item in the search copy", () => {
     expect([...FaqItemIndexSchema.shape.error.unwrap().options].sort()).toEqual(
       [...FAQ_INDEX_ERRORS].sort(),
     );
+  });
+});
+
+describe("the requests that call a model", () => {
+  it("are of the three kinds of the contract, by the same names", () => {
+    expect(FAQ_AI_KINDS).toEqual(["suggest_answer", "validate", "triage"]);
+    expect(FAQ_AI_KINDS.map((kind) => `ai.${kind}`)).toEqual([...KNOWLEDGE_AI_REQUEST_KINDS]);
+  });
+
+  it("a person asks for two of them; the triage is opened by the system", () => {
+    expect(FAQ_AI_ASKED_KINDS).toEqual(["suggest_answer", "validate"]);
+    for (const kind of FAQ_AI_ASKED_KINDS) expect(FAQ_AI_KINDS).toContain(kind);
+    expect(
+      FAQ_AI_KINDS.filter((kind) => !FAQ_AI_ASKED_KINDS.some((asked) => asked === kind)),
+    ).toEqual(["triage"]);
+  });
+
+  it("are written in the organization's language, or in pt-BR without a usable one", () => {
+    expect(FAQ_AI_LOCALE_FALLBACK).toBe("pt-BR");
+    for (const locale of [null, "", "   ", "x", "l".repeat(36)]) {
+      expect(faqAiLocale(locale), String(locale)).toBe("pt-BR");
+    }
+    expect(faqAiLocale("en-GB")).toBe("en-GB");
+    expect(faqAiLocale(" en ")).toBe("en");
+    expect(faqAiLocale("l".repeat(35))).toHaveLength(35);
+  });
+
+  it("are queued, done or failed: nothing says when one starts", () => {
+    expect(FAQ_AI_STATES).toEqual(["queued", "done", "failed"]);
+  });
+
+  it("fail with one of the harness's codes, or one of the backend's two", () => {
+    expect(FAQ_AI_ERRORS).toEqual([...KNOWLEDGE_RESULT_ERROR_CODES, "timeout", "not_queued"]);
+    expect(new Set(FAQ_AI_ERRORS).size).toBe(FAQ_AI_ERRORS.length);
+  });
+
+  it("a validation concludes what the contract's verdict says", () => {
+    expect(FAQ_VALIDATION_STATES).toEqual([...KNOWLEDGE_VALIDATE_VERDICTS]);
+  });
+});
+
+describe("the searches that found nothing", () => {
+  it("wait, match a candidate, become one, are discarded, or expire", () => {
+    expect(FAQ_UNANSWERED_STATUSES).toEqual([
+      "waiting",
+      "matched",
+      "created",
+      "discarded",
+      "expired",
+    ]);
+  });
+
+  it("are discarded for one of the harness's reasons, or one of the backend's four", () => {
+    expect(FAQ_TRIAGE_DISCARD_REASONS).toEqual([
+      ...KNOWLEDGE_TRIAGE_DISCARD_REASONS,
+      "invalid_match",
+      "invalid_question",
+      "already_exists",
+      "item_limit",
+    ]);
+    expect(new Set(FAQ_TRIAGE_DISCARD_REASONS).size).toBe(FAQ_TRIAGE_DISCARD_REASONS.length);
+  });
+});
+
+describe("the order of the list", () => {
+  it("is by the last change, or by how much an item was asked", () => {
+    expect(FAQ_LIST_SORTS).toEqual(["updated", "asked"]);
   });
 });
 

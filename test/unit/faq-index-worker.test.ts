@@ -4,8 +4,9 @@
  * one of the sweep. `applyIndexResult` and `runFaqSweep` are replaced; the
  * real ones are checked in test/unit/faq-index-sync.test.ts.
  *
- *  - a result that was applied, is stale or does not fit the contract
- *    completes its job: trying it again would change nothing;
+ *  - a result that was applied, is stale, does not fit the contract, is for a
+ *    request nobody awaits or has nothing to handle it completes its job:
+ *    trying it again would change nothing;
  *  - an unexpected error fails the job, so the queue tries it again, and the
  *    error that leaves carries the class and the code of the original, never
  *    its text.
@@ -95,7 +96,14 @@ describe("the sweep's schedule", () => {
 });
 
 describe("handleKnowledgeResult", () => {
-  for (const outcome of ["applied", "stale", "invalid"] as const) {
+  for (const outcome of [
+    "applied",
+    "stale",
+    "invalid",
+    "unknown",
+    "already_closed",
+    "unhandled",
+  ] as const) {
     it(`completes the job of a result that is ${outcome}`, async () => {
       mocks.applyIndexResult.mockResolvedValue(outcome);
 
@@ -105,6 +113,28 @@ describe("handleKnowledgeResult", () => {
       expect(mocks.applyIndexResult).toHaveBeenCalledWith(result);
     });
   }
+
+  it("completes the job of the result of a task that calls a model, and logs nothing of its own", async () => {
+    // Whatever became of it is said where it is applied; the job is done.
+    mocks.applyIndexResult.mockResolvedValue("applied");
+    const aiResult = {
+      request_id: REQUEST,
+      organization_id: ORG,
+      kind: "ai.suggest_answer",
+      status: "done",
+      result: {
+        suggestion: `We open at nine. ${MARKER}`,
+        missing: [],
+        used_item_ids: [],
+        compared: 0,
+      },
+    };
+
+    await expect(handleKnowledgeResult({ id: "10", data: aiResult })).resolves.toBeUndefined();
+
+    expect(mocks.applyIndexResult).toHaveBeenCalledWith(aiResult);
+    expect(mocks.log).not.toHaveBeenCalled();
+  });
 
   it("passes the job's data as it came, whatever it is", async () => {
     mocks.applyIndexResult.mockResolvedValue("invalid");
@@ -148,7 +178,13 @@ describe("handleKnowledgeResult", () => {
 
 describe("handleFaqSweep", () => {
   it("runs one sweep with the clock of now", async () => {
-    mocks.runFaqSweep.mockResolvedValue({ resent: 0, failed: 0, erased: 0 });
+    mocks.runFaqSweep.mockResolvedValue({
+      resent: 0,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 0,
+      triage_started: 0,
+    });
     const before = Date.now();
 
     await expect(handleFaqSweep()).resolves.toBeUndefined();
@@ -161,17 +197,74 @@ describe("handleFaqSweep", () => {
   });
 
   it("says what it did when it did something", async () => {
-    mocks.runFaqSweep.mockResolvedValue({ resent: 2, failed: 1, erased: 4 });
+    mocks.runFaqSweep.mockResolvedValue({
+      resent: 2,
+      failed: 1,
+      erased: 4,
+      ai_timed_out: 3,
+      triage_started: 0,
+    });
 
     await handleFaqSweep();
 
     expect(mocks.log).toHaveBeenCalledTimes(1);
     expect(mocks.log.mock.calls[0]![0]).toBe("info");
-    expect(mocks.log.mock.calls[0]![1]).toEqual({ resent: 2, failed: 1, erased: 4 });
+    expect(mocks.log.mock.calls[0]![1]).toEqual({
+      resent: 2,
+      failed: 1,
+      erased: 4,
+      ai_timed_out: 3,
+      triage_started: 0,
+    });
+  });
+
+  it("says so when all it did was start triages, with how many", async () => {
+    mocks.runFaqSweep.mockResolvedValue({
+      resent: 0,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 0,
+      triage_started: 5,
+    });
+
+    await handleFaqSweep();
+
+    expect(mocks.log).toHaveBeenCalledTimes(1);
+    expect(mocks.log.mock.calls[0]![0]).toBe("info");
+    expect(mocks.log.mock.calls[0]![1]).toEqual({
+      resent: 0,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 0,
+      triage_started: 5,
+    });
+    expect(String(mocks.log.mock.calls[0]![2])).toContain("started triages");
+  });
+
+  it("says so when all it did was close requests that call a model at their deadline", async () => {
+    mocks.runFaqSweep.mockResolvedValue({
+      resent: 0,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 1,
+      triage_started: 0,
+    });
+
+    await handleFaqSweep();
+
+    expect(mocks.log).toHaveBeenCalledTimes(1);
+    expect(mocks.log.mock.calls[0]![0]).toBe("info");
+    expect(mocks.log.mock.calls[0]![1]).toMatchObject({ ai_timed_out: 1, triage_started: 0 });
   });
 
   it("stays quiet at info level when there was nothing to do", async () => {
-    mocks.runFaqSweep.mockResolvedValue({ resent: 0, failed: 0, erased: 0 });
+    mocks.runFaqSweep.mockResolvedValue({
+      resent: 0,
+      failed: 0,
+      erased: 0,
+      ai_timed_out: 0,
+      triage_started: 0,
+    });
     await handleFaqSweep();
     expect(mocks.log.mock.calls.filter(([level]) => level !== "debug")).toEqual([]);
   });

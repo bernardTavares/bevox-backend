@@ -685,6 +685,8 @@ describe("0029 FAQ items and versions", () => {
       { column_name: "archived_at", data_type: "timestamp with time zone", is_nullable: "YES" },
       { column_name: "archived_by_id", data_type: "uuid", is_nullable: "YES" },
       { column_name: "archived_by_type", data_type: "text", is_nullable: "YES" },
+      // Added by 0032, with `last_asked_at` (see below).
+      { column_name: "asked_count", data_type: "integer", is_nullable: "NO" },
       { column_name: "created_at", data_type: "timestamp with time zone", is_nullable: "NO" },
       { column_name: "created_by_id", data_type: "uuid", is_nullable: "YES" },
       { column_name: "created_by_type", data_type: "text", is_nullable: "NO" },
@@ -701,6 +703,7 @@ describe("0029 FAQ items and versions", () => {
       { column_name: "index_state", data_type: "text", is_nullable: "NO" },
       { column_name: "indexed_at", data_type: "timestamp with time zone", is_nullable: "YES" },
       { column_name: "indexed_version_id", data_type: "uuid", is_nullable: "YES" },
+      { column_name: "last_asked_at", data_type: "timestamp with time zone", is_nullable: "YES" },
       { column_name: "organization_id", data_type: "uuid", is_nullable: "NO" },
       // Added by 0030 (see below).
       { column_name: "revision", data_type: "integer", is_nullable: "NO" },
@@ -732,6 +735,11 @@ describe("0029 FAQ items and versions", () => {
       { column_name: "submitted_by_id", data_type: "uuid", is_nullable: "YES" },
       { column_name: "submitted_by_type", data_type: "text", is_nullable: "YES" },
       { column_name: "updated_at", data_type: "timestamp with time zone", is_nullable: "NO" },
+      // The four validation columns were added by 0032 (see below).
+      { column_name: "validated_at", data_type: "timestamp with time zone", is_nullable: "YES" },
+      { column_name: "validation_json", data_type: "jsonb", is_nullable: "YES" },
+      { column_name: "validation_request_id", data_type: "uuid", is_nullable: "YES" },
+      { column_name: "validation_state", data_type: "text", is_nullable: "YES" },
     ]);
 
     const { rows: keywords } = await pool.query(
@@ -1274,8 +1282,17 @@ describe("0031 FAQ index columns and the unanswered searches", () => {
         is_nullable: "NO",
         column_default: "now()",
       },
+      // `discard_reason`, `item_id` and `triage_attempts` were added by 0032
+      // (see below).
+      {
+        column_name: "discard_reason",
+        data_type: "text",
+        is_nullable: "YES",
+        column_default: null,
+      },
       { column_name: "execution_id", data_type: "uuid", is_nullable: "NO", column_default: null },
       { column_name: "id", data_type: "uuid", is_nullable: "NO", column_default: null },
+      { column_name: "item_id", data_type: "uuid", is_nullable: "YES", column_default: null },
       { column_name: "mode", data_type: "text", is_nullable: "NO", column_default: null },
       {
         column_name: "organization_id",
@@ -1296,6 +1313,12 @@ describe("0031 FAQ index columns and the unanswered searches", () => {
         is_nullable: "YES",
         column_default: null,
       },
+      {
+        column_name: "triage_attempts",
+        data_type: "integer",
+        is_nullable: "NO",
+        column_default: "0",
+      },
     ]);
 
     const { org, conversation, exec } = await newExecution();
@@ -1314,6 +1337,8 @@ describe("0031 FAQ index columns and the unanswered searches", () => {
   it("a search belongs to its organization and goes with its execution", async () => {
     expect(await foreignKeysOf("faq_unanswered")).toEqual([
       { column: "execution_id", target: "executions", on_delete: "CASCADE" },
+      // Added by 0032 (see below).
+      { column: "item_id", target: "faq_items", on_delete: "SET NULL" },
       { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
     ]);
 
@@ -1333,7 +1358,7 @@ describe("0031 FAQ index columns and the unanswered searches", () => {
     expect(left.rows).toEqual([{ n: 0 }]);
   });
 
-  it("faq_unanswered has its three indexes", async () => {
+  it("faq_unanswered has the indexes of the organization, the age and the execution", async () => {
     const orgStatus = await indexDef("faq_unanswered_org_status_idx");
     expect(orgStatus.indisunique).toBe(false);
     expect(orgStatus.indexdef).toMatch(/\(organization_id, status\)/);
@@ -1351,7 +1376,9 @@ describe("0031 FAQ index columns and the unanswered searches", () => {
     const { org, exec } = await newExecution();
     await newUnanswered(org, exec, { mode: "auto" });
     await newUnanswered(org, exec, { mode: "tool" });
-    await newUnanswered(org, exec, { status: "expired" });
+    // Since 0032 a row that does not wait has no text, and there are three
+    // more statuses (see below).
+    await newUnanswered(org, exec, { status: "expired", queryText: null });
 
     await expect(newUnanswered(org, exec, { mode: "manual" })).rejects.toMatchObject({
       code: CHECK_VIOLATION,
@@ -1404,5 +1431,1020 @@ describe("0031 FAQ index columns and the unanswered searches", () => {
     await expect(
       pool.query(`UPDATE faq_unanswered SET status = 'waiting' WHERE id = $1`, [id]),
     ).rejects.toMatchObject({ code: CHECK_VIOLATION });
+  });
+});
+
+describe("0032 FAQ requests that call a model, and what triage and validation store", () => {
+  const AI_TAG = "0032_faq_ai_requests";
+  const AI_DB = "bevox_faq_ai_test";
+  const CHECK_VIOLATION = "23514";
+  const NOT_NULL_VIOLATION = "23502";
+  const FOREIGN_KEY_VIOLATION = "23503";
+  const FINISHED = "2026-01-01T00:00:00.000Z";
+
+  type Column = { type: string; nullable: boolean; fallback: string | null };
+
+  /** The columns of a table by name, whatever their order. */
+  async function columnsOf(table: string, names?: string[]): Promise<Record<string, Column>> {
+    const { rows } = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT column_name, data_type, is_nullable, column_default
+         FROM information_schema.columns
+        WHERE table_name = $1 AND ($2::text[] IS NULL OR column_name::text = ANY($2::text[]))`,
+      [table, names ?? null],
+    );
+    return Object.fromEntries(
+      rows.map((r) => [
+        r.column_name,
+        { type: r.data_type, nullable: r.is_nullable === "YES", fallback: r.column_default },
+      ]),
+    );
+  }
+
+  const nullable = (type: string): Column => ({ type, nullable: true, fallback: null });
+  const required = (type: string, fallback: string | null = null): Column => ({
+    type,
+    nullable: false,
+    fallback,
+  });
+  const TIMESTAMP = "timestamp with time zone";
+
+  async function foreignKeysOf(table: string) {
+    const { rows } = await pool.query<{ column: string; target: string; on_delete: string }>(
+      `SELECT kcu.column_name AS column, ccu.table_name AS target, rc.delete_rule AS on_delete
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name
+         JOIN information_schema.constraint_column_usage ccu
+           ON ccu.constraint_name = tc.constraint_name
+         JOIN information_schema.referential_constraints rc
+           ON rc.constraint_name = tc.constraint_name
+        WHERE tc.table_name = $1 AND tc.constraint_type = 'FOREIGN KEY'
+        ORDER BY kcu.column_name`,
+      [table],
+    );
+    return rows;
+  }
+
+  async function indexDef(name: string) {
+    const { rows } = await pool.query<{ indexdef: string; indisunique: boolean }>(
+      `SELECT i.indexdef, x.indisunique
+         FROM pg_indexes i
+         JOIN pg_class c ON c.relname = i.indexname
+         JOIN pg_index x ON x.indexrelid = c.oid
+        WHERE i.indexname = $1`,
+      [name],
+    );
+    expect(rows, `index ${name}`).toHaveLength(1);
+    return rows[0]!;
+  }
+
+  async function constraintDef(name: string): Promise<string> {
+    const { rows } = await pool.query<{ def: string }>(
+      `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = $1`,
+      [name],
+    );
+    expect(rows, `constraint ${name}`).toHaveLength(1);
+    return rows[0]!.def;
+  }
+
+  async function countOf(table: string, id: string): Promise<number> {
+    const { rows } = await pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM ${table} WHERE id = $1`,
+      [id],
+    );
+    return rows[0]!.n;
+  }
+
+  async function newOrganization(): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+       VALUES (uuid_generate_v7(),'Org FAQ','Org FAQ','clinic','America/Sao_Paulo','BRL','pt-BR')
+       RETURNING id`,
+    );
+    return rows[0]!.id;
+  }
+
+  /** One execution of a conversation of the organization. */
+  async function newExecution(org: string): Promise<string> {
+    const customer = await pool.query<{ id: string }>(
+      `INSERT INTO customers (id, organization_id, full_name)
+       VALUES (uuid_generate_v7(), $1, 'Test Customer') RETURNING id`,
+      [org],
+    );
+    const conversation = await pool.query<{ id: string }>(
+      `INSERT INTO conversations (id, organization_id, customer_id, status, current_owner_type)
+       VALUES (uuid_generate_v7(), $1, $2, 'open', 'ai') RETURNING id`,
+      [org, customer.rows[0]!.id],
+    );
+    const exec = await pool.query<{ id: string }>(
+      `INSERT INTO executions
+         (id, organization_id, conversation_id, execution_mode, status,
+          execution_token_hash, processing_endpoint_url, processing_timeout_ms)
+       VALUES (uuid_generate_v7(), $1, $2, 'autonomous_supervised', 'done',
+               md5(random()::text) || md5(random()::text), 'http://h.local', 120000)
+       RETURNING id`,
+      [org, conversation.rows[0]!.id],
+    );
+    return exec.rows[0]!.id;
+  }
+
+  async function newItem(org: string, askedCount?: number | null): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      askedCount === undefined
+        ? `INSERT INTO faq_items (id, organization_id, source, created_by_type)
+           VALUES (uuid_generate_v7(), $1, 'usage', 'system') RETURNING id`
+        : `INSERT INTO faq_items (id, organization_id, source, created_by_type, asked_count)
+           VALUES (uuid_generate_v7(), $1, 'usage', 'system', $2) RETURNING id`,
+      askedCount === undefined ? [org] : [org, askedCount],
+    );
+    return rows[0]!.id;
+  }
+
+  async function newVersion(item: string, org: string, number = 1): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_item_versions
+         (id, item_id, organization_id, number, state, question, question_key, created_by_type)
+       VALUES (uuid_generate_v7(), $1, $2, $3, 'superseded', 'Do you open on Saturdays?',
+               'do you open on saturdays?', 'system')
+       RETURNING id`,
+      [item, org, number],
+    );
+    return rows[0]!.id;
+  }
+
+  type UnansweredFields = {
+    status?: string;
+    queryText?: string | null;
+    item?: string | null;
+    triageAttempts?: number;
+    discardReason?: string | null;
+  };
+
+  async function newUnanswered(
+    org: string,
+    exec: string,
+    fields: UnansweredFields = {},
+  ): Promise<string> {
+    const status = fields.status ?? "waiting";
+    // By default a row has its text only while it waits.
+    const queryText =
+      fields.queryText === undefined
+        ? status === "waiting"
+          ? "Do you accept credit cards?"
+          : null
+        : fields.queryText;
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_unanswered
+         (id, organization_id, execution_id, mode, query_text, status, item_id, triage_attempts,
+          discard_reason)
+       VALUES (uuid_generate_v7(), $1, $2, 'tool', $3, $4, $5, $6, $7)
+       RETURNING id`,
+      [
+        org,
+        exec,
+        queryText,
+        status,
+        fields.item ?? null,
+        fields.triageAttempts ?? 0,
+        fields.discardReason ?? null,
+      ],
+    );
+    return rows[0]!.id;
+  }
+
+  type AiRequestFields = {
+    kind?: string | null;
+    state?: string | null;
+    requestedByType?: string | null;
+    item?: string | null;
+    version?: string | null;
+    unanswered?: string | null;
+    result?: unknown;
+    errorCode?: string | null;
+    finishedAt?: string | null;
+  };
+
+  async function newAiRequest(org: string, fields: AiRequestFields = {}): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_ai_requests
+         (id, organization_id, kind, state, requested_by_type, item_id, version_id,
+          unanswered_id, result_json, error_code, deadline_at, finished_at)
+       VALUES (uuid_generate_v7(), $1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9,
+               now() + interval '2 minutes', $10)
+       RETURNING id`,
+      [
+        org,
+        fields.kind === undefined ? "suggest_answer" : fields.kind,
+        fields.state === undefined ? "queued" : fields.state,
+        fields.requestedByType === undefined ? "user" : fields.requestedByType,
+        fields.item ?? null,
+        fields.version ?? null,
+        fields.unanswered ?? null,
+        fields.result === undefined ? null : JSON.stringify(fields.result),
+        fields.errorCode ?? null,
+        fields.finishedAt ?? null,
+      ],
+    );
+    return rows[0]!.id;
+  }
+
+  // ----- faq_ai_requests -----
+
+  it("faq_ai_requests has its columns, and none for the text a request is about", async () => {
+    expect(await columnsOf("faq_ai_requests")).toEqual({
+      id: required("uuid"),
+      organization_id: required("uuid"),
+      kind: required("text"),
+      state: required("text", "'queued'::text"),
+      requested_by_type: required("text"),
+      requested_by_id: nullable("uuid"),
+      item_id: nullable("uuid"),
+      version_id: nullable("uuid"),
+      version_updated_at: nullable(TIMESTAMP),
+      unanswered_id: nullable("uuid"),
+      result_json: nullable("jsonb"),
+      error_code: nullable("text"),
+      input_tokens: nullable("integer"),
+      output_tokens: nullable("integer"),
+      cost_usd_micros: nullable("bigint"),
+      model: nullable("text"),
+      deadline_at: required(TIMESTAMP),
+      created_at: required(TIMESTAMP, "now()"),
+      finished_at: nullable(TIMESTAMP),
+    });
+
+    const { rows: key } = await pool.query<{ column_name: string }>(
+      `SELECT kcu.column_name
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name
+        WHERE tc.table_name = 'faq_ai_requests' AND tc.constraint_type = 'PRIMARY KEY'`,
+    );
+    expect(key).toEqual([{ column_name: "id" }]);
+  });
+
+  it("a new request is queued, with nothing of its result yet", async () => {
+    const org = await newOrganization();
+    const { rows } = await pool.query(
+      `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type, deadline_at)
+       VALUES (uuid_generate_v7(), $1, 'suggest_answer', 'user', now() + interval '2 minutes')
+       RETURNING state, requested_by_id, item_id, version_id, version_updated_at, unanswered_id,
+                 result_json, error_code, input_tokens, output_tokens, cost_usd_micros, model,
+                 finished_at, created_at IS NOT NULL AS has_created_at,
+                 deadline_at > created_at AS deadline_ahead`,
+      [org],
+    );
+    expect(rows).toEqual([
+      {
+        state: "queued",
+        requested_by_id: null,
+        item_id: null,
+        version_id: null,
+        version_updated_at: null,
+        unanswered_id: null,
+        result_json: null,
+        error_code: null,
+        input_tokens: null,
+        output_tokens: null,
+        cost_usd_micros: null,
+        model: null,
+        finished_at: null,
+        has_created_at: true,
+        deadline_ahead: true,
+      },
+    ]);
+  });
+
+  it("a request needs its organization, its kind, who asked and its deadline", async () => {
+    const org = await newOrganization();
+    await expect(newAiRequest(org, { kind: null })).rejects.toMatchObject({
+      code: NOT_NULL_VIOLATION,
+    });
+    await expect(newAiRequest(org, { state: null })).rejects.toMatchObject({
+      code: NOT_NULL_VIOLATION,
+    });
+    await expect(newAiRequest(org, { requestedByType: null })).rejects.toMatchObject({
+      code: NOT_NULL_VIOLATION,
+    });
+    await expect(
+      pool.query(
+        `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type)
+         VALUES (uuid_generate_v7(), $1, 'validate', 'user')`,
+        [org],
+      ),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+    await expect(
+      pool.query(
+        `INSERT INTO faq_ai_requests (id, kind, requested_by_type, deadline_at)
+         VALUES (uuid_generate_v7(), 'validate', 'user', now())`,
+      ),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+  });
+
+  it("stores what the model consumed, with a cost above the 32-bit range", async () => {
+    const org = await newOrganization();
+    const { rows } = await pool.query(
+      `INSERT INTO faq_ai_requests
+         (id, organization_id, kind, state, requested_by_type, result_json, input_tokens,
+          output_tokens, cost_usd_micros, model, deadline_at, finished_at)
+       VALUES (uuid_generate_v7(), $1, 'suggest_answer', 'done', 'user', $2::jsonb, 1200, 85,
+               5000000000, 'example/model-small', now(), now())
+       RETURNING result_json, input_tokens, output_tokens, cost_usd_micros::text AS cost, model`,
+      [org, JSON.stringify({ suggestion: "From nine to one.", compared: 0 })],
+    );
+    expect(rows).toEqual([
+      {
+        result_json: { suggestion: "From nine to one.", compared: 0 },
+        input_tokens: 1200,
+        output_tokens: 85,
+        cost: "5000000000",
+        model: "example/model-small",
+      },
+    ]);
+  });
+
+  it("a request belongs to its organization and points at an item, a version or a search", async () => {
+    expect(await foreignKeysOf("faq_ai_requests")).toEqual([
+      { column: "item_id", target: "faq_items", on_delete: "CASCADE" },
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+      { column: "unanswered_id", target: "faq_unanswered", on_delete: "CASCADE" },
+      { column: "version_id", target: "faq_item_versions", on_delete: "CASCADE" },
+    ]);
+
+    // An item, a version or a search that does not exist is refused.
+    const org = await newOrganization();
+    const missing = (await pool.query<{ id: string }>(`SELECT uuid_generate_v7() AS id`)).rows[0]!
+      .id;
+    for (const fields of [{ item: missing }, { version: missing }, { unanswered: missing }]) {
+      await expect(
+        newAiRequest(org, fields),
+        JSON.stringify(Object.keys(fields)),
+      ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+    }
+    // Who asked has no foreign key: the id points at different tables.
+    await pool.query(
+      `INSERT INTO faq_ai_requests
+         (id, organization_id, kind, requested_by_type, requested_by_id, deadline_at)
+       VALUES (uuid_generate_v7(), $1, 'suggest_answer', 'staff', uuid_generate_v7(), now())`,
+      [org],
+    );
+  });
+
+  it("an organization with a request cannot be deleted", async () => {
+    const org = await newOrganization();
+    const request = await newAiRequest(org);
+    await expect(
+      pool.query(`DELETE FROM organizations WHERE id = $1`, [org]),
+    ).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+      constraint: "faq_ai_requests_organization_id_organizations_id_fk",
+    });
+    expect(await countOf("faq_ai_requests", request)).toBe(1);
+  });
+
+  it("a request goes with its version, and with its item", async () => {
+    const org = await newOrganization();
+    const item = await newItem(org);
+    const version = await newVersion(item, org, 1);
+    const other = await newVersion(item, org, 2);
+    const ofVersion = await newAiRequest(org, { kind: "validate", item, version });
+    const ofOther = await newAiRequest(org, { kind: "validate", item, version: other });
+    const ofItem = await newAiRequest(org, { kind: "validate", item });
+    const ofNothing = await newAiRequest(org);
+
+    // Only the request about the version that is deleted goes.
+    await pool.query(`DELETE FROM faq_item_versions WHERE id = $1`, [version]);
+    expect(await countOf("faq_ai_requests", ofVersion)).toBe(0);
+    expect(await countOf("faq_ai_requests", ofOther)).toBe(1);
+    expect(await countOf("faq_ai_requests", ofItem)).toBe(1);
+
+    // The item takes its versions and every request about it or about them.
+    await pool.query(`DELETE FROM faq_items WHERE id = $1`, [item]);
+    expect(await countOf("faq_ai_requests", ofOther)).toBe(0);
+    expect(await countOf("faq_ai_requests", ofItem)).toBe(0);
+    // A request about nothing of the kind stays.
+    expect(await countOf("faq_ai_requests", ofNothing)).toBe(1);
+  });
+
+  it("a request goes with its unanswered search, and with the execution of that search", async () => {
+    const org = await newOrganization();
+    const exec = await newExecution(org);
+    const first = await newUnanswered(org, exec);
+    const second = await newUnanswered(org, exec);
+    const ofFirst = await newAiRequest(org, { kind: "triage", unanswered: first });
+    const ofSecond = await newAiRequest(org, {
+      kind: "triage",
+      requestedByType: "system",
+      unanswered: second,
+    });
+
+    await pool.query(`DELETE FROM faq_unanswered WHERE id = $1`, [first]);
+    expect(await countOf("faq_ai_requests", ofFirst)).toBe(0);
+    expect(await countOf("faq_ai_requests", ofSecond)).toBe(1);
+
+    // The search goes with its execution, and the request with the search.
+    await pool.query(`DELETE FROM executions WHERE id = $1`, [exec]);
+    expect(await countOf("faq_unanswered", second)).toBe(0);
+    expect(await countOf("faq_ai_requests", ofSecond)).toBe(0);
+  });
+
+  it("faq_ai_requests has its six indexes, the one of the deadline only for queued rows", async () => {
+    const window = await indexDef("faq_ai_requests_org_kind_created_idx");
+    expect(window.indisunique).toBe(false);
+    expect(window.indexdef).toMatch(/\(organization_id, kind, created_at\)/);
+
+    const inFlight = await indexDef("faq_ai_requests_org_kind_state_idx");
+    expect(inFlight.indisunique).toBe(false);
+    expect(inFlight.indexdef).toMatch(/\(organization_id, kind, state\)/);
+
+    const deadline = await indexDef("faq_ai_requests_queued_deadline_idx");
+    expect(deadline.indisunique).toBe(false);
+    expect(deadline.indexdef).toMatch(/\(deadline_at\)/);
+    expect(deadline.indexdef).toMatch(/WHERE \(?state = 'queued'/i);
+
+    for (const [name, column] of [
+      ["faq_ai_requests_item_idx", "item_id"],
+      ["faq_ai_requests_version_idx", "version_id"],
+      ["faq_ai_requests_unanswered_idx", "unanswered_id"],
+    ] as const) {
+      const index = await indexDef(name);
+      expect(index.indisunique, name).toBe(false);
+      expect(index.indexdef, name).toContain(`(${column})`);
+      expect(index.indexdef, name).not.toMatch(/WHERE/i);
+    }
+
+    const { rows } = await pool.query<{ indexname: string }>(
+      `SELECT indexname FROM pg_indexes WHERE tablename = 'faq_ai_requests'`,
+    );
+    expect(rows.map((r) => r.indexname).sort()).toEqual([
+      "faq_ai_requests_item_idx",
+      "faq_ai_requests_org_kind_created_idx",
+      "faq_ai_requests_org_kind_state_idx",
+      "faq_ai_requests_pkey",
+      "faq_ai_requests_queued_deadline_idx",
+      "faq_ai_requests_unanswered_idx",
+      "faq_ai_requests_version_idx",
+    ]);
+  });
+
+  it("the kind is one of three, without the prefix of the queue", async () => {
+    expect(await constraintDef("faq_ai_requests_kind_check")).toMatch(
+      /kind.*'suggest_answer'.*'validate'.*'triage'/s,
+    );
+    const org = await newOrganization();
+    for (const kind of ["suggest_answer", "validate", "triage"]) {
+      await newAiRequest(org, { kind });
+    }
+    for (const kind of ["ai.triage", "index.upsert", "summarize", ""]) {
+      await expect(newAiRequest(org, { kind }), kind).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_ai_requests_kind_check",
+      });
+    }
+  });
+
+  it("the state is queued, done or failed", async () => {
+    expect(await constraintDef("faq_ai_requests_state_check")).toMatch(
+      /state.*'queued'.*'done'.*'failed'/s,
+    );
+    const org = await newOrganization();
+    await newAiRequest(org, { state: "queued" });
+    await newAiRequest(org, { state: "done", result: {}, finishedAt: FINISHED });
+    await newAiRequest(org, { state: "failed", errorCode: "timeout", finishedAt: FINISHED });
+    for (const state of ["pending", "running", "cancelled", ""]) {
+      await expect(
+        newAiRequest(org, { state, result: {}, errorCode: "internal" }),
+        state,
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_ai_requests_state_check",
+      });
+    }
+  });
+
+  it("who asked is one of the five author types", async () => {
+    expect(await constraintDef("faq_ai_requests_requested_by_type_check")).toMatch(
+      /requested_by_type.*'user'.*'partner'.*'partner_person'.*'staff'.*'system'/s,
+    );
+    const org = await newOrganization();
+    for (const requestedByType of ["user", "partner", "partner_person", "staff", "system"]) {
+      await newAiRequest(org, { requestedByType });
+    }
+    for (const requestedByType of ["customer", "ai", ""]) {
+      await expect(newAiRequest(org, { requestedByType }), requestedByType).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_ai_requests_requested_by_type_check",
+      });
+    }
+  });
+
+  it("a request that was done has its result", async () => {
+    expect(await constraintDef("faq_ai_requests_done_result_check")).toMatch(
+      /state <> 'done'.*result_json IS NOT NULL/s,
+    );
+    const org = await newOrganization();
+    await expect(newAiRequest(org, { state: "done", finishedAt: FINISHED })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_ai_requests_done_result_check",
+    });
+    const id = await newAiRequest(org, {
+      state: "done",
+      result: { outcome: "discard", reason: "unclear" },
+      finishedAt: FINISHED,
+    });
+    // The result cannot be taken away from a request that was done.
+    await expect(
+      pool.query(`UPDATE faq_ai_requests SET result_json = NULL WHERE id = $1`, [id]),
+    ).rejects.toMatchObject({ code: CHECK_VIOLATION });
+    // A queued request becomes done only together with its result.
+    const queued = await newAiRequest(org);
+    await expect(
+      pool.query(`UPDATE faq_ai_requests SET state = 'done', finished_at = now() WHERE id = $1`, [
+        queued,
+      ]),
+    ).rejects.toMatchObject({ code: CHECK_VIOLATION });
+    await pool.query(
+      `UPDATE faq_ai_requests
+          SET state = 'done', result_json = '{"compared": 0}'::jsonb, finished_at = now()
+        WHERE id = $1`,
+      [queued],
+    );
+  });
+
+  it("a request that failed says why, with a code of the harness or of the backend", async () => {
+    expect(await constraintDef("faq_ai_requests_failed_error_check")).toMatch(
+      /state <> 'failed'.*error_code IS NOT NULL/s,
+    );
+    const org = await newOrganization();
+    await expect(
+      newAiRequest(org, { state: "failed", finishedAt: FINISHED }),
+    ).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_ai_requests_failed_error_check",
+    });
+    for (const errorCode of [
+      "invalid_payload",
+      "embedding_failed",
+      "store_failed",
+      "internal",
+      "llm_failed",
+      "llm_invalid_output",
+      "timeout",
+      "not_queued",
+    ]) {
+      await newAiRequest(org, { state: "failed", errorCode, finishedAt: FINISHED });
+    }
+    // The code cannot be taken away from a request that failed.
+    const id = await newAiRequest(org, { state: "failed", errorCode: "llm_invalid_output" });
+    await expect(
+      pool.query(`UPDATE faq_ai_requests SET error_code = NULL WHERE id = $1`, [id]),
+    ).rejects.toMatchObject({ code: CHECK_VIOLATION });
+  });
+
+  it("a request still queued has not finished", async () => {
+    expect(await constraintDef("faq_ai_requests_queued_open_check")).toMatch(
+      /state <> 'queued'.*finished_at IS NULL/s,
+    );
+    const org = await newOrganization();
+    await expect(newAiRequest(org, { finishedAt: FINISHED })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_ai_requests_queued_open_check",
+    });
+    const id = await newAiRequest(org);
+    await expect(
+      pool.query(`UPDATE faq_ai_requests SET finished_at = now() WHERE id = $1`, [id]),
+    ).rejects.toMatchObject({ code: CHECK_VIOLATION });
+    // It finishes together with its new state.
+    await pool.query(
+      `UPDATE faq_ai_requests
+          SET state = 'failed', error_code = 'timeout', finished_at = now()
+        WHERE id = $1`,
+      [id],
+    );
+  });
+
+  // ----- faq_items -----
+
+  it("faq_items counts how many times customers asked: zero and no date by default", async () => {
+    expect(await columnsOf("faq_items", ["asked_count", "last_asked_at"])).toEqual({
+      asked_count: required("integer", "0"),
+      last_asked_at: nullable(TIMESTAMP),
+    });
+    expect(await constraintDef("faq_items_asked_count_check")).toMatch(/asked_count >= 0/);
+
+    const org = await newOrganization();
+    const item = await newItem(org);
+    const { rows } = await pool.query(
+      `SELECT asked_count, last_asked_at FROM faq_items WHERE id = $1`,
+      [item],
+    );
+    expect(rows).toEqual([{ asked_count: 0, last_asked_at: null }]);
+
+    await pool.query(
+      `UPDATE faq_items SET asked_count = asked_count + 1, last_asked_at = now() WHERE id = $1`,
+      [item],
+    );
+    await newItem(org, 7);
+    await expect(newItem(org, -1)).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_items_asked_count_check",
+    });
+    await expect(newItem(org, null)).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+    await expect(
+      pool.query(`UPDATE faq_items SET asked_count = asked_count - 2 WHERE id = $1`, [item]),
+    ).rejects.toMatchObject({ code: CHECK_VIOLATION });
+    // The two columns add no foreign key to the item.
+    expect(await foreignKeysOf("faq_items")).toEqual([
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+    ]);
+  });
+
+  // ----- faq_item_versions -----
+
+  it("faq_item_versions has the four validation columns, all null on a new version", async () => {
+    expect(
+      await columnsOf("faq_item_versions", [
+        "validation_state",
+        "validation_json",
+        "validated_at",
+        "validation_request_id",
+      ]),
+    ).toEqual({
+      validation_state: nullable("text"),
+      validation_json: nullable("jsonb"),
+      validated_at: nullable(TIMESTAMP),
+      validation_request_id: nullable("uuid"),
+    });
+
+    const org = await newOrganization();
+    const item = await newItem(org);
+    const version = await newVersion(item, org);
+    const { rows } = await pool.query(
+      `SELECT validation_state, validation_json, validated_at, validation_request_id
+         FROM faq_item_versions WHERE id = $1`,
+      [version],
+    );
+    expect(rows).toEqual([
+      {
+        validation_state: null,
+        validation_json: null,
+        validated_at: null,
+        validation_request_id: null,
+      },
+    ]);
+
+    // The request that validated is only recorded: no foreign key was added.
+    expect(await foreignKeysOf("faq_item_versions")).toEqual([
+      { column: "item_id", target: "faq_items", on_delete: "CASCADE" },
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+    ]);
+    await pool.query(
+      `UPDATE faq_item_versions
+          SET validation_state = 'consistent', validated_at = now(),
+              validation_json = '{"compared": 3, "findings": []}'::jsonb,
+              validation_request_id = uuid_generate_v7()
+        WHERE id = $1`,
+      [version],
+    );
+  });
+
+  it("the validation state is consistent or findings, and comes together with its date", async () => {
+    expect(await constraintDef("faq_item_versions_validation_state_check")).toMatch(
+      /validation_state.*'consistent'.*'findings'/s,
+    );
+    expect(await constraintDef("faq_item_versions_validation_date_check")).toMatch(
+      /validation_state IS NULL\) = \(validated_at IS NULL/,
+    );
+
+    const org = await newOrganization();
+    const item = await newItem(org);
+    const version = await newVersion(item, org);
+    const set = (state: string | null, validated: boolean) =>
+      pool.query(
+        `UPDATE faq_item_versions
+            SET validation_state = $2, validated_at = CASE WHEN $3::boolean THEN now() END
+          WHERE id = $1`,
+        [version, state, validated],
+      );
+
+    await set("consistent", true);
+    await set("findings", true);
+    await set(null, false);
+
+    for (const state of ["inconsistent", "pending", ""]) {
+      await expect(set(state, true), state).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_item_versions_validation_state_check",
+      });
+    }
+    // A state without its date, and a date without its state.
+    await expect(set("consistent", false)).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_item_versions_validation_date_check",
+    });
+    await expect(set(null, true)).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_item_versions_validation_date_check",
+    });
+  });
+
+  // ----- faq_unanswered -----
+
+  it("faq_unanswered has the candidate, the triage attempts and the reason of a discard", async () => {
+    expect(
+      await columnsOf("faq_unanswered", ["item_id", "triage_attempts", "discard_reason"]),
+    ).toEqual({
+      item_id: nullable("uuid"),
+      triage_attempts: required("integer", "0"),
+      discard_reason: nullable("text"),
+    });
+    expect(await constraintDef("faq_unanswered_triage_attempts_check")).toMatch(
+      /triage_attempts >= 0/,
+    );
+
+    const org = await newOrganization();
+    const exec = await newExecution(org);
+    const { rows } = await pool.query(
+      `INSERT INTO faq_unanswered (id, organization_id, execution_id, mode, query_text)
+       VALUES (uuid_generate_v7(), $1, $2, 'auto', 'Is there parking nearby?')
+       RETURNING status, item_id, triage_attempts, discard_reason`,
+      [org, exec],
+    );
+    expect(rows).toEqual([
+      { status: "waiting", item_id: null, triage_attempts: 0, discard_reason: null },
+    ]);
+
+    await newUnanswered(org, exec, { triageAttempts: 2 });
+    await expect(newUnanswered(org, exec, { triageAttempts: -1 })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_unanswered_triage_attempts_check",
+    });
+  });
+
+  it("the status is one of five", async () => {
+    expect(await constraintDef("faq_unanswered_status_check")).toMatch(
+      /status.*'waiting'.*'matched'.*'created'.*'discarded'.*'expired'/s,
+    );
+    const org = await newOrganization();
+    const exec = await newExecution(org);
+    for (const status of ["waiting", "matched", "created", "discarded", "expired"]) {
+      await newUnanswered(org, exec, { status });
+    }
+    for (const status of ["answered", "triaged", "new", ""]) {
+      await expect(
+        newUnanswered(org, exec, { status, queryText: null }),
+        status,
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_unanswered_status_check",
+      });
+    }
+  });
+
+  it("only a row that waits has its text: with it while waiting, without it afterwards", async () => {
+    expect(await constraintDef("faq_unanswered_waiting_text_check")).toMatch(
+      /status <> 'waiting'.*query_text IS NOT NULL/s,
+    );
+    expect(await constraintDef("faq_unanswered_text_only_waiting_check")).toMatch(
+      /status = 'waiting'.*query_text IS NULL/s,
+    );
+    const org = await newOrganization();
+    const exec = await newExecution(org);
+
+    // A row that waits has its text.
+    await newUnanswered(org, exec, { status: "waiting", queryText: "Do you take cards?" });
+    await expect(
+      newUnanswered(org, exec, { status: "waiting", queryText: null }),
+    ).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_unanswered_waiting_text_check",
+    });
+
+    // A row in any other status has none.
+    for (const status of ["matched", "created", "discarded", "expired"]) {
+      await newUnanswered(org, exec, { status, queryText: null });
+      await expect(
+        newUnanswered(org, exec, { status, queryText: "Do you take cards?" }),
+        status,
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_unanswered_text_only_waiting_check",
+      });
+    }
+
+    // Leaving the line means losing the text in the same statement.
+    const id = await newUnanswered(org, exec);
+    for (const status of ["matched", "created", "discarded", "expired"]) {
+      await expect(
+        pool.query(`UPDATE faq_unanswered SET status = $2 WHERE id = $1`, [id, status]),
+        status,
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_unanswered_text_only_waiting_check",
+      });
+    }
+    await pool.query(
+      `UPDATE faq_unanswered
+          SET status = 'discarded', discard_reason = 'not_a_question', query_text = NULL,
+              text_erased_at = now()
+        WHERE id = $1`,
+      [id],
+    );
+    const { rows } = await pool.query(
+      `SELECT status, discard_reason, query_text, text_erased_at IS NOT NULL AS erased
+         FROM faq_unanswered WHERE id = $1`,
+      [id],
+    );
+    expect(rows).toEqual([
+      { status: "discarded", discard_reason: "not_a_question", query_text: null, erased: true },
+    ]);
+    // And it cannot wait again without a text.
+    await expect(
+      pool.query(`UPDATE faq_unanswered SET status = 'waiting' WHERE id = $1`, [id]),
+    ).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_unanswered_waiting_text_check",
+    });
+  });
+
+  it("a search points at the candidate it matched or created, and outlives it", async () => {
+    expect(await foreignKeysOf("faq_unanswered")).toEqual([
+      { column: "execution_id", target: "executions", on_delete: "CASCADE" },
+      { column: "item_id", target: "faq_items", on_delete: "SET NULL" },
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+    ]);
+    const index = await indexDef("faq_unanswered_item_idx");
+    expect(index.indisunique).toBe(false);
+    expect(index.indexdef).toMatch(/\(item_id\)/);
+
+    const org = await newOrganization();
+    const exec = await newExecution(org);
+    const item = await newItem(org);
+    const matched = await newUnanswered(org, exec, { status: "matched", item });
+    const created = await newUnanswered(org, exec, { status: "created", item });
+
+    // An item that does not exist is refused.
+    const missing = (await pool.query<{ id: string }>(`SELECT uuid_generate_v7() AS id`)).rows[0]!
+      .id;
+    await expect(
+      newUnanswered(org, exec, { status: "matched", item: missing }),
+    ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+
+    // The item goes; the two rows stay, without it.
+    await pool.query(`DELETE FROM faq_items WHERE id = $1`, [item]);
+    const { rows } = await pool.query(
+      `SELECT status, item_id FROM faq_unanswered WHERE id = ANY($1::uuid[]) ORDER BY status`,
+      [[matched, created]],
+    );
+    expect(rows).toEqual([
+      { status: "created", item_id: null },
+      { status: "matched", item_id: null },
+    ]);
+  });
+
+  // ----- On a database that already holds rows -----
+
+  it("applies on a database that already holds items, versions and unanswered searches", async () => {
+    await pool.query(`CREATE DATABASE ${AI_DB}`);
+    const aiPool = new pg.Pool({ connectionString: databaseUrl(AI_DB), max: 2 });
+    const before = migrationsBefore(AI_TAG);
+    try {
+      const db = drizzle(aiPool);
+      await migrate(db, { migrationsFolder: before });
+
+      const ids = (
+        await aiPool.query<
+          Record<
+            | "org"
+            | "item"
+            | "version"
+            | "customer"
+            | "conversation"
+            | "exec"
+            | "waiting"
+            | "expired",
+            string
+          >
+        >(
+          `SELECT uuid_generate_v7() AS org, uuid_generate_v7() AS item,
+                  uuid_generate_v7() AS version, uuid_generate_v7() AS customer,
+                  uuid_generate_v7() AS conversation, uuid_generate_v7() AS exec,
+                  uuid_generate_v7() AS waiting, uuid_generate_v7() AS expired`,
+        )
+      ).rows[0]!;
+      await aiPool.query(
+        `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+         VALUES ($1,'Org FAQ','Org FAQ','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+        [ids.org],
+      );
+      await aiPool.query(
+        `INSERT INTO faq_items (id, organization_id, source, created_by_type, revision)
+         VALUES ($1, $2, 'form', 'system', 3)`,
+        [ids.item, ids.org],
+      );
+      await aiPool.query(
+        `INSERT INTO faq_item_versions
+           (id, item_id, organization_id, number, state, question, question_key, answer,
+            created_by_type)
+         VALUES ($1, $2, $3, 1, 'published', 'What are your opening hours?',
+                 'what are your opening hours?', 'From 9 to 18.', 'system')`,
+        [ids.version, ids.item, ids.org],
+      );
+      await aiPool.query(
+        `INSERT INTO customers (id, organization_id, full_name) VALUES ($1, $2, 'Test Customer')`,
+        [ids.customer, ids.org],
+      );
+      await aiPool.query(
+        `INSERT INTO conversations (id, organization_id, customer_id, status, current_owner_type)
+         VALUES ($1, $2, $3, 'open', 'ai')`,
+        [ids.conversation, ids.org, ids.customer],
+      );
+      await aiPool.query(
+        `INSERT INTO executions
+           (id, organization_id, conversation_id, execution_mode, status,
+            execution_token_hash, processing_endpoint_url, processing_timeout_ms)
+         VALUES ($1, $2, $3, 'autonomous_supervised', 'done',
+                 md5(random()::text) || md5(random()::text), 'http://h.local', 120000)`,
+        [ids.exec, ids.org, ids.conversation],
+      );
+      // What the code before this migration leaves: a row that waits, with
+      // its text, and a row that expired, without it.
+      await aiPool.query(
+        `INSERT INTO faq_unanswered (id, organization_id, execution_id, mode, query_text, status)
+         VALUES ($1, $2, $3, 'tool', 'Do you accept credit cards?', 'waiting')`,
+        [ids.waiting, ids.org, ids.exec],
+      );
+      await aiPool.query(
+        `INSERT INTO faq_unanswered
+           (id, organization_id, execution_id, mode, query_text, status, text_erased_at)
+         VALUES ($1, $2, $3, 'auto', NULL, 'expired', now())`,
+        [ids.expired, ids.org, ids.exec],
+      );
+
+      await migrate(db, { migrationsFolder: "./db/migrations" });
+
+      const item = await aiPool.query(
+        `SELECT revision, asked_count, last_asked_at FROM faq_items WHERE id = $1`,
+        [ids.item],
+      );
+      expect(item.rows).toEqual([{ revision: 3, asked_count: 0, last_asked_at: null }]);
+
+      const version = await aiPool.query(
+        `SELECT state, validation_state, validation_json, validated_at, validation_request_id
+           FROM faq_item_versions WHERE id = $1`,
+        [ids.version],
+      );
+      expect(version.rows).toEqual([
+        {
+          state: "published",
+          validation_state: null,
+          validation_json: null,
+          validated_at: null,
+          validation_request_id: null,
+        },
+      ]);
+
+      const unanswered = await aiPool.query(
+        `SELECT status, query_text, item_id, triage_attempts, discard_reason
+           FROM faq_unanswered WHERE organization_id = $1 ORDER BY status`,
+        [ids.org],
+      );
+      expect(unanswered.rows).toEqual([
+        {
+          status: "expired",
+          query_text: null,
+          item_id: null,
+          triage_attempts: 0,
+          discard_reason: null,
+        },
+        {
+          status: "waiting",
+          query_text: "Do you accept credit cards?",
+          item_id: null,
+          triage_attempts: 0,
+          discard_reason: null,
+        },
+      ]);
+
+      // The status check was replaced, not lost: the new values are in, and
+      // an unknown one is still refused.
+      await aiPool.query(
+        `UPDATE faq_unanswered SET status = 'matched', query_text = NULL, item_id = $2
+          WHERE id = $1`,
+        [ids.waiting, ids.item],
+      );
+      await expect(
+        aiPool.query(`UPDATE faq_unanswered SET status = 'answered' WHERE id = $1`, [ids.expired]),
+      ).rejects.toMatchObject({ code: CHECK_VIOLATION, constraint: "faq_unanswered_status_check" });
+
+      const requests = await aiPool.query(`SELECT count(*)::int AS n FROM faq_ai_requests`);
+      expect(requests.rows).toEqual([{ n: 0 }]);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await aiPool.end();
+    }
   });
 });

@@ -11,9 +11,13 @@
  * disabled, on a write), the reason taken out of the body; the caller each
  * side builds; the import's own body limit.
  *
- * The service, the import, the bulk action, the two resyncs and the
- * organization's status read are replaced; the real ones run in the
- * integration tests.
+ * The two requests that call a model are writes that ask a staff member for
+ * no reason: on the staff mount their body is the route's own, and a reason
+ * in it is refused as any unknown field. They answer 202.
+ *
+ * The service, the import, the bulk action, the two resyncs, the requests
+ * that call a model and the organization's status read are replaced; the
+ * real ones run in the integration tests.
  */
 import Fastify, { type FastifyInstance, type preHandlerHookHandler } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -31,6 +35,9 @@ const svc = vi.hoisted(() => ({
   bulkTransition: vi.fn(),
   resyncItem: vi.fn(),
   resyncAll: vi.fn(),
+  requestSuggestion: vi.fn(),
+  requestValidation: vi.fn(),
+  getAiRequest: vi.fn(),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
@@ -48,6 +55,11 @@ vi.mock("@/modules/faq/bulk.js", () => ({ bulkTransition: svc.bulkTransition }))
 vi.mock("@/modules/faq/index-sync.js", () => ({
   resyncItem: svc.resyncItem,
   resyncAll: svc.resyncAll,
+}));
+vi.mock("@/modules/faq/ai-requests.js", () => ({
+  requestSuggestion: svc.requestSuggestion,
+  requestValidation: svc.requestValidation,
+  getAiRequest: svc.getAiRequest,
 }));
 vi.mock("@/modules/organizations/repository.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -69,16 +81,43 @@ const PARTNER_ID = "01890a5d-ac96-774b-bcce-b302099af002";
 const PERSON_ID = "01890a5d-ac96-774b-bcce-b302099af003";
 const USER_ID = "01890a5d-ac96-774b-bcce-b302099af004";
 const STAFF_ID = "01890a5d-ac96-774b-bcce-b302099af005";
+const REQUEST = "01890a5d-ac96-774b-bcce-b302099af006";
+const ISO = "2026-01-02T03:04:05.000Z";
+
+/** A request that calls a model, as the service hands it to a route. */
+const REQUEST_ROW = {
+  id: REQUEST,
+  organization_id: ORG,
+  kind: "suggest_answer",
+  state: "queued",
+  requested_by_type: "staff",
+  requested_by_id: STAFF_ID,
+  item_id: null,
+  version_id: null,
+  unanswered_id: null,
+  result_json: null,
+  error_code: null,
+  input_tokens: null,
+  output_tokens: null,
+  cost_usd_micros: null,
+  model: null,
+  deadline_at: new Date(ISO),
+  created_at: new Date(ISO),
+  finished_at: null,
+} as const;
 
 const ORG_PREFIX = `/api/v1/organizations/${ORG}/faq`;
 
 /** A concrete URL of a table path. */
-const concrete = (path: string) => path.replace(":item_id", ITEM);
+const concrete = (path: string) => path.replace(":item_id", ITEM).replace(":request_id", REQUEST);
 
 /** A body each route accepts, before the reason a staff write adds. */
 function bodyOf(route: FaqRoute): Record<string, unknown> | undefined {
   if (!route.write) return undefined;
   if (route.path === "/items") return { question: "What are your opening hours?" };
+  if (route.path === "/ai/suggest-answer") return { question: "Do you deliver?" };
+  // A validation takes no field.
+  if (route.path === "/items/:item_id/validate") return {};
   if (route.path === "/items/:item_id" && route.method === "PATCH") {
     return { base_revision: 1, answer: "We open at nine." };
   }
@@ -114,6 +153,9 @@ beforeEach(() => {
     svc.bulkTransition,
     svc.resyncItem,
     svc.resyncAll,
+    svc.requestSuggestion,
+    svc.requestValidation,
+    svc.getAiRequest,
   ]) {
     fn.mockRejectedValue(errors.notFound("FAQ item", ITEM));
   }
@@ -295,6 +337,93 @@ describe("the organization mount", () => {
   });
 });
 
+describe("the organization mount, the requests that call a model", () => {
+  beforeEach(() => {
+    actor = { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: USER_ID };
+    role = "operator";
+  });
+
+  it("answers 202 with the request, behind the idempotency guard like every write", async () => {
+    svc.requestSuggestion.mockResolvedValue(REQUEST_ROW);
+    svc.requestValidation.mockResolvedValue({ ...REQUEST_ROW, kind: "validate", item_id: ITEM });
+    app = await buildOrganizationApp();
+
+    const suggested = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/ai/suggest-answer`,
+      payload: { question: "Do you deliver?" },
+    });
+    expect(suggested.statusCode, suggested.body).toBe(202);
+    expect(suggested.json()).toMatchObject({
+      id: REQUEST,
+      kind: "suggest_answer",
+      state: "queued",
+    });
+    expect(calls).toEqual(["actor", "scope", "role:operator", "idempotency"]);
+
+    calls = [];
+    // No body at all: a validation takes no field.
+    const validated = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/items/${ITEM}/validate`,
+    });
+    expect(validated.statusCode, validated.body).toBe(202);
+    expect(validated.json()).toMatchObject({ kind: "validate", item_id: ITEM });
+    expect(calls).toEqual(["actor", "scope", "role:operator", "idempotency"]);
+    const [org, itemId, caller] = svc.requestValidation.mock.calls[0]!;
+    expect([org, itemId]).toEqual([ORG, ITEM]);
+    expect(caller.author).toEqual({ kind: "user", userId: USER_ID });
+    expect(caller.reason).toBeNull();
+  });
+
+  it("reads a request as any read: no idempotency guard, 200", async () => {
+    svc.getAiRequest.mockResolvedValue(REQUEST_ROW);
+    app = await buildOrganizationApp();
+
+    const res = await app.inject({ method: "GET", url: `${ORG_PREFIX}/ai/requests/${REQUEST}` });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toMatchObject({ id: REQUEST, result: null, error_code: null, usage: null });
+    expect(calls).toEqual(["actor", "scope", "role:operator"]);
+    expect(svc.getAiRequest.mock.calls[0]!.slice(0, 2)).toEqual([ORG, REQUEST]);
+  });
+
+  it("passes the refusals on: 429 with Retry-After, 503, 502, and 400 for a request id that is no UUID", async () => {
+    app = await buildOrganizationApp();
+    const post = () =>
+      app!.inject({
+        method: "POST",
+        url: `${ORG_PREFIX}/ai/suggest-answer`,
+        payload: { question: "Do you deliver?" },
+      });
+
+    svc.requestSuggestion.mockRejectedValueOnce(errors.rateLimited(17, "faq-ai-suggest-answer"));
+    const limited = await post();
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers["retry-after"]).toBe("17");
+    expect(limited.json().error).toMatchObject({
+      code: "RATE_LIMITED",
+      details: { retry_after_seconds: 17, scope: "faq-ai-suggest-answer" },
+    });
+
+    svc.requestSuggestion.mockRejectedValueOnce(errors.faqAiDisabled());
+    const off = await post();
+    expect(off.statusCode).toBe(503);
+    expect(off.json().error.code).toBe("FAQ_AI_DISABLED");
+
+    svc.requestSuggestion.mockRejectedValueOnce(
+      errors.upstreamUnavailable(undefined, { dependency: "knowledge_requests_queue" }),
+    );
+    const down = await post();
+    expect(down.statusCode).toBe(502);
+    expect(down.json().error.code).toBe("UPSTREAM_UNAVAILABLE");
+
+    const badId = await app.inject({ method: "GET", url: `${ORG_PREFIX}/ai/requests/abc` });
+    expect(badId.statusCode).toBe(400);
+    expect(svc.getAiRequest).not.toHaveBeenCalled();
+  });
+});
+
 describe("organizationFaqCaller", () => {
   it("a partner key: the partner and its key's prefix, every minimum", () => {
     const caller = organizationFaqCaller(
@@ -405,6 +534,11 @@ function staffCall(
 /** Every route the staff mount has: the table, and what only the staff has. */
 const STAFF_ROUTES: readonly FaqRoute[] = [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES];
 
+/** A body each write accepts on the staff mount: with the reason, where the route asks for one. */
+function staffBodyOf(route: FaqRoute, reason = "Example reason"): Record<string, unknown> {
+  return route.staffReason === false ? { ...bodyOf(route) } : { ...bodyOf(route), reason };
+}
+
 function routeOf(method: FaqRoute["method"], path: string): FaqRoute {
   const found = STAFF_ROUTES.find((r) => r.method === method && r.path === path);
   if (!found) throw new Error(`no route ${method} ${path}`);
@@ -445,10 +579,7 @@ describe("the staff mount", () => {
   it("refuses the observer on every write", async () => {
     app = await buildStaffApp();
     for (const r of STAFF_ROUTES.filter((x) => x.write)) {
-      const res = await staffCall(r, {
-        staffRole: "bevox_observer",
-        body: { ...bodyOf(r), reason: "Example reason" },
-      });
+      const res = await staffCall(r, { staffRole: "bevox_observer", body: staffBodyOf(r) });
       expect(res.statusCode, `${r.method} ${r.path}`).toBe(403);
     }
     expect(svc.getOrganizationStatus).not.toHaveBeenCalled();
@@ -459,9 +590,7 @@ describe("the staff mount", () => {
     for (const status of [null, "deleted"]) {
       svc.getOrganizationStatus.mockResolvedValue(status);
       for (const r of STAFF_ROUTES) {
-        const res = await staffCall(r, {
-          body: r.write ? { ...bodyOf(r), reason: "R" } : undefined,
-        });
+        const res = await staffCall(r, { body: r.write ? staffBodyOf(r, "R") : undefined });
         expect(res.statusCode, `${status} ${r.method} ${r.path}`).toBe(404);
         expect(errorCode(res.body)).toBe("NOT_FOUND");
       }
@@ -574,6 +703,104 @@ describe("the staff mount", () => {
     // The bulk action ran (and its replacement refused): no 400 for a missing key.
     expect(res.statusCode).toBe(404);
     expect(svc.bulkTransition).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the staff mount, the requests that call a model", () => {
+  const suggest = () => routeOf("POST", "/ai/suggest-answer");
+  const validate = () => routeOf("POST", "/items/:item_id/validate");
+  const read = () => routeOf("GET", "/ai/requests/:request_id");
+
+  it("admin and support ask without a reason, and get 202 with the request", async () => {
+    svc.requestSuggestion.mockResolvedValue(REQUEST_ROW);
+    svc.requestValidation.mockResolvedValue({ ...REQUEST_ROW, kind: "validate", item_id: ITEM });
+    app = await buildStaffApp();
+
+    for (const staffRole of ["bevox_admin", "bevox_support"] as const) {
+      const suggested = await staffCall(suggest(), {
+        staffRole,
+        body: { question: "Do you deliver?", category: "Delivery" },
+      });
+      expect(suggested.statusCode, suggested.body).toBe(202);
+      expect(suggested.json()).toMatchObject({ id: REQUEST, state: "queued" });
+
+      // A validation needs no body at all.
+      const validated = await staffCall(validate(), { staffRole });
+      expect(validated.statusCode, validated.body).toBe(202);
+    }
+
+    const [org, input, caller] = svc.requestSuggestion.mock.calls[1]!;
+    expect(org).toBe(ORG);
+    expect(input).toEqual({ question: "Do you deliver?", category: "Delivery" });
+    // The staff account from the token is who asked; there is no reason to record.
+    expect(caller.author).toEqual({ kind: "staff", staffId: STAFF_ID, role: "bevox_support" });
+    expect(caller.reason).toBeNull();
+    expect(caller.atLeast("admin")).toBe(true);
+    const [validatedOrg, itemId, validateCaller] = svc.requestValidation.mock.calls[1]!;
+    expect([validatedOrg, itemId]).toEqual([ORG, ITEM]);
+    expect(validateCaller.reason).toBeNull();
+  });
+
+  it("refuses a reason on these two as any unknown field", async () => {
+    app = await buildStaffApp();
+    const suggested = await staffCall(suggest(), {
+      body: { question: "Do you deliver?", reason: "Example reason" },
+    });
+    expect(suggested.statusCode).toBe(400);
+    expect(errorCode(suggested.body)).toBe("INVALID_INPUT");
+    const validated = await staffCall(validate(), { body: { reason: "Example reason" } });
+    expect(validated.statusCode).toBe(400);
+    expect(errorCode(validated.body)).toBe("INVALID_INPUT");
+    expect(svc.requestSuggestion).not.toHaveBeenCalled();
+    expect(svc.requestValidation).not.toHaveBeenCalled();
+  });
+
+  it("refuses the observer, and a disabled organization, as on every write", async () => {
+    app = await buildStaffApp();
+    for (const r of [suggest(), validate()]) {
+      const res = await staffCall(r, { staffRole: "bevox_observer", body: staffBodyOf(r) });
+      expect(res.statusCode, r.path).toBe(403);
+      expect(errorCode(res.body)).toBe("FORBIDDEN");
+    }
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    for (const r of [suggest(), validate()]) {
+      const res = await staffCall(r, { body: staffBodyOf(r) });
+      expect(res.statusCode, r.path).toBe(403);
+      expect(errorCode(res.body)).toBe("ORGANIZATION_DISABLED");
+    }
+    expect(svc.requestSuggestion).not.toHaveBeenCalled();
+    expect(svc.requestValidation).not.toHaveBeenCalled();
+  });
+
+  it("the three staff roles read a request, of a disabled organization too", async () => {
+    svc.getAiRequest.mockResolvedValue(REQUEST_ROW);
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    app = await buildStaffApp();
+    for (const staffRole of ["bevox_admin", "bevox_support", "bevox_observer"] as const) {
+      const res = await staffCall(read(), { staffRole });
+      expect(res.statusCode, `${staffRole}: ${res.body}`).toBe(200);
+      expect(res.json()).toMatchObject({ id: REQUEST, kind: "suggest_answer" });
+    }
+    expect(svc.getAiRequest.mock.calls[0]!.slice(0, 2)).toEqual([ORG, REQUEST]);
+  });
+
+  it("every other write still needs its reason", async () => {
+    app = await buildStaffApp();
+    for (const r of STAFF_ROUTES.filter((x) => x.write && x.staffReason !== false)) {
+      const res = await staffCall(r, { body: { ...bodyOf(r) } });
+      expect(res.statusCode, `${r.method} ${r.path}`).toBe(400);
+    }
+    expect(svc.createItem).not.toHaveBeenCalled();
+    expect(svc.resyncAll).not.toHaveBeenCalled();
+  });
+
+  it("passes a limit on as 429 with Retry-After", async () => {
+    svc.requestValidation.mockRejectedValueOnce(errors.rateLimited(3.2, "faq-ai-validate"));
+    app = await buildStaffApp();
+    const res = await staffCall(validate(), { body: {} });
+    expect(res.statusCode).toBe(429);
+    expect(res.headers["retry-after"]).toBe("4");
+    expect(errorCode(res.body)).toBe("RATE_LIMITED");
   });
 });
 
