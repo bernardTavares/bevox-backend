@@ -3,7 +3,7 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
-TARGET="${CLAUDE_TOOL_FILE_PATH:-}"
+TARGET="$(hook_target)"
 [[ "$TARGET" =~ ^db/schema/.+\.ts$ ]] || exit 0
 
 # Nova migration desde HEAD? (added ou untracked em db/migrations/)
@@ -12,4 +12,5 @@ if [[ "${new_migrations:-0}" -eq 0 ]]; then
   dispatch_warning schema "schema editado em '$TARGET' mas nenhuma migration nova em 'db/migrations/' — rodar 'pnpm migrate:generate <descricao>'"
 fi
 
+emit_warnings
 exit 0
