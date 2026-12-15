@@ -168,7 +168,7 @@ interface RunBody {
   mode: string;
   trigger: string;
   state: string;
-  error: string | null;
+  error_code: string | null;
   requested_by: { type: string; id: string | null };
   content_version: number;
   question_count: number;

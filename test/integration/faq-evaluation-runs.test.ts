@@ -154,7 +154,7 @@ interface RunBody {
   mode: string;
   trigger: string;
   state: string;
-  error: string | null;
+  error_code: string | null;
   requested_by: { type: string; id: string | null };
   content_version: number;
   content_current: boolean;
@@ -1019,7 +1019,7 @@ const RUN_KEYS = [
   "mode",
   "trigger",
   "state",
-  "error",
+  "error_code",
   "requested_by",
   "content_version",
   "content_current",
@@ -1070,7 +1070,7 @@ describe("who may ask for a round and read the rounds", () => {
       mode: "full",
       trigger: "requested",
       state: "queued",
-      error: null,
+      error_code: null,
       requested_by: { type: "user", id: userId },
       // One publication so far, and nothing published changed since.
       content_version: 1,
@@ -1679,7 +1679,7 @@ describe("asking for a full round", () => {
       const read = await call("GET", staffUrl(org, `${RUNS}/${row!.id}`), staff("observer"));
       expect((read.json() as RunDetailBody).run).toMatchObject({
         state: "failed",
-        error: "not_queued",
+        error_code: "not_queued",
         evaluated_count: null,
       });
       expect((read.json() as RunDetailBody).results).toEqual([]);
@@ -1930,7 +1930,7 @@ describe("the result of a round", () => {
     expect(read.run).toMatchObject({
       id: run.id,
       state: "done",
-      error: null,
+      error_code: null,
       content_version: 1,
       content_current: true,
       question_count: 3,
@@ -2082,7 +2082,7 @@ describe("the result of a round", () => {
       expect(await Promise.all([passing, failing, fresh].map(questionRow))).toEqual(before);
       expect(await stateRow(org)).toEqual(stateBefore);
       const read = await readRun(org, run.id);
-      expect(read.run).toMatchObject({ state: "failed", error: "internal", usage: USAGE });
+      expect(read.run).toMatchObject({ state: "failed", error_code: "internal", usage: USAGE });
       expect(read.results).toEqual([]);
       expect(await summaryOf(org)).toMatchObject({
         results_current: null,
@@ -2165,7 +2165,7 @@ describe("the result of a round", () => {
     const read = await readRun(org, run.id);
     expect(read.run).toMatchObject({
       state: "failed",
-      error: "llm_invalid_output",
+      error_code: "llm_invalid_output",
       evaluated_count: null,
       usage: { ...USAGE, cost_usd_micros: null },
     });
@@ -2191,7 +2191,7 @@ describe("the result of a round", () => {
 
     expect((await readRun(org, run.id)).run).toMatchObject({
       state: "failed",
-      error: "timeout",
+      error_code: "timeout",
       finished_at: now.toISOString(),
     });
     // Once is enough.
@@ -2226,7 +2226,7 @@ describe("the result of a round", () => {
     expect(await sync.runFaqSweep(new Date(Date.now() + 121_000))).toMatchObject({
       ai_timed_out: 1,
     });
-    expect((await readRun(org, run.id)).run.error).toBe("timeout");
+    expect((await readRun(org, run.id)).run.error_code).toBe("timeout");
   });
 
   it("repeated, unknown, of another organization: concluded without effect, and nothing is applied twice", async () => {
@@ -2803,7 +2803,7 @@ describe("reading rounds", () => {
     const all = await listRuns(org);
     expect(all.pagination).toEqual({ page: 1, per_page: 20, total: 3, total_pages: 1 });
     expect(all.data.map((r) => r.id)).toEqual([...ids].reverse());
-    expect(all.data.every((r) => r.state === "failed" && r.error === "llm_failed")).toBe(true);
+    expect(all.data.every((r) => r.state === "failed" && r.error_code === "llm_failed")).toBe(true);
 
     const first = await listRuns(org, "?per_page=2");
     expect(first.pagination).toEqual({ page: 1, per_page: 2, total: 3, total_pages: 2 });

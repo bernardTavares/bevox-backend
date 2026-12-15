@@ -826,7 +826,7 @@ describe("toFaqEvaluationRun", () => {
       mode: "full",
       trigger: "requested",
       state: "queued",
-      error: null,
+      error_code: null,
       requested_by: { type: "user", id: USER_ID },
       content_version: 4,
       content_current: true,
@@ -851,7 +851,7 @@ describe("toFaqEvaluationRun", () => {
   it("shows a round that was done: its totals, the profile and the models, and what it consumed", () => {
     expect(toFaqEvaluationRun(doneRun())).toMatchObject({
       state: "done",
-      error: null,
+      error_code: null,
       evaluated_count: 2,
       passed_before: 1,
       measured_before: 1,
@@ -883,9 +883,9 @@ describe("toFaqEvaluationRun", () => {
   it("the error is shown only of a failed round, and is one of the module's codes", () => {
     for (const code of FAQ_AI_ERRORS) {
       const failed = runRow({ state: "failed", error_code: code, finished_at: new Date(LATER) });
-      expect(toFaqEvaluationRun(failed), code).toMatchObject({ state: "failed", error: code });
+      expect(toFaqEvaluationRun(failed), code).toMatchObject({ state: "failed", error_code: code });
     }
-    expect(toFaqEvaluationRun(runRow({ error_code: "timeout" })).error).toBeNull();
+    expect(toFaqEvaluationRun(runRow({ error_code: "timeout" })).error_code).toBeNull();
     const unknown = runRow({ state: "failed", error_code: "a free text" });
     expect(thrown(() => toFaqEvaluationRun(unknown))?.code).toBe("INTERNAL");
   });
@@ -912,7 +912,7 @@ describe("toFaqEvaluationRun", () => {
     const extra = { ...runRow(), current_content_version: 4, note: "x" } as FaqEvaluationRunRow;
     expect(Object.keys(toFaqEvaluationRun(extra))).not.toContain("note");
     expect(Object.keys(toFaqEvaluationRun(extra))).not.toContain("current_content_version");
-    expect(Object.keys(toFaqEvaluationRun(extra))).not.toContain("error_code");
+    expect(Object.keys(toFaqEvaluationRun(extra))).not.toContain("requested_by_type");
   });
 
   it("names the modes, the triggers, the states and the codes the module uses", () => {
@@ -921,7 +921,7 @@ describe("toFaqEvaluationRun", () => {
     expect([...FaqEvaluationRunSchema.shape.state.options].sort()).toEqual(
       [...FAQ_AI_STATES].sort(),
     );
-    expect([...FaqEvaluationRunSchema.shape.error.unwrap().options].sort()).toEqual(
+    expect([...FaqEvaluationRunSchema.shape.error_code.unwrap().options].sort()).toEqual(
       [...FAQ_AI_ERRORS].sort(),
     );
   });

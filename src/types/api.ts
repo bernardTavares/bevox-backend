@@ -13875,9 +13875,9 @@ export interface components {
          *     generation of test questions added some (`generator`), or a change
          *     was sent to review (`submit`). `state`: `queued` (on its way;
          *     nothing says when the work starts), `done` or `failed` (see
-         *     `error`). Read it again until it is `done` or `failed`; by
+         *     `error_code`). Read it again until it is `done` or `failed`; by
          *     `deadline_at` at the latest it is one of the two.
-         *     `error`: `invalid_payload`, `embedding_failed`, `store_failed`,
+         *     `error_code`: `invalid_payload`, `embedding_failed`, `store_failed`,
          *     `internal`, `llm_failed` and `llm_invalid_output` are the reasons of
          *     the AI; `timeout`: no result came by the deadline; `not_queued`: the
          *     round never reached the queue.
@@ -13914,7 +13914,7 @@ export interface components {
              * @description Why the round failed; null unless `state` is `failed`.
              * @enum {string|null}
              */
-            error: "invalid_payload" | "embedding_failed" | "store_failed" | "internal" | "llm_failed" | "llm_invalid_output" | "timeout" | "not_queued" | null;
+            error_code: "invalid_payload" | "embedding_failed" | "store_failed" | "internal" | "llm_failed" | "llm_invalid_output" | "timeout" | "not_queued" | null;
             /** @description Who asked for the round. One the server started is `system`, with no id. */
             requested_by: {
                 /** @enum {string} */

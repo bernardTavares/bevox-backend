@@ -768,7 +768,7 @@ export const FaqEvaluationRunSchema = z.strictObject({
   trigger: z.enum(EVALUATION_TRIGGERS),
   state: z.enum(AI_STATES),
   /** Why the round failed; null unless `state` is `failed`. */
-  error: z.enum(AI_ERRORS).nullable(),
+  error_code: z.enum(AI_ERRORS).nullable(),
   requested_by: z.strictObject({ type: FaqAuthorTypeSchema, id: z.string().uuid().nullable() }),
   content_version: z.number().int(),
   content_current: z.boolean(),
@@ -1335,7 +1335,7 @@ function evaluationRunOf(row: FaqEvaluationRunRow): unknown {
     mode: row.mode,
     trigger: row.trigger,
     state: row.state,
-    error: row.state === "failed" ? row.error_code : null,
+    error_code: row.state === "failed" ? row.error_code : null,
     requested_by: { type: row.requested_by_type, id: row.requested_by_id },
     content_version: row.content_version,
     content_current: row.content_version === row.current_content_version,
