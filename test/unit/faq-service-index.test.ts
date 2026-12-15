@@ -9,10 +9,17 @@
  * organization's FAQ lock before the item's, and the first publication of an
  * item that came from use calls `addUsageQuestion` inside the transaction.
  *
+ * And where it tells the evaluation that what is published is another
+ * content: `bumpFaqContentVersion` inside the write's transaction, once per
+ * item written, on a publication and on an archiving of an item that has a
+ * published version, and on nothing else.
+ *
  * The repository, the database handle, the audit trail, the two functions
- * of `index-sync.ts` and the one of `evaluation-questions.ts` are replaced by
- * recorders; the real ones run in test/integration/faq-index-sync.test.ts and
- * test/integration/faq-evaluation-questions.test.ts.
+ * of `index-sync.ts`, the one of `evaluation-questions.ts` and the one of
+ * `evaluation.repository.ts` are replaced by recorders; the real ones run in
+ * test/integration/faq-index-sync.test.ts,
+ * test/integration/faq-evaluation-questions.test.ts and
+ * test/integration/faq-evaluation-runs.test.ts.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -30,6 +37,7 @@ const h = vi.hoisted(() => ({
   /** The item's last version ever published, as the repository would find it before the write. */
   lastPublished: null as FaqVersionRow | null,
   usageArgs: [] as unknown[][],
+  bumpArgs: [] as unknown[][],
 }));
 
 vi.mock("@/config/env.js", () => ({ env: () => ({ FAQ_MAX_ITEMS_PER_ORGANIZATION: 2000 }) }));
@@ -71,6 +79,13 @@ vi.mock("@/modules/faq/evaluation-questions.js", () => ({
     h.events.push("usage-question");
     h.usageArgs.push(args);
     return true;
+  },
+}));
+vi.mock("@/modules/faq/evaluation.repository.js", () => ({
+  bumpFaqContentVersion: async (...args: unknown[]) => {
+    h.events.push("bump-content-version");
+    h.bumpArgs.push(args);
+    return 1;
   },
 }));
 vi.mock("@/modules/faq/repository.js", () => {
@@ -187,6 +202,7 @@ function setView(opts: {
     published,
     pending,
     latest: pending ?? published ?? version(V1, "superseded"),
+    evaluation: { measured: 0, passed: 0 },
   };
 }
 
@@ -198,6 +214,7 @@ beforeEach(() => {
   h.request = REQUEST_TO_SEND;
   h.lastPublished = null;
   h.usageArgs.length = 0;
+  h.bumpArgs.length = 0;
 });
 
 describe("a write that changes what is published", () => {
@@ -399,5 +416,124 @@ describe("the first publication of an item that came from use", () => {
     expect(h.events).toContain("rollback");
     expect(h.events).not.toContain("commit");
     expect(h.events).not.toContain("enqueue");
+  });
+});
+
+describe("the content version of what is published", () => {
+  const bumps = () => h.events.filter((e) => e === "bump-content-version");
+
+  it("a publication adds to it, inside the transaction: the first one, and one that replaces what was published", async () => {
+    for (const state of [
+      { pending: "draft" },
+      { pending: "in_review" },
+      { published: true, pending: "draft" },
+      { published: true, pending: "in_review" },
+    ] as const) {
+      h.events.length = 0;
+      h.bumpArgs.length = 0;
+      setView(state);
+
+      await transitionItem(ORG, ITEM, "publish", 3, ADMIN);
+
+      const label = JSON.stringify(state);
+      // Once per item written, with the transaction's own handle.
+      expect(h.bumpArgs, label).toEqual([[getDb(), ORG]]);
+      const order = (name: string) => h.events.indexOf(name);
+      expect(order("bump-content-version"), label).toBeGreaterThan(order("set-version-state"));
+      expect(order("commit"), label).toBeGreaterThan(order("bump-content-version"));
+    }
+  });
+
+  it("an archiving of an item that has a published version adds to it", async () => {
+    for (const state of [{ published: true }, { published: true, pending: "draft" }] as const) {
+      h.events.length = 0;
+      h.bumpArgs.length = 0;
+      setView(state);
+
+      await transitionItem(ORG, ITEM, "archive", 3, ADMIN);
+
+      expect(h.bumpArgs, JSON.stringify(state)).toEqual([[getDb(), ORG]]);
+      expect(h.events.indexOf("commit")).toBeGreaterThan(h.events.indexOf("bump-content-version"));
+    }
+  });
+
+  it("an archiving of an item with nothing published does not", async () => {
+    for (const pending of ["draft", "in_review"] as const) {
+      h.events.length = 0;
+      setView({ pending });
+
+      await transitionItem(ORG, ITEM, "archive", 3, ADMIN);
+
+      expect(h.events).toContain("commit");
+      expect(bumps(), pending).toEqual([]);
+    }
+  });
+
+  it("no other transition does: submit, return to draft, discard, unarchive", async () => {
+    const cases = [
+      ["submit", { pending: "draft" }],
+      ["submit", { published: true, pending: "draft" }],
+      ["return_to_draft", { pending: "in_review" }],
+      ["return_to_draft", { published: true, pending: "in_review" }],
+      // The published version stays in force.
+      ["discard_change", { published: true, pending: "draft" }],
+      // The item is archived, and it never had anything published.
+      ["discard_change", { pending: "draft" }],
+      // It gives a draft back: nothing is published by it.
+      ["unarchive", { archived: true }],
+    ] as const;
+    for (const [action, state] of cases) {
+      h.events.length = 0;
+      setView(state);
+
+      await transitionItem(ORG, ITEM, action, 3, ADMIN);
+
+      expect(h.events, action).toContain("commit");
+      expect(bumps(), `${action} ${JSON.stringify(state)}`).toEqual([]);
+    }
+  });
+
+  it("a save does not, of a draft nor of a published item", async () => {
+    for (const state of [{ pending: "draft" }, { published: true }] as const) {
+      h.events.length = 0;
+      setView(state);
+
+      await saveItem(ORG, ITEM, 3, { answer: "We open at ten." }, ADMIN);
+
+      expect(h.events).toContain("commit");
+      expect(bumps(), JSON.stringify(state)).toEqual([]);
+    }
+  });
+
+  it("a write that is refused adds nothing", async () => {
+    setView({ pending: "draft" });
+    await expect(transitionItem(ORG, ITEM, "publish", 2, ADMIN)).rejects.toMatchObject({
+      code: "FAQ_VERSION_CONFLICT",
+    });
+    expect(bumps()).toEqual([]);
+  });
+
+  it("when it cannot be written the publication is undone, and nothing is sent to the search copy", async () => {
+    setView({ pending: "draft" });
+    const failing = vi.spyOn(h.bumpArgs, "push").mockImplementationOnce(() => {
+      throw new Error("the database is not there");
+    });
+
+    await expect(transitionItem(ORG, ITEM, "publish", 3, ADMIN)).rejects.toThrow(
+      "the database is not there",
+    );
+
+    failing.mockRestore();
+    expect(h.events).toContain("rollback");
+    expect(h.events).not.toContain("commit");
+    expect(h.events).not.toContain("enqueue");
+  });
+
+  it("touches no item: the item's revision is the write's own, added once", async () => {
+    setView({ pending: "draft" });
+    await transitionItem(ORG, ITEM, "publish", 3, ADMIN);
+    expect(h.events.filter((e) => e === "touch")).toHaveLength(1);
+    // The version is the organization's: the item is not named to it.
+    expect(h.bumpArgs[0]).toHaveLength(2);
   });
 });

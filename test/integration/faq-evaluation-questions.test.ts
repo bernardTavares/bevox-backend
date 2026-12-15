@@ -738,12 +738,19 @@ async function auditOf(organizationId: string, action: string): Promise<AuditRow
 /**
  * The generations the harness would find on the batch queue, oldest first,
  * each one checked against the contract. Every job is taken off the queue.
+ *
+ * A generation that added questions is followed by an evaluation round the
+ * system starts by itself, whose job travels on the same queue: those jobs
+ * are taken off too, checked against the contract, and left out of what is
+ * returned. The rounds are in test/integration/faq-evaluation-runs.test.ts.
  */
 async function takeGenerations(): Promise<QueuedRequest[]> {
   const jobs = await batch.getJobs(["waiting", "delayed", "prioritized"], 0, -1, true);
   const taken: QueuedRequest[] = [];
   for (const job of jobs) {
     const data = checkRequest(job.data);
+    await job.remove();
+    if (job.name === "ai.evaluate") continue;
     taken.push({
       name: job.name,
       jobId: job.id,
@@ -751,7 +758,6 @@ async function takeGenerations(): Promise<QueuedRequest[]> {
       data,
       payload: data.payload as unknown as GeneratePayload,
     });
-    await job.remove();
   }
   return taken;
 }
@@ -762,6 +768,21 @@ async function takeGeneration(): Promise<QueuedRequest> {
   expect(taken.map((r) => r.name)).toEqual(["ai.generate_questions"]);
   return taken[0]!;
 }
+
+/**
+ * What the summary says of the rounds of an organization that never ran one:
+ * nothing measured, no results held, nothing on its way. The rounds
+ * themselves are in test/integration/faq-evaluation-runs.test.ts.
+ */
+const NO_ROUNDS = {
+  measured: 0,
+  passed: 0,
+  results_current: null,
+  results_run_id: null,
+  last_full_run: null,
+  queued_full_run_id: null,
+  queued_generation_id: null,
+};
 
 const USAGE = {
   input_tokens: 9000,
@@ -1360,6 +1381,7 @@ describe("the ceiling of questions in use", () => {
     // The summary counts the ones in use.
     const summary = await call("GET", orgUrl(org, "/summary"), login(org));
     expect((summary.json() as { evaluation: unknown }).evaluation).toEqual({
+      ...NO_ROUNDS,
       active_questions: 3,
       min_questions: 1,
       max_questions: 3,
@@ -1806,7 +1828,12 @@ describe("the summary", () => {
     await seedQuestions(org, 2, { active: false, prefix: "Turned off" });
     await seedQuestions(other, 7);
 
-    const expected = { active_questions: 4, min_questions: 50, max_questions: 200 };
+    const expected = {
+      ...NO_ROUNDS,
+      active_questions: 4,
+      min_questions: 50,
+      max_questions: 200,
+    };
     const summary = await call("GET", orgUrl(org, "/summary"), login(org));
     expect(summary.statusCode, summary.body).toBe(200);
     expect((summary.json() as { evaluation: unknown }).evaluation).toEqual(expected);
@@ -1816,6 +1843,7 @@ describe("the summary", () => {
     configureSet(20, 80);
     const configured = await call("GET", orgUrl(org, "/summary"), login(org));
     expect((configured.json() as { evaluation: unknown }).evaluation).toEqual({
+      ...NO_ROUNDS,
       active_questions: 4,
       min_questions: 20,
       max_questions: 80,
@@ -2980,9 +3008,19 @@ describe("the texts of the questions", () => {
 
     // The questions are the organization's content: they are in its set.
     expect(JSON.stringify(await questionRows(org))).toContain(CONTENT);
-    // No request row carries one, whatever became of the request.
+    // No request row carries one, whatever became of the request: the three
+    // generations, and the round the system started after the one that added
+    // a question, which is still on its way.
     const rows = await requestRows(org);
-    expect(rows.map((row) => row.state).sort()).toEqual(["done", "failed", "failed"]);
+    expect(
+      rows
+        .filter((row) => row.kind === "generate_questions")
+        .map((row) => row.state)
+        .sort(),
+    ).toEqual(["done", "failed", "failed"]);
+    expect(
+      rows.filter((row) => row.kind !== "generate_questions").map((row) => [row.kind, row.state]),
+    ).toEqual([["evaluation", "queued"]]);
     expect(JSON.stringify(rows)).not.toContain(CONTENT);
     // The audit events of the generations carry counts only.
     for (const action of [

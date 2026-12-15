@@ -310,6 +310,33 @@ export const errors = {
       details: { action: "generate_questions", reason: "nothing_to_generate" },
     }),
 
+  /** A full evaluation round of the organization is still on its way. */
+  faqEvaluationRunning: () =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "An evaluation round is already on its way for this organization",
+      details: { action: "evaluate", reason: "evaluation_running" },
+    }),
+
+  /** There is nothing to ask an evaluation round: the organization has no test question in use. */
+  faqEvaluationNoQuestions: () =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "The organization has no test question in use to evaluate",
+      details: { action: "evaluate", reason: "no_questions" },
+    }),
+
+  /**
+   * The agent profiles stored for the organization are not valid, so a round
+   * cannot answer as its agent would. Nothing of the profiles is said here.
+   */
+  faqEvaluationAgentConfigInvalid: () =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "The agent configuration stored for this organization is not valid",
+      details: { action: "evaluate", reason: "agent_config_invalid" },
+    }),
+
   internal: (message: string, cause?: unknown) =>
     new AppError({ code: "INTERNAL", message, cause, forceLogError: true }),
 };

@@ -30,10 +30,14 @@
  * | POST  /evaluation/questions              | manage_evaluation | 201 the question        |
  * | PATCH /evaluation/questions/:question_id | manage_evaluation | 200 the question        |
  * | POST  /evaluation/questions/generate     | manage_evaluation | 202 the request         |
+ * | GET   /evaluation/runs                   | read              | 200 page of rounds      |
+ * | POST  /evaluation/runs                   | manage_evaluation | 202 the round           |
+ * | GET   /evaluation/runs/:run_id           | read              | 200 the round, results  |
  *
  * `GET /items` takes the filters and the order of the page (`sort`: `updated`
  * or `asked`) from the query. The candidate questions that came from use are
  * the items of `source=usage`; `sort=asked` puts the most asked first.
+ * `confidence_below` keeps the items whose confidence is below a percentage.
  *
  * Every minimum comes from `FAQ_MINIMUM` (`policy.ts`). The bulk route takes
  * the lowest minimum of the actions it may apply; the service then checks the
@@ -57,6 +61,16 @@
  * content to the organization, so a staff member gives a reason for it as for
  * any other write.
  *
+ * The rounds of the evaluation (`evaluation-runs.ts`): `POST /evaluation/runs`
+ * asks for a full round and answers 202 with the round, read at
+ * `/evaluation/runs/:run_id` until it is `done` or `failed` (never at
+ * `/ai/requests`: a round is not read as a request). It writes none of the
+ * organization's content, so a staff member gives no reason for it
+ * (`staffReason: false`), as for the two requests of a person who edits. The
+ * read of one round answers the same 404 for a round that is not the
+ * organization's and for an id that is no UUID: its `run_id` is handed to the
+ * service as it came.
+ *
  * `FAQ_STAFF_ROUTES` holds what only the staff mount has, in the same form:
  *
  * | Method and path                       | Answer                              |
@@ -74,6 +88,7 @@ import { paginationSchema } from "@/modules/staff-ops/schemas.js";
 
 import {
   getAiRequest,
+  requestEvaluationRun,
   requestQuestionGeneration,
   requestSuggestion,
   requestValidation,
@@ -84,6 +99,7 @@ import {
   listEvaluationQuestions,
   updateEvaluationQuestion,
 } from "./evaluation-questions.js";
+import { getEvaluationRun, listEvaluationRuns } from "./evaluation-runs.js";
 import { importItems } from "./import.js";
 import { resyncAll, resyncItem } from "./index-sync.js";
 import { FAQ_MINIMUM, type FaqAction, type FaqCaller } from "./policy.js";
@@ -97,6 +113,9 @@ import {
   faqEvaluationQuestionCreateSchema,
   faqEvaluationQuestionListQuerySchema,
   faqEvaluationQuestionPatchSchema,
+  faqEvaluationRunListQuerySchema,
+  faqEvaluationRunQuerySchema,
+  faqEvaluationRunRequestSchema,
   faqImportSchema,
   faqItemCreateSchema,
   faqItemPatchSchema,
@@ -107,6 +126,9 @@ import {
   toFaqCategories,
   toFaqEvaluationQuestion,
   toFaqEvaluationQuestionPage,
+  toFaqEvaluationRun,
+  toFaqEvaluationRunDetail,
+  toFaqEvaluationRunPage,
   toFaqImportResult,
   toFaqItem,
   toFaqItemPage,
@@ -409,6 +431,58 @@ export const FAQ_ROUTES: readonly FaqRoute[] = Object.freeze([
     async handle({ organizationId, body, caller }) {
       faqEvaluationGenerateSchema.parse(body ?? {});
       return accepted(toFaqAiRequest(await requestQuestionGeneration(organizationId, caller)));
+    },
+  },
+  {
+    // The rounds of the evaluation, the newest first.
+    method: "GET",
+    path: "/evaluation/runs",
+    minimum: FAQ_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, query, caller }) {
+      const filters = faqEvaluationRunListQuerySchema.parse(query ?? {});
+      const { page, perPage } = paginationSchema.parse(query ?? {});
+      const { rows, total } = await listEvaluationRuns(
+        organizationId,
+        filters,
+        page,
+        perPage,
+        caller,
+      );
+      return ok(toFaqEvaluationRunPage(rows, page, perPage, total));
+    },
+  },
+  {
+    // Asks for a full round: every question in use, against what is
+    // published. The result comes later, on the round. The body has no field
+    // (it may be absent), and a staff member gives no reason: the round
+    // writes none of the organization's content.
+    method: "POST",
+    path: "/evaluation/runs",
+    minimum: FAQ_MINIMUM.manage_evaluation,
+    write: true,
+    staffReason: false,
+    async handle({ organizationId, body, caller }) {
+      faqEvaluationRunRequestSchema.parse(body ?? {});
+      return accepted(toFaqEvaluationRun(await requestEvaluationRun(organizationId, caller)));
+    },
+  },
+  {
+    // One round with its results. The id is handed over as it came: one that
+    // is no UUID names no round, and answers as a round that does not exist.
+    method: "GET",
+    path: "/evaluation/runs/:run_id",
+    minimum: FAQ_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, params, query, caller }) {
+      const filters = faqEvaluationRunQuerySchema.parse(query ?? {});
+      const detail = await getEvaluationRun(
+        organizationId,
+        params["run_id"] ?? "",
+        filters,
+        caller,
+      );
+      return ok(toFaqEvaluationRunDetail(detail));
     },
   },
 ] satisfies FaqRoute[]);

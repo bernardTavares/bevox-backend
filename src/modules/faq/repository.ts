@@ -139,6 +139,17 @@ export interface FaqAiRequestRow {
   finished_at: Date | null;
 }
 
+/**
+ * What the evaluation measured of an item: of the test questions in use that
+ * refer to it, how many have a last result, and how many of those passed.
+ * What an answer shows of it (the confidence of the item) is decided by
+ * `itemConfidence` (`evaluation-policy.ts`).
+ */
+export interface FaqItemEvaluationCounts {
+  measured: number;
+  passed: number;
+}
+
 /** An item with its published version, its pending version and its latest version. */
 export interface FaqItemView {
   item: FaqItemRow;
@@ -146,6 +157,8 @@ export interface FaqItemView {
   pending: FaqVersionRow | null;
   /** The version with the highest number. */
   latest: FaqVersionRow;
+  /** The last results of the test questions in use that refer to the item. */
+  evaluation: FaqItemEvaluationCounts;
 }
 
 /** One line of the list: the item, its displayed status and its head version's fields. */
@@ -165,6 +178,11 @@ export interface FaqItemSummaryRow {
   index_state: FaqIndexState;
   asked_count: number;
   last_asked_at: Date | null;
+  /**
+   * The last results of the test questions in use that refer to the item;
+   * zero of both for an item that is archived or has nothing published.
+   */
+  evaluation: FaqItemEvaluationCounts;
 }
 
 export interface FaqSummaryCounts {
@@ -194,6 +212,11 @@ export interface FaqListFilterValues {
   q?: string;
   /** The order of the page; `updated` when absent. */
   sort?: FaqListSort;
+  /**
+   * A percentage from 1 to 100: only the items that have a confidence, and
+   * one below it.
+   */
+  confidence_below?: number;
 }
 
 /** The fields of a version that a creation or a save writes. */
@@ -358,6 +381,15 @@ function toSummaryRow(row: unknown): FaqItemSummaryRow {
     index_state: String(r["index_state"]) as FaqIndexState,
     asked_count: Number(r["asked_count"]),
     last_asked_at: asDateOrNull(r["last_asked_at"]),
+    evaluation: evaluationCountsOf(r),
+  };
+}
+
+/** The two counts of the evaluation of an item, from the columns a read names them by. */
+function evaluationCountsOf(r: Raw): FaqItemEvaluationCounts {
+  return {
+    measured: Number(r["evaluation_measured"] ?? 0),
+    passed: Number(r["evaluation_passed"] ?? 0),
   };
 }
 
@@ -378,6 +410,25 @@ const AI_REQUEST_SELECT = sql`id, organization_id, kind, state, requested_by_typ
                               item_id, version_id, unanswered_id, result_json, error_code,
                               input_tokens, output_tokens, cost_usd_micros, model, deadline_at,
                               created_at, finished_at`;
+
+/**
+ * What the evaluation measured of the item of a statement over `faq_items`:
+ * of the test questions in use that refer to it, how many have a last
+ * result, and how many of those passed. Two scalar subqueries, so the item's
+ * own row is still the only one the statement locks.
+ */
+const ITEM_EVALUATION_SELECT = sql`(SELECT count(*) FROM faq_evaluation_questions q
+                                     WHERE q.organization_id = faq_items.organization_id
+                                       AND q.item_id = faq_items.id
+                                       AND q.active
+                                       AND q.last_passed IS NOT NULL)::int
+                                     AS evaluation_measured,
+                                   (SELECT count(*) FROM faq_evaluation_questions q
+                                     WHERE q.organization_id = faq_items.organization_id
+                                       AND q.item_id = faq_items.id
+                                       AND q.active
+                                       AND q.last_passed)::int
+                                     AS evaluation_passed`;
 
 function textArray(values: readonly string[]): SQL {
   if (values.length === 0) return sql`'{}'::text[]`;
@@ -433,9 +484,10 @@ export function isFaqId(value: unknown): value is string {
 
 /**
  * The item with its published version, its pending version and its latest
- * version (by number), or null when the organization has no such item.
- * With `forUpdate`, the item row is locked until the caller's transaction
- * ends; the versions are read after the lock is held.
+ * version (by number), and what the evaluation measured of it, or null when
+ * the organization has no such item. With `forUpdate`, the item row is
+ * locked until the caller's transaction ends; the versions are read after
+ * the lock is held.
  */
 export async function readFaqItem(
   db: FaqDbOrTx,
@@ -446,11 +498,12 @@ export async function readFaqItem(
   if (!isFaqId(organizationId) || !isFaqId(itemId)) return null;
   const lock = opts.forUpdate ? sql` FOR UPDATE` : sql``;
   const itemRes = await db.execute(
-    sql`SELECT ${ITEM_SELECT} FROM faq_items
+    sql`SELECT ${ITEM_SELECT}, ${ITEM_EVALUATION_SELECT} FROM faq_items
          WHERE organization_id = ${organizationId} AND id = ${itemId}${lock}`,
   );
   const item = toItemRow(itemRes.rows[0]);
   if (!item) return null;
+  const evaluation = evaluationCountsOf(itemRes.rows[0] as Raw);
 
   const versionsRes = await db.execute(
     sql`SELECT ${VERSION_SELECT} FROM faq_item_versions
@@ -469,6 +522,7 @@ export async function readFaqItem(
     published: versions.find((v) => v.state === "published") ?? null,
     pending: versions.find((v) => v.state === "draft" || v.state === "in_review") ?? null,
     latest,
+    evaluation,
   };
 }
 
@@ -790,10 +844,33 @@ function itemStates(organizationId: string): SQL {
 }
 
 /**
+ * Per item of the organization that test questions in use refer to: how many
+ * of them have a last result, and how many of those passed. One row per
+ * item, so joining it never multiplies the items.
+ */
+function itemEvaluations(organizationId: string): SQL {
+  return sql`SELECT q.item_id,
+                    count(*)::int AS measured,
+                    count(*) FILTER (WHERE q.last_passed)::int AS passed
+               FROM faq_evaluation_questions q
+              WHERE q.organization_id = ${organizationId}
+                AND q.active
+                AND q.item_id IS NOT NULL
+                AND q.last_passed IS NOT NULL
+              GROUP BY q.item_id`;
+}
+
+/**
  * A page of the organization's items and how many there are in all with the
  * same filters. Without a `status` filter, archived items are left out. `q`
  * matches the head version's question or answer, case-insensitively, with
  * `%`, `_` and `\` taken literally.
+ *
+ * Each line carries what the evaluation measured of its item, joined in the
+ * same statement (never one query per line); an item that is archived or has
+ * nothing published carries zero of both, as it has no confidence to show.
+ * `confidence_below` keeps only the items that have a confidence, and one
+ * below that percentage: `passed * 100 < confidence_below * measured`.
  *
  * The order is `filters.sort`: `updated` (the default) puts the most
  * recently changed first; `asked` the most asked first, then the most
@@ -819,24 +896,35 @@ export async function listFaqItemsPage(
       sql`(s.question ILIKE ${pattern} ESCAPE '\\' OR s.answer ILIKE ${pattern} ESCAPE '\\')`,
     );
   }
+  if (filters.confidence_below !== undefined) {
+    // Only an item that shows a confidence: published, with a measured question.
+    conditions.push(
+      sql`(s.status = 'published' AND ev.measured > 0
+           AND ev.passed * 100 < ${filters.confidence_below} * ev.measured)`,
+    );
+  }
   const where = sql.join(conditions, sql` AND `);
   const order =
     filters.sort === "asked"
       ? sql`s.asked_count DESC, s.last_asked_at DESC NULLS LAST, s.id`
       : sql`s.updated_at DESC, s.id DESC`;
+  const from = sql`(${itemStates(organizationId)}) s
+          LEFT JOIN (${itemEvaluations(organizationId)}) ev ON ev.item_id = s.id`;
 
   const res = await db.execute(
     sql`SELECT s.id, s.organization_id, s.source, s.status, s.has_pending_change,
                s.pending_state, s.head_version_id, s.question, s.category, s.sensitive,
-               s.revision, s.updated_at, s.index_state, s.asked_count, s.last_asked_at
-          FROM (${itemStates(organizationId)}) s
+               s.revision, s.updated_at, s.index_state, s.asked_count, s.last_asked_at,
+               CASE WHEN s.status = 'published' THEN coalesce(ev.measured, 0) ELSE 0 END
+                 AS evaluation_measured,
+               CASE WHEN s.status = 'published' THEN coalesce(ev.passed, 0) ELSE 0 END
+                 AS evaluation_passed
+          FROM ${from}
          WHERE ${where}
          ORDER BY ${order}
          LIMIT ${page.limit} OFFSET ${page.offset}`,
   );
-  const counted = await db.execute(
-    sql`SELECT count(*)::int AS n FROM (${itemStates(organizationId)}) s WHERE ${where}`,
-  );
+  const counted = await db.execute(sql`SELECT count(*)::int AS n FROM ${from} WHERE ${where}`);
   return {
     rows: res.rows.map(toSummaryRow),
     total: Number((counted.rows[0] as { n: number } | undefined)?.n ?? 0),

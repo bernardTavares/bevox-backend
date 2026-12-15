@@ -4,10 +4,11 @@
  * version of an item that is being edited against the published items, and
  * triaging a search that found nothing. They travel on the same two queues
  * as the requests of the search copy (`index-sync.ts`), and do not touch
- * that copy. Since contract 1.5.0 there is a fourth, which takes minutes:
- * writing test questions for the evaluation of the FAQ. Its request travels
- * on the batch queue (the kind chooses the queue, `request-queue.ts`), and
- * its result comes back as every other.
+ * that copy. Since contract 1.5.0 there are two more, which take minutes:
+ * writing test questions for the evaluation of the FAQ, and running an
+ * evaluation round over them. Their requests travel on the batch queue (the
+ * kind chooses the queue, `request-queue.ts`), and their results come back
+ * as every other.
  *
  * A request is a row of `faq_ai_requests` and a job on the requests queue;
  * the row's id is the job's `request_id`. It is `queued` until the harness
@@ -26,6 +27,15 @@
  *    generation on its way, and asking is recorded in the audit trail (it
  *    adds content to the organization). What it asks for is decided by
  *    `prepareGeneration` (`evaluation-questions.ts`).
+ *  - `requestEvaluationRun`: a person asks for a full evaluation round. An
+ *    organization has at most one full round on its way; what counts
+ *    against the day's limit is the rounds a person asked for
+ *    (`faq_evaluation_runs`), not the requests of the kind. What the round
+ *    asks is decided by `prepareEvaluationRound` (`evaluation-runs.ts`). No
+ *    audit event: the rows are the record.
+ *  - `startGeneratorRound`: the system asks for a full round, after a
+ *    generation that added questions. It counts against no limit, and says
+ *    what happened instead of refusing.
  *  - `startTriage`, `startDueTriages`: the system asks, and nobody waits.
  *    An organization has at most one triage on its way: two searches that
  *    ask the same new thing must not become two candidates. In one
@@ -39,9 +49,11 @@
  *    `applyIndexResult`. One UPDATE closes the row, and only while it is
  *    `queued`: a repeated result, one that arrives after the deadline and one
  *    for a request nobody made conclude without effect. A triage that ended
- *    is followed at once by the organization's next one.
+ *    is followed at once by the organization's next one, and a generation
+ *    that added questions by a round over the organization's set.
  *  - `closeOverdueAiRequests`: the deadline, run by the FAQ sweep.
- *  - `getAiRequest`: the row, for whoever waits. A triage is never shown.
+ *  - `getAiRequest`: the row, for whoever waits. A triage is never shown,
+ *    and neither is a round, which is read through its own routes.
  *
  * A validation that was done is also written on the version it was about,
  * but only if that version is still as it was when the request was made. It
@@ -56,9 +68,16 @@
  * that closes the request: the questions enter the set, and the request
  * keeps counts only.
  *
- * Each kind is one entry of `AI_KINDS`: its name on the queue, its limit,
- * its deadline, its job options, how its result is read, what of it the row
- * keeps and what a done request changes besides its own row. A new kind is
+ * A done round is also applied to its rows and to the questions it measured
+ * (`applyEvaluationResult`, `evaluation-runs.ts`), in the transaction that
+ * closes the request, once the result was found to agree with its round
+ * (`checkEvaluationResult`), before the statement that closes it. A result
+ * that does not agree closes the request as failed, with nothing written.
+ *
+ * Each kind is one entry of `AI_KINDS`: its name on the queue, its limit and
+ * what counts against it, its deadline, its job options, how its result is
+ * read, what a done result must agree with, what of it the row keeps and
+ * what a done request changes besides its own row. A new kind is
  * its name in `FAQ_AI_KINDS` (`policy.ts`), its entry here and its case in
  * `applyAiResult`; until then its results are `unhandled`.
  *
@@ -69,8 +88,10 @@
  * version. A triage is the exception: the question it writes comes from
  * customer speech, so its row keeps the decision and never that question.
  * So is a generation: the questions it writes go to the organization's set,
- * and its row keeps how many. A log line carries ids, the kind, the state,
- * counts, tokens and short codes.
+ * and its row keeps how many. And so is a round: the answers and the judge's
+ * sentences go to the rows of its results, and its request keeps counts. A
+ * log line carries ids, the kind, the state, counts, tokens, the names of
+ * the models and short codes.
  */
 
 import type { JobsOptions } from "bullmq";
@@ -78,7 +99,10 @@ import type { z } from "zod";
 
 import { env } from "@/config/env.js";
 import { getDb } from "@/db/client.js";
+import type { AgentConfigWire } from "@/integration/agent-profiles.schema.js";
 import {
+  aiEvaluateResultEntrySchema,
+  aiEvaluateResultSchema,
   aiGenerateQuestionsResultSchema,
   aiSuggestAnswerPayloadSchema,
   aiSuggestAnswerResultSchema,
@@ -89,6 +113,7 @@ import {
   KNOWLEDGE_SERVICE_NAME_MAX_LENGTH,
   KNOWLEDGE_SERVICES_MAX_ITEMS,
   knowledgeRequestSchema,
+  type AiEvaluateResult,
   type AiGenerateQuestionsResult,
   type AiSuggestAnswerPayload,
   type AiSuggestAnswerResult,
@@ -104,16 +129,33 @@ import {
   KNOWLEDGE_AI_TRIAGE_JOB_OPTIONS,
   KNOWLEDGE_BATCH_REQUEST_JOB_OPTIONS,
 } from "@/lib/queues.js";
-import { readAgentInstructions } from "@/modules/orchestration/agent-profiles.js";
+import {
+  AgentProfilesError,
+  getAgentDispatchConfig,
+  readAgentInstructions,
+} from "@/modules/orchestration/agent-profiles.js";
 import { errors } from "@/shared/errors.js";
 import { logger } from "@/shared/logger.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
+import type { FaqEvaluationMode, FaqEvaluationTrigger } from "./evaluation-policy.js";
 import {
   applyGeneratedQuestions,
   prepareGeneration,
   recordGenerationRequested,
+  type FaqGenerationApplied,
 } from "./evaluation-questions.js";
+import {
+  applyEvaluationResult,
+  checkEvaluationResult,
+  fullRoundQuestions,
+  prepareEvaluationRound,
+  type FaqEvaluationApplied,
+  type FaqEvaluationRoundRefusal,
+  type FaqEvaluationRunRow,
+  type FaqRoundQuestion,
+} from "./evaluation-runs.js";
+import { countFaqEvaluationRunsInWindow } from "./evaluation.repository.js";
 import {
   cutText,
   FAQ_AI_ASKED_KINDS,
@@ -141,6 +183,7 @@ import {
   readFaqOrganizationLocale,
   writeFaqVersionValidation,
   type FaqAiRequestRow,
+  type FaqAuthorRef,
   type FaqDbOrTx,
   type FaqItemView,
   type FaqServiceRow,
@@ -165,6 +208,8 @@ export const FAQ_AI_WINDOW_SECONDS = 60;
 export const FAQ_AI_TRIAGE_WINDOW_SECONDS = 86_400;
 /** The window the limit of the generations of test questions is counted in: one day. */
 export const FAQ_AI_GENERATE_WINDOW_SECONDS = 86_400;
+/** The window the limit of the evaluation rounds a person asks for is counted in: one day. */
+export const FAQ_AI_EVALUATION_WINDOW_SECONDS = 86_400;
 /** Organizations one run of the sweep starts a triage for at most; the next run takes the rest. */
 export const FAQ_AI_TRIAGE_SWEEP_BATCH_SIZE = 100;
 /** Overdue requests one statement of the sweep closes. */
@@ -353,15 +398,47 @@ function readGenerateResult(result: Json): AiResultRead<AiGenerateQuestionsResul
   return readWith(aiGenerateQuestionsResultSchema, known);
 }
 
+const EVALUATE_RESULT_KEYS = Object.keys(aiEvaluateResultSchema.shape);
+// The schema of an entry is refined, and still an object: its fields are its shape.
+const EVALUATE_ENTRY_KEYS = Object.keys(aiEvaluateResultEntrySchema.shape);
+
+/** The contract closes neither the result nor its entries: the known keys of both are read. */
+function readEvaluateResult(result: Json): AiResultRead<AiEvaluateResult> {
+  const known = knownKeys(result, EVALUATE_RESULT_KEYS);
+  const entries = known["results"];
+  if (Array.isArray(entries)) {
+    known["results"] = entries.map((entry: unknown) =>
+      isPlainObject(entry) ? knownKeys(entry, EVALUATE_ENTRY_KEYS) : entry,
+    );
+  }
+  return readWith(aiEvaluateResultSchema, known);
+}
+
 // ----- The kinds -----
 
-/** What the module needs to know of one kind of request. `R` is its result. */
-interface AiKindSpec<R> {
+/** How many requests count against a limit inside its window, the oldest of them, and the clock. */
+interface AiWindowCount {
+  count: number;
+  oldest: Date | null;
+  now: Date;
+}
+
+/**
+ * What the module needs to know of one kind of request. `R` is its result,
+ * and `A` what applying a done one hands back.
+ */
+interface AiKindSpec<R, A extends object = Json> {
   /** The kind on the queue. */
   wire: KnowledgeAiRequestKind;
   /** How many of the kind an organization may have in one window, and the window. */
   limit(): number;
   windowSeconds: number;
+  /**
+   * What counts against the limit, read in the transaction that opens a
+   * request. Absent, it is every request of the kind the organization made
+   * inside the window (`countFaqAiRequestsInWindow`).
+   */
+  countInWindow?(tx: FaqDbOrTx, organizationId: string): Promise<AiWindowCount>;
   /** How long a result is awaited. */
   timeoutSeconds(): number;
   /** The job options, without the `jobId` (always the request id). */
@@ -377,14 +454,25 @@ interface AiKindSpec<R> {
   /** What of a done result the request row keeps; the whole result when absent. */
   kept?(result: R): Json;
   /**
+   * What a done result must agree with that only the tables know, checked in
+   * the transaction that closes the request and before the statement that
+   * closes it. A fault (a short code and a path, never a value) closes the
+   * request as `failed` with `internal`, and nothing of the result is kept.
+   */
+  agrees?(
+    tx: FaqDbOrTx,
+    request: { id: string; organization_id: string },
+    result: R,
+  ): Promise<{ issue: string; field: string } | null>;
+  /**
    * What a done request changes besides its own row, in the transaction that
    * closes it. Returns what a log line may say of it.
    */
-  afterDone?(tx: FaqDbOrTx, request: FaqAiRequestRow, result: R): Promise<Json>;
+  afterDone?(tx: FaqDbOrTx, request: FaqAiRequestRow, result: R): Promise<A>;
 }
 
 /** A kind a person asks for: past its limit the refusal names a scope. */
-interface AskedKindSpec<R> extends AiKindSpec<R> {
+interface AskedKindSpec<R, A extends object = Json> extends AiKindSpec<R, A> {
   scope: string;
 }
 
@@ -392,7 +480,8 @@ const AI_KINDS: {
   suggest_answer: AskedKindSpec<AiSuggestAnswerResult>;
   validate: AskedKindSpec<AiValidateResult>;
   triage: AiKindSpec<AiTriageResult>;
-  generate_questions: AskedKindSpec<AiGenerateQuestionsResult>;
+  generate_questions: AskedKindSpec<AiGenerateQuestionsResult, FaqGenerationApplied>;
+  evaluation: AskedKindSpec<AiEvaluateResult, FaqEvaluationApplied>;
 } = {
   suggest_answer: {
     wire: "ai.suggest_answer",
@@ -470,15 +559,53 @@ const AI_KINDS: {
       dropped: result.dropped,
     }),
     // The questions enter the organization's set, and the row takes the counts.
-    afterDone: async (tx, request, result) => ({
-      ...(await applyGeneratedQuestions(tx, request, result)),
+    afterDone: (tx, request, result) => applyGeneratedQuestions(tx, request, result),
+  },
+  evaluation: {
+    wire: "ai.evaluate",
+    limit: () => env().FAQ_AI_EVALUATION_FULL_PER_DAY,
+    windowSeconds: FAQ_AI_EVALUATION_WINDOW_SECONDS,
+    scope: "faq-ai-evaluation",
+    // What a person may ask for in a day is full rounds: the rounds a person
+    // asked for count, whatever became of them, and no other round does.
+    countInWindow: (tx, organizationId) =>
+      countFaqEvaluationRunsInWindow(tx, organizationId, {
+        mode: "full",
+        trigger: "requested",
+        windowSeconds: FAQ_AI_EVALUATION_WINDOW_SECONDS,
+      }),
+    timeoutSeconds: () => env().FAQ_AI_EVALUATION_TIMEOUT_SECONDS,
+    // A long request: it travels on the batch queue, and is tried once.
+    jobOptions: KNOWLEDGE_BATCH_REQUEST_JOB_OPTIONS,
+    readResult: readEvaluateResult,
+    // What a log line says of a round is what was done with it (`afterDone`).
+    counts: () => ({}),
+    // Counts, never an answer nor a sentence of the judge. The row is closed
+    // with how many questions the result brought: `afterDone` writes the rest.
+    kept: (result) => ({
+      questions: result.results.length,
+      evaluated: 0,
+      passed: 0,
+      measured: 0,
+      worsened: 0,
     }),
+    // One entry per question of the round, none twice, and a full round
+    // evaluates them all: known only with the round's row in hand.
+    agrees: (tx, request, result) => checkEvaluationResult(tx, request, result),
+    // The rows of the round take the result, and the questions their last one.
+    afterDone: (tx, request, result) => applyEvaluationResult(tx, request, result),
   },
 };
 
 /** The kind of a request row for a kind on the queue; null for one nothing here handles. */
 function kindOfWire(wire: string): FaqAiKind | null {
   return FAQ_AI_KINDS.find((kind) => AI_KINDS[kind].wire === wire) ?? null;
+}
+
+/** The kind on the queue of a request row's kind, for a log line. */
+function wireOfKind(kind: string): string {
+  const known = FAQ_AI_KINDS.find((name) => name === kind);
+  return known === undefined ? `ai.${kind}` : AI_KINDS[known].wire;
 }
 
 /**
@@ -510,15 +637,70 @@ interface AiSubject {
 }
 
 /**
+ * Whether one more request of the kind fits the organization's limit, read
+ * in the transaction that would open it: what counts against the limit is
+ * what the kind says (`countInWindow`), or every request of the kind the
+ * organization made inside the window.
+ */
+async function limitVerdict<R, A extends object>(
+  tx: FaqDbOrTx,
+  kind: FaqAiKind,
+  spec: AiKindSpec<R, A>,
+  organizationId: string,
+): Promise<ReturnType<typeof aiRequestLimit>> {
+  const window = spec.countInWindow
+    ? await spec.countInWindow(tx, organizationId)
+    : await countFaqAiRequestsInWindow(tx, organizationId, kind, spec.windowSeconds);
+  return aiRequestLimit({ ...window, limit: spec.limit(), windowSeconds: spec.windowSeconds });
+}
+
+/**
+ * Checks a request against the contract and inserts its row, `queued`, with
+ * who asked and the deadline of its kind. A request the contract does not
+ * take is a server fault, named by its field only: the message of an issue
+ * can quote the value.
+ */
+async function insertRequestRow<R, A extends object>(
+  tx: FaqDbOrTx,
+  kind: FaqAiKind,
+  spec: AiKindSpec<R, A>,
+  organizationId: string,
+  requestedBy: FaqAuthorRef,
+  about: Pick<AiSubject, "itemId" | "versionId" | "payload">,
+): Promise<{ row: FaqAiRequestRow; request: KnowledgeRequest }> {
+  const parsed = knowledgeRequestSchema.safeParse({
+    request_id: uuidv7(),
+    organization_id: organizationId,
+    kind: spec.wire,
+    payload: about.payload,
+  });
+  if (!parsed.success) {
+    const field = (parsed.error.issues[0]?.path ?? []).map(String).join(".");
+    throw errors.internal(`faq ai: the ${spec.wire} request does not fit the contract (${field})`);
+  }
+  const row = await insertFaqAiRequest(tx, {
+    id: parsed.data.request_id,
+    organizationId,
+    kind,
+    requestedBy,
+    itemId: about.itemId,
+    versionId: about.versionId,
+    unansweredId: null,
+    timeoutSeconds: spec.timeoutSeconds(),
+  });
+  return { row, request: parsed.data };
+}
+
+/**
  * Opens a request and sends it. In one transaction, under the organization's
  * FAQ lock: the limit of the kind (`RATE_LIMITED` at the limit, and no row),
  * then `subject`, then the row, `queued`, then what the subject records of
  * it (`opened`). After the commit the job goes on the queue, with the
  * bounded wait every knowledge request has.
  */
-async function openAiRequest<R>(
+async function openAiRequest<R, A extends object>(
   kind: FaqAiAskedKind,
-  spec: AskedKindSpec<R>,
+  spec: AskedKindSpec<R, A>,
   organizationId: string,
   caller: FaqCaller,
   subject: (tx: FaqDbOrTx) => Promise<AiSubject>,
@@ -529,40 +711,13 @@ async function openAiRequest<R>(
     if (!(await lockFaqOrganization(tx, organizationId))) {
       throw errors.notFound("Organization", organizationId);
     }
-    const window = await countFaqAiRequestsInWindow(tx, organizationId, kind, spec.windowSeconds);
-    const verdict = aiRequestLimit({
-      ...window,
-      limit: spec.limit(),
-      windowSeconds: spec.windowSeconds,
-    });
+    const verdict = await limitVerdict(tx, kind, spec, organizationId);
     if (!verdict.allowed) throw errors.rateLimited(verdict.retryAfterSeconds, spec.scope);
 
     const about = await subject(tx);
-    const parsed = knowledgeRequestSchema.safeParse({
-      request_id: uuidv7(),
-      organization_id: organizationId,
-      kind: spec.wire,
-      payload: about.payload,
-    });
-    if (!parsed.success) {
-      // By the field only: the message of an issue can quote the value.
-      const field = (parsed.error.issues[0]?.path ?? []).map(String).join(".");
-      throw errors.internal(
-        `faq ai: the ${spec.wire} request does not fit the contract (${field})`,
-      );
-    }
-    const inserted = await insertFaqAiRequest(tx, {
-      id: parsed.data.request_id,
-      organizationId,
-      kind,
-      requestedBy,
-      itemId: about.itemId,
-      versionId: about.versionId,
-      unansweredId: null,
-      timeoutSeconds: spec.timeoutSeconds(),
-    });
-    if (about.opened) await about.opened(inserted);
-    return { row: inserted, request: parsed.data };
+    const inserted = await insertRequestRow(tx, kind, spec, organizationId, requestedBy, about);
+    if (about.opened) await about.opened(inserted.row);
+    return inserted;
   });
 
   await sendAiRequest(spec, row, request);
@@ -575,8 +730,8 @@ async function openAiRequest<R>(
  * reach the queue will never be answered: its row is closed as `failed` with
  * `not_queued`. Never throws.
  */
-async function queueAiRequest<R>(
-  spec: AiKindSpec<R>,
+async function queueAiRequest<R, A extends object>(
+  spec: AiKindSpec<R, A>,
   row: FaqAiRequestRow,
   request: KnowledgeRequest,
 ): Promise<boolean> {
@@ -617,13 +772,18 @@ async function queueAiRequest<R>(
  * queue is answered `UPSTREAM_UNAVAILABLE`, naming the request and the queue
  * of its kind.
  */
-async function sendAiRequest<R>(
-  spec: AiKindSpec<R>,
+async function sendAiRequest<R, A extends object>(
+  spec: AiKindSpec<R, A>,
   row: FaqAiRequestRow,
   request: KnowledgeRequest,
 ): Promise<void> {
   if (await queueAiRequest(spec, row, request)) return;
-  throw errors.upstreamUnavailable(undefined, {
+  throw notQueued(row, request);
+}
+
+/** The refusal of a request a person waits for that did not reach the queue of its kind. */
+function notQueued(row: Pick<FaqAiRequestRow, "id">, request: Pick<KnowledgeRequest, "kind">) {
+  return errors.upstreamUnavailable(undefined, {
     dependency: isKnowledgeBatchKind(request.kind)
       ? "knowledge_batch_queue"
       : "knowledge_requests_queue",
@@ -765,8 +925,9 @@ export async function requestQuestionGeneration(
 
 /**
  * The organization's request, for whoever waits for it. A request of
- * another organization, one that does not exist and one of a kind nobody
- * asks for (a triage, which the system opens) get the same `NOT_FOUND`.
+ * another organization, one that does not exist and one of a kind that is
+ * not read as a request (a triage, which the system opens, and an
+ * evaluation round, which is read as a round) get the same `NOT_FOUND`.
  */
 export async function getAiRequest(
   organizationId: string,
@@ -779,6 +940,283 @@ export async function getAiRequest(
     throw errors.notFound("FAQ AI request", requestId);
   }
   return row;
+}
+
+// ----- The evaluation rounds -----
+
+const SYSTEM_REF: FaqAuthorRef = { type: "system", id: null };
+
+/** What a round is opened with, whoever asks for it. */
+interface EvaluationRoundOpening {
+  mode: FaqEvaluationMode;
+  /** What made the round run. */
+  trigger: FaqEvaluationTrigger;
+  requestedBy: FaqAuthorRef;
+  /** Whether the round counts against the limit of its kind and is stopped by it. */
+  limited: boolean;
+  /** Reads what the round asks, in the transaction that opens it. */
+  questions(tx: FaqDbOrTx): Promise<FaqRoundQuestion[]>;
+}
+
+/**
+ * What became of an attempt to open a round:
+ *
+ *  - `started`: the round was opened and its job is on the batch queue;
+ *  - `limit`: the organization asked for as many rounds as it may;
+ *  - `evaluation_running`, `no_questions`, `agent_config_invalid`: what
+ *    `prepareEvaluationRound` refuses with. No row was written;
+ *  - `not_queued`: the round was opened and its job could not be queued; its
+ *    request is closed as `failed`.
+ */
+type EvaluationRoundStart =
+  | { started: true; run: FaqEvaluationRunRow }
+  | { started: false; reason: "limit"; retryAfterSeconds: number }
+  | { started: false; reason: FaqEvaluationRoundRefusal }
+  | { started: false; reason: "not_queued"; request_id: string };
+
+/** What the transaction of an opening leaves to do after its commit. */
+type EvaluationRoundOpened =
+  | { reason: "limit"; retryAfterSeconds: number }
+  | { reason: FaqEvaluationRoundRefusal }
+  | { reason: null; row: FaqAiRequestRow; request: KnowledgeRequest; run: FaqEvaluationRunRow };
+
+/**
+ * What an execution dispatch of the organization carries as its agent
+ * configuration, or null when the agent profiles stored for it are not
+ * valid. Nothing of the profiles leaves this function but the configuration
+ * itself: the error that names what is wrong with them is not passed on.
+ */
+async function roundAgentConfig(organizationId: string): Promise<AgentConfigWire | null> {
+  try {
+    return await getAgentDispatchConfig(organizationId);
+  } catch (err) {
+    if (err instanceof AgentProfilesError) return null;
+    throw err;
+  }
+}
+
+/**
+ * Opens an evaluation round and sends it, whoever asks: a person, or the
+ * system. It says what happened and refuses nothing itself.
+ *
+ * The organization's language and its agent configuration are read first,
+ * outside the transaction: the configuration is read with a connection of
+ * its own (and that read creates the organization's configuration row when
+ * it has none, as a dispatch does), and a transaction that holds the
+ * organization's lock must not wait for a second connection.
+ *
+ * Then, in one transaction, under the organization's FAQ lock: the limit of
+ * the kind, when the round counts against it; then what
+ * `prepareEvaluationRound` does (the round already on its way, the content
+ * version, the questions, the agent configuration); then the request row,
+ * `queued`, by whoever asked, about no item and no version; then the round
+ * and the rows of its questions (`opened`). A refusal writes no row.
+ *
+ * After the commit the job goes on the batch queue, with the bounded wait
+ * every knowledge request has; one that cannot be queued leaves the request
+ * `failed` with `not_queued`.
+ *
+ * Throws `NOT_FOUND` for an organization that does not exist, and an
+ * unexpected error (the database is down) as it is, with nothing opened.
+ */
+async function openEvaluationRound(
+  organizationId: string,
+  v: EvaluationRoundOpening,
+): Promise<EvaluationRoundStart> {
+  const spec = AI_KINDS.evaluation;
+  const locale = await readFaqOrganizationLocale(getDb(), organizationId);
+  if (locale === null) throw errors.notFound("Organization", organizationId);
+  const agentConfig = await roundAgentConfig(organizationId);
+
+  const opened = await getDb().transaction(async (tx): Promise<EvaluationRoundOpened> => {
+    if (!(await lockFaqOrganization(tx, organizationId))) {
+      throw errors.notFound("Organization", organizationId);
+    }
+    if (v.limited) {
+      const verdict = await limitVerdict(tx, "evaluation", spec, organizationId);
+      if (!verdict.allowed)
+        return { reason: "limit", retryAfterSeconds: verdict.retryAfterSeconds };
+    }
+    const prepared = await prepareEvaluationRound(tx, organizationId, {
+      mode: v.mode,
+      trigger: v.trigger,
+      locale,
+      agentConfig,
+      questions: v.questions,
+    });
+    if (!prepared.ready) return { reason: prepared.reason };
+
+    const { row, request } = await insertRequestRow(
+      tx,
+      "evaluation",
+      spec,
+      organizationId,
+      v.requestedBy,
+      { itemId: null, versionId: null, payload: prepared.payload },
+    );
+    return { reason: null, row, request, run: await prepared.opened(row) };
+  });
+
+  if (opened.reason === "limit") {
+    return { started: false, reason: "limit", retryAfterSeconds: opened.retryAfterSeconds };
+  }
+  if (opened.reason !== null) return { started: false, reason: opened.reason };
+  if (!(await queueAiRequest(spec, opened.row, opened.request))) {
+    return { started: false, reason: "not_queued", request_id: opened.row.id };
+  }
+  return { started: true, run: opened.run };
+}
+
+/**
+ * Asks for a full evaluation round: every test question of the organization
+ * in use is answered from what it has published, as its agent would answer,
+ * and judged. The answer is the round, `queued`; whoever asked reads it
+ * through the routes of the rounds until it is `done` or `failed`.
+ *
+ * Refuses, in this order:
+ *
+ *  1. `FAQ_AI_DISABLED` (503) when the requests that call a model are turned
+ *     off;
+ *  2. `RATE_LIMITED` (429) when the organization asked for
+ *     `FAQ_AI_EVALUATION_FULL_PER_DAY` full rounds in the last 24 hours.
+ *     Only the rounds a person asked for count, whatever became of them: a
+ *     round the system started does not;
+ *  3. `FAQ_INVALID_STATE` (409), `evaluation_running`, while a full round of
+ *     the organization is on its way, whatever made it run;
+ *  4. `FAQ_INVALID_STATE` (409), `no_questions`, when the organization has
+ *     no test question in use;
+ *  5. `FAQ_INVALID_STATE` (409), `agent_config_invalid`, when the agent
+ *     profiles stored for the organization are not valid. Nothing of the
+ *     profiles is said;
+ *  6. `UPSTREAM_UNAVAILABLE` (502) when the job cannot be put on the batch
+ *     queue: the request is left `failed` with `not_queued`.
+ *
+ * None of the first five writes a row. The round has
+ * `FAQ_AI_EVALUATION_TIMEOUT_SECONDS` to be answered. Asking is recorded in
+ * no audit event: the round is the record, with who asked.
+ */
+export async function requestEvaluationRun(
+  organizationId: string,
+  caller: FaqCaller,
+): Promise<FaqEvaluationRunRow> {
+  requireFaqMinimum(caller, "manage_evaluation");
+  requireAiEnabled();
+
+  const start = await openEvaluationRound(organizationId, {
+    mode: "full",
+    trigger: "requested",
+    requestedBy: faqAuthorRef(caller.author),
+    limited: true,
+    questions: (tx) => fullRoundQuestions(tx, organizationId),
+  });
+  if (start.started) return start.run;
+  switch (start.reason) {
+    case "limit":
+      throw errors.rateLimited(start.retryAfterSeconds, AI_KINDS.evaluation.scope);
+    case "evaluation_running":
+      throw errors.faqEvaluationRunning();
+    case "no_questions":
+      throw errors.faqEvaluationNoQuestions();
+    case "agent_config_invalid":
+      throw errors.faqEvaluationAgentConfigInvalid();
+    case "not_queued":
+      throw notQueued({ id: start.request_id }, { kind: AI_KINDS.evaluation.wire });
+  }
+}
+
+/**
+ * What became of the round the system starts after a generation of test
+ * questions:
+ *
+ *  - `started`: a full round was opened and its job is on the batch queue;
+ *  - `disabled`: the requests that call a model are turned off;
+ *  - `evaluation_running`: a full round of the organization is on its way,
+ *    and will measure the new questions or be followed by a person's;
+ *  - `no_questions`: the organization has no test question in use;
+ *  - `agent_config_invalid`: the agent profiles stored for it are not valid;
+ *  - `not_queued`: the round was opened and its job could not be queued; its
+ *    request is closed as `failed`.
+ */
+export type GeneratorRoundStart =
+  | { started: true; run_id: string }
+  | {
+      started: false;
+      reason: "disabled" | FaqEvaluationRoundRefusal;
+    }
+  | { started: false; reason: "not_queued"; request_id: string };
+
+/**
+ * Starts a full evaluation round for the organization, by the system, after
+ * a generation added test questions to its set: the new questions are
+ * measured without anyone asking. Nobody waits: it says what happened and
+ * never refuses.
+ *
+ * It does not count against the limit of the rounds a person asks for, and
+ * is not stopped by it. A round that is not started is said in one `info`
+ * line, with ids and the reason as a short code. An unexpected error (the
+ * database is down) is thrown, with nothing opened.
+ */
+export async function startGeneratorRound(organizationId: string): Promise<GeneratorRoundStart> {
+  const ids = {
+    organization_id: organizationId,
+    kind: AI_KINDS.evaluation.wire,
+    trigger: "generator" satisfies FaqEvaluationTrigger,
+  };
+  const skipped = (reason: "disabled" | FaqEvaluationRoundRefusal): GeneratorRoundStart => {
+    logger().info(
+      { ...ids, reason },
+      "faq evaluation: the round after a generation was not started",
+    );
+    return { started: false, reason };
+  };
+  if (!env().FAQ_AI_ENABLED) return skipped("disabled");
+
+  const start = await openEvaluationRound(organizationId, {
+    mode: "full",
+    trigger: "generator",
+    requestedBy: SYSTEM_REF,
+    limited: false,
+    questions: (tx) => fullRoundQuestions(tx, organizationId),
+  });
+  if (start.started) {
+    logger().info(
+      {
+        ...ids,
+        request_id: start.run.id,
+        questions: start.run.question_count,
+        content_version: start.run.content_version,
+      },
+      "faq evaluation: a round was started after a generation",
+    );
+    return { started: true, run_id: start.run.id };
+  }
+  // The queue's failure was logged where it happened.
+  if (start.reason === "not_queued") return start;
+  if (start.reason === "limit") {
+    throw errors.internal("faq evaluation: a round of the system was held to a limit");
+  }
+  return skipped(start.reason);
+}
+
+/**
+ * After a generation added questions: the round over the organization's set,
+ * started without ever failing what came before it. The generation stays
+ * applied whatever happens here.
+ */
+async function startRoundAfterGeneration(organizationId: string): Promise<void> {
+  try {
+    await startGeneratorRound(organizationId);
+  } catch (err) {
+    logger().error(
+      {
+        organization_id: organizationId,
+        kind: AI_KINDS.evaluation.wire,
+        trigger: "generator" satisfies FaqEvaluationTrigger,
+        ...indexErrorFields(err),
+      },
+      "faq evaluation: the round after a generation could not be started",
+    );
+  }
 }
 
 // ----- The triage: the system asks -----
@@ -841,17 +1279,7 @@ export async function startTriage(organizationId: string): Promise<TriageStart> 
   const opening = await getDb().transaction(async (tx): Promise<TriageOpening> => {
     if (!(await lockFaqOrganization(tx, organizationId))) return { reason: "nothing" };
     if (await hasQueuedFaqAiRequest(tx, organizationId, "triage")) return { reason: "in_flight" };
-    const window = await countFaqAiRequestsInWindow(
-      tx,
-      organizationId,
-      "triage",
-      spec.windowSeconds,
-    );
-    const verdict = aiRequestLimit({
-      ...window,
-      limit: spec.limit(),
-      windowSeconds: spec.windowSeconds,
-    });
+    const verdict = await limitVerdict(tx, "triage", spec, organizationId);
     if (!verdict.allowed) return { reason: "limit" };
 
     const next = await takeNextTriage(tx, organizationId);
@@ -999,20 +1427,31 @@ type AiClosing<R> =
   | { state: "done"; result: R }
   | { state: "failed"; errorCode: FaqAiErrorCode; issue?: { issue: string; field: string } };
 
-async function applyWith<R>(
+/** What applying a result came to: the outcome, and what a done one handed back. */
+interface AiApplied<A> {
+  outcome: AiResultOutcome;
+  /** What `afterDone` returned; null unless the request was closed as `done` by a kind that has one. */
+  after: A | null;
+}
+
+async function applyWith<R, A extends object>(
   kind: FaqAiKind,
-  spec: AiKindSpec<R>,
+  spec: AiKindSpec<R, A>,
   result: KnowledgeResult,
-): Promise<AiResultOutcome> {
-  let closing: AiClosing<R>;
+): Promise<AiApplied<A>> {
+  let read: AiClosing<R>;
   if (result.status === "failed") {
-    closing = { state: "failed", errorCode: result.error.code };
+    read = { state: "failed", errorCode: result.error.code };
   } else {
-    const read = spec.readResult(result.result);
-    closing = read.ok
-      ? { state: "done", result: read.value }
+    const parsed = spec.readResult(result.result);
+    read = parsed.ok
+      ? { state: "done", result: parsed.value }
       : // Done, but not with what the contract says: nothing of it is kept.
-        { state: "failed", errorCode: "internal", issue: { issue: read.issue, field: read.field } };
+        {
+          state: "failed",
+          errorCode: "internal",
+          issue: { issue: parsed.issue, field: parsed.field },
+        };
   }
   const usage = result.usage ?? null;
   const ids = {
@@ -1021,8 +1460,19 @@ async function applyWith<R>(
     kind: result.kind,
   };
 
-  const extra = await getDb().transaction(async (tx) => {
-    const closed = await closeFaqAiRequest(tx, {
+  const closed = await getDb().transaction(async (tx) => {
+    let closing = read;
+    if (closing.state === "done" && spec.agrees) {
+      // Before the statement that closes the request: a result that does not
+      // agree with what the tables hold closes it as failed, in one write.
+      const fault = await spec.agrees(
+        tx,
+        { id: result.request_id, organization_id: result.organization_id },
+        closing.result,
+      );
+      if (fault !== null) closing = { state: "failed", errorCode: "internal", issue: fault };
+    }
+    const row = await closeFaqAiRequest(tx, {
       organizationId: result.organization_id,
       requestId: result.request_id,
       kind,
@@ -1032,15 +1482,14 @@ async function applyWith<R>(
       errorCode: closing.state === "failed" ? closing.errorCode : null,
       usage,
     });
-    if (!closed) return null;
-    if (closing.state !== "done") return {};
-    return {
-      ...spec.counts(closing.result),
-      ...(spec.afterDone ? await spec.afterDone(tx, closed, closing.result) : {}),
-    };
+    if (!row) return null;
+    if (closing.state !== "done") return { closing, extra: {} as Json, after: null };
+    const after = spec.afterDone ? await spec.afterDone(tx, row, closing.result) : null;
+    const extra: Json = { ...spec.counts(closing.result), ...(after ?? {}) };
+    return { closing, extra, after };
   });
 
-  if (extra === null) {
+  if (closed === null) {
     // Nothing was closed: either nobody made that request, or it already ended.
     const existing = await findFaqAiRequest(getDb(), result.organization_id, result.request_id);
     const outcome: AiResultOutcome =
@@ -1049,9 +1498,10 @@ async function applyWith<R>(
       { ...ids, status: result.status, outcome },
       "faq ai: a result arrived for a request that does not await one; nothing changed",
     );
-    return outcome;
+    return { outcome, after: null };
   }
 
+  const { closing, extra, after } = closed;
   const fields: Json = { ...ids, state: closing.state };
   if (closing.state === "failed") fields["error_code"] = closing.errorCode;
   if (usage !== null) {
@@ -1066,7 +1516,7 @@ async function applyWith<R>(
   } else {
     logger().info({ ...fields, ...extra }, "faq ai: a request ended");
   }
-  return "applied";
+  return { outcome: "applied", after };
 }
 
 /**
@@ -1103,7 +1553,19 @@ async function applyWith<R>(
  * each question enters it, unless its text already exists, its item is no
  * longer the organization's or the set is full. Of the result the row keeps
  * the counts (`written`, `inserted`, `skipped`, `dropped`), never a
- * question. A generation that failed adds nothing.
+ * question. A generation that failed adds nothing. One that inserted at
+ * least one question is followed, after its transaction committed, by a full
+ * round over the organization's set, by the system (`startGeneratorRound`):
+ * the new questions are measured without anyone asking. A round that cannot
+ * be started is logged, and the generation stays applied.
+ *
+ * A round that was done is checked against its round before the request is
+ * closed (`checkEvaluationResult`: one entry per question it was asked with,
+ * none twice, and a full round evaluates them all) and then applied in the
+ * same transaction (`applyEvaluationResult`). A result that does not agree,
+ * as one that does not fit the contract, closes the request as `failed`
+ * with `internal` and writes nothing else. Of the result the row keeps
+ * counts, never an answer nor a sentence of the judge.
  *
  * An unexpected error (the database is down) is thrown, with nothing half
  * applied: the queue tries the result again.
@@ -1128,16 +1590,24 @@ export async function applyAiResult(result: KnowledgeResult): Promise<AiResultOu
   // A kind added to `FAQ_AI_KINDS` without its case here does not compile.
   switch (kind) {
     case "suggest_answer":
-      return applyWith(kind, AI_KINDS.suggest_answer, result);
+      return (await applyWith(kind, AI_KINDS.suggest_answer, result)).outcome;
     case "validate":
-      return applyWith(kind, AI_KINDS.validate, result);
+      return (await applyWith(kind, AI_KINDS.validate, result)).outcome;
     case "triage": {
-      const outcome = await applyWith(kind, AI_KINDS.triage, result);
+      const { outcome } = await applyWith(kind, AI_KINDS.triage, result);
       if (outcome === "applied") await startNextTriage(result.organization_id);
       return outcome;
     }
-    case "generate_questions":
-      return applyWith(kind, AI_KINDS.generate_questions, result);
+    case "generate_questions": {
+      const { outcome, after } = await applyWith(kind, AI_KINDS.generate_questions, result);
+      // The transaction committed: the questions that entered the set are measured.
+      if (after !== null && after.inserted >= 1) {
+        await startRoundAfterGeneration(result.organization_id);
+      }
+      return outcome;
+    }
+    case "evaluation":
+      return (await applyWith(kind, AI_KINDS.evaluation, result)).outcome;
   }
 }
 
@@ -1163,7 +1633,7 @@ export async function closeOverdueAiRequests(now: Date): Promise<number> {
         {
           request_id: row.id,
           organization_id: row.organization_id,
-          kind: `ai.${row.kind}`,
+          kind: wireOfKind(row.kind),
           state: "failed",
           error_code: "timeout" satisfies FaqAiErrorCode,
         },

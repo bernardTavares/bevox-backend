@@ -20,6 +20,11 @@
  *    the filters of the list, the two refusals of a question and the two of a
  *    generation, the staff forms with their reason, and what the summary and
  *    a request say of them;
+ *  - the rounds of the evaluation: the three routes on both sides, asking for
+ *    one with no reason from the staff and its refusals, the filter of the
+ *    list, what the read of one takes, a round and its results, the
+ *    confidence of an item with its filter, and what the summary says of the
+ *    rounds;
  *  - compile time: the zod wire formats of src/modules/faq/schemas.ts and the
  *    contract's components describe the same types.
  *
@@ -33,6 +38,7 @@ import { describe, expect, it } from "vitest";
 import type { z } from "zod";
 
 import type {
+  AiEvaluateResultEntry,
   AiSuggestAnswerResult,
   AiValidateResult,
   KnowledgeIndexErrorCode,
@@ -42,15 +48,20 @@ import type {
 import type {
   FaqEvaluationExpect,
   FaqEvaluationExpectation,
+  FaqEvaluationHandoffCause,
+  FaqEvaluationMode,
   FaqEvaluationOrigin,
   FaqEvaluationOutcome,
   FaqEvaluationResultFilter,
+  FaqEvaluationTrigger,
+  FaqItemConfidence,
 } from "@/modules/faq/evaluation-policy.js";
 import type { FaqGenerationApplied } from "@/modules/faq/evaluation-questions.js";
 import type {
   FaqAiAskedKind,
   FaqAiErrorCode,
   FaqAiState,
+  FaqAuthorType,
   FaqIndexError,
   FaqIndexState,
   FaqListSort,
@@ -70,15 +81,24 @@ import type {
   faqBulkSchema,
   FaqCategoriesSchema,
   faqEvaluationGenerateSchema,
+  FaqEvaluationLastFullRunSchema,
   FaqEvaluationLastResultSchema,
   faqEvaluationQuestionCreateSchema,
   faqEvaluationQuestionListQuerySchema,
   FaqEvaluationQuestionPageSchema,
   faqEvaluationQuestionPatchSchema,
   FaqEvaluationQuestionSchema,
+  FaqEvaluationResultSchema,
+  FaqEvaluationRunDetailSchema,
+  faqEvaluationRunListQuerySchema,
+  FaqEvaluationRunPageSchema,
+  faqEvaluationRunQuerySchema,
+  faqEvaluationRunRequestSchema,
+  FaqEvaluationRunSchema,
   FaqEvaluationSummarySchema,
   faqImportSchema,
   FaqImportResultSchema,
+  FaqItemConfidenceSchema,
   faqItemCreateSchema,
   FaqItemIndexSchema,
   FaqItemPageSchema,
@@ -147,13 +167,16 @@ const isAiPost = (route: FaqRoute) => route.method === "POST" && AI_POSTS.includ
 
 /** The generation of test questions: taken now, answered later, with the staff's reason. */
 const GENERATE = "/evaluation/questions/generate";
+/** The rounds of the evaluation: asking for one is taken now and answered later, with no reason from the staff. */
+const RUNS = "/evaluation/runs";
 /** The two creations: an item, and a test question. */
 const CREATIONS = ["/items", "/evaluation/questions"];
 
 /** The success status of a route: 201 for a creation, 202 for a request that calls a model, 200 otherwise. */
 const successOf = (route: FaqRoute) => {
   if (route.method === "POST" && CREATIONS.includes(route.path)) return "201";
-  return isAiPost(route) || (route.method === "POST" && route.path === GENERATE) ? "202" : "200";
+  if (route.method !== "POST") return "200";
+  return isAiPost(route) || route.path === GENERATE || route.path === RUNS ? "202" : "200";
 };
 
 /** Every route the staff has: the table, and what only the staff has. */
@@ -165,15 +188,20 @@ const sides = [
 ] as const;
 
 describe("openapi contract — FAQ routes", () => {
-  it("has the twenty-three routes to check, and the one only the staff has", () => {
-    expect(FAQ_ROUTES).toHaveLength(23);
+  it("has the twenty-six routes to check, and the one only the staff has", () => {
+    expect(FAQ_ROUTES).toHaveLength(26);
     expect(FAQ_STAFF_ROUTES.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /resync-all"]);
     expect(FAQ_ROUTES.filter(isAiPost)).toHaveLength(2);
-    // The three that answer 202: the two of a person who edits, and the generation.
+    // The four that answer 202: the two of a person who edits, the generation, and a round.
     expect(FAQ_ROUTES.filter((r) => successOf(r) === "202").map((r) => r.path)).toEqual([
       ...AI_POSTS,
       GENERATE,
+      RUNS,
     ]);
+    // The writes that ask a staff member for no reason: the two of a person who edits, and a round.
+    expect(
+      FAQ_ROUTES.filter((r) => r.staffReason === false).map((r) => `${r.method} ${r.path}`),
+    ).toEqual([...AI_POSTS.map((path) => `POST ${path}`), `POST ${RUNS}`]);
     expect(FAQ_ROUTES.filter((r) => successOf(r) === "201").map((r) => r.path)).toEqual(CREATIONS);
   });
 
@@ -335,6 +363,13 @@ describe("openapi contract — FAQ routes", () => {
       "FaqStaffEvaluationQuestionCreate",
       "FaqStaffEvaluationQuestionPatch",
       "FaqStaffEvaluationGenerateRequest",
+      "FaqItemConfidence",
+      "FaqEvaluationLastFullRun",
+      "FaqEvaluationRunRequest",
+      "FaqEvaluationRun",
+      "FaqEvaluationRunPage",
+      "FaqEvaluationResult",
+      "FaqEvaluationRunDetail",
     ]) {
       expect(yaml, name).toMatch(new RegExp(`^ {4}${name}:\\s*$`, "m"));
     }
@@ -686,18 +721,251 @@ describe("openapi contract — FAQ routes", () => {
     );
   });
 
-  it("the summary says of the evaluation how many questions are in use, and the least and the most", () => {
+  it("the summary says of the evaluation its questions, their last results, its last full round and what is on its way", () => {
     const summary = componentBlock("FaqSummary");
     expect(summary).toMatch(/^ {8}- evaluation$/m);
     expect(summary).toMatch(
       /^ {8}evaluation:\n {10}\$ref: "#\/components\/schemas\/FaqEvaluationSummary"$/m,
     );
     const evaluation = componentBlock("FaqEvaluationSummary");
-    expect(evaluation).toMatch(
-      /^ {6}required: \[active_questions, min_questions, max_questions\]$/m,
-    );
+    for (const field of [
+      "active_questions",
+      "min_questions",
+      "max_questions",
+      "measured",
+      "passed",
+      "results_current",
+      "results_run_id",
+      "last_full_run",
+      "queued_full_run_id",
+      "queued_generation_id",
+    ]) {
+      expect(evaluation, field).toMatch(new RegExp(`^ {8}- ${field}$`, "m"));
+      expect(evaluation, field).toMatch(new RegExp(`^ {8}${field}:`, "m"));
+    }
     expect(evaluation).toMatch(/^ {6}additionalProperties: false$/m);
     expect(evaluation).toMatch(/^ {8}active_questions: \{ type: integer, minimum: 0 \}$/m);
+    for (const field of ["measured", "passed"]) {
+      expect(evaluation, field).toMatch(
+        new RegExp(`^ {8}${field}: \\{ type: integer, minimum: 0 \\}$`, "m"),
+      );
+    }
+    // Neither current nor not while no round's results are held.
+    expect(evaluation).toMatch(/^ {8}results_current:\n {10}type: \[boolean, "null"\]$/m);
+    for (const field of ["results_run_id", "queued_full_run_id", "queued_generation_id"]) {
+      expect(evaluation, field).toMatch(
+        new RegExp(`^ {8}${field}:\\n {10}type: \\[string, "null"\\]\\n {10}format: uuid$`, "m"),
+      );
+    }
+    expect(evaluation).toContain('$ref: "#/components/schemas/FaqEvaluationLastFullRun"');
+    expect(evaluation).toMatch(/^ {8}last_full_run:[\s\S]*- type: "null"/m);
+    const last = componentBlock("FaqEvaluationLastFullRun");
+    expect(last).toMatch(/^ {6}required: \[id, completed_at, passed, measured\]$/m);
+    expect(last).toMatch(/^ {6}additionalProperties: false$/m);
+  });
+
+  // ----- The rounds of the evaluation -----
+
+  const RUN = "/evaluation/runs/{run_id}";
+
+  it("asking for a round answers 202 with the round on both sides, and declares its refusals", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${RUNS}`, "POST") ?? "";
+      expect(answerBlock(operation, "202") ?? "", prefix).toContain(
+        '$ref: "#/components/schemas/FaqEvaluationRun"',
+      );
+      // Read as a round, never as a request.
+      expect(answerBlock(operation, "202") ?? "", prefix).toContain("evaluation/runs/{run_id}");
+      const conflict = answerBlock(operation, "409") ?? "";
+      expect(conflict, prefix).toContain("FAQ_INVALID_STATE");
+      for (const reason of ["evaluation_running", "no_questions", "agent_config_invalid"]) {
+        expect(conflict, `${prefix} ${reason}`).toContain(`\`${reason}\``);
+      }
+      const limited = answerBlock(operation, "429") ?? "";
+      expect(limited, prefix).toContain("RATE_LIMITED");
+      expect(limited, prefix).toContain("FAQ_AI_EVALUATION_FULL_PER_DAY");
+      expect(limited, prefix).toContain("`faq-ai-evaluation`");
+      expect(limited, prefix).toContain("retry_after_seconds");
+      expect(limited, prefix).toMatch(/^ {10}headers:\n {12}Retry-After:/m);
+      expect(answerBlock(operation, "503") ?? "", prefix).toContain("FAQ_AI_DISABLED");
+      const down = answerBlock(operation, "502") ?? "";
+      expect(down, prefix).toContain("UPSTREAM_UNAVAILABLE");
+      expect(down, prefix).toContain("not_queued");
+      // Not a write to an item, and not recorded in the audit trail.
+      expect(operation, prefix).not.toContain("FAQ_VERSION_CONFLICT");
+      expect(operation, prefix).toContain("no audit event");
+    }
+  });
+
+  it("a round takes the same body on both sides, with no field: the staff gives no reason", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${RUNS}`, "POST") ?? "";
+      const body = operation.slice(
+        operation.indexOf("requestBody:"),
+        operation.indexOf("      responses:"),
+      );
+      expect(body, prefix).toContain('$ref: "#/components/schemas/FaqEvaluationRunRequest"');
+      expect(body, prefix).not.toContain("FaqStaff");
+      // No field: the body may be absent.
+      expect(operation, prefix).toMatch(/^ {6}requestBody:\n {8}required: false$/m);
+    }
+    expect(operationBlock(`${STAFF_PREFIX}${RUNS}`, "POST") ?? "").toContain(
+      "the body carries no `reason`",
+    );
+    const component = componentBlock("FaqEvaluationRunRequest");
+    expect(component).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(component).not.toMatch(/^ {6}properties:/m);
+    expect(component).not.toMatch(/^ {8}reason:/m);
+  });
+
+  it("the list of rounds takes the mode and the page on both sides", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${RUNS}`, "GET") ?? "";
+      expect(operation, prefix).toMatch(
+        /^ {8}- name: mode\n {10}in: query\n {10}required: false\n {10}description: .*\n {10}schema:\n {12}type: string\n {12}enum: \[full, review\]$/m,
+      );
+      for (const name of ["page", "per_page"]) {
+        expect(operation, `${prefix} ${name}`).toMatch(new RegExp(`^ {8}- name: ${name}$`, "m"));
+      }
+      expect(answerBlock(operation, "200") ?? "", prefix).toContain(
+        '$ref: "#/components/schemas/FaqEvaluationRunPage"',
+      );
+      expect(operation, prefix).toContain("the newest first");
+    }
+  });
+
+  it("the read of a round takes `changed`, and answers the same 404 for an id that is no UUID", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${RUN}`, "GET") ?? "";
+      expect(operation, prefix).toContain('$ref: "#/components/parameters/FaqEvaluationRunId"');
+      expect(operation, prefix).toMatch(
+        /^ {8}- name: changed\n {10}in: query\n {10}required: false\n {10}description: \|\n(?: {12}.*\n)+ {10}schema: \{ type: boolean, default: false \}$/m,
+      );
+      expect(answerBlock(operation, "200") ?? "", prefix).toContain(
+        '$ref: "#/components/schemas/FaqEvaluationRunDetail"',
+      );
+      const missing = answerBlock(operation, "404") ?? "";
+      expect(missing, prefix).toContain("NOT_FOUND");
+      expect(missing, prefix).toContain("`run_id` is no UUID");
+      expect(operation, prefix).toContain("empty until the round is");
+    }
+    // The parameter does not ask for a UUID: one that is none answers 404, not 400.
+    const start = yamlLines.findIndex((line) => line === "    FaqEvaluationRunId:");
+    const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
+    const parameter = yamlLines.slice(start, end).join("\n");
+    expect(start).toBeGreaterThan(-1);
+    expect(parameter).toContain("name: run_id");
+    expect(parameter).not.toContain("format: uuid");
+  });
+
+  it("a round shows where it stands, who asked, its content version and its totals, and never a text", () => {
+    const component = componentBlock("FaqEvaluationRun");
+    for (const field of [
+      "id",
+      "organization_id",
+      "mode",
+      "trigger",
+      "state",
+      "error",
+      "requested_by",
+      "content_version",
+      "content_current",
+      "question_count",
+      "evaluated_count",
+      "passed_before",
+      "measured_before",
+      "passed_after",
+      "measured_after",
+      "worsened_count",
+      "profile",
+      "answer_model",
+      "judge_model",
+      "usage",
+      "created_at",
+      "deadline_at",
+      "finished_at",
+    ]) {
+      expect(component, field).toMatch(new RegExp(`^ {8}- ${field}$`, "m"));
+      expect(component, field).toMatch(new RegExp(`^ {8}${field}:`, "m"));
+    }
+    expect(component).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(component).toMatch(/^ {8}mode:\n {10}type: string\n {10}enum: \[full, review\]$/m);
+    expect(component).toMatch(
+      /^ {8}trigger:\n {10}type: string\n {10}enum: \[requested, generator, submit\]$/m,
+    );
+    expect(component).toMatch(
+      /^ {8}state:\n {10}type: string\n {10}enum: \[queued, done, failed\]$/m,
+    );
+    expect(component).toContain('$ref: "#/components/schemas/FaqAiUsage"');
+    // The totals are null until the result is applied.
+    for (const field of ["evaluated_count", "passed_after", "measured_after", "worsened_count"]) {
+      expect(component, field).toMatch(
+        new RegExp(`^ {8}${field}: \\{ type: \\[integer, "null"\\], minimum: 0 \\}$`, "m"),
+      );
+    }
+    // No answer and no sentence of the judge: those are in the results.
+    expect(component).not.toMatch(/^ {8}(answer|reason|results):/m);
+  });
+
+  it("a result shows the question as it is now, what was expected, and what the AI did", () => {
+    const component = componentBlock("FaqEvaluationResult");
+    for (const field of [
+      "question_id",
+      "question",
+      "expect",
+      "passed_before",
+      "evaluated",
+      "outcome",
+      "handoff_cause",
+      "passed",
+      "judged",
+      "reason",
+      "answer",
+      "retrieved_item_ids",
+      "reference_retrieved",
+      "best_score",
+    ]) {
+      expect(component, field).toMatch(new RegExp(`^ {8}- ${field}$`, "m"));
+      expect(component, field).toMatch(new RegExp(`^ {8}${field}:`, "m"));
+    }
+    expect(component).toMatch(/^ {10}required: \[text, expectation, item_id, active\]$/m);
+    expect(component.match(/additionalProperties: false/g)).toHaveLength(2);
+    expect(component).toMatch(/^ {8}expect:\n {10}type: string\n {10}enum: \[answer, handoff\]$/m);
+    expect(component).toMatch(
+      /^ {8}handoff_cause:\n {10}type: \[string, "null"\]\n {10}enum: \[no_match, sensitive, null\]$/m,
+    );
+    const detail = componentBlock("FaqEvaluationRunDetail");
+    expect(detail).toMatch(/^ {6}required: \[run, results\]$/m);
+    expect(detail).toContain('$ref: "#/components/schemas/FaqEvaluationRun"');
+    expect(detail).toContain('$ref: "#/components/schemas/FaqEvaluationResult"');
+  });
+
+  it("an item and a line of the list show their confidence, or null", () => {
+    for (const name of ["FaqItem", "FaqItemSummary"]) {
+      const component = componentBlock(name);
+      expect(component, name).toMatch(/^ {8}- confidence$/m);
+      expect(component, name).toContain('$ref: "#/components/schemas/FaqItemConfidence"');
+      expect(component, name).toMatch(/^ {8}confidence:[\s\S]*- type: "null"/m);
+    }
+    const confidence = componentBlock("FaqItemConfidence");
+    expect(confidence).toMatch(/^ {6}required: \[passed, measured, rate\]$/m);
+    expect(confidence).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(confidence).toMatch(/^ {8}rate: \{ type: number, minimum: 0, maximum: 1 \}$/m);
+    // A confidence there is has at least one question measured.
+    expect(confidence).toMatch(/^ {8}measured: \{ type: integer, minimum: 1 \}$/m);
+    expect(confidence).toContain("four decimal");
+  });
+
+  it("the list takes confidence_below on both sides: a percentage from 1 to 100", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}/items`, "GET") ?? "";
+      expect(operation, prefix).toMatch(
+        /^ {8}- name: confidence_below\n {10}in: query\n {10}required: false\n {10}description: \|\n(?: {12}.*\n)+ {10}schema: \{ type: integer, minimum: 1, maximum: 100 \}$/m,
+      );
+      // An item with no confidence is left out, and the filter combines with the others.
+      expect(operation, prefix).toContain("is left out");
+      expect(operation, prefix).toContain("combines with the other filters");
+    }
   });
 
   it("documents knowledge_gaps as an optional field of the /complete callback", () => {
@@ -758,6 +1026,28 @@ describe("openapi contract — FAQ routes", () => {
     expect(types).toContain('expects_now: "answer" | "handoff";');
     expect(types).toContain('kind: "suggest_answer" | "validate" | "generate_questions";');
     expect(types).toContain('result?: "passed" | "failed" | "unmeasured";');
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      expect(types).toContain(`"${prefix}/evaluation/runs"`);
+      expect(types).toContain(`"${prefix}/evaluation/runs/{run_id}"`);
+    }
+    for (const name of [
+      "FaqItemConfidence",
+      "FaqEvaluationLastFullRun",
+      "FaqEvaluationRunRequest",
+      "FaqEvaluationRun",
+      "FaqEvaluationRunPage",
+      "FaqEvaluationResult",
+      "FaqEvaluationRunDetail",
+    ]) {
+      expect(types, name).toContain(`${name}: `);
+    }
+    expect(types).toContain('mode: "full" | "review";');
+    expect(types).toContain('trigger: "requested" | "generator" | "submit";');
+    expect(types).toContain("content_current: boolean;");
+    expect(types).toContain("results_current: boolean | null;");
+    expect(types).toContain("confidence_below?: number;");
+    expect(types).toContain('confidence: components["schemas"]["FaqItemConfidence"] | null;');
+    expect(types).toContain("changed?: boolean;");
   });
 });
 
@@ -809,6 +1099,25 @@ type StaffQuestionQuery = NonNullable<
 type QuestionFilters = z.output<typeof faqEvaluationQuestionListQuerySchema>;
 type QuestionCreateInput = z.input<typeof faqEvaluationQuestionCreateSchema>;
 type QuestionPatchInput = z.input<typeof faqEvaluationQuestionPatchSchema>;
+
+/** The query of the list of items as the service receives it: a number of the query string is read as one. */
+type ItemFilters = z.output<typeof faqListQuerySchema>;
+/** The query of the list of rounds as the contract declares it, on both sides. */
+type OrganizationRunListQuery = NonNullable<
+  paths["/api/v1/organizations/{organization_id}/faq/evaluation/runs"]["get"]["parameters"]["query"]
+>;
+type StaffRunListQuery = NonNullable<
+  paths["/api/v1/staff/organizations/{organization_id}/faq/evaluation/runs"]["get"]["parameters"]["query"]
+>;
+/** What the read of one round takes from the query, on both sides. */
+type OrganizationRunQuery = NonNullable<
+  paths["/api/v1/organizations/{organization_id}/faq/evaluation/runs/{run_id}"]["get"]["parameters"]["query"]
+>;
+type StaffRunQuery = NonNullable<
+  paths["/api/v1/staff/organizations/{organization_id}/faq/evaluation/runs/{run_id}"]["get"]["parameters"]["query"]
+>;
+/** What the harness says of one question, without the id: what a result of a round shows of it. */
+type HarnessEntry = Omit<AiEvaluateResultEntry, "question_id">;
 
 // Whole formats: a field added, removed, renamed, retyped or made nullable on
 // one side only breaks the build.
@@ -875,8 +1184,8 @@ export type FaqContractAssertions = [
   Expect<Same<Api["FaqVersionValidation"]["state"], FaqValidationState>>,
 
   // The query of the list, on both sides: the filters and the order.
-  Expect<Same<ListFilters<OrganizationListQuery>, ListFilters<z.input<typeof faqListQuerySchema>>>>,
-  Expect<Same<ListFilters<StaffListQuery>, ListFilters<z.input<typeof faqListQuerySchema>>>>,
+  Expect<Same<ListFilters<OrganizationListQuery>, ItemFilters>>,
+  Expect<Same<ListFilters<StaffListQuery>, ItemFilters>>,
   Expect<Same<NonNullable<OrganizationListQuery["sort"]>, FaqListSort>>,
   // What the harness answers is what the routes show: a result the contract
   // of the harness accepts fits the backend's own format, field by field.
@@ -913,4 +1222,39 @@ export type FaqContractAssertions = [
   Expect<Same<Api["FaqEvaluationQuestion"]["expects_now"], FaqEvaluationExpect>>,
   Expect<Same<Api["FaqEvaluationLastResult"]["outcome"], FaqEvaluationOutcome>>,
   Expect<Same<NonNullable<OrganizationQuestionQuery["result"]>, FaqEvaluationResultFilter>>,
+
+  // The rounds of the evaluation: the answers.
+  Expect<Same<Api["FaqEvaluationRun"], z.infer<typeof FaqEvaluationRunSchema>>>,
+  Expect<Same<Api["FaqEvaluationRunPage"], z.infer<typeof FaqEvaluationRunPageSchema>>>,
+  Expect<Same<Api["FaqEvaluationResult"], z.infer<typeof FaqEvaluationResultSchema>>>,
+  Expect<Same<Api["FaqEvaluationRunDetail"], z.infer<typeof FaqEvaluationRunDetailSchema>>>,
+  Expect<Same<Api["FaqEvaluationLastFullRun"], z.infer<typeof FaqEvaluationLastFullRunSchema>>>,
+  // The confidence of an item, as an answer shows it and as the rules compute it.
+  Expect<Same<Api["FaqItemConfidence"], z.infer<typeof FaqItemConfidenceSchema>>>,
+  Expect<Same<Api["FaqItemConfidence"], FaqItemConfidence>>,
+  Expect<Same<Api["FaqItem"]["confidence"], Api["FaqItemSummary"]["confidence"]>>,
+  // Asking for a round: a body with no field, the same for the organization and for the staff.
+  Expect<Same<Api["FaqEvaluationRunRequest"], z.input<typeof faqEvaluationRunRequestSchema>>>,
+  Expect<Same<Api["FaqEvaluationRunRequest"], Record<string, never>>>,
+  // The filter of the list of rounds and what the read of one takes, on both sides.
+  Expect<
+    Same<ListFilters<OrganizationRunListQuery>, z.output<typeof faqEvaluationRunListQuerySchema>>
+  >,
+  Expect<Same<ListFilters<StaffRunListQuery>, z.output<typeof faqEvaluationRunListQuerySchema>>>,
+  Expect<Same<OrganizationRunQuery, z.output<typeof faqEvaluationRunQuerySchema>>>,
+  Expect<Same<StaffRunQuery, z.output<typeof faqEvaluationRunQuerySchema>>>,
+  // What the module's rules name is what a round and a result can show.
+  Expect<Same<Api["FaqEvaluationRun"]["mode"], FaqEvaluationMode>>,
+  Expect<Same<NonNullable<OrganizationRunListQuery["mode"]>, FaqEvaluationMode>>,
+  Expect<Same<Api["FaqEvaluationRun"]["trigger"], FaqEvaluationTrigger>>,
+  Expect<Same<Api["FaqEvaluationRun"]["state"], FaqAiState>>,
+  Expect<Same<NonNullable<Api["FaqEvaluationRun"]["error"]>, FaqAiErrorCode>>,
+  Expect<Same<Api["FaqEvaluationRun"]["requested_by"]["type"], FaqAuthorType>>,
+  Expect<Same<Api["FaqEvaluationRun"]["usage"], Api["FaqAiRequest"]["usage"]>>,
+  Expect<Same<Api["FaqEvaluationResult"]["expect"], FaqEvaluationExpect>>,
+  Expect<Same<NonNullable<Api["FaqEvaluationResult"]["outcome"]>, FaqEvaluationOutcome>>,
+  Expect<Same<NonNullable<Api["FaqEvaluationResult"]["handoff_cause"]>, FaqEvaluationHandoffCause>>,
+  Expect<Same<Api["FaqEvaluationResult"]["question"]["expectation"], FaqEvaluationExpectation>>,
+  // What the harness says of a question is what a result shows of it, field by field.
+  Expect<HarnessEntry extends Pick<Api["FaqEvaluationResult"], keyof HarnessEntry> ? true : false>,
 ];

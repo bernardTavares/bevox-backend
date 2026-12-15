@@ -23,11 +23,22 @@
  * The test questions can be written by the AI (`ai.generate_questions`).
  * What a generation asks for is decided here (`planGeneration`), from how
  * many questions the organization has and what each item already has.
+ *
+ * A round (`ai.evaluate`) is `full`, over what is published, or a `review`,
+ * with pending changes laid over it. What a round asks of a question
+ * (`roundQuestionOf`), when its result does not agree with it
+ * (`roundResultFault`) and its totals (`roundTotals`) are decided here; so
+ * are the confidence of an item (`itemConfidence`), from the last results of
+ * the questions that refer to it, and whether those last results are of what
+ * is published now (`resultsCurrent`).
  */
 
 import {
   KNOWLEDGE_EVALUATE_EXPECTATIONS,
+  KNOWLEDGE_EVALUATE_HANDOFF_CAUSES,
+  KNOWLEDGE_EVALUATE_MODES,
   KNOWLEDGE_EVALUATE_OUTCOMES,
+  KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH,
   KNOWLEDGE_GENERATE_ITEM_EXISTING_MAX_ITEMS,
   KNOWLEDGE_GENERATE_ITEM_WANT_MAX,
   KNOWLEDGE_GENERATE_ITEM_WANT_MIN,
@@ -37,6 +48,8 @@ import {
   KNOWLEDGE_GENERATE_WANT_TOTAL_MAX,
 } from "@/integration/knowledge-messages.schema.js";
 import { errors } from "@/shared/errors.js";
+
+import { cutText } from "./policy.js";
 
 /** What the AI's answer to a test question is held against. */
 export type FaqEvaluationExpectation = "item" | "text" | "handoff";
@@ -68,6 +81,31 @@ export const FAQ_EVALUATION_EXPECTS: readonly FaqEvaluationExpect[] = [
 export type FaqEvaluationOutcome = (typeof KNOWLEDGE_EVALUATE_OUTCOMES)[number];
 export const FAQ_EVALUATION_OUTCOMES: readonly FaqEvaluationOutcome[] = [
   ...KNOWLEDGE_EVALUATE_OUTCOMES,
+];
+
+/** Why the AI handed a test question to a person: the search found nothing, or a sensitive item. */
+export type FaqEvaluationHandoffCause = (typeof KNOWLEDGE_EVALUATE_HANDOFF_CAUSES)[number];
+export const FAQ_EVALUATION_HANDOFF_CAUSES: readonly FaqEvaluationHandoffCause[] = [
+  ...KNOWLEDGE_EVALUATE_HANDOFF_CAUSES,
+];
+
+/**
+ * What a round reads: what is published (`full`), or that with pending
+ * changes laid over it (`review`).
+ */
+export type FaqEvaluationMode = (typeof KNOWLEDGE_EVALUATE_MODES)[number];
+export const FAQ_EVALUATION_MODES: readonly FaqEvaluationMode[] = [...KNOWLEDGE_EVALUATE_MODES];
+
+/**
+ * What made a round run: a person asked for it (`requested`), a generation
+ * of test questions added some (`generator`), or a change was sent to review
+ * (`submit`).
+ */
+export type FaqEvaluationTrigger = "requested" | "generator" | "submit";
+export const FAQ_EVALUATION_TRIGGERS: readonly FaqEvaluationTrigger[] = [
+  "requested",
+  "generator",
+  "submit",
 ];
 
 /**
@@ -373,4 +411,179 @@ export function planGeneration(input: FaqGenerationPlanInput): FaqGenerationPlan
     offBase: { want: offBase, existing: offBaseExisting },
     total: items.reduce((sum, item) => sum + item.want, offBase),
   };
+}
+
+// ----- A round -----
+
+/**
+ * What a round asks of one question: the question, what is expected of the
+ * AI for it and the text its answer is judged against, the item it refers
+ * to, and the question's last result when the round is asked for.
+ */
+export interface FaqRoundQuestion {
+  question_id: string;
+  text: string;
+  expect: FaqEvaluationExpect;
+  /** The text an expected answer is judged against; null when a handoff is expected. */
+  reference: string | null;
+  /** The item the question refers to, also when a handoff is expected of it; null when it refers to none. */
+  item_id: string | null;
+  /** Whether the question passed in its last result; null when it has none. */
+  passed_before: boolean | null;
+}
+
+/**
+ * What a round asks of a question, from the question and from the item it
+ * refers to in the state being evaluated (`questionExpects`). The reference
+ * is cut to the length the contract takes.
+ */
+export function roundQuestionOf(
+  question: {
+    id: string;
+    text: string;
+    expectation: FaqEvaluationExpectation;
+    expected_text: string | null;
+    item_id: string | null;
+    last_passed: boolean | null;
+  },
+  item: FaqEvaluatedItem | null,
+): FaqRoundQuestion {
+  const expected = questionExpects(question, item);
+  return {
+    question_id: question.id,
+    text: question.text,
+    expect: expected.expect,
+    reference:
+      expected.reference === null
+        ? null
+        : cutText(expected.reference, KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH),
+    item_id: question.item_id,
+    passed_before: question.last_passed,
+  };
+}
+
+/**
+ * Where the result of a round does not agree with its round, or null when it
+ * does. The result has one entry for each question the round was asked with,
+ * no question twice (two ids that differ only in the case of their letters
+ * are the same question), and a full round evaluates every one of them: only
+ * a review round may leave a question as it was. `issue` is a short code and
+ * `field` a path: never a value.
+ */
+export function roundResultFault(
+  round: { mode: FaqEvaluationMode; questionCount: number },
+  entries: ReadonlyArray<{ question_id: string; evaluated: boolean }>,
+): { issue: string; field: string } | null {
+  if (entries.length !== round.questionCount) return { issue: "question_count", field: "results" };
+  const seen = new Set<string>();
+  for (const [index, entry] of entries.entries()) {
+    const id = entry.question_id.toLowerCase();
+    if (seen.has(id)) return { issue: "repeated_question", field: `results.${index}.question_id` };
+    seen.add(id);
+    if (round.mode === "full" && !entry.evaluated) {
+      return { issue: "not_evaluated", field: `results.${index}.evaluated` };
+    }
+  }
+  return null;
+}
+
+/**
+ * One question of a round, as its totals count it: whether it passed before
+ * the round, whether the round evaluated it, and whether it passed then. The
+ * last two are null until the result is written on the row.
+ */
+export interface FaqRoundRow {
+  passed_before: boolean | null;
+  evaluated: boolean | null;
+  passed: boolean | null;
+}
+
+/** What a round adds up to, once its result is applied. */
+export interface FaqRoundTotals {
+  /** The questions the round evaluated. */
+  evaluated_count: number;
+  /** Of the questions that had a result before the round, how many passed, and how many there were. */
+  passed_before: number;
+  measured_before: number;
+  /** The same after the round: a question it did not evaluate counts as it was before. */
+  passed_after: number;
+  measured_after: number;
+  /** The questions that passed before the round and fail in it. */
+  worsened_count: number;
+}
+
+/** The totals of a round, from the rows of its questions. */
+export function roundTotals(rows: readonly FaqRoundRow[]): FaqRoundTotals {
+  const totals: FaqRoundTotals = {
+    evaluated_count: 0,
+    passed_before: 0,
+    measured_before: 0,
+    passed_after: 0,
+    measured_after: 0,
+    worsened_count: 0,
+  };
+  for (const row of rows) {
+    const evaluated = row.evaluated === true;
+    const after = evaluated ? row.passed : row.passed_before;
+    if (evaluated) totals.evaluated_count += 1;
+    if (row.passed_before !== null) totals.measured_before += 1;
+    if (row.passed_before === true) totals.passed_before += 1;
+    if (after !== null) totals.measured_after += 1;
+    if (after === true) totals.passed_after += 1;
+    if (evaluated && row.passed_before === true && row.passed === false) totals.worsened_count += 1;
+  }
+  return totals;
+}
+
+// ----- The confidence of an item -----
+
+/**
+ * How far an item can be trusted to be answered well: of the test questions
+ * in use that refer to it and have a last result (`measured`), how many
+ * passed, and the two as a rate from 0 to 1.
+ */
+export interface FaqItemConfidence {
+  passed: number;
+  measured: number;
+  rate: number;
+}
+
+/** A rate is rounded to this many decimal places. */
+export const FAQ_CONFIDENCE_RATE_DECIMALS = 4;
+
+/**
+ * The confidence of an item, or null when there is none to show: the item is
+ * archived, it has no published version (the AI answers nothing from it), or
+ * none of its questions in use was measured.
+ */
+export function itemConfidence(v: {
+  archived: boolean;
+  /** Whether the item has a published version. */
+  published: boolean;
+  measured: number;
+  passed: number;
+}): FaqItemConfidence | null {
+  if (v.archived || !v.published || v.measured <= 0) return null;
+  const scale = 10 ** FAQ_CONFIDENCE_RATE_DECIMALS;
+  return {
+    passed: v.passed,
+    measured: v.measured,
+    rate: Math.round((v.passed / v.measured) * scale) / scale,
+  };
+}
+
+// ----- Whether the last results are of what is published now -----
+
+/**
+ * Whether the last results of the questions are of what the organization has
+ * published now: null while no round's results are held; otherwise whether
+ * the content version those results correspond to is the current one.
+ */
+export function resultsCurrent(v: {
+  resultsRunId: string | null;
+  resultsContentVersion: number | null;
+  contentVersion: number;
+}): boolean | null {
+  if (v.resultsRunId === null) return null;
+  return v.resultsContentVersion === v.contentVersion;
 }

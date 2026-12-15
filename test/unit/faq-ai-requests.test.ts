@@ -21,7 +21,11 @@
  * test/unit/faq-triage.test.ts. The same goes for the generator's own part
  * (`evaluation-questions.ts`: what a generation asks for, the audit event of
  * whoever asked, and what a done result adds), checked in
- * test/unit/faq-evaluation-questions.test.ts.
+ * test/unit/faq-evaluation-questions.test.ts. And for the part of the
+ * evaluation rounds (`evaluation-runs.ts`): here a round only has nothing to
+ * ask, so that the round the system starts after a generation is seen to be
+ * tried, and when. The rounds themselves are in
+ * test/unit/faq-evaluation-runs.test.ts.
  *
  * All texts are invented. `MARKER` stands for content: it is in every
  * question, answer, instruction and result, and no request row, log line or
@@ -81,6 +85,8 @@ const h = vi.hoisted(() => ({
   /** The triage's own part (`triage.ts`). */
   takeNextTriage: vi.fn(),
   applyTriageOutcome: vi.fn(),
+  /** The rounds' own part (`evaluation-runs.ts`): what opening one is told. */
+  prepareEvaluationRound: vi.fn(),
   /** The organizations the sweep is told a triage can start for, and what it asked. */
   due: [] as string[],
   dueAsked: [] as unknown[],
@@ -94,6 +100,8 @@ const h = vi.hoisted(() => ({
     FAQ_AI_TRIAGE_MAX_ATTEMPTS: 2,
     FAQ_AI_GENERATE_PER_DAY: 5,
     FAQ_AI_GENERATE_TIMEOUT_SECONDS: 900,
+    FAQ_AI_EVALUATION_FULL_PER_DAY: 5,
+    FAQ_AI_EVALUATION_TIMEOUT_SECONDS: 1800,
   },
 }));
 
@@ -123,7 +131,21 @@ vi.mock("@/modules/faq/triage.js", () => ({
   applyTriageOutcome: (_tx: unknown, request: unknown, result: unknown) =>
     h.applyTriageOutcome(request, result),
 }));
+vi.mock("@/modules/faq/evaluation-runs.js", () => ({
+  prepareEvaluationRound: (_tx: unknown, organizationId: string, input: unknown) =>
+    h.prepareEvaluationRound(organizationId, input),
+  fullRoundQuestions: async () => [],
+  checkEvaluationResult: async () => null,
+  applyEvaluationResult: async () => {
+    throw new Error("no round is applied in this file");
+  },
+}));
 vi.mock("@/modules/orchestration/agent-profiles.js", () => ({
+  AgentProfilesError: class AgentProfilesError extends Error {},
+  getAgentDispatchConfig: async (organizationId: string) => {
+    h.events.push(`agent-config:${organizationId}`);
+    return { default_model: "example/model", system_prompt: h.instructions };
+  },
   readAgentInstructions: async (organizationId: string) => {
     h.events.push(`instructions:${organizationId}`);
     return h.instructions;
@@ -142,6 +164,7 @@ vi.mock("@/db/client.js", () => {
             published: view.published ? copy(view.published) : null,
             pending: view.pending ? copy(view.pending) : null,
             latest: copy(view.latest),
+            evaluation: { ...view.evaluation },
           },
         ]),
       );
@@ -525,7 +548,13 @@ function seedItem(
     : null;
   const latest = pending ?? published;
   if (!latest) throw new Error("an item needs a version");
-  const view: FaqItemView = { item, published, pending, latest };
+  const view: FaqItemView = {
+    item,
+    published,
+    pending,
+    latest,
+    evaluation: { measured: 0, passed: 0 },
+  };
   h.items.set(item.id, view);
   return view;
 }
@@ -745,6 +774,12 @@ beforeEach(() => {
       return applied;
     },
   );
+  h.prepareEvaluationRound.mockReset();
+  // Nothing to ask a round, unless a case says so.
+  h.prepareEvaluationRound.mockImplementation(async (organizationId: string) => {
+    h.events.push(`prepare-round:${organizationId}`);
+    return { ready: false, reason: "no_questions" };
+  });
   h.env.FAQ_AI_GENERATE_PER_DAY = 5;
   h.env.FAQ_AI_GENERATE_TIMEOUT_SECONDS = 900;
   h.env.FAQ_AI_ENABLED = true;
@@ -3512,9 +3547,78 @@ describe("applyAiResult, a generation", () => {
     });
     // The whole result is what the questions are applied with.
     expect(result).toEqual(generateResult);
-    expect(h.events).toEqual(["begin", "apply-generated", "commit"]);
+    expect(h.events.slice(0, 3)).toEqual(["begin", "apply-generated", "commit"]);
     expect(h.batchAdd).not.toHaveBeenCalled();
     expect(h.add).not.toHaveBeenCalled();
+  });
+
+  it("questions entered the set: a round over it is tried, by the system, after the commit", async () => {
+    const request = seedGeneration();
+
+    await applyAiResult(done("ai.generate_questions", request.id, generateResult));
+
+    // The agent configuration is read before the round's own transaction,
+    // which opens only once the generation's is committed.
+    expect(h.events).toEqual([
+      "begin",
+      "apply-generated",
+      "commit",
+      `agent-config:${ORG}`,
+      "begin",
+      "lock-organization",
+      `prepare-round:${ORG}`,
+      "commit",
+    ]);
+    expect(h.prepareEvaluationRound).toHaveBeenCalledTimes(1);
+    const [organizationId, input] = h.prepareEvaluationRound.mock.calls[0]! as [
+      string,
+      Record<string, unknown>,
+    ];
+    expect(organizationId).toBe(ORG);
+    expect(input).toMatchObject({ mode: "full", trigger: "generator", locale: "pt-BR" });
+    // Nothing to ask here: no request was opened for it, and nothing queued.
+    expect(h.requests.size).toBe(1);
+    expect(h.batchAdd).not.toHaveBeenCalled();
+  });
+
+  it("no question entered the set, or the generation did not end done: no round is tried", async () => {
+    h.applyGeneratedQuestions.mockImplementationOnce(async () => ({
+      written: 2,
+      inserted: 0,
+      skipped: 2,
+      dropped: 0,
+    }));
+    await applyAiResult(done("ai.generate_questions", seedGeneration().id, generateResult));
+    await applyAiResult(failed("ai.generate_questions", seedGeneration().id, "llm_failed"));
+    await applyAiResult(
+      done("ai.generate_questions", seedGeneration().id, { questions: "none", dropped: 0 }),
+    );
+    await applyAiResult(done("ai.generate_questions", UNKNOWN_ID, generateResult));
+
+    expect(h.prepareEvaluationRound).not.toHaveBeenCalled();
+    expect(h.events).not.toContain(`agent-config:${ORG}`);
+  });
+
+  it("a round that cannot be started leaves the generation applied, and says so in one line", async () => {
+    const request = seedGeneration();
+    h.prepareEvaluationRound.mockRejectedValueOnce(
+      new Error(`the database is not there ${MARKER}`),
+    );
+
+    expect(await applyAiResult(done("ai.generate_questions", request.id, generateResult))).toBe(
+      "applied",
+    );
+
+    expect(stored(request.id)).toMatchObject({ state: "done" });
+    const [level, fields] = h.log.mock.calls.at(-1)! as [string, Record<string, unknown>];
+    expect(level).toBe("error");
+    expect(fields).toEqual({
+      organization_id: ORG,
+      kind: "ai.evaluate",
+      trigger: "generator",
+      error: "Error",
+    });
+    expect(everythingLogged()).not.toContain(MARKER);
   });
 
   it("the request is closed with counts, never a question, before the questions are applied", async () => {
@@ -3554,7 +3658,8 @@ describe("applyAiResult, a generation", () => {
 
     await applyAiResult(done("ai.generate_questions", request.id, generateResult, { usage }));
 
-    expect(h.log).toHaveBeenCalledTimes(1);
+    // The generation's own line, then the one of the round that had nothing to ask.
+    expect(h.log).toHaveBeenCalledTimes(2);
     const [level, fields] = h.log.mock.calls[0]! as [string, Record<string, unknown>];
     expect(level).toBe("info");
     expect(fields).toEqual({
@@ -3569,6 +3674,11 @@ describe("applyAiResult, a generation", () => {
       skipped: 1,
       dropped: 1,
     });
+    expect(h.log.mock.calls[1]).toEqual([
+      "info",
+      { organization_id: ORG, kind: "ai.evaluate", trigger: "generator", reason: "no_questions" },
+      "faq evaluation: the round after a generation was not started",
+    ]);
     expect(everythingLogged()).not.toContain(MARKER);
     expect(everythingLogged()).not.toContain("gift cards");
   });

@@ -34,6 +34,16 @@
  * question enters the test questions of the evaluation, in the same
  * transaction (`addUsageQuestion`, `evaluation-questions.ts`), and the
  * ceiling of those questions is counted under that lock.
+ *
+ * A write in which a version of an item enters or leaves the state
+ * `published` also adds 1 to the organization's content version
+ * (`bumpFaqContentVersion`), in the same transaction: a publication, always,
+ * and an archiving of an item that has a published version. That version is
+ * what tells an evaluation round whether what it measured is still what is
+ * published. Nothing else adds to it: not a save, a submission, a return to
+ * draft, a discarded change, an archiving of an item with nothing published,
+ * nor an unarchiving, which gives a draft back. It is not a write to the
+ * item: the item's `revision` and `updated_at` are the write's own.
  */
 
 import { env } from "@/config/env.js";
@@ -44,6 +54,7 @@ import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 import { addUsageQuestion, summarizeEvaluation } from "./evaluation-questions.js";
+import { bumpFaqContentVersion } from "./evaluation.repository.js";
 import { enqueueIndexRequest, markIndexPending } from "./index-sync.js";
 import {
   FAQ_SOURCES,
@@ -223,6 +234,25 @@ function changesWhatIsPublished(plan: FaqPlan): boolean {
   }
 }
 
+/**
+ * Whether the plan makes a version of the item enter or leave the state
+ * `published`, and so changes what the organization has published: a
+ * publication (a version enters it, and the one it replaces leaves it), and
+ * an archiving of an item that has a published version (that version leaves
+ * it). A discarded change that archives the item archives one that was never
+ * published, and an unarchiving gives a draft back: neither does.
+ */
+function changesContentVersion(plan: FaqPlan): boolean {
+  switch (plan.kind) {
+    case "publish":
+      return true;
+    case "archive":
+      return plan.supersede !== null;
+    default:
+      return false;
+  }
+}
+
 /** Refuses when the organization already holds as many items as it may. */
 async function checkItemLimit(tx: FaqDbOrTx, organizationId: string): Promise<void> {
   const limit = env().FAQ_MAX_ITEMS_PER_ORGANIZATION;
@@ -298,8 +328,9 @@ export async function listCategories(organizationId: string, caller: FaqCaller):
  * How many items are in each status, with a pending change and pending in
  * review; what the search copy waits for; the searches that wait; the
  * candidate questions that came from use; the items validated as
- * consistent; and, of the evaluation, how many test questions are in use
- * and the least and the most an evaluation takes.
+ * consistent; and, of the evaluation, its test questions, their last
+ * results, its last full round and what is on its way
+ * (`summarizeEvaluation`).
  */
 export async function summarize(
   organizationId: string,
@@ -480,6 +511,10 @@ export async function saveItem(
  * the test questions of the evaluation, in the same transaction; it is
  * skipped, with nothing said, when that text is already a test question or
  * the organization has as many in use as it may.
+ *
+ * A publication, and an archiving of an item that has a published version,
+ * add 1 to the organization's content version in the same transaction, once
+ * per item written (a bulk action runs this function once per item).
  */
 export async function transitionItem(
   organizationId: string,
@@ -571,6 +606,8 @@ export async function transitionItem(
         throw errors.internal(`faq: unexpected plan for ${action}: ${plan.kind}`);
     }
     await touchFaqItem(tx, organizationId, itemId);
+    // What the organization has published is another content now.
+    if (changesContentVersion(plan)) await bumpFaqContentVersion(tx, organizationId);
     // After the revision's step: the request carries the item's new revision.
     const request = changesWhatIsPublished(plan)
       ? await markIndexPending(tx, organizationId, itemId)

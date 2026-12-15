@@ -451,21 +451,28 @@ describe("the states of an item in the search copy", () => {
 });
 
 describe("the requests that call a model", () => {
-  it("are of the three short kinds of the contract and the generation of test questions, by the same names", () => {
-    expect(FAQ_AI_KINDS).toEqual(["suggest_answer", "validate", "triage", "generate_questions"]);
-    // An evaluation round, the other long kind of the batch queue (contract
-    // 1.5.0), is not a kind of a request here yet.
-    expect(FAQ_AI_KINDS.map((kind) => `ai.${kind}`)).toEqual(
-      KNOWLEDGE_AI_REQUEST_KINDS.filter((kind) => kind !== "ai.evaluate"),
-    );
+  it("are of the five kinds of the contract that call a model", () => {
+    expect(FAQ_AI_KINDS).toEqual([
+      "suggest_answer",
+      "validate",
+      "triage",
+      "generate_questions",
+      "evaluation",
+    ]);
+    // By the same names as on the queue, but for a round: the contract calls
+    // it `ai.evaluate`.
+    expect(
+      FAQ_AI_KINDS.map((kind) => (kind === "evaluation" ? "ai.evaluate" : `ai.${kind}`)),
+    ).toEqual([...KNOWLEDGE_AI_REQUEST_KINDS]);
   });
 
-  it("a person asks for three of them; the triage is opened by the system", () => {
+  it("a person asks for three of them and reads them as requests; a triage and a round are not read that way", () => {
     expect(FAQ_AI_ASKED_KINDS).toEqual(["suggest_answer", "validate", "generate_questions"]);
     for (const kind of FAQ_AI_ASKED_KINDS) expect(FAQ_AI_KINDS).toContain(kind);
+    // A triage is opened by the system; a round is read through its own routes.
     expect(
       FAQ_AI_KINDS.filter((kind) => !FAQ_AI_ASKED_KINDS.some((asked) => asked === kind)),
-    ).toEqual(["triage"]);
+    ).toEqual(["triage", "evaluation"]);
   });
 
   it("carry a text the contract takes only up to a length cut to it, never in the middle of a character", () => {

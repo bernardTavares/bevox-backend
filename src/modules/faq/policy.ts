@@ -104,24 +104,33 @@ export const FAQ_INDEX_ERRORS: readonly FaqIndexError[] = [
 /**
  * A request that calls a language model on the harness (`ai-requests.ts`):
  * suggesting an answer for a question, validating a version against the
- * published items, triaging a search that found nothing (`triage.ts`), or
+ * published items, triaging a search that found nothing (`triage.ts`),
  * writing test questions for the evaluation of the FAQ
- * (`evaluation-questions.ts`). On the queue the kind is `ai.` and this name.
+ * (`evaluation-questions.ts`), or running an evaluation round
+ * (`evaluation-runs.ts`). On the queue the kind is `ai.` and this name, but
+ * for a round, which the contract calls `ai.evaluate`.
  */
-export type FaqAiKind = "suggest_answer" | "validate" | "triage" | "generate_questions";
+export type FaqAiKind =
+  | "suggest_answer"
+  | "validate"
+  | "triage"
+  | "generate_questions"
+  | "evaluation";
 export const FAQ_AI_KINDS: readonly FaqAiKind[] = [
   "suggest_answer",
   "validate",
   "triage",
   "generate_questions",
+  "evaluation",
 ];
 
 /**
- * The kinds a person asks for, and reads afterwards. A triage is opened by
- * the system and nobody waits for it: it has no minimum role and no answer
- * shows it.
+ * The kinds a person asks for, and reads afterwards as a request. A triage
+ * is opened by the system and nobody waits for it: it has no minimum role
+ * and no answer shows it. An evaluation round is read as a round, through
+ * its own routes, never as a request.
  */
-export type FaqAiAskedKind = Exclude<FaqAiKind, "triage">;
+export type FaqAiAskedKind = Exclude<FaqAiKind, "triage" | "evaluation">;
 export const FAQ_AI_ASKED_KINDS: readonly FaqAiAskedKind[] = [
   "suggest_answer",
   "validate",

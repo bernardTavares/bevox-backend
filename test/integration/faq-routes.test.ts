@@ -400,10 +400,13 @@ function sample(
     route.path
       .replace(":item_id", newId())
       .replace(":request_id", newId())
-      .replace(":question_id", newId()),
+      .replace(":question_id", newId())
+      .replace(":run_id", newId()),
   );
   if (!route.write) return { url, body: undefined };
   if (route.path === "/items") return { url, body: { question: QUESTION } };
+  // A round of the evaluation takes no field.
+  if (route.path === "/evaluation/runs") return { url, body: {} };
   // The test questions of the evaluation; a generation takes no field.
   if (route.path === "/evaluation/questions") {
     return { url, body: { text: QUESTION, expectation: "handoff" } };
@@ -498,7 +501,9 @@ describe("a Bevox login", () => {
   it("a professional_viewer gets 403 on every route", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "professional_viewer");
-    expect(routes).toHaveLength(23);
+    // Twenty-six routes: nine reads and seventeen writes.
+    expect(routes).toHaveLength(26);
+    expect(routes.filter((route) => route.write)).toHaveLength(17);
     for (const route of routes) {
       const { url, body } = sample(route, org);
       const res = await call(
@@ -832,7 +837,19 @@ describe("reads", () => {
       usage_candidates: 0,
       validated: 0,
       // No test question of the evaluation; the least and the most by default.
-      evaluation: { active_questions: 0, min_questions: 50, max_questions: 200 },
+      evaluation: {
+        active_questions: 0,
+        min_questions: 50,
+        max_questions: 200,
+        // No round ever ran: nothing measured, nothing held, nothing on its way.
+        measured: 0,
+        passed: 0,
+        results_current: null,
+        results_run_id: null,
+        last_full_run: null,
+        queued_full_run_id: null,
+        queued_generation_id: null,
+      },
     });
 
     const rows = (await call("GET", faqUrl(org, "/items?status=published"), me)).json() as PageBody;

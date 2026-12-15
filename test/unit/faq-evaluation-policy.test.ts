@@ -3,15 +3,22 @@
  * database (src/modules/faq/evaluation-policy.ts): whether a test question
  * is a valid one as a whole, which changes make it another question, what a
  * round expects of it from the state being evaluated, which version of an
- * item a generation writes about, and what a generation asks for.
+ * item a generation writes about, and what a generation asks for. Then the
+ * rounds: what a round asks of a question, when a result does not agree with
+ * its round, the totals of a round, the confidence of an item, and whether
+ * the last results are of what is published now.
  *
  * All texts are invented.
  */
 import { describe, expect, it } from "vitest";
 
 import {
+  aiEvaluateQuestionSchema,
   KNOWLEDGE_EVALUATE_EXPECTATIONS,
+  KNOWLEDGE_EVALUATE_HANDOFF_CAUSES,
+  KNOWLEDGE_EVALUATE_MODES,
   KNOWLEDGE_EVALUATE_OUTCOMES,
+  KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH,
   KNOWLEDGE_GENERATE_ITEM_EXISTING_MAX_ITEMS,
   KNOWLEDGE_GENERATE_ITEM_WANT_MAX,
   KNOWLEDGE_GENERATE_ITEM_WANT_MIN,
@@ -24,10 +31,13 @@ import {
   changesTheQuestion,
   FAQ_EVALUATION_EXPECTATIONS,
   FAQ_EVALUATION_EXPECTS,
+  FAQ_EVALUATION_HANDOFF_CAUSES,
+  FAQ_EVALUATION_MODES,
   FAQ_EVALUATION_ORIGINS,
   FAQ_EVALUATION_OUTCOMES,
   FAQ_EVALUATION_QUESTION_CONTENT_FIELDS,
   FAQ_EVALUATION_RESULT_FILTERS,
+  FAQ_EVALUATION_TRIGGERS,
   FAQ_GENERATION_ITEM_EXISTING_MAX,
   FAQ_GENERATION_ITEM_TARGET_MAX,
   FAQ_GENERATION_ITEM_TARGET_MIN,
@@ -37,12 +47,18 @@ import {
   FAQ_GENERATION_OFF_BASE_MIN,
   FAQ_GENERATION_TOTAL_MAX,
   generationVersionId,
+  itemConfidence,
   planGeneration,
   questionExpects,
   questionShapeFault,
+  resultsCurrent,
+  roundQuestionOf,
+  roundResultFault,
+  roundTotals,
   type FaqEvaluatedItem,
   type FaqGenerationPlanInput,
   type FaqGenerationQuestion,
+  type FaqRoundRow,
 } from "@/modules/faq/evaluation-policy.js";
 
 const ITEM = "01890a5d-ac96-774b-bcce-b302099e1001";
@@ -70,6 +86,16 @@ describe("the words of the evaluation", () => {
 
   it("the list filters by the last result: it passed, it failed, or there is none", () => {
     expect(FAQ_EVALUATION_RESULT_FILTERS).toEqual(["passed", "failed", "unmeasured"]);
+  });
+
+  it("a round is full or a review, and a handoff has one of the contract's two causes", () => {
+    expect(FAQ_EVALUATION_MODES).toEqual([...KNOWLEDGE_EVALUATE_MODES]);
+    expect(FAQ_EVALUATION_MODES).toEqual(["full", "review"]);
+    expect(FAQ_EVALUATION_HANDOFF_CAUSES).toEqual([...KNOWLEDGE_EVALUATE_HANDOFF_CAUSES]);
+  });
+
+  it("a round was asked for by a person, by the generator, or by a submission", () => {
+    expect(FAQ_EVALUATION_TRIGGERS).toEqual(["requested", "generator", "submit"]);
   });
 });
 
@@ -755,5 +781,296 @@ describe("planGeneration", () => {
     expect(JSON.stringify(input)).toBe(before);
     expect(input.items.map((entry) => entry.itemId)).toEqual([itemId(2), itemId(1), itemId(3)]);
     expect(planGeneration(input)).toEqual(first);
+  });
+});
+
+// ----- The rounds -----
+
+const QUESTION_ID = "01890a5d-ac96-774b-bcce-b302099e1010";
+const OTHER_QUESTION_ID = "01890a5d-ac96-774b-bcce-b302099e1011";
+
+describe("roundQuestionOf", () => {
+  const published: FaqEvaluatedItem = {
+    archived: false,
+    version: { answer: ANSWER, sensitive: false },
+  };
+  const question = {
+    id: QUESTION_ID,
+    text: "Are you open on Sundays?",
+    expectation: "item" as const,
+    item_id: ITEM,
+    expected_text: null,
+    last_passed: null,
+  };
+
+  it("held against an item that answers: an answer, judged against the item's answer", () => {
+    const asked = roundQuestionOf(question, published);
+    expect(asked).toEqual({
+      question_id: QUESTION_ID,
+      text: "Are you open on Sundays?",
+      expect: "answer",
+      reference: ANSWER,
+      item_id: ITEM,
+      passed_before: null,
+    });
+    expect(aiEvaluateQuestionSchema.safeParse(withoutBefore(asked)).success).toBe(true);
+  });
+
+  it("the item is named also when the round expects a handoff of the question", () => {
+    for (const item of [
+      { archived: true, version: { answer: ANSWER, sensitive: false } },
+      { archived: false, version: null },
+      { archived: false, version: { answer: ANSWER, sensitive: true } },
+      { archived: false, version: { answer: null, sensitive: false } },
+    ] satisfies FaqEvaluatedItem[]) {
+      const asked = roundQuestionOf(question, item);
+      expect(asked, JSON.stringify(item)).toMatchObject({
+        expect: "handoff",
+        reference: null,
+        item_id: ITEM,
+      });
+      expect(aiEvaluateQuestionSchema.safeParse(withoutBefore(asked)).success).toBe(true);
+    }
+  });
+
+  it("held against a text: that text, and the item it is about when it has one", () => {
+    const text = { ...question, expectation: "text" as const, expected_text: EXPECTED };
+    expect(roundQuestionOf(text, published)).toMatchObject({
+      expect: "answer",
+      reference: EXPECTED,
+      item_id: ITEM,
+    });
+    expect(roundQuestionOf({ ...text, item_id: null }, null)).toMatchObject({
+      expect: "answer",
+      reference: EXPECTED,
+      item_id: null,
+    });
+  });
+
+  it("a question that expects a handoff refers to no item and has no reference", () => {
+    const handoff = { ...question, expectation: "handoff" as const, item_id: null };
+    expect(roundQuestionOf(handoff, null)).toMatchObject({
+      expect: "handoff",
+      reference: null,
+      item_id: null,
+    });
+  });
+
+  it("carries the question's last result as what it was before the round", () => {
+    expect(roundQuestionOf({ ...question, last_passed: true }, published).passed_before).toBe(true);
+    expect(roundQuestionOf({ ...question, last_passed: false }, published).passed_before).toBe(
+      false,
+    );
+    expect(roundQuestionOf(question, published).passed_before).toBeNull();
+  });
+
+  it("cuts a reference the contract would not take, never in the middle of a character", () => {
+    const long = `${"a".repeat(KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH - 1)}\u{1F600}tail`;
+    const asked = roundQuestionOf(
+      { ...question, expectation: "text" as const, expected_text: long },
+      null,
+    );
+    expect(asked.reference).toBe("a".repeat(KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH - 1));
+    expect(aiEvaluateQuestionSchema.safeParse(withoutBefore(asked)).success).toBe(true);
+  });
+
+  /** What the contract takes of a question: everything but what it was before. */
+  function withoutBefore(asked: ReturnType<typeof roundQuestionOf>): Record<string, unknown> {
+    const { passed_before: _before, ...sent } = asked;
+    return sent;
+  }
+});
+
+describe("roundResultFault", () => {
+  const full = { mode: "full" as const, questionCount: 2 };
+  const entries = [
+    { question_id: QUESTION_ID, evaluated: true },
+    { question_id: OTHER_QUESTION_ID, evaluated: true },
+  ];
+
+  it("a result with one entry for each question of the round, each evaluated, has none", () => {
+    expect(roundResultFault(full, entries)).toBeNull();
+  });
+
+  it("fewer or more entries than the round has questions", () => {
+    expect(roundResultFault(full, entries.slice(0, 1))).toEqual({
+      issue: "question_count",
+      field: "results",
+    });
+    expect(roundResultFault({ ...full, questionCount: 1 }, entries)).toEqual({
+      issue: "question_count",
+      field: "results",
+    });
+  });
+
+  it("the same question twice, whatever the case of its letters", () => {
+    expect(roundResultFault(full, [entries[0]!, { ...entries[0]!, evaluated: true }])).toEqual({
+      issue: "repeated_question",
+      field: "results.1.question_id",
+    });
+    expect(
+      roundResultFault(full, [
+        entries[0]!,
+        { question_id: QUESTION_ID.toUpperCase(), evaluated: true },
+      ]),
+    ).toEqual({ issue: "repeated_question", field: "results.1.question_id" });
+  });
+
+  it("in a full round, a question that was not evaluated", () => {
+    expect(roundResultFault(full, [entries[0]!, { ...entries[1]!, evaluated: false }])).toEqual({
+      issue: "not_evaluated",
+      field: "results.1.evaluated",
+    });
+  });
+
+  it("a review round may leave a question as it was", () => {
+    expect(
+      roundResultFault({ mode: "review", questionCount: 2 }, [
+        entries[0]!,
+        { ...entries[1]!, evaluated: false },
+      ]),
+    ).toBeNull();
+  });
+
+  it("names no text: the issue is a code and the field a path", () => {
+    const fault = roundResultFault(full, []);
+    expect(Object.keys(fault!)).toEqual(["issue", "field"]);
+  });
+});
+
+describe("roundTotals", () => {
+  const row = (
+    passed_before: boolean | null,
+    evaluated: boolean | null,
+    passed: boolean | null,
+  ): FaqRoundRow => ({ passed_before, evaluated, passed });
+
+  it("a round with no row left has zero of everything", () => {
+    expect(roundTotals([])).toEqual({
+      evaluated_count: 0,
+      passed_before: 0,
+      measured_before: 0,
+      passed_after: 0,
+      measured_after: 0,
+      worsened_count: 0,
+    });
+  });
+
+  it("counts what was measured and passed before, and after", () => {
+    expect(
+      roundTotals([
+        // Passed before, passes still.
+        row(true, true, true),
+        // Passed before, fails now: it worsened.
+        row(true, true, false),
+        // Failed before, passes now.
+        row(false, true, true),
+        // Never measured, fails now.
+        row(null, true, false),
+        // Never measured, passes now.
+        row(null, true, true),
+      ]),
+    ).toEqual({
+      evaluated_count: 5,
+      passed_before: 2,
+      measured_before: 3,
+      passed_after: 3,
+      measured_after: 5,
+      worsened_count: 1,
+    });
+  });
+
+  it("a row that was not evaluated keeps what it was before as its after", () => {
+    expect(
+      roundTotals([
+        row(true, false, null),
+        row(false, false, null),
+        row(null, false, null),
+        row(true, true, false),
+      ]),
+    ).toEqual({
+      evaluated_count: 1,
+      passed_before: 2,
+      measured_before: 3,
+      // The one that passed before and was left alone still passes.
+      passed_after: 1,
+      measured_after: 3,
+      worsened_count: 1,
+    });
+  });
+
+  it("a row the result did not fill counts as it was before", () => {
+    expect(roundTotals([row(true, null, null), row(null, null, null)])).toEqual({
+      evaluated_count: 0,
+      passed_before: 1,
+      measured_before: 1,
+      passed_after: 1,
+      measured_after: 1,
+      worsened_count: 0,
+    });
+  });
+});
+
+describe("itemConfidence", () => {
+  const shown = { archived: false, published: true };
+
+  it("how many of the measured questions of the item passed, and the rate from 0 to 1", () => {
+    expect(itemConfidence({ ...shown, measured: 4, passed: 3 })).toEqual({
+      passed: 3,
+      measured: 4,
+      rate: 0.75,
+    });
+    expect(itemConfidence({ ...shown, measured: 2, passed: 0 })).toEqual({
+      passed: 0,
+      measured: 2,
+      rate: 0,
+    });
+    expect(itemConfidence({ ...shown, measured: 5, passed: 5 })!.rate).toBe(1);
+  });
+
+  it("rounds the rate to four decimal places", () => {
+    expect(itemConfidence({ ...shown, measured: 3, passed: 1 })!.rate).toBe(0.3333);
+    expect(itemConfidence({ ...shown, measured: 3, passed: 2 })!.rate).toBe(0.6667);
+    expect(itemConfidence({ ...shown, measured: 7, passed: 1 })!.rate).toBe(0.1429);
+  });
+
+  it("none when no question of the item was measured", () => {
+    expect(itemConfidence({ ...shown, measured: 0, passed: 0 })).toBeNull();
+  });
+
+  it("none for an archived item, and for one with nothing published", () => {
+    expect(itemConfidence({ archived: true, published: true, measured: 4, passed: 3 })).toBeNull();
+    expect(
+      itemConfidence({ archived: false, published: false, measured: 4, passed: 3 }),
+    ).toBeNull();
+  });
+});
+
+describe("resultsCurrent", () => {
+  it("unknown while no round's results are held", () => {
+    expect(
+      resultsCurrent({ resultsRunId: null, resultsContentVersion: null, contentVersion: 0 }),
+    ).toBeNull();
+    expect(
+      resultsCurrent({ resultsRunId: null, resultsContentVersion: 3, contentVersion: 3 }),
+    ).toBeNull();
+  });
+
+  it("current when the results are of the content version of now", () => {
+    expect(
+      resultsCurrent({ resultsRunId: QUESTION_ID, resultsContentVersion: 3, contentVersion: 3 }),
+    ).toBe(true);
+    expect(
+      resultsCurrent({ resultsRunId: QUESTION_ID, resultsContentVersion: 0, contentVersion: 0 }),
+    ).toBe(true);
+  });
+
+  it("not current once what is published changed since", () => {
+    expect(
+      resultsCurrent({ resultsRunId: QUESTION_ID, resultsContentVersion: 3, contentVersion: 4 }),
+    ).toBe(false);
+    expect(
+      resultsCurrent({ resultsRunId: QUESTION_ID, resultsContentVersion: null, contentVersion: 4 }),
+    ).toBe(false);
   });
 });

@@ -1,9 +1,21 @@
 /**
  * Repository — the evaluation of an organization's FAQ: its test questions
- * (`faq_evaluation_questions`), and what a generation of them reads and
- * leaves behind. Parameterized SQL through the handle it is given (no static
- * @db import — flat-dist alias gate). Every query filters by
- * `organization_id`.
+ * (`faq_evaluation_questions`), what a generation of them reads and leaves
+ * behind, its rounds (`faq_evaluation_runs`, one row of
+ * `faq_evaluation_results` per question of a round) and the content version
+ * of what it has published (`faq_evaluation_state`). Parameterized SQL
+ * through the handle it is given (no static @db import — flat-dist alias
+ * gate). Every query filters by `organization_id`.
+ *
+ * A round is the AI request of the same id (`faq_ai_requests`, kind
+ * `evaluation`): its state, who asked, its deadline and what the model
+ * consumed are the request's, and are read with it.
+ *
+ * The answers of the AI and the sentences of the judge are the
+ * organization's content. They are written on the rows of
+ * `faq_evaluation_results` and read from there, and travel as query
+ * parameters: a caller that logs a failure of one of these writes logs its
+ * SQLSTATE, never the error itself.
  *
  * The functions take a database or transaction handle first: the service
  * runs every write inside one transaction, under the organization's FAQ lock
@@ -25,12 +37,18 @@ import { errors } from "@/shared/errors.js";
 import { containsPattern } from "@/shared/like.js";
 
 import type {
+  FaqEvaluationExpect,
   FaqEvaluationExpectation,
+  FaqEvaluationHandoffCause,
+  FaqEvaluationMode,
   FaqEvaluationOrigin,
   FaqEvaluationOutcome,
   FaqEvaluationResultFilter,
+  FaqEvaluationTrigger,
+  FaqRoundRow,
+  FaqRoundTotals,
 } from "./evaluation-policy.js";
-import type { FaqAuthorType } from "./policy.js";
+import type { FaqAiState, FaqAuthorType } from "./policy.js";
 import { isFaqId, type FaqAuthorRef, type FaqDbOrTx } from "./repository.js";
 
 type Raw = Record<string, unknown>;
@@ -114,6 +132,120 @@ export interface FaqGenerationContentRow {
   sensitive: boolean;
 }
 
+/** An evaluation round, as `faq_evaluation_runs` stores it. Its id is the id of its AI request. */
+export interface FaqEvaluationRoundRow {
+  id: string;
+  organization_id: string;
+  mode: FaqEvaluationMode;
+  trigger: FaqEvaluationTrigger;
+  /** The organization's content version when the round was asked for. */
+  content_version: number;
+  /** How many questions the round was asked with. */
+  question_count: number;
+  /** What the result brought; all null until it is applied. */
+  evaluated_count: number | null;
+  passed_before: number | null;
+  measured_before: number | null;
+  passed_after: number | null;
+  measured_after: number | null;
+  worsened_count: number | null;
+  /** The agent profile that answered, and the models that answered and judged. */
+  profile: string | null;
+  answer_model: string | null;
+  judge_model: string | null;
+  created_at: Date;
+}
+
+/**
+ * A round as an answer shows it: the round, what its request says of it
+ * (where it stands, who asked, its deadline, what the model consumed) and
+ * the organization's content version now.
+ */
+export interface FaqEvaluationRunRow extends FaqEvaluationRoundRow {
+  state: FaqAiState;
+  /** Why the request failed: a short code, never a message. */
+  error_code: string | null;
+  requested_by_type: FaqAuthorType;
+  requested_by_id: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cost_usd_micros: number | null;
+  model: string | null;
+  deadline_at: Date;
+  finished_at: Date | null;
+  /** What the organization's content version is now; 0 when nothing was ever published. */
+  current_content_version: number;
+}
+
+/** What a round is opened with for one question. */
+export interface FaqEvaluationResultInsert {
+  questionId: string;
+  expect: FaqEvaluationExpect;
+  /** The question's last result at that moment; null when it had none. */
+  passedBefore: boolean | null;
+}
+
+/** What the result of a round says of one question. `reason` and `answer` are content. */
+export interface FaqEvaluationResultFill {
+  question_id: string;
+  evaluated: boolean;
+  outcome: FaqEvaluationOutcome | null;
+  handoff_cause: FaqEvaluationHandoffCause | null;
+  passed: boolean | null;
+  judged: boolean;
+  reason: string | null;
+  answer: string | null;
+  retrieved_item_ids: readonly string[];
+  reference_retrieved: boolean | null;
+  best_score: number | null;
+}
+
+/** One question of a round, with its result and the question as it is now. */
+export interface FaqEvaluationResultRow {
+  question_id: string;
+  expect: FaqEvaluationExpect;
+  passed_before: boolean | null;
+  /** Null until the result of the round is written. */
+  evaluated: boolean | null;
+  outcome: FaqEvaluationOutcome | null;
+  handoff_cause: FaqEvaluationHandoffCause | null;
+  passed: boolean | null;
+  judged: boolean | null;
+  reason: string | null;
+  answer: string | null;
+  retrieved_item_ids: string[];
+  reference_retrieved: boolean | null;
+  best_score: number | null;
+  question: {
+    text: string;
+    expectation: FaqEvaluationExpectation;
+    item_id: string | null;
+    active: boolean;
+  };
+}
+
+export interface FaqEvaluationRunFilterValues {
+  mode?: FaqEvaluationMode;
+}
+
+/** What the summary of the FAQ reads of the evaluation, in one statement. */
+export interface FaqEvaluationSummaryRow {
+  /** The questions in use; of them, the ones with a last result, and the ones that passed. */
+  active_questions: number;
+  measured: number;
+  passed: number;
+  /** The organization's content version now; 0 when nothing was ever published. */
+  content_version: number;
+  /** The content version and the round the questions' last results are of. */
+  results_content_version: number | null;
+  results_run_id: string | null;
+  /** The full round that was done most recently. */
+  last_full_run: { id: string; completed_at: Date; passed: number; measured: number } | null;
+  /** The full round on its way, and the generation of test questions on its way. */
+  queued_full_run_id: string | null;
+  queued_generation_id: string | null;
+}
+
 // ----- Row conversion -----
 
 function asDate(value: unknown): Date {
@@ -134,6 +266,83 @@ function textOrNull(value: unknown): string | null {
 
 function booleanOrNull(value: unknown): boolean | null {
   return value === null || value === undefined ? null : value === true;
+}
+
+function numberOrNull(value: unknown): number | null {
+  return value === null || value === undefined ? null : Number(value);
+}
+
+function toRoundRow(row: unknown): FaqEvaluationRoundRow | null {
+  if (!row) return null;
+  const r = row as Raw;
+  return {
+    id: String(r["id"]),
+    organization_id: String(r["organization_id"]),
+    mode: String(r["mode"]) as FaqEvaluationMode,
+    trigger: String(r["trigger"]) as FaqEvaluationTrigger,
+    content_version: Number(r["content_version"]),
+    question_count: Number(r["question_count"]),
+    evaluated_count: numberOrNull(r["evaluated_count"]),
+    passed_before: numberOrNull(r["passed_before"]),
+    measured_before: numberOrNull(r["measured_before"]),
+    passed_after: numberOrNull(r["passed_after"]),
+    measured_after: numberOrNull(r["measured_after"]),
+    worsened_count: numberOrNull(r["worsened_count"]),
+    profile: textOrNull(r["profile"]),
+    answer_model: textOrNull(r["answer_model"]),
+    judge_model: textOrNull(r["judge_model"]),
+    created_at: asDate(r["created_at"]),
+  };
+}
+
+function toRunRow(row: unknown): FaqEvaluationRunRow | null {
+  const round = toRoundRow(row);
+  if (!round) return null;
+  const r = row as Raw;
+  return {
+    ...round,
+    state: String(r["state"]) as FaqAiState,
+    error_code: textOrNull(r["error_code"]),
+    requested_by_type: String(r["requested_by_type"]) as FaqAuthorType,
+    requested_by_id: textOrNull(r["requested_by_id"]),
+    input_tokens: numberOrNull(r["input_tokens"]),
+    output_tokens: numberOrNull(r["output_tokens"]),
+    // A 64-bit column: the driver hands it as text.
+    cost_usd_micros: numberOrNull(r["cost_usd_micros"]),
+    model: textOrNull(r["model"]),
+    deadline_at: asDate(r["deadline_at"]),
+    finished_at: asDateOrNull(r["finished_at"]),
+    current_content_version: Number(r["current_content_version"] ?? 0),
+  };
+}
+
+function toResultRow(row: unknown): FaqEvaluationResultRow {
+  const r = row as Raw;
+  const retrieved = r["retrieved_item_ids"];
+  if (!Array.isArray(retrieved)) {
+    throw errors.internal("faq evaluation: unexpected retrieved items value");
+  }
+  return {
+    question_id: String(r["question_id"]),
+    expect: String(r["expect"]) as FaqEvaluationExpect,
+    passed_before: booleanOrNull(r["passed_before"]),
+    evaluated: booleanOrNull(r["evaluated"]),
+    outcome: textOrNull(r["outcome"]) as FaqEvaluationOutcome | null,
+    handoff_cause: textOrNull(r["handoff_cause"]) as FaqEvaluationHandoffCause | null,
+    passed: booleanOrNull(r["passed"]),
+    judged: booleanOrNull(r["judged"]),
+    reason: textOrNull(r["reason"]),
+    answer: textOrNull(r["answer"]),
+    retrieved_item_ids: retrieved.map(String),
+    reference_retrieved: booleanOrNull(r["reference_retrieved"]),
+    best_score: numberOrNull(r["best_score"]),
+    question: {
+      text: String(r["question_text"]),
+      expectation: String(r["question_expectation"]) as FaqEvaluationExpectation,
+      item_id: textOrNull(r["question_item_id"]),
+      active: r["question_active"] === true,
+    },
+  };
 }
 
 function toQuestionRow(row: unknown): FaqEvaluationQuestionRow | null {
@@ -530,4 +739,552 @@ export async function keepFaqGenerationCounts(
      RETURNING id`,
   );
   return res.rows.length > 0;
+}
+
+// ----- The content version of what is published -----
+//
+// `faq_evaluation_state` has one row per organization, written the first
+// time something of it is published or a round's results are held. An
+// organization with no row is at content version 0, with no results.
+
+/** The organization's content version now; 0 when it has no row yet. */
+export async function readFaqContentVersion(
+  db: FaqDbOrTx,
+  organizationId: string,
+): Promise<number> {
+  const res = await db.execute(
+    sql`SELECT content_version FROM faq_evaluation_state
+         WHERE organization_id = ${organizationId}`,
+  );
+  return Number((res.rows[0] as { content_version: number } | undefined)?.content_version ?? 0);
+}
+
+/**
+ * Adds 1 to the organization's content version, now: what it has published
+ * changed. One statement, which inserts the organization's row at version 1
+ * when it has none. Called in the transaction of the write that changed it;
+ * it touches no item. Returns the new version.
+ */
+export async function bumpFaqContentVersion(
+  db: FaqDbOrTx,
+  organizationId: string,
+): Promise<number> {
+  const res = await db.execute(
+    sql`INSERT INTO faq_evaluation_state (organization_id, content_version, content_changed_at)
+        VALUES (${organizationId}, 1, now())
+        ON CONFLICT (organization_id) DO UPDATE
+           SET content_version = faq_evaluation_state.content_version + 1,
+               content_changed_at = now(),
+               updated_at = now()
+     RETURNING content_version`,
+  );
+  const row = res.rows[0] as { content_version: number } | undefined;
+  if (!row) throw errors.internal("faq evaluation: the content version did not come back");
+  return Number(row.content_version);
+}
+
+/**
+ * Records which content version and which round the questions' last results
+ * are of. One statement, which inserts the organization's row (at content
+ * version 0) when it has none.
+ */
+export async function setFaqEvaluationResultsVersion(
+  db: FaqDbOrTx,
+  v: { organizationId: string; contentVersion: number; runId: string },
+): Promise<void> {
+  await db.execute(
+    sql`INSERT INTO faq_evaluation_state
+          (organization_id, results_content_version, results_run_id)
+        VALUES (${v.organizationId}, ${v.contentVersion}, ${v.runId})
+        ON CONFLICT (organization_id) DO UPDATE
+           SET results_content_version = EXCLUDED.results_content_version,
+               results_run_id = EXCLUDED.results_run_id,
+               updated_at = now()`,
+  );
+}
+
+// ----- Opening a round -----
+
+const ROUND_SELECT = sql`id, organization_id, mode, "trigger", content_version, question_count,
+                         evaluated_count, passed_before, measured_before, passed_after,
+                         measured_after, worsened_count, profile, answer_model, judge_model,
+                         created_at`;
+
+/**
+ * How many rounds of that mode and trigger the organization asked for in the
+ * last `windowSeconds`, whatever became of them, when the oldest of them was
+ * asked for, and the database's clock: what the limit of such rounds is
+ * decided with.
+ */
+export async function countFaqEvaluationRunsInWindow(
+  db: FaqDbOrTx,
+  organizationId: string,
+  v: { mode: FaqEvaluationMode; trigger: FaqEvaluationTrigger; windowSeconds: number },
+): Promise<{ count: number; oldest: Date | null; now: Date }> {
+  const res = await db.execute(
+    sql`SELECT count(*)::int AS n, min(created_at) AS oldest, now() AS now
+          FROM faq_evaluation_runs
+         WHERE organization_id = ${organizationId}
+           AND mode = ${v.mode}
+           AND "trigger" = ${v.trigger}
+           AND created_at > now() - make_interval(secs => ${v.windowSeconds})`,
+  );
+  const r = (res.rows[0] ?? {}) as Raw;
+  return {
+    count: Number(r["n"] ?? 0),
+    oldest: asDateOrNull(r["oldest"]),
+    now: asDate(r["now"]),
+  };
+}
+
+/**
+ * Whether the organization has a round of that mode whose request is still
+ * on the queue, whatever made it run.
+ */
+export async function hasQueuedFaqEvaluationRun(
+  db: FaqDbOrTx,
+  organizationId: string,
+  mode: FaqEvaluationMode,
+): Promise<boolean> {
+  const res = await db.execute(
+    sql`SELECT 1 AS ok
+          FROM faq_evaluation_runs r
+          JOIN faq_ai_requests a ON a.id = r.id AND a.organization_id = r.organization_id
+         WHERE r.organization_id = ${organizationId}
+           AND r.mode = ${mode}
+           AND a.state = 'queued'
+         LIMIT 1`,
+  );
+  return res.rows.length > 0;
+}
+
+/**
+ * The organization's questions in use, the oldest first, each with the item
+ * it refers to as it stands, at most `limit`: what a round over what is
+ * published asks.
+ */
+export async function listActiveFaqEvaluationQuestions(
+  db: FaqDbOrTx,
+  organizationId: string,
+  limit: number,
+): Promise<FaqEvaluationQuestionRow[]> {
+  const res = await db.execute(
+    sql`${questionsOf(organizationId)} AND q.active
+         ORDER BY q.created_at, q.id
+         LIMIT ${limit}`,
+  );
+  return res.rows.map(toQuestionRow).filter((row): row is FaqEvaluationQuestionRow => row !== null);
+}
+
+/**
+ * Inserts a round, with the id of its AI request, which was inserted before
+ * it in the same transaction.
+ */
+export async function insertFaqEvaluationRun(
+  db: FaqDbOrTx,
+  v: {
+    id: string;
+    organizationId: string;
+    mode: FaqEvaluationMode;
+    trigger: FaqEvaluationTrigger;
+    contentVersion: number;
+    questionCount: number;
+  },
+): Promise<FaqEvaluationRoundRow> {
+  const res = await db.execute(
+    sql`INSERT INTO faq_evaluation_runs
+          (id, organization_id, mode, "trigger", content_version, question_count)
+        VALUES (${v.id}, ${v.organizationId}, ${v.mode}, ${v.trigger}, ${v.contentVersion},
+                ${v.questionCount})
+     RETURNING ${ROUND_SELECT}`,
+  );
+  const row = toRoundRow(res.rows[0]);
+  if (!row) throw errors.internal("faq evaluation: the round that was inserted did not come back");
+  return row;
+}
+
+/**
+ * Inserts the rows of a round, one per question it is asked with, in one
+ * statement: what is expected of each, and its last result at that moment.
+ * Everything a result brings stays empty until it arrives. An empty list
+ * sends nothing to the database.
+ */
+export async function insertFaqEvaluationResults(
+  db: FaqDbOrTx,
+  v: { organizationId: string; runId: string; rows: readonly FaqEvaluationResultInsert[] },
+): Promise<void> {
+  if (v.rows.length === 0) return;
+  const values = v.rows.map(
+    (row) =>
+      sql`(${v.runId}, ${row.questionId}, ${v.organizationId}, ${row.expect}, ${row.passedBefore})`,
+  );
+  await db.execute(
+    sql`INSERT INTO faq_evaluation_results
+          (run_id, question_id, organization_id, expect, passed_before)
+        VALUES ${sql.join(values, sql`, `)}`,
+  );
+}
+
+// ----- Applying the result of a round -----
+
+/** The organization's round with this id, or null. */
+export async function readFaqEvaluationRound(
+  db: FaqDbOrTx,
+  organizationId: string,
+  runId: string,
+): Promise<FaqEvaluationRoundRow | null> {
+  if (!isFaqId(organizationId) || !isFaqId(runId)) return null;
+  const res = await db.execute(
+    sql`SELECT ${ROUND_SELECT} FROM faq_evaluation_runs
+         WHERE organization_id = ${organizationId} AND id = ${runId}`,
+  );
+  return toRoundRow(res.rows[0]);
+}
+
+/**
+ * Writes what the result of a round says of each question on the question's
+ * row of the round, in one statement. An entry whose row is not there any
+ * more (its question went with its item, or was changed while the round ran)
+ * writes nothing. Returns the questions whose row was written. An empty list
+ * sends nothing to the database.
+ */
+export async function fillFaqEvaluationResults(
+  db: FaqDbOrTx,
+  v: { organizationId: string; runId: string; entries: readonly FaqEvaluationResultFill[] },
+): Promise<string[]> {
+  if (v.entries.length === 0) return [];
+  // Every value is cast: a row of VALUES has no column to take its type from.
+  const values = v.entries.map(
+    (e) =>
+      sql`(${e.question_id}::uuid, ${e.evaluated}::boolean, ${e.outcome}::text,
+           ${e.handoff_cause}::text, ${e.passed}::boolean, ${e.judged}::boolean,
+           ${e.reason}::text, ${e.answer}::text, ${uuidArray(e.retrieved_item_ids)},
+           ${e.reference_retrieved}::boolean, ${e.best_score}::double precision)`,
+  );
+  const res = await db.execute(
+    sql`UPDATE faq_evaluation_results r
+           SET evaluated = v.evaluated,
+               outcome = v.outcome,
+               handoff_cause = v.handoff_cause,
+               passed = v.passed,
+               judged = v.judged,
+               reason = v.reason,
+               answer = v.answer,
+               retrieved_item_ids = v.retrieved_item_ids,
+               reference_retrieved = v.reference_retrieved,
+               best_score = v.best_score
+          FROM (VALUES ${sql.join(values, sql`, `)})
+               AS v (question_id, evaluated, outcome, handoff_cause, passed, judged, reason,
+                     answer, retrieved_item_ids, reference_retrieved, best_score)
+         WHERE r.organization_id = ${v.organizationId}
+           AND r.run_id = ${v.runId}
+           AND r.question_id = v.question_id
+     RETURNING r.question_id`,
+  );
+  return res.rows.map((row) => String((row as Raw)["question_id"]));
+}
+
+/**
+ * Every row of a round as its totals count it: whether the question passed
+ * before the round, whether the round evaluated it, and whether it passed.
+ */
+export async function listFaqEvaluationRoundRows(
+  db: FaqDbOrTx,
+  organizationId: string,
+  runId: string,
+): Promise<FaqRoundRow[]> {
+  const res = await db.execute(
+    sql`SELECT passed_before, evaluated, passed
+          FROM faq_evaluation_results
+         WHERE organization_id = ${organizationId} AND run_id = ${runId}`,
+  );
+  return res.rows.map((row) => {
+    const r = row as Raw;
+    return {
+      passed_before: booleanOrNull(r["passed_before"]),
+      evaluated: booleanOrNull(r["evaluated"]),
+      passed: booleanOrNull(r["passed"]),
+    };
+  });
+}
+
+/**
+ * Writes on a round what its result added up to, and which profile and
+ * models did it. Returns whether a round was written.
+ */
+export async function setFaqEvaluationRunTotals(
+  db: FaqDbOrTx,
+  v: {
+    organizationId: string;
+    runId: string;
+    totals: FaqRoundTotals;
+    profile: string | null;
+    answerModel: string;
+    judgeModel: string | null;
+  },
+): Promise<boolean> {
+  const t = v.totals;
+  const res = await db.execute(
+    sql`UPDATE faq_evaluation_runs
+           SET evaluated_count = ${t.evaluated_count},
+               passed_before = ${t.passed_before},
+               measured_before = ${t.measured_before},
+               passed_after = ${t.passed_after},
+               measured_after = ${t.measured_after},
+               worsened_count = ${t.worsened_count},
+               profile = ${v.profile},
+               answer_model = ${v.answerModel},
+               judge_model = ${v.judgeModel}
+         WHERE organization_id = ${v.organizationId} AND id = ${v.runId}
+     RETURNING id`,
+  );
+  return res.rows.length > 0;
+}
+
+/**
+ * Makes each question a round evaluated carry that result as its last one:
+ * the round, whether it passed, what the AI did, and now. One statement.
+ * Not a change to the question: its `updated_at` is left alone. Returns how
+ * many questions were written.
+ */
+export async function keepFaqEvaluationLastResults(
+  db: FaqDbOrTx,
+  organizationId: string,
+  runId: string,
+): Promise<number> {
+  const res = await db.execute(
+    sql`UPDATE faq_evaluation_questions q
+           SET last_run_id = r.run_id,
+               last_passed = r.passed,
+               last_outcome = r.outcome,
+               last_evaluated_at = now()
+          FROM faq_evaluation_results r
+         WHERE r.organization_id = ${organizationId}
+           AND r.run_id = ${runId}
+           AND r.evaluated
+           AND r.passed IS NOT NULL
+           AND q.id = r.question_id
+           AND q.organization_id = r.organization_id
+     RETURNING q.id`,
+  );
+  return res.rows.length;
+}
+
+/**
+ * Writes on a round's request that was done what the round added up to:
+ * counts, never a text. Only a done request of that organization and kind is
+ * written. Returns whether one was.
+ */
+export async function keepFaqEvaluationCounts(
+  db: FaqDbOrTx,
+  v: {
+    organizationId: string;
+    requestId: string;
+    counts: {
+      questions: number;
+      evaluated: number;
+      passed: number;
+      measured: number;
+      worsened: number;
+    };
+  },
+): Promise<boolean> {
+  const res = await db.execute(
+    sql`UPDATE faq_ai_requests
+           SET result_json = ${JSON.stringify(v.counts)}::jsonb
+         WHERE organization_id = ${v.organizationId}
+           AND id = ${v.requestId}
+           AND kind = 'evaluation'
+           AND state = 'done'
+     RETURNING id`,
+  );
+  return res.rows.length > 0;
+}
+
+/**
+ * Deletes the rows a question has in the rounds whose request is still on
+ * the queue: the question changed, so what such a round measures is another
+ * question's. The rows of the rounds that ended stay. Returns how many rows
+ * went.
+ */
+export async function deleteQueuedFaqEvaluationResults(
+  db: FaqDbOrTx,
+  organizationId: string,
+  questionId: string,
+): Promise<number> {
+  const res = await db.execute(
+    sql`DELETE FROM faq_evaluation_results r
+         USING faq_ai_requests a
+         WHERE r.organization_id = ${organizationId}
+           AND r.question_id = ${questionId}
+           AND a.id = r.run_id
+           AND a.organization_id = r.organization_id
+           AND a.state = 'queued'
+     RETURNING r.run_id`,
+  );
+  return res.rows.length;
+}
+
+// ----- Reading rounds -----
+
+/**
+ * The organization's rounds, each with what its request says of it and the
+ * organization's content version now.
+ */
+function runsOf(organizationId: string): SQL {
+  return sql`SELECT r.id, r.organization_id, r.mode, r."trigger", r.content_version,
+                    r.question_count, r.evaluated_count, r.passed_before, r.measured_before,
+                    r.passed_after, r.measured_after, r.worsened_count, r.profile,
+                    r.answer_model, r.judge_model, r.created_at,
+                    a.state, a.error_code, a.requested_by_type, a.requested_by_id,
+                    a.input_tokens, a.output_tokens, a.cost_usd_micros, a.model,
+                    a.deadline_at, a.finished_at,
+                    coalesce((SELECT s.content_version FROM faq_evaluation_state s
+                               WHERE s.organization_id = r.organization_id), 0)
+                      AS current_content_version
+               FROM faq_evaluation_runs r
+               JOIN faq_ai_requests a ON a.id = r.id AND a.organization_id = r.organization_id
+              WHERE r.organization_id = ${organizationId}`;
+}
+
+/** The organization's round with this id, as an answer shows it, or null. */
+export async function readFaqEvaluationRun(
+  db: FaqDbOrTx,
+  organizationId: string,
+  runId: string,
+): Promise<FaqEvaluationRunRow | null> {
+  if (!isFaqId(organizationId) || !isFaqId(runId)) return null;
+  const res = await db.execute(sql`${runsOf(organizationId)} AND r.id = ${runId}`);
+  return toRunRow(res.rows[0]);
+}
+
+/**
+ * A page of the organization's rounds, the newest first, and how many there
+ * are in all with the same filter.
+ */
+export async function listFaqEvaluationRunsPage(
+  db: FaqDbOrTx,
+  organizationId: string,
+  filters: FaqEvaluationRunFilterValues,
+  page: { limit: number; offset: number },
+): Promise<{ rows: FaqEvaluationRunRow[]; total: number }> {
+  const filter = filters.mode !== undefined ? sql` AND r.mode = ${filters.mode}` : sql``;
+  const res = await db.execute(
+    sql`${runsOf(organizationId)}${filter}
+         ORDER BY r.created_at DESC, r.id DESC
+         LIMIT ${page.limit} OFFSET ${page.offset}`,
+  );
+  const counted = await db.execute(
+    sql`SELECT count(*)::int AS n FROM faq_evaluation_runs r
+         WHERE r.organization_id = ${organizationId}${filter}`,
+  );
+  return {
+    rows: res.rows.map(toRunRow).filter((row): row is FaqEvaluationRunRow => row !== null),
+    total: Number((counted.rows[0] as { n: number } | undefined)?.n ?? 0),
+  };
+}
+
+/**
+ * The rows of a round, each with its question as it is now, in the
+ * questions' own order (the oldest first). With `changedOnly`, only the
+ * questions the round evaluated whose result is not what it was before: a
+ * question with no result before counts as changed.
+ */
+export async function listFaqEvaluationRunResults(
+  db: FaqDbOrTx,
+  organizationId: string,
+  runId: string,
+  opts: { changedOnly: boolean },
+): Promise<FaqEvaluationResultRow[]> {
+  const changed = opts.changedOnly
+    ? sql` AND res.evaluated AND res.passed IS DISTINCT FROM res.passed_before`
+    : sql``;
+  const res = await db.execute(
+    sql`SELECT res.question_id, res.expect, res.passed_before, res.evaluated, res.outcome,
+               res.handoff_cause, res.passed, res.judged, res.reason, res.answer,
+               res.retrieved_item_ids, res.reference_retrieved, res.best_score,
+               q.text AS question_text, q.expectation AS question_expectation,
+               q.item_id AS question_item_id, q.active AS question_active
+          FROM faq_evaluation_results res
+          JOIN faq_evaluation_questions q
+            ON q.id = res.question_id AND q.organization_id = res.organization_id
+         WHERE res.organization_id = ${organizationId}
+           AND res.run_id = ${runId}${changed}
+         ORDER BY q.created_at, q.id`,
+  );
+  return res.rows.map(toResultRow);
+}
+
+// ----- The summary -----
+
+/**
+ * What the summary of the FAQ says of the evaluation, in one statement: the
+ * questions in use, the ones of them that have a last result and the ones
+ * that passed; the content version now and the one the last results are of,
+ * with their round; the full round that was done most recently; and what is
+ * on its way, a full round and a generation of test questions.
+ */
+export async function summarizeFaqEvaluation(
+  db: FaqDbOrTx,
+  organizationId: string,
+): Promise<FaqEvaluationSummaryRow> {
+  const res = await db.execute(
+    sql`SELECT q.active_questions, q.measured, q.passed,
+               coalesce(st.content_version, 0) AS content_version,
+               st.results_content_version, st.results_run_id,
+               lf.id AS last_full_run_id, lf.finished_at AS last_full_completed_at,
+               lf.passed_after AS last_full_passed, lf.measured_after AS last_full_measured,
+               (SELECT r.id
+                  FROM faq_evaluation_runs r
+                  JOIN faq_ai_requests a ON a.id = r.id AND a.organization_id = r.organization_id
+                 WHERE r.organization_id = ${organizationId}
+                   AND r.mode = 'full'
+                   AND a.state = 'queued'
+                 ORDER BY r.created_at DESC, r.id DESC
+                 LIMIT 1) AS queued_full_run_id,
+               (SELECT g.id
+                  FROM faq_ai_requests g
+                 WHERE g.organization_id = ${organizationId}
+                   AND g.kind = 'generate_questions'
+                   AND g.state = 'queued'
+                 ORDER BY g.created_at DESC, g.id DESC
+                 LIMIT 1) AS queued_generation_id
+          FROM (SELECT count(*) FILTER (WHERE active)::int AS active_questions,
+                       count(*) FILTER (WHERE active AND last_passed IS NOT NULL)::int AS measured,
+                       count(*) FILTER (WHERE active AND last_passed)::int AS passed
+                  FROM faq_evaluation_questions
+                 WHERE organization_id = ${organizationId}) q
+          LEFT JOIN faq_evaluation_state st ON st.organization_id = ${organizationId}
+          LEFT JOIN LATERAL (
+            SELECT r.id, a.finished_at, r.passed_after, r.measured_after
+              FROM faq_evaluation_runs r
+              JOIN faq_ai_requests a ON a.id = r.id AND a.organization_id = r.organization_id
+             WHERE r.organization_id = ${organizationId}
+               AND r.mode = 'full'
+               AND a.state = 'done'
+             ORDER BY a.finished_at DESC, r.id DESC
+             LIMIT 1
+          ) lf ON true`,
+  );
+  const r = (res.rows[0] ?? {}) as Raw;
+  const lastFullId = textOrNull(r["last_full_run_id"]);
+  return {
+    active_questions: Number(r["active_questions"] ?? 0),
+    measured: Number(r["measured"] ?? 0),
+    passed: Number(r["passed"] ?? 0),
+    content_version: Number(r["content_version"] ?? 0),
+    results_content_version: numberOrNull(r["results_content_version"]),
+    results_run_id: textOrNull(r["results_run_id"]),
+    last_full_run:
+      lastFullId === null
+        ? null
+        : {
+            id: lastFullId,
+            completed_at: asDate(r["last_full_completed_at"]),
+            passed: Number(r["last_full_passed"] ?? 0),
+            measured: Number(r["last_full_measured"] ?? 0),
+          },
+    queued_full_run_id: textOrNull(r["queued_full_run_id"]),
+    queued_generation_id: textOrNull(r["queued_generation_id"]),
+  };
 }

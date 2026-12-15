@@ -4,7 +4,9 @@
  * changes one, the filters of the list, the body of a generation, a question
  * as an answer shows it (what it expects today and its last result
  * included), the page, and the request of a generation as an answer shows
- * it. No database.
+ * it. Then the rounds: the body that asks for one, the filter of their list,
+ * what the read of one takes, a round as an answer shows it, its page, and
+ * a round with what it measured of each question. No database.
  *
  * All texts are invented.
  */
@@ -13,11 +15,19 @@ import { describe, expect, it } from "vitest";
 import {
   FAQ_EVALUATION_EXPECTATIONS,
   FAQ_EVALUATION_EXPECTS,
+  FAQ_EVALUATION_HANDOFF_CAUSES,
+  FAQ_EVALUATION_MODES,
   FAQ_EVALUATION_ORIGINS,
   FAQ_EVALUATION_OUTCOMES,
   FAQ_EVALUATION_RESULT_FILTERS,
+  FAQ_EVALUATION_TRIGGERS,
 } from "@/modules/faq/evaluation-policy.js";
-import type { FaqEvaluationQuestionRow } from "@/modules/faq/evaluation.repository.js";
+import type {
+  FaqEvaluationQuestionRow,
+  FaqEvaluationResultRow,
+  FaqEvaluationRunRow,
+} from "@/modules/faq/evaluation.repository.js";
+import { FAQ_AI_ERRORS, FAQ_AI_STATES } from "@/modules/faq/policy.js";
 import type { FaqAiRequestRow } from "@/modules/faq/repository.js";
 import {
   FAQ_ANSWER_MAX,
@@ -32,9 +42,17 @@ import {
   faqEvaluationQuestionListQuerySchema,
   faqEvaluationQuestionPatchSchema,
   FaqEvaluationQuestionSchema,
+  FaqEvaluationResultSchema,
+  faqEvaluationRunListQuerySchema,
+  faqEvaluationRunQuerySchema,
+  faqEvaluationRunRequestSchema,
+  FaqEvaluationRunSchema,
   toFaqAiRequest,
   toFaqEvaluationQuestion,
   toFaqEvaluationQuestionPage,
+  toFaqEvaluationRun,
+  toFaqEvaluationRunDetail,
+  toFaqEvaluationRunPage,
 } from "@/modules/faq/schemas.js";
 
 const ORG = "01890a5d-ac96-774b-bcce-b302099e2000";
@@ -669,6 +687,396 @@ describe("a generation of test questions, as a request shows it", () => {
       expect(
         thrown(() => toFaqAiRequest(requestRow({ state: "done", result_json })))?.code,
         JSON.stringify(result_json),
+      ).toBe("INTERNAL");
+    }
+  });
+});
+
+// ----- The rounds -----
+
+const STAFF_ID = "01890a5d-ac96-774b-bcce-b302099e2006";
+const OTHER_QUESTION = "01890a5d-ac96-774b-bcce-b302099e2007";
+/** In the answer of the AI and in the sentence of the judge. */
+const AI_ANSWER = "We open at nine.";
+const JUDGE_SENTENCE = "The answer agrees with the reference.";
+
+/** A round on its way, as the repository hands it. */
+function runRow(over: Partial<FaqEvaluationRunRow> = {}): FaqEvaluationRunRow {
+  return {
+    id: RUN,
+    organization_id: ORG,
+    mode: "full",
+    trigger: "requested",
+    content_version: 4,
+    question_count: 2,
+    evaluated_count: null,
+    passed_before: null,
+    measured_before: null,
+    passed_after: null,
+    measured_after: null,
+    worsened_count: null,
+    profile: null,
+    answer_model: null,
+    judge_model: null,
+    created_at: new Date(ISO),
+    state: "queued",
+    error_code: null,
+    requested_by_type: "user",
+    requested_by_id: USER_ID,
+    input_tokens: null,
+    output_tokens: null,
+    cost_usd_micros: null,
+    model: null,
+    deadline_at: new Date(LATER),
+    finished_at: null,
+    current_content_version: 4,
+    ...over,
+  };
+}
+
+/** The same round once its result was applied. */
+function doneRun(over: Partial<FaqEvaluationRunRow> = {}): FaqEvaluationRunRow {
+  return runRow({
+    state: "done",
+    evaluated_count: 2,
+    passed_before: 1,
+    measured_before: 1,
+    passed_after: 1,
+    measured_after: 2,
+    worsened_count: 1,
+    profile: "reception",
+    answer_model: "example/answer-model",
+    judge_model: "example/judge-model",
+    input_tokens: 9000,
+    output_tokens: 1200,
+    cost_usd_micros: 4100,
+    model: "example/answer-model",
+    finished_at: new Date(LATER),
+    ...over,
+  });
+}
+
+/** What a round measured of a question that was answered and judged. */
+function resultRow(over: Partial<FaqEvaluationResultRow> = {}): FaqEvaluationResultRow {
+  return {
+    question_id: QUESTION,
+    expect: "answer",
+    passed_before: null,
+    evaluated: true,
+    outcome: "answered",
+    handoff_cause: null,
+    passed: true,
+    judged: true,
+    reason: JUDGE_SENTENCE,
+    answer: AI_ANSWER,
+    retrieved_item_ids: [ITEM],
+    reference_retrieved: true,
+    best_score: 0.91,
+    question: { text: TEXT, expectation: "item", item_id: ITEM, active: true },
+    ...over,
+  };
+}
+
+describe("faqEvaluationRunRequestSchema", () => {
+  it("takes a body with no field: a round asks every question in use", () => {
+    expect(faqEvaluationRunRequestSchema.parse({})).toEqual({});
+    for (const body of [{ mode: "review" }, { questions: [] }, { reason: "x" }, { changes: [] }]) {
+      expect(parses(faqEvaluationRunRequestSchema, body), JSON.stringify(body)).toBe(false);
+    }
+    expect(parses(faqEvaluationRunRequestSchema, null)).toBe(false);
+  });
+});
+
+describe("faqEvaluationRunListQuerySchema", () => {
+  it("mode is optional, and one of the two", () => {
+    expect(faqEvaluationRunListQuerySchema.parse({})).toEqual({});
+    for (const mode of FAQ_EVALUATION_MODES) {
+      expect(faqEvaluationRunListQuerySchema.parse({ mode })).toEqual({ mode });
+    }
+    for (const mode of ["FULL", "", "partial", "requested"]) {
+      expect(parses(faqEvaluationRunListQuerySchema, { mode }), mode).toBe(false);
+    }
+  });
+
+  it("lets the page parameters sit next to it, and keeps none of them", () => {
+    expect(
+      faqEvaluationRunListQuerySchema.parse({ mode: "full", page: "2", per_page: "5" }),
+    ).toEqual({ mode: "full" });
+  });
+});
+
+describe("faqEvaluationRunQuerySchema", () => {
+  it("changed: a yes or no of the query string, or left out", () => {
+    expect(faqEvaluationRunQuerySchema.parse({})).toEqual({});
+    expect(faqEvaluationRunQuerySchema.parse({ changed: "true" })).toEqual({ changed: true });
+    expect(faqEvaluationRunQuerySchema.parse({ changed: "false" })).toEqual({ changed: false });
+    expect(faqEvaluationRunQuerySchema.parse({ changed: true })).toEqual({ changed: true });
+    for (const changed of ["1", "yes", "", "TRUE", 1]) {
+      expect(parses(faqEvaluationRunQuerySchema, { changed }), String(changed)).toBe(false);
+    }
+  });
+});
+
+describe("toFaqEvaluationRun", () => {
+  it("shows a round on its way: who asked, what it was asked with, and nothing measured yet", () => {
+    const run = toFaqEvaluationRun(runRow());
+    expect(run).toEqual({
+      id: RUN,
+      organization_id: ORG,
+      mode: "full",
+      trigger: "requested",
+      state: "queued",
+      error: null,
+      requested_by: { type: "user", id: USER_ID },
+      content_version: 4,
+      content_current: true,
+      question_count: 2,
+      evaluated_count: null,
+      passed_before: null,
+      measured_before: null,
+      passed_after: null,
+      measured_after: null,
+      worsened_count: null,
+      profile: null,
+      answer_model: null,
+      judge_model: null,
+      usage: null,
+      created_at: ISO,
+      deadline_at: LATER,
+      finished_at: null,
+    });
+    expect(FaqEvaluationRunSchema.safeParse(run).success).toBe(true);
+  });
+
+  it("shows a round that was done: its totals, the profile and the models, and what it consumed", () => {
+    expect(toFaqEvaluationRun(doneRun())).toMatchObject({
+      state: "done",
+      error: null,
+      evaluated_count: 2,
+      passed_before: 1,
+      measured_before: 1,
+      passed_after: 1,
+      measured_after: 2,
+      worsened_count: 1,
+      profile: "reception",
+      answer_model: "example/answer-model",
+      judge_model: "example/judge-model",
+      usage: {
+        input_tokens: 9000,
+        output_tokens: 1200,
+        cost_usd_micros: 4100,
+        model: "example/answer-model",
+      },
+      finished_at: LATER,
+    });
+  });
+
+  it("content_current: the round's content version is the organization's now", () => {
+    expect(toFaqEvaluationRun(runRow()).content_current).toBe(true);
+    expect(toFaqEvaluationRun(runRow({ current_content_version: 5 })).content_current).toBe(false);
+    // Nothing was ever published, then or now.
+    expect(
+      toFaqEvaluationRun(runRow({ content_version: 0, current_content_version: 0 })),
+    ).toMatchObject({ content_version: 0, content_current: true });
+  });
+
+  it("the error is shown only of a failed round, and is one of the module's codes", () => {
+    for (const code of FAQ_AI_ERRORS) {
+      const failed = runRow({ state: "failed", error_code: code, finished_at: new Date(LATER) });
+      expect(toFaqEvaluationRun(failed), code).toMatchObject({ state: "failed", error: code });
+    }
+    expect(toFaqEvaluationRun(runRow({ error_code: "timeout" })).error).toBeNull();
+    const unknown = runRow({ state: "failed", error_code: "a free text" });
+    expect(thrown(() => toFaqEvaluationRun(unknown))?.code).toBe("INTERNAL");
+  });
+
+  it("who asked: a person, a partner, the staff, or the system with no id", () => {
+    expect(
+      toFaqEvaluationRun(runRow({ requested_by_type: "staff", requested_by_id: STAFF_ID }))
+        .requested_by,
+    ).toEqual({ type: "staff", id: STAFF_ID });
+    expect(
+      toFaqEvaluationRun(
+        runRow({ trigger: "generator", requested_by_type: "system", requested_by_id: null }),
+      ),
+    ).toMatchObject({ trigger: "generator", requested_by: { type: "system", id: null } });
+  });
+
+  it("dates as text give the same answer, and only the declared keys leave", () => {
+    const asText = {
+      ...runRow(),
+      created_at: PG_TEXT as unknown as Date,
+      deadline_at: PG_TEXT as unknown as Date,
+    };
+    expect(toFaqEvaluationRun(asText)).toMatchObject({ created_at: ISO, deadline_at: ISO });
+    const extra = { ...runRow(), current_content_version: 4, note: "x" } as FaqEvaluationRunRow;
+    expect(Object.keys(toFaqEvaluationRun(extra))).not.toContain("note");
+    expect(Object.keys(toFaqEvaluationRun(extra))).not.toContain("current_content_version");
+    expect(Object.keys(toFaqEvaluationRun(extra))).not.toContain("error_code");
+  });
+
+  it("names the modes, the triggers, the states and the codes the module uses", () => {
+    expect([...FaqEvaluationRunSchema.shape.mode.options]).toEqual([...FAQ_EVALUATION_MODES]);
+    expect([...FaqEvaluationRunSchema.shape.trigger.options]).toEqual([...FAQ_EVALUATION_TRIGGERS]);
+    expect([...FaqEvaluationRunSchema.shape.state.options].sort()).toEqual(
+      [...FAQ_AI_STATES].sort(),
+    );
+    expect([...FaqEvaluationRunSchema.shape.error.unwrap().options].sort()).toEqual(
+      [...FAQ_AI_ERRORS].sort(),
+    );
+  });
+
+  it("a row that does not fit is an error, not a silent pass", () => {
+    for (const over of [
+      { mode: "partial" },
+      { trigger: "cron" },
+      { state: "running" },
+      { question_count: 1.5 },
+      { content_version: "4" },
+      { created_at: "not a date" },
+      { requested_by_type: "cli" },
+    ]) {
+      const bad = { ...runRow(), ...over } as unknown as FaqEvaluationRunRow;
+      expect(thrown(() => toFaqEvaluationRun(bad))?.code, JSON.stringify(over)).toBe("INTERNAL");
+    }
+  });
+});
+
+describe("toFaqEvaluationRunPage", () => {
+  it("wraps the rounds in the paginated envelope", () => {
+    expect(toFaqEvaluationRunPage([doneRun(), runRow()], 2, 2, 5)).toEqual({
+      data: [toFaqEvaluationRun(doneRun()), toFaqEvaluationRun(runRow())],
+      pagination: { page: 2, per_page: 2, total: 5, total_pages: 3 },
+    });
+    expect(toFaqEvaluationRunPage([], 1, 20, 0)).toEqual({
+      data: [],
+      pagination: { page: 1, per_page: 20, total: 0, total_pages: 1 },
+    });
+  });
+});
+
+describe("toFaqEvaluationRunDetail", () => {
+  it("shows the round and what it measured of each question, with the question as it is now", () => {
+    const detail = toFaqEvaluationRunDetail({
+      run: doneRun(),
+      results: [
+        resultRow(),
+        resultRow({
+          question_id: OTHER_QUESTION,
+          expect: "handoff",
+          passed_before: true,
+          outcome: "handoff",
+          handoff_cause: "no_match",
+          passed: true,
+          judged: false,
+          reason: null,
+          answer: null,
+          retrieved_item_ids: [],
+          reference_retrieved: null,
+          best_score: null,
+          question: {
+            text: "Do you sell cars?",
+            expectation: "handoff",
+            item_id: null,
+            active: false,
+          },
+        }),
+      ],
+    });
+    expect(detail.run).toEqual(toFaqEvaluationRun(doneRun()));
+    expect(detail.results).toEqual([
+      {
+        question_id: QUESTION,
+        question: { text: TEXT, expectation: "item", item_id: ITEM, active: true },
+        expect: "answer",
+        passed_before: null,
+        evaluated: true,
+        outcome: "answered",
+        handoff_cause: null,
+        passed: true,
+        judged: true,
+        reason: JUDGE_SENTENCE,
+        answer: AI_ANSWER,
+        retrieved_item_ids: [ITEM],
+        reference_retrieved: true,
+        best_score: 0.91,
+      },
+      {
+        question_id: OTHER_QUESTION,
+        question: {
+          text: "Do you sell cars?",
+          expectation: "handoff",
+          item_id: null,
+          active: false,
+        },
+        expect: "handoff",
+        passed_before: true,
+        evaluated: true,
+        outcome: "handoff",
+        handoff_cause: "no_match",
+        passed: true,
+        judged: false,
+        reason: null,
+        answer: null,
+        retrieved_item_ids: [],
+        reference_retrieved: null,
+        best_score: null,
+      },
+    ]);
+  });
+
+  it("a round with no result to show has an empty list", () => {
+    expect(toFaqEvaluationRunDetail({ run: runRow(), results: [] })).toEqual({
+      run: toFaqEvaluationRun(runRow()),
+      results: [],
+    });
+  });
+
+  it("a row the result did not fill reads as not evaluated and not judged", () => {
+    const empty = resultRow({
+      evaluated: null,
+      outcome: null,
+      passed: null,
+      judged: null,
+      reason: null,
+      answer: null,
+      retrieved_item_ids: [],
+      reference_retrieved: null,
+      best_score: null,
+    });
+    expect(toFaqEvaluationRunDetail({ run: doneRun(), results: [empty] }).results[0]).toMatchObject(
+      { evaluated: false, judged: false, outcome: null, passed: null },
+    );
+  });
+
+  it("names what a round expects, what the AI did and why it handed over, as the rules do", () => {
+    expect([...FaqEvaluationResultSchema.shape.expect.options]).toEqual([
+      ...FAQ_EVALUATION_EXPECTS,
+    ]);
+    expect([...FaqEvaluationResultSchema.shape.outcome.unwrap().options]).toEqual([
+      ...FAQ_EVALUATION_OUTCOMES,
+    ]);
+    expect([...FaqEvaluationResultSchema.shape.handoff_cause.unwrap().options]).toEqual([
+      ...FAQ_EVALUATION_HANDOFF_CAUSES,
+    ]);
+    expect([...FaqEvaluationResultSchema.shape.question.shape.expectation.options]).toEqual([
+      ...FAQ_EVALUATION_EXPECTATIONS,
+    ]);
+  });
+
+  it("a result that does not fit is an error", () => {
+    for (const over of [
+      { outcome: "ignored" },
+      { handoff_cause: "tired" },
+      { expect: "silence" },
+      { best_score: "0.9" },
+      { retrieved_item_ids: ["abc"] },
+      { question_id: "abc" },
+    ]) {
+      const bad = { ...resultRow(), ...over } as unknown as FaqEvaluationResultRow;
+      expect(
+        thrown(() => toFaqEvaluationRunDetail({ run: doneRun(), results: [bad] }))?.code,
+        JSON.stringify(over),
       ).toBe("INTERNAL");
     }
   });

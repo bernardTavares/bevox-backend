@@ -6771,7 +6771,9 @@ export interface paths {
          *     pending version; without one, the published one). Without `status`, archived items are
          *     left out. The most recently changed come first, or the most asked with `sort=asked`.
          *     The candidate questions that came from use are the items of `source=usage`; the ones a
-         *     person discarded are the archived ones (`status=archived`).
+         *     person discarded are the archived ones (`status=archived`). Each line carries the
+         *     `confidence` of its item, from the evaluation; `confidence_below` lists the items the
+         *     AI answers worst.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, the person only when it was given the `faq`
          *     module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -6802,6 +6804,12 @@ export interface paths {
                      *     questions that came from use by how much customers ask them.
                      */
                     sort?: "updated" | "asked";
+                    /**
+                     * @description A percentage. Only the items that have a `confidence`, and one whose `rate` is
+                     *     below it: an item with no confidence (archived, with nothing published, or with no
+                     *     question measured) is left out. It combines with the other filters.
+                     */
+                    confidence_below?: number;
                     page?: number;
                     per_page?: number;
                 };
@@ -8157,7 +8165,8 @@ export interface paths {
          * @description How many items are in each status, how many have a pending change, and how many pending
          *     changes are in review; what the search copy waits for; how many searches that found
          *     nothing wait; how many candidate questions came from use; how many items were
-         *     validated as consistent; and how many test questions of the evaluation are in use.
+         *     validated as consistent; and the evaluation: its test questions, their last results,
+         *     its last full round and what is on its way.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, the person only when it was given the `faq`
          *     module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -8995,6 +9004,309 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/organizations/{organization_id}/faq/evaluation/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the rounds of the FAQ evaluation (paginated)
+         * @description The organization's evaluation rounds, the newest first. A round answers every test
+         *     question it was asked with from what the organization has published, as its agent
+         *     would, and judges the answer; each line says where the round stands and, once its
+         *     result is applied, what it added up to. `mode` keeps the rounds of one mode.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Only the rounds of this mode. */
+                    mode?: "full" | "review";
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of rounds */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqEvaluationRunPage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        /**
+         * Ask for a full round of the FAQ evaluation
+         * @description Asks for a full round of the evaluation: every test question of the organization in
+         *     use is answered by the AI from what the organization has published, as its agent
+         *     would answer, and judged against what the question is held against. The answer is 202
+         *     with the round, `queued`; the work takes minutes. Read the round at
+         *     `evaluation/runs/{run_id}` until it is `done` or `failed` (it is not read at
+         *     `ai/requests/{request_id}`). When its result arrives, each question takes it as its
+         *     last result, the items take their `confidence` from those, and the summary says
+         *     whether the results are of what is published now. An organization has one full round
+         *     on its way at a time. The body has no field. It writes none of the organization's
+         *     content and is recorded in no audit event: the round is the record, with who asked.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["FaqEvaluationRunRequest"];
+                };
+            };
+            responses: {
+                /** @description The round, `queued`; read it at `evaluation/runs/{run_id}` until it ends */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqEvaluationRun"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with the reason in `details.reason`: `evaluation_running`, a full
+                 *     round of the organization is still on its way, whatever made it run; `no_questions`,
+                 *     the organization has no test question in use; `agent_config_invalid`, the agent
+                 *     configuration stored for the organization is not valid, so a round cannot answer as
+                 *     its agent would. None is counted against the limit.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description RATE_LIMITED: the organization already asked for as many full rounds as it may in 24
+                 *     hours (`FAQ_AI_EVALUATION_FULL_PER_DAY`, 5 by default; `details.scope` is
+                 *     `faq-ai-evaluation`). Only the rounds a person asked for count, whatever became of
+                 *     them; a round the server started by itself does not. `Retry-After` and
+                 *     `details.retry_after_seconds` say in how many seconds the oldest of them leaves
+                 *     those 24 hours. A refused request is not counted. With a partner key, also the
+                 *     per-key limit.
+                 */
+                429: {
+                    headers: {
+                        /** @description Seconds to wait before asking again, at least 1. */
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the round could not be put on the queue of the AI. It is kept
+                 *     as `failed` with `not_queued` (`details.request_id` is the round's id); ask again.
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+                 *     server
+                 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/evaluation/runs/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a round of the FAQ evaluation, with its results
+         * @description One round of the evaluation, as it stands now, with what it measured of each question
+         *     (`results`), in the questions' own order. `results` is empty until the round is
+         *     `done`. With `changed=true`, only the questions the round evaluated whose result is
+         *     not what it was before the round: a question with no result before counts as changed.
+         *     A round of another organization, one that does not exist and an id that is no UUID
+         *     answer the same 404.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /**
+                     * @description `true`: only the questions the round evaluated whose result is not what it was
+                     *     before. `false`, or left out: every question of the round.
+                     */
+                    changed?: boolean;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /**
+                     * @description The id of a round of the FAQ evaluation (UUID), as its creation answered it. A value
+                     *     that is no UUID names no round: it answers 404, as a round that does not exist.
+                     */
+                    run_id: components["parameters"]["FaqEvaluationRunId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The round as it stands now, and its results */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqEvaluationRunDetail"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The round is not the organization's, or `run_id` is no UUID, or (partner key) the
+                 *     organization is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/staff/organizations/{organization_id}/faq/items": {
         parameters: {
             query?: never;
@@ -9008,7 +9320,9 @@ export interface paths {
          *     pending version; without one, the published one). Without `status`, archived items are
          *     left out. The most recently changed come first, or the most asked with `sort=asked`.
          *     The candidate questions that came from use are the items of `source=usage`; the ones a
-         *     person discarded are the archived ones (`status=archived`).
+         *     person discarded are the archived ones (`status=archived`). Each line carries the
+         *     `confidence` of its item, from the evaluation; `confidence_below` lists the items the
+         *     AI answers worst.
          *     Who may call: any staff role. An organization that does not exist or is deleted answers
          *     404; a disabled organization is read as any other.
          */
@@ -9035,6 +9349,12 @@ export interface paths {
                      *     questions that came from use by how much customers ask them.
                      */
                     sort?: "updated" | "asked";
+                    /**
+                     * @description A percentage. Only the items that have a `confidence`, and one whose `rate` is
+                     *     below it: an item with no confidence (archived, with nothing published, or with no
+                     *     question measured) is left out. It combines with the other filters.
+                     */
+                    confidence_below?: number;
                     page?: number;
                     per_page?: number;
                 };
@@ -10255,7 +10575,8 @@ export interface paths {
          * @description How many items are in each status, how many have a pending change, and how many pending
          *     changes are in review; what the search copy waits for; how many searches that found
          *     nothing wait; how many candidate questions came from use; how many items were
-         *     validated as consistent; and how many test questions of the evaluation are in use.
+         *     validated as consistent; and the evaluation: its test questions, their last results,
+         *     its last full round and what is on its way.
          *     Who may call: any staff role. An organization that does not exist or is deleted answers
          *     404; a disabled organization is read as any other.
          */
@@ -11005,6 +11326,267 @@ export interface paths {
                 };
             };
         };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/evaluation/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the rounds of the FAQ evaluation (paginated)
+         * @description The organization's evaluation rounds, the newest first. A round answers every test
+         *     question it was asked with from what the organization has published, as its agent
+         *     would, and judges the answer; each line says where the round stands and, once its
+         *     result is applied, what it added up to. `mode` keeps the rounds of one mode.
+         *     Who may call: any staff role. An organization that does not exist or is deleted answers
+         *     404; a disabled organization is read as any other.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Only the rounds of this mode. */
+                    mode?: "full" | "review";
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of rounds */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqEvaluationRunPage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /**
+         * Ask for a full round of the FAQ evaluation (bevox_admin, bevox_support)
+         * @description Asks for a full round of the evaluation: every test question of the organization in
+         *     use is answered by the AI from what the organization has published, as its agent
+         *     would answer, and judged against what the question is held against. The answer is 202
+         *     with the round, `queued`; the work takes minutes. Read the round at
+         *     `evaluation/runs/{run_id}` until it is `done` or `failed` (it is not read at
+         *     `ai/requests/{request_id}`). When its result arrives, each question takes it as its
+         *     last result, the items take their `confidence` from those, and the summary says
+         *     whether the results are of what is published now. An organization has one full round
+         *     on its way at a time. The body has no field. It writes none of the organization's
+         *     content and is recorded in no audit event: the round is the record, with who asked.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. Unlike
+         *     the other staff writes, the body carries no `reason`: the round writes none of the
+         *     organization's content, and it records the staff account that asked. A `reason` is
+         *     refused as any unknown field (400). An organization that does not exist or is deleted
+         *     answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["FaqEvaluationRunRequest"];
+                };
+            };
+            responses: {
+                /** @description The round, `queued`; read it at `evaluation/runs/{run_id}` until it ends */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqEvaluationRun"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with the reason in `details.reason`: `evaluation_running`, a full
+                 *     round of the organization is still on its way, whatever made it run; `no_questions`,
+                 *     the organization has no test question in use; `agent_config_invalid`, the agent
+                 *     configuration stored for the organization is not valid, so a round cannot answer as
+                 *     its agent would. None is counted against the limit.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description RATE_LIMITED: the organization already asked for as many full rounds as it may in 24
+                 *     hours (`FAQ_AI_EVALUATION_FULL_PER_DAY`, 5 by default; `details.scope` is
+                 *     `faq-ai-evaluation`). Only the rounds a person asked for count, whatever became of
+                 *     them; a round the server started by itself does not. `Retry-After` and
+                 *     `details.retry_after_seconds` say in how many seconds the oldest of them leaves
+                 *     those 24 hours. A refused request is not counted.
+                 */
+                429: {
+                    headers: {
+                        /** @description Seconds to wait before asking again, at least 1. */
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the round could not be put on the queue of the AI. It is kept
+                 *     as `failed` with `not_queued` (`details.request_id` is the round's id); ask again.
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+                 *     server
+                 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/evaluation/runs/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a round of the FAQ evaluation, with its results
+         * @description One round of the evaluation, as it stands now, with what it measured of each question
+         *     (`results`), in the questions' own order. `results` is empty until the round is
+         *     `done`. With `changed=true`, only the questions the round evaluated whose result is
+         *     not what it was before the round: a question with no result before counts as changed.
+         *     A round of another organization, one that does not exist and an id that is no UUID
+         *     answer the same 404.
+         *     Who may call: any staff role. An organization that does not exist or is deleted answers
+         *     404; a disabled organization is read as any other.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /**
+                     * @description `true`: only the questions the round evaluated whose result is not what it was
+                     *     before. `false`, or left out: every question of the round.
+                     */
+                    changed?: boolean;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /**
+                     * @description The id of a round of the FAQ evaluation (UUID), as its creation answered it. A value
+                     *     that is no UUID names no round: it answers 404, as a round that does not exist.
+                     */
+                    run_id: components["parameters"]["FaqEvaluationRunId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The round as it stands now, and its results */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqEvaluationRunDetail"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The organization does not exist or is deleted, or the round is not the
+                 *     organization's, or `run_id` is no UUID (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -12542,9 +13124,11 @@ export interface components {
          *     in the search copy the AI uses; it changes without a change of
          *     `revision` or of `updated_at`. So do `asked_count` and
          *     `last_asked_at`, which say how much customers asked what the item
-         *     asks. An item of `source` `usage` that was never published is a
-         *     candidate question that came from use; archived, it is one a person
-         *     discarded, and it is still counted.
+         *     asks, and `confidence`, which says how the test questions of the
+         *     evaluation that refer to the item last fared. An item of `source`
+         *     `usage` that was never published is a candidate question that came
+         *     from use; archived, it is one a person discarded, and it is still
+         *     counted.
          */
         FaqItem: {
             /** Format: uuid */
@@ -12577,12 +13161,32 @@ export interface components {
              * @description When it was last asked; null when it never was.
              */
             last_asked_at: string | null;
+            /**
+             * @description How the test questions of the evaluation that refer to the item
+             *     last fared; null for an archived item, for one with no published
+             *     version, and for one none of whose questions in use was measured.
+             */
+            confidence: components["schemas"]["FaqItemConfidence"] | null;
             /** Format: date-time */
             archived_at: string | null;
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
             updated_at: string;
+        };
+        /**
+         * @description The confidence of a FAQ item: how far it can be trusted to be
+         *     answered well, from the evaluation. `measured`: the test questions
+         *     in use that refer to the item (`item_id`) and have a last result.
+         *     `passed`: the ones of them whose last result passed. `rate`:
+         *     `passed` divided by `measured`, from 0 to 1, rounded to four decimal
+         *     places. A question that was turned off, and one that was never
+         *     measured, do not count.
+         */
+        FaqItemConfidence: {
+            passed: number;
+            measured: number;
+            rate: number;
         };
         /**
          * @description Where a FAQ item stands in the search copy the AI uses, which the
@@ -12625,8 +13229,9 @@ export interface components {
         /**
          * @description One line of the FAQ list, with the fields of the item's head version,
          *     the item's state in the search copy (`index_state`, as
-         *     `FaqItemIndex.state`) and how much customers asked what it asks
-         *     (`asked_count`, `last_asked_at`, as on `FaqItem`).
+         *     `FaqItemIndex.state`), how much customers asked what it asks
+         *     (`asked_count`, `last_asked_at`, as on `FaqItem`) and its
+         *     `confidence`, as on `FaqItem`.
          */
         FaqItemSummary: {
             /** Format: uuid */
@@ -12655,6 +13260,12 @@ export interface components {
              * @description When it was last asked; null when it never was.
              */
             last_asked_at: string | null;
+            /**
+             * @description As on `FaqItem`: null for an archived item, for one with no
+             *     published version, and for one none of whose questions in use
+             *     was measured.
+             */
+            confidence: components["schemas"]["FaqItemConfidence"] | null;
         };
         FaqItemPage: {
             data: components["schemas"]["FaqItemSummary"][];
@@ -12684,8 +13295,9 @@ export interface components {
          *     that is items of `source` `usage` that were never published and are
          *     not archived (`usage_candidates`), and how many items that are not
          *     archived have a published version whose last validation found
-         *     nothing to point out (`validated`). And the test questions of the
-         *     evaluation (`evaluation`).
+         *     nothing to point out (`validated`). And the evaluation
+         *     (`evaluation`): its test questions, their last results, its last
+         *     full round and what is on its way.
          */
         FaqSummary: {
             draft: number;
@@ -12702,18 +13314,69 @@ export interface components {
             evaluation: components["schemas"]["FaqEvaluationSummary"];
         };
         /**
-         * @description The test questions of the evaluation, in the summary.
+         * @description The evaluation, in the summary.
          *     `active_questions`: how many of the organization's questions are in
          *     use. `min_questions` and `max_questions`: the least and the most
          *     questions an evaluation takes, as this server is configured
          *     (`FAQ_EVALUATION_MIN_QUESTIONS`, 50 by default, and
          *     `FAQ_EVALUATION_MAX_QUESTIONS`, 200 by default); `max_questions` is
          *     also the most questions an organization may have in use.
+         *     `measured`: the questions in use that have a last result; `passed`:
+         *     the ones of them whose last result passed.
+         *     `results_current`: whether those last results are of what the
+         *     organization has published now. Every publication, and every
+         *     archiving of an item that has a published version, makes what is
+         *     published another content; the last results are current while
+         *     nothing of that kind happened since the round they are of was asked
+         *     for. Null while no round's results are held. `results_run_id`: the
+         *     round they are of.
+         *     `last_full_run`: the full round that was done most recently.
+         *     `queued_full_run_id`: the full round on its way, when there is one.
+         *     `queued_generation_id`: the generation of test questions on its way,
+         *     when there is one (read at `ai/requests/{request_id}`).
          */
         FaqEvaluationSummary: {
             active_questions: number;
             min_questions: number;
             max_questions: number;
+            measured: number;
+            passed: number;
+            /**
+             * @description Whether the questions' last results are of what is published
+             *     now; null while no round's results are held.
+             */
+            results_current: boolean | null;
+            /**
+             * Format: uuid
+             * @description The round the questions' last results are of; null when there is none.
+             */
+            results_run_id: string | null;
+            /** @description The full round that was done most recently; null when none was. */
+            last_full_run: components["schemas"]["FaqEvaluationLastFullRun"] | null;
+            /**
+             * Format: uuid
+             * @description The full round on its way; null when there is none.
+             */
+            queued_full_run_id: string | null;
+            /**
+             * Format: uuid
+             * @description The generation of test questions on its way; null when there is none.
+             */
+            queued_generation_id: string | null;
+        };
+        /**
+         * @description The full round of the evaluation that was done most recently: when
+         *     it ended, and what it added up to. `measured`: the questions that
+         *     have a result after it; `passed`: the ones of them that passed (the
+         *     round's `measured_after` and `passed_after`).
+         */
+        FaqEvaluationLastFullRun: {
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            completed_at: string;
+            passed: number;
+            measured: number;
         };
         /**
          * @description A new FAQ item. Every text is trimmed before it is measured and
@@ -13011,6 +13674,168 @@ export interface components {
          *     organization has.
          */
         FaqEvaluationGenerateRequest: Record<string, never>;
+        /**
+         * @description The body of a request for a round of the evaluation: no field. The
+         *     body may be `{}` or absent (an absent body comes without a JSON
+         *     content type). A round asks every test question in use, against
+         *     what is published. The same body on the organization routes and on
+         *     the staff routes: a staff member gives no `reason` here, and one is
+         *     refused as any unknown field.
+         */
+        FaqEvaluationRunRequest: Record<string, never>;
+        /**
+         * @description A round of the evaluation: every question it was asked with is
+         *     answered by the AI from what the organization has published, as its
+         *     agent would answer, and judged. `mode`: `full`, over what is
+         *     published, or `review`, with pending changes laid over it.
+         *     `trigger`: what made it run, a person asked (`requested`), a
+         *     generation of test questions added some (`generator`), or a change
+         *     was sent to review (`submit`). `state`: `queued` (on its way;
+         *     nothing says when the work starts), `done` or `failed` (see
+         *     `error`). Read it again until it is `done` or `failed`; by
+         *     `deadline_at` at the latest it is one of the two.
+         *     `error`: `invalid_payload`, `embedding_failed`, `store_failed`,
+         *     `internal`, `llm_failed` and `llm_invalid_output` are the reasons of
+         *     the AI; `timeout`: no result came by the deadline; `not_queued`: the
+         *     round never reached the queue.
+         *     `requested_by`: who asked; a round the server started by itself is
+         *     of `system`, with no id.
+         *     `content_version` counts the changes of what the organization has
+         *     published, at the moment the round was asked for; `content_current`
+         *     says whether nothing published changed since.
+         *     `question_count`: the questions the round was asked with. The other
+         *     counts are null until the result is applied: `evaluated_count`, the
+         *     questions the round evaluated; `measured_before` and
+         *     `passed_before`, the questions that had a result before the round
+         *     and the ones of them that passed; `measured_after` and
+         *     `passed_after`, the same after it (a question the round did not
+         *     evaluate counts as it was before); `worsened_count`, the questions
+         *     that passed before the round and fail in it. `profile` is the agent
+         *     profile that answered (null when the platform's defaults did),
+         *     `answer_model` the model that answered and `judge_model` the one
+         *     that judged (null when no answer was judged by a model).
+         *     A round never shows a text: the answers are in its results.
+         */
+        FaqEvaluationRun: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            organization_id: string;
+            /** @enum {string} */
+            mode: "full" | "review";
+            /** @enum {string} */
+            trigger: "requested" | "generator" | "submit";
+            /** @enum {string} */
+            state: "queued" | "done" | "failed";
+            /**
+             * @description Why the round failed; null unless `state` is `failed`.
+             * @enum {string|null}
+             */
+            error: "invalid_payload" | "embedding_failed" | "store_failed" | "internal" | "llm_failed" | "llm_invalid_output" | "timeout" | "not_queued" | null;
+            /** @description Who asked for the round. One the server started is `system`, with no id. */
+            requested_by: {
+                /** @enum {string} */
+                type: "user" | "partner" | "partner_person" | "staff" | "system";
+                /** Format: uuid */
+                id: string | null;
+            };
+            content_version: number;
+            /** @description Nothing the organization has published changed since the round was asked for. */
+            content_current: boolean;
+            question_count: number;
+            evaluated_count: number | null;
+            passed_before: number | null;
+            measured_before: number | null;
+            passed_after: number | null;
+            measured_after: number | null;
+            worsened_count: number | null;
+            profile: string | null;
+            answer_model: string | null;
+            judge_model: string | null;
+            /**
+             * @description What the round consumed of the models, the judge's calls
+             *     included; `model` is the one that answered. Null when no model
+             *     was called, or not yet.
+             */
+            usage: components["schemas"]["FaqAiUsage"] | null;
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description Until when a result is awaited; past it the round fails with `timeout`.
+             */
+            deadline_at: string;
+            /**
+             * Format: date-time
+             * @description When the round became `done` or `failed`; null while it is `queued`.
+             */
+            finished_at: string | null;
+        };
+        FaqEvaluationRunPage: {
+            data: components["schemas"]["FaqEvaluationRun"][];
+            pagination: {
+                page: number;
+                per_page: number;
+                total: number;
+                total_pages: number;
+            };
+        };
+        /**
+         * @description What a round measured of one question. `question` is the question
+         *     as it is now. `expect` is what the round expected of the AI for it:
+         *     an `answer`, or the customer handed to a person (`handoff`).
+         *     `passed_before`: whether the question passed in its last result
+         *     when the round was asked for; null when it had none.
+         *     `evaluated`: whether the round evaluated the question (a full round
+         *     evaluates every one). `outcome`: what the AI did, `answered` or
+         *     `handoff`, with `handoff_cause` when it handed over (`no_match`,
+         *     the search found nothing; `sensitive`, it found a sensitive item).
+         *     `passed`: whether that is what was expected and, for an answer,
+         *     whether it agrees with what it was held against. `judged`: a model
+         *     judged the answer, and `reason` is its sentence. `answer` is what
+         *     the AI answered. `retrieved_item_ids`: the items the search found;
+         *     `reference_retrieved`: whether the item the question refers to was
+         *     among them (null when there is nothing to say); `best_score`: the
+         *     best score the search saw (null when it saw none).
+         */
+        FaqEvaluationResult: {
+            /** Format: uuid */
+            question_id: string;
+            /** @description The question as it is now. */
+            question: {
+                text: string;
+                /** @enum {string} */
+                expectation: "item" | "text" | "handoff";
+                /** Format: uuid */
+                item_id: string | null;
+                active: boolean;
+            };
+            /** @enum {string} */
+            expect: "answer" | "handoff";
+            passed_before: boolean | null;
+            evaluated: boolean;
+            /** @enum {string|null} */
+            outcome: "answered" | "handoff" | null;
+            /** @enum {string|null} */
+            handoff_cause: "no_match" | "sensitive" | null;
+            passed: boolean | null;
+            judged: boolean;
+            reason: string | null;
+            answer: string | null;
+            retrieved_item_ids: string[];
+            reference_retrieved: boolean | null;
+            best_score: number | null;
+        };
+        /**
+         * @description One round of the evaluation with what it measured of each question,
+         *     in the questions' own order (the oldest first). `results` is empty
+         *     until the round is `done`. A question that was removed since, or
+         *     changed while the round was on its way, is not among them.
+         */
+        FaqEvaluationRunDetail: {
+            run: components["schemas"]["FaqEvaluationRun"];
+            results: components["schemas"]["FaqEvaluationResult"][];
+        };
         /** @description `FaqEvaluationQuestionCreate`, with the staff member's reason, in each format. */
         FaqStaffEvaluationQuestionCreate: {
             text: string;
@@ -13148,6 +13973,11 @@ export interface components {
         FaqAiRequestId: string;
         /** @description The id of a test question of the FAQ evaluation (UUID). */
         FaqEvaluationQuestionId: string;
+        /**
+         * @description The id of a round of the FAQ evaluation (UUID), as its creation answered it. A value
+         *     that is no UUID names no round: it answers 404, as a round that does not exist.
+         */
+        FaqEvaluationRunId: string;
     };
     requestBodies: never;
     headers: never;

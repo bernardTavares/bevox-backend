@@ -24,13 +24,18 @@
  *    does not count: `FAQ_EVALUATION_QUESTION_LIMIT`.
  *  - A change to what a question asks or expects (its text, its
  *    expectation, its item, its expected text) erases its last result: that
- *    result was of another question. Turning it on or off does not.
+ *    result was of another question. Turning it on or off does not. The same
+ *    change takes the question out of the rounds that are still on their
+ *    way (its rows of `faq_evaluation_results` are deleted), so that what
+ *    such a round measures of the old question never becomes the result of
+ *    the new one.
  *  - Every write records one audit event (`entity_type`
  *    `faq_evaluation_question`), with before and after.
  *  - `addUsageQuestion`: the question of an item that came from use enters
  *    the set when the item is published for the first time, in the
  *    transaction of that publication (`service.ts`).
- *  - `summarizeEvaluation`: what the summary of the FAQ says of the set.
+ *  - `summarizeEvaluation`: what the summary of the FAQ says of the set and
+ *    of its rounds.
  *
  * The generator (`ai.generate_questions`, harness contract 1.5.0). The
  * request itself (its limit, one in flight per organization, its row, its
@@ -72,12 +77,14 @@ import {
   generationVersionId,
   planGeneration,
   questionShapeFault,
+  resultsCurrent,
   type FaqEvaluationExpectation,
   type FaqGenerationPlan,
   type FaqGenerationQuestion,
 } from "./evaluation-policy.js";
 import {
   countActiveFaqEvaluationQuestions,
+  deleteQueuedFaqEvaluationResults,
   findFaqEvaluationQuestionIdByKey,
   findFaqItemsOfOrganization,
   insertFaqEvaluationQuestion,
@@ -87,6 +94,7 @@ import {
   listFaqGenerationItems,
   readFaqEvaluationQuestion,
   readFaqGenerationContents,
+  summarizeFaqEvaluation,
   updateFaqEvaluationQuestion,
   type FaqEvaluationQuestionFields,
   type FaqEvaluationQuestionRow,
@@ -245,18 +253,44 @@ export async function listEvaluationQuestions(
 }
 
 /**
- * What the summary of the FAQ says of the test questions: how many are in
- * use, and the least and the most an evaluation takes.
+ * What the summary of the FAQ says of the evaluation: how many test
+ * questions are in use, and the least and the most an evaluation takes; of
+ * the ones in use, how many have a last result and how many of those
+ * passed; whether those last results are of what is published now
+ * (`resultsCurrent`: null while no round's results are held) and the round
+ * they are of; the full round that was done most recently, with what it
+ * added up to; and what is on its way, a full round and a generation of test
+ * questions.
  */
 export async function summarizeEvaluation(
   db: FaqDbOrTx,
   organizationId: string,
 ): Promise<FaqEvaluationSummary> {
   const cfg = env();
+  const read = await summarizeFaqEvaluation(db, organizationId);
   return {
-    active_questions: await countActiveFaqEvaluationQuestions(db, organizationId),
+    active_questions: read.active_questions,
     min_questions: cfg.FAQ_EVALUATION_MIN_QUESTIONS,
     max_questions: cfg.FAQ_EVALUATION_MAX_QUESTIONS,
+    measured: read.measured,
+    passed: read.passed,
+    results_current: resultsCurrent({
+      resultsRunId: read.results_run_id,
+      resultsContentVersion: read.results_content_version,
+      contentVersion: read.content_version,
+    }),
+    results_run_id: read.results_run_id,
+    last_full_run:
+      read.last_full_run === null
+        ? null
+        : {
+            id: read.last_full_run.id,
+            completed_at: read.last_full_run.completed_at.toISOString(),
+            passed: read.last_full_run.passed,
+            measured: read.last_full_run.measured,
+          },
+    queued_full_run_id: read.queued_full_run_id,
+    queued_generation_id: read.queued_generation_id,
   };
 }
 
@@ -332,9 +366,13 @@ export async function createEvaluationQuestion(
  * is.
  *
  * A change to the text, the expectation, the item or the expected text
- * erases the question's last result; turning it on or off does not. Turning
- * a question on is refused with `FAQ_EVALUATION_QUESTION_LIMIT` at the
- * ceiling, and a text another question of the organization has with
+ * erases the question's last result; turning it on or off does not. In the
+ * same transaction such a change deletes the question's rows in the rounds
+ * whose request is still on the queue: the result those rounds bring was
+ * measured on the question as it was, and is skipped when it arrives.
+ * Turning a question on or off deletes nothing. Turning a question on is
+ * refused with `FAQ_EVALUATION_QUESTION_LIMIT` at the ceiling, and a text
+ * another question of the organization has with
  * `FAQ_EVALUATION_QUESTION_EXISTS`. Records `faq.evaluation_question_updated`.
  */
 export async function updateEvaluationQuestion(
@@ -390,6 +428,8 @@ export async function updateEvaluationQuestion(
       eraseLastResult,
     });
     if (!updated) throw errors.internal("faq evaluation: the question to update was not found");
+    // It is another question now: a round on its way measures the one it was.
+    if (eraseLastResult) await deleteQueuedFaqEvaluationResults(tx, organizationId, current.id);
 
     const after = await mustRead(tx, organizationId, current.id);
     const auditBefore: Json = { ...diff.before };

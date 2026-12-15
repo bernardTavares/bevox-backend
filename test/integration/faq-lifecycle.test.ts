@@ -1065,7 +1065,19 @@ describe("the list, categories, summary and versions", () => {
       usage_candidates: 0,
       validated: 0,
       // No test question of the evaluation; the least and the most by default.
-      evaluation: { active_questions: 0, min_questions: 50, max_questions: 200 },
+      evaluation: {
+        active_questions: 0,
+        min_questions: 50,
+        max_questions: 200,
+        // No round ever ran: nothing measured, nothing held, nothing on its way.
+        measured: 0,
+        passed: 0,
+        results_current: null,
+        results_run_id: null,
+        last_full_run: null,
+        queued_full_run_id: null,
+        queued_generation_id: null,
+      },
     });
     expect(await svc.summarize(await seedOrganization(), OPERATOR)).toEqual({
       draft: 0,
@@ -1079,7 +1091,19 @@ describe("the list, categories, summary and versions", () => {
       unanswered_waiting: 0,
       usage_candidates: 0,
       validated: 0,
-      evaluation: { active_questions: 0, min_questions: 50, max_questions: 200 },
+      evaluation: {
+        active_questions: 0,
+        min_questions: 50,
+        max_questions: 200,
+        // No round ever ran: nothing measured, nothing held, nothing on its way.
+        measured: 0,
+        passed: 0,
+        results_current: null,
+        results_run_id: null,
+        last_full_run: null,
+        queued_full_run_id: null,
+        queued_generation_id: null,
+      },
     });
   });
 

@@ -78,6 +78,20 @@ const h = vi.hoisted(() => ({
     string,
     { id: string; organization_id: string; kind: string; state: string; result_json: unknown }
   >(),
+  /** The rows of the rounds: one per question a round was asked with. */
+  results: [] as Array<{ run_id: string; question_id: string; organization_id: string }>,
+  /** What the summary reads of the rounds and of the organization's state, by organization. */
+  rounds: new Map<
+    string,
+    {
+      content_version: number;
+      results_content_version: number | null;
+      results_run_id: string | null;
+      last_full_run: { id: string; completed_at: Date; passed: number; measured: number } | null;
+      queued_full_run_id: string | null;
+      queued_generation_id: string | null;
+    }
+  >(),
   /** The language of each organization that exists. */
   organizations: new Map<string, string | null>(),
   audit: [] as Array<{ event: AuditEventInput; author: AuditAuthor }>,
@@ -382,6 +396,40 @@ vi.mock("@/modules/faq/evaluation.repository.js", () => {
       }
       return rows;
     },
+    deleteQueuedFaqEvaluationResults: async (
+      _db: unknown,
+      organizationId: string,
+      questionId: string,
+    ) => {
+      fail("deleteQueuedFaqEvaluationResults");
+      h.events.push("delete-queued-results");
+      const going = (row: (typeof h.results)[number]) =>
+        row.organization_id === organizationId &&
+        row.question_id === questionId &&
+        h.requests.get(row.run_id)?.state === "queued";
+      const before = h.results.length;
+      const kept = h.results.filter((row) => !going(row));
+      h.results.length = 0;
+      h.results.push(...kept);
+      return before - kept.length;
+    },
+    summarizeFaqEvaluation: async (_db: unknown, organizationId: string) => {
+      fail("summarizeFaqEvaluation");
+      h.events.push("summarize");
+      const active = ofOrganization(organizationId).filter((row) => row.active);
+      return {
+        active_questions: active.length,
+        measured: active.filter((row) => row.last_passed !== null).length,
+        passed: active.filter((row) => row.last_passed === true).length,
+        content_version: 0,
+        results_content_version: null,
+        results_run_id: null,
+        last_full_run: null,
+        queued_full_run_id: null,
+        queued_generation_id: null,
+        ...h.rounds.get(organizationId),
+      };
+    },
     keepFaqGenerationCounts: async (
       _db: unknown,
       v: { organizationId: string; requestId: string; counts: unknown },
@@ -545,6 +593,13 @@ function seedActive(count: number, over: Partial<StoredQuestion> = {}): void {
   for (let n = 0; n < count; n++) seedQuestion(over);
 }
 
+/** A request planted in the store, of that kind and in that state. Returns its id, which is also its round's. */
+function seedRequestOf(kind: string, state: string): string {
+  const id = nextId();
+  h.requests.set(id, { id, organization_id: ORG, kind, state, result_json: null });
+  return id;
+}
+
 const stored = (id: string) => h.questions.get(id)!;
 const questionsOf = (organizationId = ORG) =>
   [...h.questions.values()].filter((row) => row.organization_id === organizationId);
@@ -570,6 +625,8 @@ beforeEach(() => {
   h.questions.clear();
   h.items.clear();
   h.requests.clear();
+  h.results.length = 0;
+  h.rounds.clear();
   h.organizations.clear();
   h.organizations.set(ORG, "pt-BR");
   h.organizations.set(OTHER_ORG, "en-GB");
@@ -672,8 +729,93 @@ describe("summarizeEvaluation", () => {
       active_questions: 3,
       min_questions: 40,
       max_questions: 120,
+      // No round ever ran: nothing measured, and no results to be current or not.
+      measured: 0,
+      passed: 0,
+      results_current: null,
+      results_run_id: null,
+      last_full_run: null,
+      queued_full_run_id: null,
+      queued_generation_id: null,
     });
     expect(await summarizeEvaluation(tx, UNKNOWN_ID)).toMatchObject({ active_questions: 0 });
+    // One read of the tables each.
+    expect(h.events).toEqual(["summarize", "summarize"]);
+  });
+
+  it("of the questions in use, how many have a last result and how many passed", async () => {
+    seedQuestion({ last_run_id: RUN, last_passed: true, last_evaluated_at: MEASURED });
+    seedQuestion({ last_run_id: RUN, last_passed: true, last_evaluated_at: MEASURED });
+    seedQuestion({ last_run_id: RUN, last_passed: false, last_evaluated_at: MEASURED });
+    seedQuestion();
+    // Turned off: its last result does not count.
+    seedQuestion({
+      active: false,
+      last_run_id: RUN,
+      last_passed: true,
+      last_evaluated_at: MEASURED,
+    });
+
+    expect(await summarizeEvaluation(tx, ORG)).toMatchObject({
+      active_questions: 4,
+      measured: 3,
+      passed: 2,
+    });
+  });
+
+  it("the results are current while nothing published changed since their round was asked for", async () => {
+    h.rounds.set(ORG, {
+      content_version: 7,
+      results_content_version: 7,
+      results_run_id: RUN,
+      last_full_run: { id: RUN, completed_at: MEASURED, passed: 31, measured: 38 },
+      queued_full_run_id: null,
+      queued_generation_id: null,
+    });
+    expect(await summarizeEvaluation(tx, ORG)).toMatchObject({
+      results_current: true,
+      results_run_id: RUN,
+      // When it ended and what it added up to, the date as text.
+      last_full_run: { id: RUN, completed_at: MEASURED.toISOString(), passed: 31, measured: 38 },
+    });
+
+    // Something was published or archived since.
+    h.rounds.set(ORG, { ...h.rounds.get(ORG)!, content_version: 8 });
+    expect(await summarizeEvaluation(tx, ORG)).toMatchObject({
+      results_current: false,
+      results_run_id: RUN,
+    });
+  });
+
+  it("content changed and no round's results held: neither current nor not", async () => {
+    h.rounds.set(ORG, {
+      content_version: 3,
+      results_content_version: null,
+      results_run_id: null,
+      last_full_run: null,
+      queued_full_run_id: null,
+      queued_generation_id: null,
+    });
+    expect(await summarizeEvaluation(tx, ORG)).toMatchObject({
+      results_current: null,
+      results_run_id: null,
+      last_full_run: null,
+    });
+  });
+
+  it("says what is on its way: a full round, and a generation of test questions", async () => {
+    h.rounds.set(ORG, {
+      content_version: 1,
+      results_content_version: null,
+      results_run_id: null,
+      last_full_run: null,
+      queued_full_run_id: RUN,
+      queued_generation_id: REQUEST,
+    });
+    expect(await summarizeEvaluation(tx, ORG)).toMatchObject({
+      queued_full_run_id: RUN,
+      queued_generation_id: REQUEST,
+    });
   });
 });
 
@@ -1152,6 +1294,101 @@ describe("updateEvaluationQuestion", () => {
 
       expect(stored(question.id).expected_text).toBe(`${EXPECTED} Always.`);
       expect(lastResultOf(question.id)).toEqual(ERASED);
+    });
+
+    it("takes the question out of the rounds still on their way, and leaves the ones that ended", async () => {
+      const question = measured();
+      const other = seedQuestion();
+      const queued = seedRequestOf("evaluation", "queued");
+      const alsoQueued = seedRequestOf("evaluation", "queued");
+      const ended = seedRequestOf("evaluation", "done");
+      const failedRun = seedRequestOf("evaluation", "failed");
+      for (const run of [queued, alsoQueued, ended, failedRun]) {
+        h.results.push({ run_id: run, question_id: question.id, organization_id: ORG });
+        h.results.push({ run_id: run, question_id: other.id, organization_id: ORG });
+      }
+
+      await updateEvaluationQuestion(ORG, question.id, { text: TEXT }, callerOf());
+
+      // What those rounds bring was measured on the question as it was.
+      expect(h.results.filter((row) => row.question_id === question.id)).toEqual([
+        { run_id: ended, question_id: question.id, organization_id: ORG },
+        { run_id: failedRun, question_id: question.id, organization_id: ORG },
+      ]);
+      // Another question's rows stay, in every round.
+      expect(h.results.filter((row) => row.question_id === other.id)).toHaveLength(4);
+      // In the transaction of the change, once the question was written.
+      expect(h.events).toEqual([
+        "begin",
+        "lock-organization",
+        "lock-question",
+        "update-question:erase",
+        "delete-queued-results",
+        "audit:faq.evaluation_question_updated",
+        "commit",
+      ]);
+    });
+
+    it("each of the four fields takes it out; a question never measured too", async () => {
+      seedItem();
+      seedItem({ id: OTHER_ITEM });
+      const changes = [
+        [{ expectation: "handoff" as const }, { text: TEXT }],
+        [{ expectation: "item" as const, item_id: ITEM }, { item_id: OTHER_ITEM }],
+        [
+          { expectation: "item" as const, item_id: ITEM },
+          { expectation: "text" as const, expected_text: EXPECTED },
+        ],
+        [
+          { expectation: "text" as const, expected_text: EXPECTED },
+          { expected_text: `${EXPECTED} Always.` },
+        ],
+      ] as const;
+      for (const [seeded, change] of changes) {
+        h.results.length = 0;
+        const question = seedQuestion(seeded);
+        const queued = seedRequestOf("evaluation", "queued");
+        h.results.push({ run_id: queued, question_id: question.id, organization_id: ORG });
+
+        await updateEvaluationQuestion(ORG, question.id, change, callerOf());
+
+        expect(h.results, JSON.stringify(change)).toEqual([]);
+      }
+    });
+
+    it("turning it on or off deletes nothing", async () => {
+      const question = measured();
+      const queued = seedRequestOf("evaluation", "queued");
+      h.results.push({ run_id: queued, question_id: question.id, organization_id: ORG });
+
+      await updateEvaluationQuestion(ORG, question.id, { active: false }, callerOf());
+      await updateEvaluationQuestion(ORG, question.id, { active: true }, callerOf());
+
+      expect(h.results).toHaveLength(1);
+      expect(h.events).not.toContain("delete-queued-results");
+    });
+
+    it("a change that changes nothing deletes nothing", async () => {
+      const question = measured({ text: TEXT });
+      const queued = seedRequestOf("evaluation", "queued");
+      h.results.push({ run_id: queued, question_id: question.id, organization_id: ORG });
+
+      await updateEvaluationQuestion(ORG, question.id, { text: TEXT }, callerOf());
+
+      expect(h.results).toHaveLength(1);
+      expect(h.events).not.toContain("delete-queued-results");
+    });
+
+    it("when the rows cannot be deleted the change is undone", async () => {
+      const question = measured();
+      h.failing = "deleteQueuedFaqEvaluationResults";
+
+      await expect(
+        updateEvaluationQuestion(ORG, question.id, { text: TEXT }, callerOf()),
+      ).rejects.toThrow("the database is not there");
+
+      expect(h.events.at(-1)).toBe("rollback");
+      expect(h.audit).toEqual([]);
     });
 
     it("together with turning it off: the result goes all the same", async () => {
