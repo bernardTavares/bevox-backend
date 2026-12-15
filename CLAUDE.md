@@ -428,9 +428,12 @@ A FAQ é o conteúdo de perguntas e respostas de uma organização
 (`src/modules/faq/`). O backend é o dono do conteúdo; o harness guarda só
 uma cópia de busca dos itens publicados, mantida em dia por duas filas
 (ver "Cópia de busca" abaixo). Tabelas: `faq_items`, `faq_item_versions`,
-`faq_unanswered` e `faq_ai_requests` (`db/schema/faq.ts`, migrations
-`0029_faq_core.sql`, `0030_faq_item_revision.sql`,
-`0031_faq_index_and_unanswered.sql` e `0032_faq_ai_requests.sql`).
+`faq_unanswered`, `faq_ai_requests` e as quatro da avaliação
+(`faq_evaluation_questions`, `faq_evaluation_runs`,
+`faq_evaluation_results`, `faq_evaluation_state`), todas em
+`db/schema/faq.ts` (migrations `0029_faq_core.sql`,
+`0030_faq_item_revision.sql`, `0031_faq_index_and_unanswered.sql`,
+`0032_faq_ai_requests.sql` e `0033_faq_evaluation.sql`).
 
 - **Item e versões:** o item guarda a origem (`form`, `import`, `usage`,
   `preset`), a autoria, o arquivamento e a revisão. O texto fica nas
@@ -453,8 +456,10 @@ uma cópia de busca dos itens publicados, mantida em dia por duas filas
   de sobrescrever a outra, inclusive no rascunho, que é salvo no lugar.
 - **Papéis** (`FAQ_MINIMUM`, em `policy.ts`): ler, criar, salvar, mandar
   para revisão, devolver para rascunho, descartar a alteração e importar
-  pedem `operator`; publicar, arquivar e desarquivar pedem `admin`. O
-  serviço confere de novo o que a rota já conferiu.
+  pedem `operator`; publicar, arquivar e desarquivar pedem `admin`, e
+  também gerir a avaliação (`manage_evaluation`: acrescentar e mudar
+  pergunta de teste, pedir a geração e pedir uma rodada). O serviço
+  confere de novo o que a rota já conferiu.
 - **Rotas:** declaradas uma vez em `route-table.ts` (`FAQ_ROUTES`) e
   montadas duas vezes, por `routes.ts` (organização) e `staff.routes.ts`
   (staff). Rota nova entra na tabela, nunca num montador só. Detalhe na
@@ -466,7 +471,8 @@ uma cópia de busca dos itens publicados, mantida em dia por duas filas
   linha anterior) é pulada. O leitor de CSV é do próprio módulo.
 - **Lote** (`bulk.ts`): `submit`, `publish` ou `archive` em até 500
   itens, cada um na própria transação. A resposta traz o resultado de
-  cada item.
+  cada item. O `publish` em lote aceita `confirm_evaluation`, que vale
+  para todos os itens do pedido (ver "Avaliação" abaixo).
 - **Teto:** `FAQ_MAX_ITEMS_PER_ORGANIZATION` itens não arquivados (409
   `FAQ_ITEM_LIMIT`), conferido sob uma trava por organização.
 - **Auditoria:** toda escrita grava um evento por `writeAuditEvent`
@@ -565,6 +571,10 @@ resposta do callback.
 
 ### Pedidos de IA (sugerir, validar e a triagem; contrato do harness 1.4.0)
 
+Gerar perguntas de teste e avaliar também são pedidos de IA (tipos
+`generate_questions` e `evaluation`, contrato 1.5.0). O que vale para
+todo pedido está aqui; o que é só deles está em "Avaliação", mais abaixo.
+
 Todo uso de modelo pela FAQ é um **pedido de IA**: uma linha em
 `faq_ai_requests` e um job na fila de pedidos do harness, pelas mesmas
 duas filas da cópia de busca. Quem chama o modelo é o harness; o backend
@@ -635,3 +645,121 @@ não tem chave de modelo. Código em `src/modules/faq/ai-requests.ts`,
   terminar e fica no máximo 1 hora na falha.
 - Os pedidos de triagem não aparecem na API: a leitura de um pedido
   responde 404 para eles.
+
+### Avaliação (perguntas de teste, rodadas e confiança; contrato do harness 1.5.0)
+
+A avaliação mede o quanto a IA responde bem a partir do que a organização
+publicou. Cada organização guarda **perguntas de teste**; uma **rodada**
+pede ao harness que responda cada pergunta em uso pela cópia de busca,
+como o agente da organização responderia, e que julgue a resposta. Código
+em `src/modules/faq/`: `evaluation-policy.ts` (as regras, sem banco),
+`evaluation-questions.ts` (o conjunto e o gerador), `evaluation-runs.ts`
+(as rodadas), `evaluation-review.ts` (a alteração mandada para revisão e a
+confirmação ao publicar) e `evaluation.repository.ts`. Abrir e fechar o
+pedido continua em `ai-requests.ts`, onde todo pedido de IA é aberto.
+
+- **Fila própria:** `ai.generate_questions` e `ai.evaluate` levam minutos
+  e viajam em `bevox.knowledge.batch` (`KNOWLEDGE_BATCH_QUEUE_NAME`), para
+  não segurar a publicação de itens nem a triagem. O resultado volta pela
+  fila de resultados de sempre.
+- **Pergunta de teste** (`faq_evaluation_questions`): o texto (1 a 500
+  caracteres, único por organização depois de normalizado; repetido é 409
+  `FAQ_EVALUATION_QUESTION_EXISTS`, com `details.question_id`), o que se
+  espera (`item`: a resposta de um item; `text`: um texto dado; `handoff`:
+  passar para uma pessoa), a origem (`manual`, `generated`, `usage`), se
+  está em uso e o último resultado. Teto de
+  `FAQ_EVALUATION_MAX_QUESTIONS` em uso (409
+  `FAQ_EVALUATION_QUESTION_LIMIT`); `FAQ_EVALUATION_MIN_QUESTIONS` é o
+  mínimo de um conjunto completo, e só serve para o resumo e o gerador.
+- **Mudar o texto, o que se espera, o item ou o texto esperado** apaga o
+  último resultado da pergunta e a tira das rodadas ainda na fila: o que
+  a rodada medir da pergunta antiga não vira resultado da nova. Ligar e
+  desligar não apaga.
+- **O que se espera é calculado na hora** (`questionExpects`), não
+  regravado quando o item muda: pergunta de um item arquivado, sem versão
+  publicada ou sensível espera `handoff` enquanto o item estiver assim
+  (`expects_now` na resposta).
+- **Item de origem `usage` publicado pela primeira vez:** a pergunta dele
+  entra no conjunto, na transação da publicação. Por isso toda publicação
+  pega a trava da FAQ da organização antes da trava do item.
+- **Gerador** (`generate_questions`): `planGeneration` decide quanto
+  pedir (até 8 formas de perguntar por item, até 100 itens por pedido,
+  primeiro os que têm menos perguntas, e de 10 a 30 perguntas de fora da
+  base). Uma geração por organização de cada vez (409 `FAQ_INVALID_STATE`
+  com `reason` `generation_running`, ou `nothing_to_generate`); limite
+  `FAQ_AI_GENERATE_PER_DAY`; prazo `FAQ_AI_GENERATE_TIMEOUT_SECONDS`. No
+  resultado, cada pergunta entra pelo autor sistema, menos a de texto
+  repetido, a de item que deixou de ser da organização e as que passam do
+  teto. O pedido guarda só contagens (`written`, `inserted`, `skipped`,
+  `dropped`). Com pelo menos uma inserida, o sistema começa uma rodada
+  completa (`startGeneratorRound`), que não conta no limite de rodadas.
+- **Rodada:** um pedido de IA do tipo `evaluation`, uma linha em
+  `faq_evaluation_runs` com o mesmo id e uma linha por pergunta em
+  `faq_evaluation_results`, gravada ao pedir com o que se espera e o
+  resultado anterior. Modos `full` (sobre o publicado) e `review` (com
+  alterações por cima). Gatilhos `requested`, `generator` e `submit`.
+  Toda rodada é aberta por `openEvaluationRound`. Uma rodada completa por
+  organização de cada vez (409, `reason` `evaluation_running`); rodadas de
+  revisão não seguram nem são seguradas. Limites por dia:
+  `FAQ_AI_EVALUATION_FULL_PER_DAY` (as que uma pessoa pede) e
+  `FAQ_AI_EVALUATION_REVIEW_PER_DAY`. Prazo
+  `FAQ_AI_EVALUATION_TIMEOUT_SECONDS`. A rodada não aparece em
+  `/ai/requests/:request_id` (404): lê-se pelas rotas das rodadas.
+- **Resultado de uma rodada:** conferido antes de fechar o pedido
+  (`checkEvaluationResult`: uma entrada por pergunta, nenhuma repetida, e
+  a completa avalia todas). Fora disso o pedido fecha `failed` com
+  `internal` e nada mais é gravado. Numa rodada completa as perguntas
+  ganham o último resultado, sem mexer no `updated_at` delas, e o estado
+  da organização registra de qual conteúdo os resultados são. A rodada de
+  revisão grava só as próprias linhas e os totais.
+- **Versão do conteúdo** (`faq_evaluation_state.content_version`): sobe
+  a cada mudança do que está publicado (publicar; arquivar quando havia
+  versão publicada). `results_current` diz se os últimos resultados são do
+  conteúdo de agora; falso é o estado normal depois de publicar em lote ou
+  de publicar o que não foi avaliado sozinho, até a próxima rodada
+  completa.
+- **Confiança do item:** acertos sobre as perguntas em uso ligadas a ele
+  que têm resultado, só para item publicado; nula sem medida. A lista
+  filtra por `confidence_below`, que não traz os sem medida.
+- **Rodada de revisão:** começa depois do commit de `submit`, fora da
+  transação do item, e nunca falha o envio (o que der errado é uma linha
+  de log). No lote, uma rodada a cada 50 alterações enviadas. A alteração
+  vai em `changes` e o harness a põe por cima do publicado só em memória.
+  A versão guarda a rodada (`evaluation_run_id`) ou por que não houve
+  (`evaluation_skip`: `ai_disabled`, `limit`). Sem pergunta em uso, ou com
+  perfis de agente inválidos, nada é gravado. Devolver para rascunho
+  limpa os dois campos. Gravar isso não é escrita de conteúdo: não mexe
+  em `revision` nem em `updated_at`.
+- **Confirmação ao publicar** (`confirmPublication`): na transação da
+  publicação, depois das recusas do próprio item e antes de qualquer
+  escrita. Com `FAQ_AI_ENABLED=false` ou sem pergunta em uso, nada é
+  pedido. Senão, a rodada da versão decide: ainda na fila (`running`),
+  falhou (`failed`), alguma pergunta piorou (`worse`) ou não há rodada
+  (`missing`, o caso de publicar direto do rascunho) respondem 409
+  `FAQ_EVALUATION_CONFIRMATION_REQUIRED`, a menos que o pedido traga
+  `confirm_evaluation: true`. Rodada feita e sem piora publica sem
+  perguntar. Os `details` da recusa levam `state`, `run_id`,
+  `worsened_count` e `question_ids` (até 50): só ids e contagens, porque
+  erro vai para o log. Confirmada, o evento de auditoria da publicação
+  ganha `evaluation`, com as perguntas que pioraram (id e texto).
+- **Promoção** (`promoteRound`): publicada uma versão cuja rodada
+  terminou, era só dela e foi pedida no conteúdo que a publicação
+  encontrou (nada mais mudou no meio), os resultados da rodada viram os
+  últimos das perguntas, menos os das perguntas mudadas depois que a
+  rodada terminou; se os resultados estavam em dia, continuam em dia.
+  Rodada de lote nunca promove.
+- **Staff:** acrescentar e mudar pergunta e pedir a geração levam
+  `reason` (escrevem conteúdo da organização). Pedir uma rodada não leva.
+- **Auditoria:** `faq.evaluation_question_created` e
+  `faq.evaluation_question_updated` (`entity_type`
+  `faq_evaluation_question`); `faq.evaluation_generation_requested` e
+  `faq.evaluation_questions_generated`, esta do autor sistema e só com
+  contagens (`entity_type` `faq_evaluation`, id da organização). Rodada
+  não gera evento: a linha é o registro.
+- **Texto:** perguntas, respostas da IA, textos esperados e frases do
+  juiz são conteúdo da organização. Ficam nas tabelas da avaliação e na
+  auditoria das perguntas; nunca em log, em erro nem na linha do pedido,
+  que guarda ids, contagens e códigos.
+- **Ordem de implantação:** o harness com o contrato 1.5.0 sobe antes.
+  Com um harness anterior, gerações e rodadas ficam na fila longa sem
+  quem atenda e vencem no prazo.

@@ -149,6 +149,9 @@ fastify.post('/customers', {
 | `POST /items/:item_id/resync` (sem `base_revision`, corpo sem campo) | `admin` |
 | `POST /ai/suggest-answer`, `POST /items/:item_id/validate` (respondem 202 com o pedido de IA) | `operator` |
 | `GET /ai/requests/:request_id` | `operator` |
+| `GET /evaluation/questions`, `GET /evaluation/runs`, `GET /evaluation/runs/:run_id` | `operator` |
+| `POST /evaluation/questions` (201), `PATCH /evaluation/questions/:question_id` | `admin` |
+| `POST /evaluation/questions/generate` (202 com o pedido de IA), `POST /evaluation/runs` (202 com a rodada) | `admin` |
 
 - **Montador da organização** (`routes.ts`), nesta ordem: `requireOrganizationActor()`, `requireOrganizationScope()`, `requireOrganizationRole({ minimum, module: "faq" })` e, nas escritas, `requireIdempotency()`. Entram o login, a pessoa de um parceiro e a chave do parceiro.
 - **Montador de staff** (`staff.routes.ts`): os três papéis leem; `bevox_admin` e `bevox_support` escrevem, com `reason` no corpo ao lado dos campos da rota. O motivo é tirado do corpo antes de a rota conferi-lo. Organização inexistente, `deleted` ou fora do formato: 404. Escrita em organização desligada: 403 `ORGANIZATION_DISABLED`; a leitura funciona. Sem guarda de idempotência, como as outras rotas de staff.
@@ -159,6 +162,15 @@ fastify.post('/customers', {
 - O item traz `index` (`state`, `indexed_version_id`, `indexed_at`, `error`); a linha da lista traz `index_state`; o resumo traz `index_pending`, `index_failed` e `unanswered_waiting`.
 - **Pedidos de IA** (`CLAUDE.md` §15): as duas rotas `POST` são escritas no montador da organização (guarda de idempotência) e, no de staff, **não levam `reason`** (`staffReason: false` na tabela; um corpo com `reason` é recusado como campo desconhecido). Recusas próprias: 503 `FAQ_AI_DISABLED`, 429 com `Retry-After` e `details.retry_after_seconds`, 502 `UPSTREAM_UNAVAILABLE` quando o job não entra na fila. A leitura responde o mesmo 404 para pedido de outra organização, desconhecido ou de triagem.
 - `GET /items` aceita `sort` (`updated`, o padrão, ou `asked`) e o filtro `source`; o item e a linha da lista trazem `asked_count` e `last_asked_at`; a versão traz `validation`; o resumo traz `usage_candidates` e `validated`.
+- **Avaliação** (`CLAUDE.md` §15):
+  - As quatro escritas levam a guarda de idempotência no montador da organização. No de staff, acrescentar e mudar pergunta e pedir a geração levam `reason`; pedir uma rodada **não leva** (`staffReason: false`), e o corpo é vazio (`{}` ou ausente).
+  - `GET /evaluation/questions` filtra por `active`, `origin`, `item_id`, `result` (`passed`, `failed`, `unmeasured`) e `q`. `GET /evaluation/runs` filtra por `mode`. `GET /evaluation/runs/:run_id` com `changed=true` traz só as perguntas cujo resultado mudou.
+  - Recusas de uma pergunta: 409 `FAQ_EVALUATION_QUESTION_EXISTS` (com `details.question_id`), 409 `FAQ_EVALUATION_QUESTION_LIMIT`.
+  - Recusas da geração e da rodada, nesta ordem: 503 `FAQ_AI_DISABLED`; 429 (limite do dia, com `Retry-After`); 409 `FAQ_INVALID_STATE` com `details.reason` (`generation_running`, `nothing_to_generate`; `evaluation_running`, `no_questions`, `agent_config_invalid`); 502 `UPSTREAM_UNAVAILABLE` quando o job não entra na fila longa.
+  - A geração é lida em `GET /ai/requests/:request_id`. A rodada não: ali ela responde o mesmo 404 de um pedido desconhecido, e é lida pelas rotas das rodadas.
+  - **Publicar pede confirmação** quando a avaliação da alteração pede: `POST /items/:item_id/publish` tem corpo próprio (`base_revision` e o opcional `confirm_evaluation`); as outras transições recusam o campo como desconhecido. Sem a confirmação, 409 `FAQ_EVALUATION_CONFIRMATION_REQUIRED` com `details` `state` (`running`, `failed`, `worse`, `missing`), `run_id`, `worsened_count` e `question_ids`. A recusa vem depois de `FAQ_VERSION_CONFLICT`, `FAQ_INVALID_STATE` e `FAQ_ANSWER_REQUIRED`, e nunca leva texto de pergunta, de resposta ou do juiz.
+  - `POST /items/bulk` aceita `confirm_evaluation` só com `publish` (com outra ação é 400). O resultado de cada item traz `evaluation`: nulo, ou o que confirmar quando o item foi recusado com aquele código.
+  - A versão traz `evaluation` (a rodada da alteração: `running`, `done`, `failed` ou `skipped`, com os totais); o item e a linha da lista trazem `confidence`; `GET /items` aceita `confidence_below` (1 a 100); o resumo traz `evaluation`.
 - Corpos e respostas são componentes `Faq*` no OpenAPI, fechados. Os corpos de staff são componentes próprios (`FaqStaff*`), com `reason`. `test/unit/openapi-faq-contract.test.ts` lê `FAQ_ROUTES` e `FAQ_STAFF_ROUTES`: rota nova que não está nos dois prefixos do contrato, ou formato que diverge, falha o teste ou o `pnpm typecheck`.
 
 ## Pedido recusado antes do handler
