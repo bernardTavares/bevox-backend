@@ -366,12 +366,40 @@ export const errors = {
       details: { action: "audit", reason: "too_many_items", limit },
     }),
 
-  /** The finding of the auditor is not open any more: there is nothing to set aside. */
-  faqAuditFindingNotOpen: (state: string) =>
+  /**
+   * The finding of the auditor is not open any more: there is nothing to set
+   * aside, and no fix of it to apply or to merge. `action` is what was asked
+   * of it.
+   */
+  faqAuditFindingNotOpen: (state: string, action: "ignore" | "apply" | "merge" = "ignore") =>
     new AppError({
       code: "FAQ_INVALID_STATE",
       message: `The finding is ${state}, not open`,
-      details: { action: "ignore", reason: "finding_not_open", state },
+      details: { action, reason: "finding_not_open", state },
+    }),
+
+  /**
+   * The finding of the auditor has no fix this action takes: it proposes
+   * nothing, it proposes a fix of the other kind (`apply` takes a rewrite,
+   * `merge` a merge), or its fix is one the server does not take. Nothing of
+   * the fix is said here.
+   */
+  faqAuditFixUnavailable: (action: "apply" | "merge") =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: `The finding has no fix to ${action}`,
+      details: { action, reason: "fix_unavailable" },
+    }),
+
+  /**
+   * An item the fix of a finding is about has a pending change, a draft or
+   * one in review: it is resolved first (published, or discarded).
+   */
+  faqAuditPendingChange: (action: "apply" | "merge", itemId: string) =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "An item of the fix has a pending change: publish or discard it first",
+      details: { action, reason: "pending_change", item_id: itemId },
     }),
 
   /**

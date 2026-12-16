@@ -18,12 +18,13 @@
  * other write. The request for an evaluation round answers 202 with the
  * round, and asks a staff member for no reason either. So does the request
  * for a report of the auditor, with the report; setting a finding aside takes
- * the staff's reason as any other write.
+ * the staff's reason as any other write, and so do the two actions that turn
+ * the fix of a finding into a change in review.
  *
  * The service, the import, the bulk action, the two resyncs, the requests
  * that call a model, the test questions of the evaluation, its rounds, the
- * auditor and the organization's status read are replaced; the real ones run
- * in the integration tests.
+ * auditor, the two actions on the fix of a finding and the organization's
+ * status read are replaced; the real ones run in the integration tests.
  */
 import Fastify, { type FastifyInstance, type preHandlerHookHandler } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -55,6 +56,8 @@ const svc = vi.hoisted(() => ({
   listAuditRuns: vi.fn(),
   listAuditFindings: vi.fn(),
   ignoreAuditFinding: vi.fn(),
+  applyAuditFinding: vi.fn(),
+  mergeAuditFinding: vi.fn(),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
@@ -85,6 +88,10 @@ vi.mock("@/modules/faq/audit-runs.js", () => ({
   listAuditRuns: svc.listAuditRuns,
   listAuditFindings: svc.listAuditFindings,
   ignoreAuditFinding: svc.ignoreAuditFinding,
+}));
+vi.mock("@/modules/faq/audit-actions.js", () => ({
+  applyAuditFinding: svc.applyAuditFinding,
+  mergeAuditFinding: svc.mergeAuditFinding,
 }));
 vi.mock("@/modules/faq/evaluation-runs.js", () => ({
   listEvaluationRuns: svc.listEvaluationRuns,
@@ -121,6 +128,7 @@ const RUN = "01890a5d-ac96-774b-bcce-b302099af008";
 const FINDING = "01890a5d-ac96-774b-bcce-b302099af009";
 const AUDIT_RUN = "01890a5d-ac96-774b-bcce-b302099af00a";
 const VERSION = "01890a5d-ac96-774b-bcce-b302099af00b";
+const CHANGE = "01890a5d-ac96-774b-bcce-b302099af00c";
 const ISO = "2026-01-02T03:04:05.000Z";
 
 /** A request that calls a model, as the service hands it to a route. */
@@ -209,6 +217,94 @@ const FINDING_VIEW = {
   ],
 } as const;
 
+/** A version of an item, as the service hands it to a route inside an item. */
+const VERSION_VIEW = {
+  id: VERSION,
+  item_id: ITEM,
+  organization_id: ORG,
+  number: 1,
+  state: "published",
+  question: "What are your opening hours?",
+  question_key: "what are your opening hours?",
+  answer: "We open at nine.",
+  category: null,
+  keywords: [],
+  sensitive: false,
+  created_by_type: "staff",
+  created_by_id: STAFF_ID,
+  created_at: new Date(ISO),
+  updated_at: new Date(ISO),
+  submitted_at: null,
+  submitted_by_type: null,
+  submitted_by_id: null,
+  published_at: new Date(ISO),
+  published_by_type: "staff",
+  published_by_id: STAFF_ID,
+  validation_state: null,
+  validation_json: null,
+  validated_at: null,
+  validation_request_id: null,
+  evaluation_skip: null,
+  evaluation_run: null,
+  audit_finding_id: null,
+  merge_archive_item_ids: null,
+  merge_archive: [],
+} as const;
+
+/** The change the fix of a finding created: the pending version of the item, in review. */
+const CHANGE_VIEW = {
+  ...VERSION_VIEW,
+  id: CHANGE,
+  number: 2,
+  state: "in_review",
+  answer: "We open at nine, from Monday to Saturday.",
+  submitted_at: new Date(ISO),
+  submitted_by_type: "staff",
+  submitted_by_id: STAFF_ID,
+  published_at: null,
+  published_by_type: null,
+  published_by_id: null,
+  audit_finding_id: FINDING,
+} as const;
+
+/** What an action on the fix of a finding hands to a route: the finding applied, and the item. */
+const FIX_DONE = {
+  finding: {
+    ...FINDING_VIEW,
+    state: "applied",
+    applied_version_id: CHANGE,
+  },
+  item: {
+    item: {
+      id: ITEM,
+      organization_id: ORG,
+      source: "form",
+      archived_at: null,
+      archived_by_type: null,
+      archived_by_id: null,
+      revision: 5,
+      created_by_type: "staff",
+      created_by_id: STAFF_ID,
+      created_at: new Date(ISO),
+      updated_at: new Date(ISO),
+      index_state: "indexed",
+      index_request_id: null,
+      index_requested_at: null,
+      index_attempts: 0,
+      index_error: null,
+      indexed_version_id: VERSION,
+      indexed_at: new Date(ISO),
+      asked_count: 0,
+      last_asked_at: null,
+    },
+    published: VERSION_VIEW,
+    pending: CHANGE_VIEW,
+    latest: CHANGE_VIEW,
+    evaluation: { measured: 0, passed: 0 },
+    open_findings: 0,
+  },
+} as const;
+
 /** A round of the evaluation on its way, as the service hands it to a route. */
 const RUN_ROW = {
   id: RUN,
@@ -280,6 +376,9 @@ function bodyOf(route: FaqRoute): Record<string, unknown> | undefined {
   // A report of the auditor takes no field, and neither does setting a finding aside.
   if (route.path === "/audit/runs") return {};
   if (route.path === "/audit/findings/:finding_id/ignore") return {};
+  // Nor applying the rewrite a finding proposes, nor taking its merge.
+  if (route.path === "/audit/findings/:finding_id/apply") return {};
+  if (route.path === "/audit/findings/:finding_id/merge") return {};
   if (route.path === "/items/:item_id" && route.method === "PATCH") {
     return { base_revision: 1, answer: "We open at nine." };
   }
@@ -329,6 +428,8 @@ beforeEach(() => {
     svc.listAuditRuns,
     svc.listAuditFindings,
     svc.ignoreAuditFinding,
+    svc.applyAuditFinding,
+    svc.mergeAuditFinding,
   ]) {
     fn.mockRejectedValue(errors.notFound("FAQ item", ITEM));
   }
@@ -1602,6 +1703,158 @@ describe("the auditor, on both mounts", () => {
     expect(errorCode(disabled.body)).toBe("ORGANIZATION_DISABLED");
     expect(svc.requestAuditRun).not.toHaveBeenCalled();
     expect(svc.ignoreAuditFinding).not.toHaveBeenCalled();
+  });
+});
+
+describe("the fix of a finding, on both mounts", () => {
+  const actions = [
+    ["apply", svc.applyAuditFinding],
+    ["merge", svc.mergeAuditFinding],
+  ] as const;
+  const actionRoute = (action: string) => routeOf("POST", `/audit/findings/:finding_id/${action}`);
+
+  beforeEach(() => {
+    actor = { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: USER_ID };
+    role = "admin";
+  });
+
+  it("the organization: each is a write of an admin, behind the idempotency guard, with or without a body, and answers the finding and the item", async () => {
+    app = await buildOrganizationApp();
+    for (const [action, service] of actions) {
+      service.mockResolvedValue(FIX_DONE);
+      for (const payload of [undefined, {}]) {
+        calls = [];
+        const res = await app.inject({
+          method: "POST",
+          url: `${ORG_PREFIX}/audit/findings/${FINDING}/${action}`,
+          ...(payload === undefined ? {} : { payload }),
+        });
+        expect(res.statusCode, `${action}: ${res.body}`).toBe(200);
+        expect(Object.keys(res.json() as object)).toEqual(["finding", "item"]);
+        expect(res.json()).toMatchObject({
+          finding: { id: FINDING, state: "applied", applied_version_id: CHANGE },
+          item: {
+            id: ITEM,
+            status: "published",
+            has_pending_change: true,
+            pending_state: "in_review",
+            pending: { id: CHANGE, audit_finding_id: FINDING, merge_archive: [] },
+          },
+        });
+        expect(calls, action).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+      }
+      expect(service).toHaveBeenCalledTimes(2);
+      const [org, findingId, caller] = service.mock.calls[0]!;
+      expect([org, findingId]).toEqual([ORG, FINDING]);
+      expect(caller.author).toEqual({ kind: "user", userId: USER_ID });
+      expect(caller.reason).toBeNull();
+    }
+  });
+
+  it("the organization: a body with a field, and a finding id that is no UUID, are 400 before the service", async () => {
+    app = await buildOrganizationApp();
+    for (const [action, service] of actions) {
+      for (const payload of [{ base_revision: 1 }, { reason: "Example reason" }]) {
+        const res = await app.inject({
+          method: "POST",
+          url: `${ORG_PREFIX}/audit/findings/${FINDING}/${action}`,
+          payload,
+        });
+        expect(res.statusCode, `${action} ${JSON.stringify(payload)}`).toBe(400);
+        expect(errorCode(res.body)).toBe("INVALID_INPUT");
+      }
+      const notAnId = await app.inject({
+        method: "POST",
+        url: `${ORG_PREFIX}/audit/findings/abc/${action}`,
+      });
+      expect(notAnId.statusCode, action).toBe(400);
+      expect(service).not.toHaveBeenCalled();
+    }
+  });
+
+  it("the organization: each refusal passes on as it is, 409 with the action, the reason and ids", async () => {
+    app = await buildOrganizationApp();
+    for (const [action, service] of actions) {
+      for (const [refusal, details] of [
+        [
+          errors.faqAuditFindingNotOpen("applied", action),
+          { action, reason: "finding_not_open", state: "applied" },
+        ],
+        [errors.faqAuditFixUnavailable(action), { action, reason: "fix_unavailable" }],
+        [
+          errors.faqAuditPendingChange(action, ITEM),
+          { action, reason: "pending_change", item_id: ITEM },
+        ],
+      ] as const) {
+        service.mockRejectedValueOnce(refusal);
+        const res = await app.inject({
+          method: "POST",
+          url: `${ORG_PREFIX}/audit/findings/${FINDING}/${action}`,
+        });
+        expect(res.statusCode, `${action} ${details.reason}`).toBe(409);
+        const error = (res.json() as { error: { code: string; details: Record<string, unknown> } })
+          .error;
+        expect(error.code).toBe("FAQ_INVALID_STATE");
+        expect(error.details).toEqual(details);
+      }
+      // A finding of another organization, and one that does not exist: the service's 404.
+      service.mockRejectedValueOnce(errors.notFound("FAQ audit finding", FINDING));
+      const missing = await app.inject({
+        method: "POST",
+        url: `${ORG_PREFIX}/audit/findings/${FINDING}/${action}`,
+      });
+      expect(missing.statusCode, action).toBe(404);
+    }
+  });
+
+  it("the staff: admin and support act with the reason, which goes to the caller and not to the route", async () => {
+    app = await buildStaffApp();
+    for (const [action, service] of actions) {
+      service.mockResolvedValue(FIX_DONE);
+      for (const staffRole of ["bevox_admin", "bevox_support"] as const) {
+        const res = await staffCall(actionRoute(action), {
+          staffRole,
+          body: { reason: "  Example reason  " },
+        });
+        expect(res.statusCode, `${action} ${staffRole}: ${res.body}`).toBe(200);
+        expect(res.json()).toMatchObject({
+          finding: { id: FINDING, state: "applied" },
+          item: { id: ITEM, pending: { id: CHANGE } },
+        });
+      }
+      const [org, findingId, caller] = service.mock.calls[1]!;
+      expect([org, findingId]).toEqual([ORG, FINDING]);
+      expect(caller.author).toEqual({ kind: "staff", staffId: STAFF_ID, role: "bevox_support" });
+      expect(caller.reason).toBe("Example reason");
+    }
+  });
+
+  it("the staff: refused without a reason, with a blank one, with a field of its own, for the observer and in a disabled organization", async () => {
+    app = await buildStaffApp();
+    for (const [action, service] of actions) {
+      for (const body of [undefined, {}, { reason: "   " }]) {
+        const res = await staffCall(actionRoute(action), { body });
+        expect(res.statusCode, `${action} ${JSON.stringify(body)}`).toBe(400);
+      }
+      const extra = await staffCall(actionRoute(action), {
+        body: { reason: "Example reason", base_revision: 1 },
+      });
+      expect(extra.statusCode, action).toBe(400);
+
+      const observer = await staffCall(actionRoute(action), {
+        staffRole: "bevox_observer",
+        body: { reason: "Example reason" },
+      });
+      expect(observer.statusCode, action).toBe(403);
+      expect(errorCode(observer.body)).toBe("FORBIDDEN");
+
+      svc.getOrganizationStatus.mockResolvedValue("disabled");
+      const disabled = await staffCall(actionRoute(action), { body: { reason: "Example reason" } });
+      expect(disabled.statusCode, action).toBe(403);
+      expect(errorCode(disabled.body)).toBe("ORGANIZATION_DISABLED");
+      svc.getOrganizationStatus.mockResolvedValue("active");
+      expect(service).not.toHaveBeenCalled();
+    }
   });
 });
 

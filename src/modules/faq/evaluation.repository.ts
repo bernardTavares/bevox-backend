@@ -1205,6 +1205,50 @@ export async function deleteQueuedFaqEvaluationResults(
   return res.rows.length;
 }
 
+/**
+ * Makes every test question of the organization that expects the answer of
+ * one item expect the answer of another: the first item was merged into the
+ * second. Only a question held against the item's answer (`expectation`
+ * `item`) moves, in use or not; one held against a text of its own keeps the
+ * item it is about.
+ *
+ * It is a change of the item of each question, and does to each what that
+ * change does: its last result goes in the same statement (the four columns
+ * together, as the table requires), and a second statement deletes its rows
+ * in the rounds whose request is still on the queue, so that what such a
+ * round measures of the question as it was never becomes its result.
+ * Returns how many questions moved; with none, the second statement is not
+ * sent.
+ */
+export async function moveFaqEvaluationQuestions(
+  db: FaqDbOrTx,
+  v: { organizationId: string; fromItemId: string; toItemId: string },
+): Promise<number> {
+  if (!isFaqId(v.organizationId) || !isFaqId(v.fromItemId) || !isFaqId(v.toItemId)) return 0;
+  const moved = await db.execute(
+    sql`UPDATE faq_evaluation_questions
+           SET item_id = ${v.toItemId},
+               last_run_id = NULL, last_passed = NULL, last_outcome = NULL,
+               last_evaluated_at = NULL, updated_at = now()
+         WHERE organization_id = ${v.organizationId}
+           AND expectation = 'item'
+           AND item_id = ${v.fromItemId}
+     RETURNING id`,
+  );
+  const ids = moved.rows.map((row) => String((row as Raw)["id"]));
+  if (ids.length === 0) return 0;
+  await db.execute(
+    sql`DELETE FROM faq_evaluation_results r
+         USING faq_ai_requests a
+         WHERE r.organization_id = ${v.organizationId}
+           AND r.question_id = ANY(${uuidArray(ids)})
+           AND a.id = r.run_id
+           AND a.organization_id = r.organization_id
+           AND a.state = 'queued'`,
+  );
+  return ids.length;
+}
+
 // ----- Reading rounds -----
 
 /**

@@ -7227,7 +7227,10 @@ export interface paths {
          * @description Moves the pending version in review back to `draft`. `base_revision` is the item's
          *     `revision` the caller read. Recorded as `faq.item_returned_to_draft`.
          *     It clears the evaluation the version recorded when it was sent to review: the round that
-         *     was running ends by itself, and submitting again starts another.
+         *     was running ends by itself, and submitting again starts another. What the version
+         *     records of a finding of the auditor (`audit_finding_id`, `merge_archive`) stays: adjusted
+         *     and submitted again, the version of a merge still archives its items when it is
+         *     published.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, the person only when it was given the `faq`
          *     module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -7327,7 +7330,8 @@ export interface paths {
          * Discard a FAQ item's pending change
          * @description Discards the pending version. An item that was never published is archived with it.
          *     `base_revision` is the item's `revision` the caller read. Recorded as
-         *     `faq.change_discarded`.
+         *     `faq.change_discarded`. A discarded version of a merge archives nothing, and the
+         *     finding it came from stays `applied`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, the person only when it was given the `faq`
          *     module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -7439,6 +7443,17 @@ export interface paths {
          *     (`evaluation`, with the questions that got worse). When the round measured exactly what
          *     is published afterwards (it carried this change alone, and nothing else was published
          *     since it was asked for), its results become the last results of the test questions.
+         *     When the version being published is the version of a merge (its `merge_archive` is not
+         *     empty: see `…/audit/findings/{finding_id}/merge`), the publication also archives those
+         *     items, in the same step and in the order of their ids, each exactly as `…/archive`
+         *     archives it: its published version superseded, its pending version discarded, and its
+         *     own `faq.item_archived` event, which says into which item it was merged
+         *     (`merged_into_item_id`). An item that is already archived is skipped. Every test
+         *     question that expected the answer of an archived item now expects the answer of this
+         *     item, and loses its last result. The `faq.item_published` event then says which items
+         *     were archived (`archived_item_ids`) and how many test questions moved
+         *     (`moved_questions`). A publication that archived at least one item never takes the
+         *     results of its round as the last results of the test questions.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `admin` or above, the person only when it was given the `faq` module;
          *     and the partner with its key, which reaches every FAQ route. With the partner key, the
@@ -8044,7 +8059,9 @@ export interface paths {
          *     what to confirm (`evaluation`). With another action `confirm_evaluation` is refused
          *     (400). A bulk `submit` starts the review rounds of the changes it sent to review after
          *     the whole batch: one round for every 50 changes that were submitted, in the order of
-         *     the request. A round that cannot be started never fails the request.
+         *     the request. A round that cannot be started never fails the request. A bulk `publish`
+         *     of the version of a merge archives the items that version names, as the publication of
+         *     one item does, in that item's transaction.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, the person only when it was given the `faq`
          *     module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -9752,6 +9769,239 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/organizations/{organization_id}/faq/audit/findings/{finding_id}/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply the rewrite a finding of the FAQ auditor proposes
+         * @description Turns the rewrite a finding proposes (`fix.kind` `rewrite`) into a pending change of its
+         *     item (`fix.item_id`), already in review: a new version of the item, numbered after its
+         *     last one, with the fields of the published version and the question and the answer of
+         *     the fix, the caller as its author, and `audit_finding_id` the finding. The item's
+         *     `revision` goes up by one, and the finding becomes `applied`, with who did it and when
+         *     and `applied_version_id` the version created. Nothing is published: the published
+         *     version stays in force until a person publishes the change, as any other change. The
+         *     review round of the change is then started as after a submit; whatever becomes of that
+         *     round, the action stands and never fails for it. A finding has no revision: no
+         *     `base_revision`. Recorded in the audit trail as `faq.item_updated`, on the item, and as
+         *     `faq.audit_finding_applied`, on the finding.
+         *     The body has no field.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The id of a finding of the FAQ auditor (UUID). */
+                    finding_id: components["parameters"]["FaqAuditFindingId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["FaqAuditFindingApplyRequest"];
+                };
+            };
+            responses: {
+                /** @description The finding, now `applied`, and its item with the change in review */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditFindingAction"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The finding is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with `details.action` `apply` and the reason in `details.reason`,
+                 *     in this order: `finding_not_open`, the finding is not `open` any more
+                 *     (`details.state` says what it is: `ignored`, `applied` or `outdated`);
+                 *     `fix_unavailable`, the finding proposes nothing, or its fix is not a rewrite;
+                 *     `pending_change`, the item of the fix has a pending version, a draft or one in
+                 *     review (`details.item_id`): that change is published or discarded first. Two people
+                 *     who act on the same finding at once: one succeeds, the other gets
+                 *     `finding_not_open`. Ids and codes only: never a text.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/audit/findings/{finding_id}/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Take the merge a finding of the FAQ auditor proposes
+         * @description Turns the merge a finding proposes (`fix.kind` `merge`) into a pending change of the
+         *     item that stays (`fix.item_id`), already in review: a new version of that item, numbered
+         *     after its last one, with the fields of the published version and the unified question
+         *     and answer of the fix, the caller as its author, `audit_finding_id` the finding, and the
+         *     items to archive (`fix.archive_item_ids`) recorded on it (`merge_archive`). The
+         *     `revision` of the item that stays goes up by one, and the finding becomes `applied`,
+         *     with who did it and when and `applied_version_id` the version created. Nothing is
+         *     published and nothing is archived: when a person publishes that version, the
+         *     publication archives those items in the same step (see `…/items/{item_id}/publish`).
+         *     The review round of the change is then started as after a submit; whatever becomes of
+         *     that round, the action stands and never fails for it. A finding has no revision: no
+         *     `base_revision`. Recorded in the audit trail as `faq.item_updated`, on the item that
+         *     stays, and as `faq.audit_finding_merged`, on the finding.
+         *     The body has no field.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The id of a finding of the FAQ auditor (UUID). */
+                    finding_id: components["parameters"]["FaqAuditFindingId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["FaqAuditFindingMergeRequest"];
+                };
+            };
+            responses: {
+                /** @description The finding, now `applied`, and the item that stays with the change in review */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditFindingAction"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The finding is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with `details.action` `merge` and the reason in `details.reason`,
+                 *     in this order: `finding_not_open`, the finding is not `open` any more
+                 *     (`details.state` says what it is: `ignored`, `applied` or `outdated`);
+                 *     `fix_unavailable`, the finding proposes nothing, or its fix is not a merge;
+                 *     `pending_change`, the item that stays has a pending version, or an item to archive
+                 *     that has a published version also has a pending one (`details.item_id`, the first
+                 *     such item in the order of the ids; an item to archive that was never published and
+                 *     is in review is fine); `fix_unavailable` again, when the item that stays and the
+                 *     items to archive are not all marked sensitive or all not marked. Two people who act
+                 *     on the same finding at once, with either action: one succeeds, the other gets
+                 *     `finding_not_open`. Ids and codes only: never a text.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/staff/organizations/{organization_id}/faq/items": {
         parameters: {
             query?: never;
@@ -10167,7 +10417,10 @@ export interface paths {
          * @description Moves the pending version in review back to `draft`. `base_revision` is the item's
          *     `revision` the caller read. Recorded as `faq.item_returned_to_draft`.
          *     It clears the evaluation the version recorded when it was sent to review: the round that
-         *     was running ends by itself, and submitting again starts another.
+         *     was running ends by itself, and submitting again starts another. What the version
+         *     records of a finding of the auditor (`audit_finding_id`, `merge_archive`) stays: adjusted
+         *     and submitted again, the version of a merge still archives its items when it is
+         *     published.
          *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
          *     body carries `reason` next to the route's own fields; the reason is required and
          *     recorded with the change in the organization's audit trail, with the action prefixed
@@ -10261,7 +10514,8 @@ export interface paths {
          * Discard a FAQ item's pending change (bevox_admin, bevox_support)
          * @description Discards the pending version. An item that was never published is archived with it.
          *     `base_revision` is the item's `revision` the caller read. Recorded as
-         *     `faq.change_discarded`.
+         *     `faq.change_discarded`. A discarded version of a merge archives nothing, and the
+         *     finding it came from stays `applied`.
          *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
          *     body carries `reason` next to the route's own fields; the reason is required and
          *     recorded with the change in the organization's audit trail, with the action prefixed
@@ -10367,6 +10621,17 @@ export interface paths {
          *     (`evaluation`, with the questions that got worse). When the round measured exactly what
          *     is published afterwards (it carried this change alone, and nothing else was published
          *     since it was asked for), its results become the last results of the test questions.
+         *     When the version being published is the version of a merge (its `merge_archive` is not
+         *     empty: see `…/audit/findings/{finding_id}/merge`), the publication also archives those
+         *     items, in the same step and in the order of their ids, each exactly as `…/archive`
+         *     archives it: its published version superseded, its pending version discarded, and its
+         *     own `faq.item_archived` event, which says into which item it was merged
+         *     (`merged_into_item_id`). An item that is already archived is skipped. Every test
+         *     question that expected the answer of an archived item now expects the answer of this
+         *     item, and loses its last result. The `faq.item_published` event then says which items
+         *     were archived (`archived_item_ids`) and how many test questions moved
+         *     (`moved_questions`). A publication that archived at least one item never takes the
+         *     results of its round as the last results of the test questions.
          *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
          *     body carries `reason` next to the route's own fields; the reason is required and
          *     recorded with the change in the organization's audit trail, with the action prefixed
@@ -10924,7 +11189,9 @@ export interface paths {
          *     what to confirm (`evaluation`). With another action `confirm_evaluation` is refused
          *     (400). A bulk `submit` starts the review rounds of the changes it sent to review after
          *     the whole batch: one round for every 50 changes that were submitted, in the order of
-         *     the request. A round that cannot be started never fails the request.
+         *     the request. A round that cannot be started never fails the request. A bulk `publish`
+         *     of the version of a merge archives the items that version names, as the publication of
+         *     one item does, in that item's transaction.
          *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
          *     body carries `reason` next to the route's own fields; the reason is required and
          *     recorded with the change in the organization's audit trail, with the action prefixed
@@ -12435,6 +12702,225 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/staff/organizations/{organization_id}/faq/audit/findings/{finding_id}/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply the rewrite a finding of the FAQ auditor proposes (bevox_admin, bevox_support)
+         * @description Turns the rewrite a finding proposes (`fix.kind` `rewrite`) into a pending change of its
+         *     item (`fix.item_id`), already in review: a new version of the item, numbered after its
+         *     last one, with the fields of the published version and the question and the answer of
+         *     the fix, the caller as its author, and `audit_finding_id` the finding. The item's
+         *     `revision` goes up by one, and the finding becomes `applied`, with who did it and when
+         *     and `applied_version_id` the version created. Nothing is published: the published
+         *     version stays in force until a person publishes the change, as any other change. The
+         *     review round of the change is then started as after a submit; whatever becomes of that
+         *     round, the action stands and never fails for it. A finding has no revision: no
+         *     `base_revision`. Recorded in the audit trail as `faq.item_updated`, on the item, and as
+         *     `faq.audit_finding_applied`, on the finding.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` and nothing else; the reason is required and recorded with the
+         *     change in the organization's audit trail, with the action prefixed `staff.` and the
+         *     staff account. An organization that does not exist or is deleted answers 404; a
+         *     disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The id of a finding of the FAQ auditor (UUID). */
+                    finding_id: components["parameters"]["FaqAuditFindingId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffAuditFindingApplyRequest"];
+                };
+            };
+            responses: {
+                /** @description The finding, now `applied`, and its item with the change in review */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditFindingAction"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the finding is not the
+                 *     organization's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with `details.action` `apply` and the reason in `details.reason`,
+                 *     in this order: `finding_not_open`, the finding is not `open` any more
+                 *     (`details.state` says what it is: `ignored`, `applied` or `outdated`);
+                 *     `fix_unavailable`, the finding proposes nothing, or its fix is not a rewrite;
+                 *     `pending_change`, the item of the fix has a pending version, a draft or one in
+                 *     review (`details.item_id`): that change is published or discarded first. Two people
+                 *     who act on the same finding at once: one succeeds, the other gets
+                 *     `finding_not_open`. Ids and codes only: never a text.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/audit/findings/{finding_id}/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Take the merge a finding of the FAQ auditor proposes (bevox_admin, bevox_support)
+         * @description Turns the merge a finding proposes (`fix.kind` `merge`) into a pending change of the
+         *     item that stays (`fix.item_id`), already in review: a new version of that item, numbered
+         *     after its last one, with the fields of the published version and the unified question
+         *     and answer of the fix, the caller as its author, `audit_finding_id` the finding, and the
+         *     items to archive (`fix.archive_item_ids`) recorded on it (`merge_archive`). The
+         *     `revision` of the item that stays goes up by one, and the finding becomes `applied`,
+         *     with who did it and when and `applied_version_id` the version created. Nothing is
+         *     published and nothing is archived: when a person publishes that version, the
+         *     publication archives those items in the same step (see `…/items/{item_id}/publish`).
+         *     The review round of the change is then started as after a submit; whatever becomes of
+         *     that round, the action stands and never fails for it. A finding has no revision: no
+         *     `base_revision`. Recorded in the audit trail as `faq.item_updated`, on the item that
+         *     stays, and as `faq.audit_finding_merged`, on the finding.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` and nothing else; the reason is required and recorded with the
+         *     change in the organization's audit trail, with the action prefixed `staff.` and the
+         *     staff account. An organization that does not exist or is deleted answers 404; a
+         *     disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The id of a finding of the FAQ auditor (UUID). */
+                    finding_id: components["parameters"]["FaqAuditFindingId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffAuditFindingMergeRequest"];
+                };
+            };
+            responses: {
+                /** @description The finding, now `applied`, and the item that stays with the change in review */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditFindingAction"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the finding is not the
+                 *     organization's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with `details.action` `merge` and the reason in `details.reason`,
+                 *     in this order: `finding_not_open`, the finding is not `open` any more
+                 *     (`details.state` says what it is: `ignored`, `applied` or `outdated`);
+                 *     `fix_unavailable`, the finding proposes nothing, or its fix is not a merge;
+                 *     `pending_change`, the item that stays has a pending version, or an item to archive
+                 *     that has a published version also has a pending one (`details.item_id`, the first
+                 *     such item in the order of the ids; an item to archive that was never published and
+                 *     is in review is fine); `fix_unavailable` again, when the item that stays and the
+                 *     items to archive are not all marked sensitive or all not marked. Two people who act
+                 *     on the same finding at once, with either action: one succeeds, the other gets
+                 *     `finding_not_open`. Ids and codes only: never a text.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/staff/organizations/{organization_id}/faq/resync-all": {
         parameters: {
             query?: never;
@@ -13799,6 +14285,36 @@ export interface components {
              *     draft since: a return to draft clears it).
              */
             evaluation: components["schemas"]["FaqVersionEvaluation"] | null;
+            /**
+             * Format: uuid
+             * @description The finding of the auditor the version was created from, by applying
+             *     its rewrite or taking its merge (`FaqAuditFinding`); null for a
+             *     version a person wrote. A return to draft and a save of that draft
+             *     keep it.
+             */
+            audit_finding_id: string | null;
+            /**
+             * @description The items the publication of this version archives, in the order of
+             *     their ids: the version of a merge. Empty for any other version. A
+             *     return to draft and a save of that draft keep them; a discarded
+             *     version is never published, so it archives nothing. On a version
+             *     that was published, they are the items its publication archived.
+             */
+            merge_archive: components["schemas"]["FaqVersionMergeItem"][];
+        };
+        /**
+         * @description An item the publication of a version archives (`merge_archive`): the
+         *     item, the question of its head version (its pending version; without
+         *     one, the published; without one, the latest) and its `status` now, as
+         *     the list of items shows it. An item that is already `archived` is
+         *     skipped by the publication.
+         */
+        FaqVersionMergeItem: {
+            /** Format: uuid */
+            item_id: string;
+            question: string;
+            /** @enum {string} */
+            status: "draft" | "in_review" | "published" | "archived";
         };
         /**
          * @description The evaluation of a change sent to review: a review round of the FAQ
@@ -14996,7 +15512,8 @@ export interface components {
          *     (`item_id`) while the items of `archive_item_ids` would be archived.
          *     `archive_item_ids` is empty for a rewrite. `question` and `answer`
          *     are the proposed text. A proposal and nothing more: nothing is
-         *     changed until a person applies it.
+         *     changed until a person applies it, with `…/apply` for a rewrite and
+         *     with `…/merge` for a merge.
          */
         FaqAuditFindingFix: {
             /** @enum {string} */
@@ -15023,6 +15540,30 @@ export interface components {
          *     `base_revision`.
          */
         FaqAuditFindingIgnoreRequest: Record<string, never>;
+        /**
+         * @description The body of the request that applies the rewrite a finding proposes:
+         *     no field. The body may be `{}` or absent (an absent body comes
+         *     without a JSON content type). The text is the finding's own, and a
+         *     finding has no revision, so it carries no `base_revision`.
+         */
+        FaqAuditFindingApplyRequest: Record<string, never>;
+        /**
+         * @description The body of the request that takes the merge a finding proposes: no
+         *     field, as the body of an apply. The body may be `{}` or absent (an
+         *     absent body comes without a JSON content type).
+         */
+        FaqAuditFindingMergeRequest: Record<string, never>;
+        /**
+         * @description What applying the fix of a finding answers: the finding, now
+         *     `applied`, as the list of findings shows one, and the item the change
+         *     is of (the item of a rewrite, or the item that stays of a merge), as
+         *     the read of an item shows it, with its pending version in review and
+         *     the evaluation of that change.
+         */
+        FaqAuditFindingAction: {
+            finding: components["schemas"]["FaqAuditFinding"];
+            item: components["schemas"]["FaqItem"];
+        };
         /** @description `FaqEvaluationQuestionCreate`, with the staff member's reason, in each format. */
         FaqStaffEvaluationQuestionCreate: {
             text: string;
@@ -15080,6 +15621,24 @@ export interface components {
          *     body of the request that sets a finding aside, on the staff routes.
          */
         FaqStaffAuditFindingIgnoreRequest: {
+            /** @description Why. Trimmed; blank is refused. Recorded with the change. */
+            reason: string;
+        };
+        /**
+         * @description `FaqAuditFindingApplyRequest`, with the staff member's reason: the
+         *     body of the request that applies the rewrite a finding proposes, on
+         *     the staff routes.
+         */
+        FaqStaffAuditFindingApplyRequest: {
+            /** @description Why. Trimmed; blank is refused. Recorded with the change. */
+            reason: string;
+        };
+        /**
+         * @description `FaqAuditFindingMergeRequest`, with the staff member's reason: the
+         *     body of the request that takes the merge a finding proposes, on the
+         *     staff routes.
+         */
+        FaqStaffAuditFindingMergeRequest: {
             /** @description Why. Trimmed; blank is refused. Recorded with the change. */
             reason: string;
         };

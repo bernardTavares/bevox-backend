@@ -48,6 +48,9 @@
  *    (not strict, as the other lists).
  *  - `faqAuditFindingIgnoreSchema`: the body of the request that sets a
  *    finding aside: no field.
+ *  - `faqAuditFindingApplySchema`, `faqAuditFindingMergeSchema`: the bodies
+ *    of the two requests that turn the fix of a finding into a change in
+ *    review: no field.
  *
  * Every text is trimmed before it is measured and stored, and a text that is
  * empty after trimming is refused.
@@ -457,6 +460,21 @@ export const faqAuditFindingIgnoreSchema = z.strictObject({});
 export type FaqAuditFindingIgnoreRequest = z.infer<typeof faqAuditFindingIgnoreSchema>;
 
 /**
+ * The body of the request that applies the rewrite a finding proposes: no
+ * field. The text is the finding's own, and a finding has no revision, so it
+ * carries no `base_revision`.
+ */
+export const faqAuditFindingApplySchema = z.strictObject({});
+export type FaqAuditFindingApplyRequest = z.infer<typeof faqAuditFindingApplySchema>;
+
+/**
+ * The body of the request that takes the merge a finding proposes: no field,
+ * as the body of an apply.
+ */
+export const faqAuditFindingMergeSchema = z.strictObject({});
+export type FaqAuditFindingMergeRequest = z.infer<typeof faqAuditFindingMergeSchema>;
+
+/**
  * Parses `value`, or throws `INVALID_INPUT` naming the first field at fault
  * (`details.field`), as the organizations module does.
  */
@@ -518,6 +536,18 @@ export const FaqVersionEvaluationSchema = z.strictObject({
 });
 export type FaqVersionEvaluationShown = z.infer<typeof FaqVersionEvaluationSchema>;
 
+/**
+ * An item the publication of a version archives: the version of a merge
+ * names it. `question` is the question of its head version, and `status`
+ * what the list of items shows for it now.
+ */
+export const FaqVersionMergeItemSchema = z.strictObject({
+  item_id: z.string().uuid(),
+  question: z.string(),
+  status: z.enum(ITEM_STATUSES),
+});
+export type FaqVersionMergeItem = z.infer<typeof FaqVersionMergeItemSchema>;
+
 export const FaqVersionSchema = z.strictObject({
   id: z.string().uuid(),
   number: z.number().int(),
@@ -536,6 +566,10 @@ export const FaqVersionSchema = z.strictObject({
   validation: FaqVersionValidationSchema.nullable(),
   /** Null when the version has neither a round nor a reason no round was made. */
   evaluation: FaqVersionEvaluationSchema.nullable(),
+  /** The finding of the auditor the version was created from; null for a version a person wrote. */
+  audit_finding_id: z.string().uuid().nullable(),
+  /** The items the publication of the version archives, in the order of their ids; empty unless it is a merge. */
+  merge_archive: z.array(FaqVersionMergeItemSchema),
 });
 export type FaqVersion = z.infer<typeof FaqVersionSchema>;
 
@@ -753,6 +787,17 @@ export const FaqAuditFindingSchema = z.strictObject({
   applied_version_id: z.string().uuid().nullable(),
 });
 export type FaqAuditFinding = z.infer<typeof FaqAuditFindingSchema>;
+
+/**
+ * What applying the fix of a finding answers: the finding, `applied`, as the
+ * list of findings shows one, and the item the change is of (the one that
+ * stays, for a merge), as the item route shows it, with its pending version.
+ */
+export const FaqAuditFindingActionSchema = z.strictObject({
+  finding: FaqAuditFindingSchema,
+  item: FaqItemSchema,
+});
+export type FaqAuditFindingAction = z.infer<typeof FaqAuditFindingActionSchema>;
 
 export const FaqAuditFindingPageSchema = z.strictObject({
   data: z.array(FaqAuditFindingSchema),
@@ -1162,6 +1207,17 @@ export function toFaqVersion(row: FaqVersionView): FaqVersion {
       published_at: iso(row.published_at),
       validation: validationOf(row),
       evaluation: versionEvaluationOf(row),
+      audit_finding_id: row.audit_finding_id,
+      // The status of each item is the one the list of items shows for it now.
+      merge_archive: row.merge_archive.map((item) => ({
+        item_id: item.item_id,
+        question: item.question,
+        status: itemStatus({
+          archived: item.archived,
+          published: item.published_version_id === null ? null : { id: item.published_version_id },
+          pending: item.pending_state === null ? null : { state: item.pending_state },
+        }).status,
+      })),
     },
     "version",
   );
@@ -1507,6 +1563,18 @@ function auditFindingOf(view: FaqAuditFindingView): unknown {
 
 export function toFaqAuditFinding(view: FaqAuditFindingView): FaqAuditFinding {
   return parseOrFault(FaqAuditFindingSchema, auditFindingOf(view), "audit finding");
+}
+
+/** What applying the fix of a finding answers: the finding and the item, each as its own route shows it. */
+export function toFaqAuditFindingAction(done: {
+  finding: FaqAuditFindingView;
+  item: FaqItemView;
+}): FaqAuditFindingAction {
+  return parseOrFault(
+    FaqAuditFindingActionSchema,
+    { finding: auditFindingOf(done.finding), item: toFaqItem(done.item) },
+    "audit finding action",
+  );
 }
 
 export function toFaqAuditFindingPage(

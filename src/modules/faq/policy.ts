@@ -320,8 +320,9 @@ export const FAQ_MINIMUM: Readonly<
   // changing one, asking the AI to write them) and what comes with them.
   // Reading them is `read`.
   manage_evaluation: "admin",
-  // Managing what the auditor found: asking for a report, and setting a
-  // finding aside. Reading the reports and the findings is `read`.
+  // Managing what the auditor found: asking for a report, setting a finding
+  // aside, and turning the fix of one into a change in review (applying a
+  // rewrite, taking a merge). Reading the reports and the findings is `read`.
   manage_audit: "admin",
 });
 

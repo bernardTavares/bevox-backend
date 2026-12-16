@@ -220,6 +220,9 @@ function version(id: string, state: FaqVersionView["state"]): FaqVersionView {
     validation_request_id: null,
     evaluation_skip: null,
     evaluation_run: null,
+    audit_finding_id: null,
+    merge_archive_item_ids: null,
+    merge_archive: [],
   };
 }
 

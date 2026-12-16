@@ -1,5 +1,5 @@
 /**
- * Unit — the FAQ route table (src/modules/faq/route-table.ts): the thirty
+ * Unit — the FAQ route table (src/modules/faq/route-table.ts): the thirty-two
  * routes, each once, and the one route only the staff has; each route's
  * minimum taken from `FAQ_MINIMUM` for what it does; writes are POST or
  * PATCH, reads GET; only the import has its own body limit; only the two
@@ -12,8 +12,9 @@
  * with the caller, the answer built by the `to*` builder.
  *
  * The service, the import, the bulk action, the two resyncs, the requests
- * that call a model, the test questions of the evaluation, its rounds and the
- * auditor are replaced here; the real ones run in the integration tests.
+ * that call a model, the test questions of the evaluation, its rounds, the
+ * auditor and the two actions on the fix of a finding are replaced here; the
+ * real ones run in the integration tests.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ZodError } from "zod";
@@ -45,6 +46,8 @@ const svc = vi.hoisted(() => ({
   listAuditRuns: vi.fn(),
   listAuditFindings: vi.fn(),
   ignoreAuditFinding: vi.fn(),
+  applyAuditFinding: vi.fn(),
+  mergeAuditFinding: vi.fn(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
   listItems: svc.listItems,
@@ -74,6 +77,10 @@ vi.mock("@/modules/faq/audit-runs.js", () => ({
   listAuditRuns: svc.listAuditRuns,
   listAuditFindings: svc.listAuditFindings,
   ignoreAuditFinding: svc.ignoreAuditFinding,
+}));
+vi.mock("@/modules/faq/audit-actions.js", () => ({
+  applyAuditFinding: svc.applyAuditFinding,
+  mergeAuditFinding: svc.mergeAuditFinding,
 }));
 vi.mock("@/modules/faq/evaluation-runs.js", () => ({
   listEvaluationRuns: svc.listEvaluationRuns,
@@ -105,6 +112,7 @@ import {
   FAQ_BULK_ACTIONS,
   toFaqAiRequest,
   toFaqAuditFinding,
+  toFaqAuditFindingAction,
   toFaqAuditRun,
   toFaqEvaluationQuestion,
   toFaqEvaluationRun,
@@ -164,6 +172,8 @@ const EXPECTED: ReadonlyArray<
   ["POST", "/audit/runs", "manage_audit"],
   ["GET", "/audit/findings", "read"],
   ["POST", "/audit/findings/:finding_id/ignore", "manage_audit"],
+  ["POST", "/audit/findings/:finding_id/apply", "manage_audit"],
+  ["POST", "/audit/findings/:finding_id/merge", "manage_audit"],
 ];
 
 const key = (r: { method: string; path: string }) => `${r.method} ${r.path}`;
@@ -209,6 +219,9 @@ function versionRow(over: Partial<FaqVersionView> = {}): FaqVersionView {
     validation_request_id: null,
     evaluation_skip: null,
     evaluation_run: null,
+    audit_finding_id: null,
+    merge_archive_item_ids: null,
+    merge_archive: [],
     ...over,
   };
 }
@@ -444,9 +457,9 @@ beforeEach(() => {
 // ----- The table -----
 
 describe("FAQ_ROUTES", () => {
-  it("has exactly the thirty routes, nineteen of them writes", () => {
-    expect(FAQ_ROUTES).toHaveLength(30);
-    expect(FAQ_ROUTES.filter((r) => r.write)).toHaveLength(19);
+  it("has exactly the thirty-two routes, twenty-one of them writes", () => {
+    expect(FAQ_ROUTES).toHaveLength(32);
+    expect(FAQ_ROUTES.filter((r) => r.write)).toHaveLength(21);
     expect(FAQ_ROUTES.map(key).sort()).toEqual(EXPECTED.map(([m, p]) => `${m} ${p}`).sort());
   });
 
@@ -560,6 +573,17 @@ describe("the routes of the auditor, in the table", () => {
       const r = route("GET", path);
       expect(r, path).toMatchObject({ write: false, minimum: "operator" });
       expect(r.staffReason, path).toBeUndefined();
+    }
+  });
+
+  it("applying a rewrite and taking a merge are writes of whoever manages the auditor, and take the staff's reason", () => {
+    for (const action of ["apply", "merge"]) {
+      const r = route("POST", `/audit/findings/:finding_id/${action}`);
+      expect(r, action).toMatchObject({ write: true, minimum: "admin" });
+      expect(r.minimum, action).toBe(FAQ_MINIMUM.manage_audit);
+      // They write the organization's content: a reason, as for any other write.
+      expect(r.staffReason, action).toBeUndefined();
+      expect(r.bodyLimit, action).toBeUndefined();
     }
   });
 });
@@ -1656,5 +1680,150 @@ describe("the routes of the auditor", () => {
     const err = await thrown(ignore.handle(ctx({ params: { finding_id: "abc" }, body: {} })));
     expect(err).toBeInstanceOf(ZodError);
     expect(svc.ignoreAuditFinding).not.toHaveBeenCalled();
+  });
+
+  describe("the fix of a finding", () => {
+    /** The finding once its fix was applied, and the item with the change in review. */
+    function done(): { finding: FaqAuditFindingView; item: FaqItemView } {
+      const published = versionRow({ state: "published", published_at: new Date(ISO) });
+      const change = versionRow({
+        id: V2,
+        number: 2,
+        state: "in_review",
+        answer: "We open at nine, from Monday to Saturday.",
+        submitted_at: new Date(ISO),
+        submitted_by_type: "user",
+        submitted_by_id: USER_ID,
+        audit_finding_id: FINDING,
+        merge_archive_item_ids: [OTHER_ITEM],
+        merge_archive: [
+          {
+            item_id: OTHER_ITEM,
+            question: "When do you open?",
+            archived: false,
+            published_version_id: V2,
+            pending_state: null,
+          },
+        ],
+      });
+      return {
+        finding: findingView({
+          state: "applied",
+          state_changed_at: new Date(ISO),
+          state_changed_by_type: "user",
+          state_changed_by_id: USER_ID,
+          applied_version_id: V2,
+        }),
+        item: { ...view(), published, pending: change, latest: change },
+      };
+    }
+
+    const actions = [
+      ["apply", svc.applyAuditFinding],
+      ["merge", svc.mergeAuditFinding],
+    ] as const;
+
+    for (const [action, service] of actions) {
+      it(`POST /audit/findings/:finding_id/${action} hands the finding to the service and answers the finding and the item`, async () => {
+        service.mockResolvedValue(done());
+
+        for (const body of [undefined, {}]) {
+          const res = await route("POST", `/audit/findings/:finding_id/${action}`).handle(
+            ctx({ params: { finding_id: FINDING }, body }),
+          );
+          expect(res).toEqual({ status: 200, body: toFaqAuditFindingAction(done()) });
+        }
+        expect(service).toHaveBeenCalledTimes(2);
+        expect(service).toHaveBeenLastCalledWith(ORG, FINDING, CALLER);
+        // Only its own service is called.
+        for (const [, other] of actions) {
+          if (other !== service) expect(other).not.toHaveBeenCalled();
+        }
+        expect(svc.ignoreAuditFinding).not.toHaveBeenCalled();
+      });
+
+      it(`${action} takes no field, and a finding id that is no UUID is refused before the service`, async () => {
+        const r = route("POST", `/audit/findings/:finding_id/${action}`);
+        for (const body of [
+          { base_revision: 1 },
+          { reason: "Example reason" },
+          { question: "What are your opening hours?" },
+          [],
+          "x",
+        ]) {
+          const err = await thrown(r.handle(ctx({ params: { finding_id: FINDING }, body })));
+          expect(err, JSON.stringify(body)).toBeInstanceOf(ZodError);
+        }
+        const err = await thrown(r.handle(ctx({ params: { finding_id: "abc" }, body: {} })));
+        expect(err).toBeInstanceOf(ZodError);
+        expect(service).not.toHaveBeenCalled();
+      });
+
+      it(`a refusal of ${action} is the service's, passed on as it is`, async () => {
+        const refusal = errors.faqAuditPendingChange(action, ITEM);
+        service.mockRejectedValue(refusal);
+
+        const err = await thrown(
+          route("POST", `/audit/findings/:finding_id/${action}`).handle(
+            ctx({ params: { finding_id: FINDING }, body: {} }),
+          ),
+        );
+
+        expect(err).toBe(refusal);
+        expect(refusal).toMatchObject({
+          code: "FAQ_INVALID_STATE",
+          httpStatus: 409,
+          details: { action, reason: "pending_change", item_id: ITEM },
+        });
+      });
+    }
+
+    it("the answer has the finding as the list shows one and the item as the item route shows it, and nothing else", () => {
+      const answer = toFaqAuditFindingAction(done());
+
+      expect(Object.keys(answer)).toEqual(["finding", "item"]);
+      expect(answer.finding).toEqual(toFaqAuditFinding(done().finding));
+      expect(answer.item).toEqual(toFaqItem(done().item));
+      expect(answer.finding).toMatchObject({ state: "applied", applied_version_id: V2 });
+      expect(answer.item.pending).toMatchObject({
+        id: V2,
+        state: "in_review",
+        audit_finding_id: FINDING,
+        merge_archive: [
+          { item_id: OTHER_ITEM, question: "When do you open?", status: "published" },
+        ],
+      });
+      expect(answer.item.published).toMatchObject({ audit_finding_id: null, merge_archive: [] });
+    });
+
+    it("the three refusals name the action, the reason and ids, and never a text", () => {
+      expect(errors.faqAuditFindingNotOpen("applied", "merge").details).toEqual({
+        action: "merge",
+        reason: "finding_not_open",
+        state: "applied",
+      });
+      // Setting a finding aside says what it always did.
+      expect(errors.faqAuditFindingNotOpen("ignored").details).toEqual({
+        action: "ignore",
+        reason: "finding_not_open",
+        state: "ignored",
+      });
+      for (const action of ["apply", "merge"] as const) {
+        expect(errors.faqAuditFixUnavailable(action)).toMatchObject({
+          code: "FAQ_INVALID_STATE",
+          httpStatus: 409,
+          details: { action, reason: "fix_unavailable" },
+        });
+        expect(Object.keys(errors.faqAuditFixUnavailable(action).details ?? {})).toEqual([
+          "action",
+          "reason",
+        ]);
+        expect(errors.faqAuditPendingChange(action, ITEM).details).toEqual({
+          action,
+          reason: "pending_change",
+          item_id: ITEM,
+        });
+      }
+    });
   });
 });

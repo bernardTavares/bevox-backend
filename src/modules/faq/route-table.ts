@@ -37,6 +37,8 @@
  * | POST  /audit/runs                        | manage_audit      | 202 the report          |
  * | GET   /audit/findings                    | read              | 200 page of findings    |
  * | POST  /audit/findings/:finding_id/ignore | manage_audit      | 200 the finding         |
+ * | POST  /audit/findings/:finding_id/apply  | manage_audit      | 200 the finding, item   |
+ * | POST  /audit/findings/:finding_id/merge  | manage_audit      | 200 the finding, item   |
  *
  * `GET /items` takes the filters and the order of the page (`sort`: `updated`
  * or `asked`) from the query. The candidate questions that came from use are
@@ -93,6 +95,14 @@
  * has no revision. It changes what the organization keeps, so a staff member
  * gives a reason for it as for any other write.
  *
+ * The fix of a finding (`audit-actions.ts`): `apply` takes the rewrite a
+ * finding proposes and `merge` the merge, and each creates a pending change
+ * of an item that is already in review; nothing is published by either. As
+ * `ignore`, they have no field of their own and no `base_revision`, and a
+ * staff member gives a reason: they write the organization's content. Both
+ * answer the finding, as the list shows one, and the item the change is of,
+ * as the item route shows it.
+ *
  * `FAQ_STAFF_ROUTES` holds what only the staff mount has, in the same form:
  *
  * | Method and path                       | Answer                              |
@@ -116,6 +126,7 @@ import {
   requestSuggestion,
   requestValidation,
 } from "./ai-requests.js";
+import { applyAuditFinding, mergeAuditFinding } from "./audit-actions.js";
 import { ignoreAuditFinding, listAuditFindings, listAuditRuns } from "./audit-runs.js";
 import { bulkTransition } from "./bulk.js";
 import {
@@ -131,8 +142,10 @@ import {
   FAQ_BULK_ACTIONS,
   faqAiSuggestAnswerSchema,
   faqAiValidateSchema,
+  faqAuditFindingApplySchema,
   faqAuditFindingIgnoreSchema,
   faqAuditFindingListQuerySchema,
+  faqAuditFindingMergeSchema,
   faqAuditRunRequestSchema,
   faqBaseRevisionSchema,
   faqBulkSchema,
@@ -151,6 +164,7 @@ import {
   faqResyncSchema,
   toFaqAiRequest,
   toFaqAuditFinding,
+  toFaqAuditFindingAction,
   toFaqAuditFindingPage,
   toFaqAuditRun,
   toFaqAuditRunPage,
@@ -597,6 +611,36 @@ export const FAQ_ROUTES: readonly FaqRoute[] = Object.freeze([
       const findingId = findingIdOf(params);
       faqAuditFindingIgnoreSchema.parse(body ?? {});
       return ok(toFaqAuditFinding(await ignoreAuditFinding(organizationId, findingId, caller)));
+    },
+  },
+  {
+    // Applies the rewrite a finding proposes: a pending change of its item,
+    // already in review. No `base_revision`, and the body has no field (it
+    // may be absent): the text is the finding's own.
+    method: "POST",
+    path: "/audit/findings/:finding_id/apply",
+    minimum: FAQ_MINIMUM.manage_audit,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const findingId = findingIdOf(params);
+      faqAuditFindingApplySchema.parse(body ?? {});
+      const done = await applyAuditFinding(organizationId, findingId, caller);
+      return ok(toFaqAuditFindingAction(done));
+    },
+  },
+  {
+    // Takes the merge a finding proposes: a pending change of the item that
+    // stays, already in review, which archives the other items when it is
+    // published. The same body as an apply.
+    method: "POST",
+    path: "/audit/findings/:finding_id/merge",
+    minimum: FAQ_MINIMUM.manage_audit,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const findingId = findingIdOf(params);
+      faqAuditFindingMergeSchema.parse(body ?? {});
+      const done = await mergeAuditFinding(organizationId, findingId, caller);
+      return ok(toFaqAuditFindingAction(done));
     },
   },
 ] satisfies FaqRoute[]);

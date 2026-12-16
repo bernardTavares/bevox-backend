@@ -9,7 +9,8 @@
  * items at the version that was read, with a severity, an explanation and
  * sometimes a fix it proposes. The backend keeps the findings, shows them,
  * lets a person set one aside, and marks one outdated when a text it was
- * about is no longer current. Applying a fix is not done here.
+ * about is no longer current. Applying a fix is not done here: it is
+ * `audit-actions.ts`.
  *
  * A report is an AI request (`faq_ai_requests`, kind `audit`) and a row of
  * `faq_audit_runs` with the same id. The request itself (one at a time, its

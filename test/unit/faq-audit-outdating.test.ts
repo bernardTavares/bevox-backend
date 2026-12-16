@@ -266,6 +266,9 @@ function version(id: string, number: number, state: FaqVersionView["state"]): Fa
     validation_request_id: null,
     evaluation_skip: null,
     evaluation_run: null,
+    audit_finding_id: null,
+    merge_archive_item_ids: null,
+    merge_archive: [],
   };
 }
 

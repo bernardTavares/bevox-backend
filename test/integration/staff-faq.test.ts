@@ -276,6 +276,9 @@ function sample(
   if (route.path === "/evaluation/questions/generate") body = {};
   // Setting a finding of the auditor aside takes the reason only.
   if (route.path === "/audit/findings/:finding_id/ignore") body = {};
+  // So do applying the rewrite a finding proposes, and taking its merge.
+  if (route.path === "/audit/findings/:finding_id/apply") body = {};
+  if (route.path === "/audit/findings/:finding_id/merge") body = {};
   return { url, body: { ...body, reason: REASON } };
 }
 
@@ -318,9 +321,9 @@ describe("writes", () => {
   it("the observer gets 403 on every write", async () => {
     const org = await seedOrganization();
     const writes = routes.filter((r) => r.write);
-    // Thirty routes: eleven reads and nineteen writes.
-    expect(routes).toHaveLength(30);
-    expect(writes).toHaveLength(19);
+    // Thirty-two routes: eleven reads and twenty-one writes.
+    expect(routes).toHaveLength(32);
+    expect(writes).toHaveLength(21);
     for (const route of writes) {
       const { url, body } = sample(route, org);
       const res = await call(route.method, url, "observer", body);

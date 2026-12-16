@@ -261,6 +261,11 @@ function viewOf(version: StoredVersion): FaqVersionView {
             measured_after: round.measured_after,
             worsened_count: round.worsened_count,
           },
+    // No version here was created from a finding of the auditor
+    // (test/unit/faq-audit-merge-publish.test.ts).
+    audit_finding_id: null,
+    merge_archive_item_ids: null,
+    merge_archive: [],
   };
 }
 

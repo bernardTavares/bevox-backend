@@ -21,7 +21,10 @@
  * The functions take a database or transaction handle first. What the
  * result of a report writes runs under the organization's FAQ lock
  * (`lockFaqOrganization`, `repository.ts`) and with the rows of the items it
- * names locked (`lockFaqAuditItems`).
+ * names locked (`lockFaqAuditItems`). So do the two actions that turn the fix
+ * of a finding into a change in review, which then lock the finding's own
+ * row (`readFaqAuditFindingRow`) and make it applied
+ * (`setFaqAuditFindingApplied`).
  *
  * A raw query returns a timestamptz column as the driver's text: every row
  * is converted here, so the row types hold `Date`.
@@ -673,6 +676,80 @@ export async function setFaqAuditFindingIgnored(
            SET state = 'ignored', state_changed_at = now(),
                state_changed_by_type = ${v.by.type}, state_changed_by_id = ${v.by.id},
                updated_at = now()
+         WHERE organization_id = ${v.organizationId}
+           AND id = ${v.findingId}
+           AND state = 'open'
+     RETURNING id`,
+  );
+  return res.rows.length > 0;
+}
+
+// ----- Applying the fix of a finding -----
+
+/**
+ * The organization's finding as its row stores it, with its fix, or null
+ * when the organization has no such finding. With `forUpdate`, the finding's
+ * row is locked until the caller's transaction ends, in the statement that
+ * reads it: what is read is what stays.
+ */
+export async function readFaqAuditFindingRow(
+  db: FaqDbOrTx,
+  organizationId: string,
+  findingId: string,
+  opts: { forUpdate?: boolean } = {},
+): Promise<FaqAuditFindingRow | null> {
+  if (!isFaqId(organizationId) || !isFaqId(findingId)) return null;
+  const lock = opts.forUpdate ? sql` FOR UPDATE` : sql``;
+  const res = await db.execute(
+    sql`SELECT ${FINDING_SELECT}
+          FROM faq_audit_findings f
+         WHERE f.organization_id = ${organizationId} AND f.id = ${findingId}${lock}`,
+  );
+  const row = res.rows[0];
+  return row ? toFindingRow(row) : null;
+}
+
+/**
+ * Whether each of these versions of the organization is marked sensitive,
+ * by the version's id in lower case. No text is read. A version that is not
+ * the organization's is not among them, and a list with no id sends nothing
+ * to the database.
+ */
+export async function readFaqVersionsSensitive(
+  db: FaqDbOrTx,
+  organizationId: string,
+  versionIds: readonly string[],
+): Promise<Map<string, boolean>> {
+  const marks = new Map<string, boolean>();
+  const ids = versionIds.filter(isFaqId);
+  if (!isFaqId(organizationId) || ids.length === 0) return marks;
+  const res = await db.execute(
+    sql`SELECT v.id, v.sensitive
+          FROM faq_item_versions v
+         WHERE v.organization_id = ${organizationId}
+           AND v.id = ANY(${uuidArray(ids)})`,
+  );
+  for (const row of res.rows) {
+    const r = row as Raw;
+    marks.set(String(r["id"]).toLowerCase(), r["sensitive"] === true);
+  }
+  return marks;
+}
+
+/**
+ * Makes an open finding `applied`, by `by` and now, with the version its fix
+ * created. Only a finding that is still `open` is written. Returns whether
+ * one was.
+ */
+export async function setFaqAuditFindingApplied(
+  db: FaqDbOrTx,
+  v: { organizationId: string; findingId: string; by: FaqAuthorRef; versionId: string },
+): Promise<boolean> {
+  const res = await db.execute(
+    sql`UPDATE faq_audit_findings
+           SET state = 'applied', state_changed_at = now(),
+               state_changed_by_type = ${v.by.type}, state_changed_by_id = ${v.by.id},
+               applied_version_id = ${v.versionId}, updated_at = now()
          WHERE organization_id = ${v.organizationId}
            AND id = ${v.findingId}
            AND state = 'open'

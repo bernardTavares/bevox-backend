@@ -1,6 +1,7 @@
 /**
  * The rules of the auditor of an organization's FAQ that need no database
- * (harness contract 1.6.0). Pure functions; `audit-runs.ts` applies them.
+ * (harness contract 1.6.0). Pure functions; `audit-runs.ts`,
+ * `audit-actions.ts` and `service.ts` apply them.
  *
  * The auditor looks for problems between the items of an organization: two
  * or more items that contradict each other, that repeat each other, or that
@@ -20,7 +21,10 @@
  *  - when a finding is about a text that is no longer current
  *    (`auditFindingStale`);
  *  - what becomes of each finding of a result (`sortAuditFindings`): it is
- *    stale, it is already known, or it is written.
+ *    stale, it is already known, or it is written;
+ *  - what the two actions that turn the fix of a finding into a change in
+ *    review take and refuse (`auditFixTaken`, `planAuditFix`), and which
+ *    items the publication of a merge archives (`auditMergeArchiveIds`).
  *
  * The explanation of a finding and the text of its fix are the
  * organization's content: nothing here hands one to a log line or an error.
@@ -339,4 +343,231 @@ export function auditFindingItemIds(findings: readonly AiAuditFinding[]): string
     for (const entry of finding.items) ids.add(entry.item_id.toLowerCase());
   }
   return [...ids].sort();
+}
+
+// ----- Turning the fix of a finding into a change in review -----
+
+/**
+ * The two actions a person takes on the fix of a finding. Each creates a
+ * pending change of an item, already in review: `apply` takes a rewrite (the
+ * new text of one item), `merge` takes a merge (one text for the item that
+ * stays, and the items that are archived when that change is published).
+ */
+export type FaqAuditFixAction = "apply" | "merge";
+export const FAQ_AUDIT_FIX_ACTIONS: readonly FaqAuditFixAction[] = ["apply", "merge"];
+
+/** The kind of fix an action takes. */
+export function auditFixActionKind(action: FaqAuditFixAction): FaqAuditFixKind {
+  return action === "merge" ? "merge" : "rewrite";
+}
+
+/**
+ * Why an action on a finding is refused: the finding is not open any more,
+ * it has no fix the action takes, or an item has a pending change a person
+ * resolves first.
+ */
+export type FaqAuditFixRefusal =
+  | { reason: "finding_not_open"; state: FaqAuditFindingState }
+  | { reason: "fix_unavailable" }
+  | { reason: "pending_change"; itemId: string };
+
+/** What the rules need to know of a finding: what its row stores has all of it. */
+export interface FaqAuditFixFinding {
+  state: FaqAuditFindingState;
+  /** The items in the order they came and, at the same position, the version of each. */
+  item_ids: readonly string[];
+  version_ids: readonly string[];
+  fix: {
+    kind: FaqAuditFixKind;
+    /** The item that takes the text: the one rewritten, or the one that stays. */
+    item_id: string;
+    /** The items a merge archives; empty for a rewrite. */
+    archive_item_ids: readonly string[];
+    question: string;
+    answer: string;
+  } | null;
+}
+
+/** The fix an action takes from a finding. `question` and `answer` are content. */
+export interface FaqAuditFixTaken {
+  /** The item that takes the text: the one rewritten, or the one that stays. */
+  itemId: string;
+  /** The items a merge archives, each once, in the order of their ids; empty for a rewrite. */
+  archiveItemIds: string[];
+  question: string;
+  answer: string;
+}
+
+/** The ids each once, in lower case and in their order: the order several items are locked in. */
+function orderedIds(ids: readonly string[]): string[] {
+  return [...new Set(ids.map((id) => id.toLowerCase()))].sort();
+}
+
+/**
+ * The fix an action takes from a finding, or null when the finding has none
+ * for it: it has no fix, or its fix is of the other kind. The text is
+ * trimmed, as every text of an item is, and a fix with a blank question or a
+ * blank answer is none. Neither is a merge that archives nothing or that
+ * archives the item that stays, nor a rewrite that names items to archive:
+ * the harness sends no such fix, and the backend does not take one.
+ */
+export function auditFixTaken(
+  action: FaqAuditFixAction,
+  finding: Pick<FaqAuditFixFinding, "fix">,
+): FaqAuditFixTaken | null {
+  const { fix } = finding;
+  if (fix === null || fix.kind !== auditFixActionKind(action)) return null;
+  const question = fix.question.trim();
+  const answer = fix.answer.trim();
+  if (question.length === 0 || answer.length === 0) return null;
+  const itemId = fix.item_id.toLowerCase();
+  const archiveItemIds = orderedIds(fix.archive_item_ids);
+  if (action === "merge") {
+    if (archiveItemIds.length === 0 || archiveItemIds.includes(itemId)) return null;
+  } else if (archiveItemIds.length > 0) {
+    return null;
+  }
+  return { itemId, archiveItemIds, question, answer };
+}
+
+/**
+ * The items an action locks before it decides anything, in the order of
+ * their ids: the item that takes the text and, for a merge, the items to
+ * archive. None when the finding has no fix the action takes. The state of
+ * the finding is not looked at: that is decided under the locks.
+ */
+export function auditFixItemIds(
+  action: FaqAuditFixAction,
+  finding: Pick<FaqAuditFixFinding, "fix">,
+): string[] {
+  const taken = auditFixTaken(action, finding);
+  return taken === null ? [] : orderedIds([taken.itemId, ...taken.archiveItemIds]);
+}
+
+/**
+ * An item of a fix as it stands under the locks: what says which text of it
+ * a report is about, and whether that text is marked sensitive (null when
+ * the item has no audited version).
+ */
+export interface FaqAuditFixItem extends FaqAuditedItem {
+  sensitive: boolean | null;
+}
+
+/**
+ * Why the tables do not agree with a finding that is still open: an item of
+ * its fix is not the organization's (`item_not_found`), the finding names no
+ * version of it (`item_not_named`), or the item is not at the version the
+ * finding names (`not_at_version`). Every transition of an item marks such a
+ * finding outdated, so none of the three is a refusal: it is a server fault.
+ */
+export type FaqAuditFixFault = "item_not_found" | "item_not_named" | "not_at_version";
+
+/** What an action on a finding comes to. */
+export type FaqAuditFixPlan =
+  | { outcome: "refused"; refusal: FaqAuditFixRefusal }
+  | { outcome: "fault"; fault: FaqAuditFixFault; itemId: string }
+  | {
+      outcome: "ready";
+      fix: FaqAuditFixTaken;
+      /** The published version of the item that takes the text: what the change is made from. */
+      publishedVersionId: string;
+    };
+
+/** The version of an item a finding names, in lower case, or null when it names none. */
+function namedVersion(finding: FaqAuditFixFinding, itemId: string): string | null {
+  const at = finding.item_ids.findIndex((id) => id.toLowerCase() === itemId);
+  return at === -1 ? null : (finding.version_ids[at]?.toLowerCase() ?? null);
+}
+
+/**
+ * What an action on a finding comes to, with the finding and the items of
+ * its fix as they stand under the locks (`items`, by the item's id in lower
+ * case; an item that is not the organization's is not there).
+ *
+ * The refusals, in this order:
+ *
+ *  1. the finding is not open (`finding_not_open`, with its state);
+ *  2. it has no fix the action takes (`fix_unavailable`, `auditFixTaken`);
+ *  3. the item that takes the text has a pending version, draft or in review
+ *     (`pending_change`, with the item);
+ *  4. a merge only: an item to archive that has a published version also has
+ *     a pending one (`pending_change`, with the first such item in the order
+ *     of the ids). An item to archive that was never published and is in
+ *     review is fine: the finding read it at that version;
+ *  5. a merge only: the item that stays and the items to archive are not all
+ *     sensitive or all not sensitive (`fix_unavailable`). One text for them
+ *     would publish what is held back, or hold back what is published.
+ *
+ * Then the fault, which is no refusal: the item that takes the text must be
+ * published at the version the finding names, and each item to archive must
+ * be at the version the finding names (its audited version: the published
+ * one, or the one in review of an item never published).
+ */
+export function planAuditFix(
+  action: FaqAuditFixAction,
+  finding: FaqAuditFixFinding,
+  items: ReadonlyMap<string, FaqAuditFixItem>,
+): FaqAuditFixPlan {
+  if (finding.state !== "open") {
+    return { outcome: "refused", refusal: { reason: "finding_not_open", state: finding.state } };
+  }
+  const fix = auditFixTaken(action, finding);
+  if (fix === null) return { outcome: "refused", refusal: { reason: "fix_unavailable" } };
+
+  const pendingChange = (itemId: string): FaqAuditFixPlan => ({
+    outcome: "refused",
+    refusal: { reason: "pending_change", itemId },
+  });
+  const stays = items.get(fix.itemId);
+  if (stays !== undefined && stays.pending !== null) return pendingChange(fix.itemId);
+  for (const itemId of fix.archiveItemIds) {
+    const item = items.get(itemId);
+    if (item !== undefined && item.published !== null && item.pending !== null) {
+      return pendingChange(itemId);
+    }
+  }
+
+  const everyId = [fix.itemId, ...fix.archiveItemIds];
+  const marks = new Set<boolean>();
+  for (const itemId of everyId) {
+    const sensitive = items.get(itemId)?.sensitive ?? null;
+    if (sensitive !== null) marks.add(sensitive);
+  }
+  if (marks.size > 1) return { outcome: "refused", refusal: { reason: "fix_unavailable" } };
+
+  for (const itemId of everyId) {
+    const item = items.get(itemId);
+    if (item === undefined) return { outcome: "fault", fault: "item_not_found", itemId };
+    const named = namedVersion(finding, itemId);
+    if (named === null) return { outcome: "fault", fault: "item_not_named", itemId };
+    const audited = auditedVersion(item);
+    const fits =
+      audited !== null &&
+      audited.id.toLowerCase() === named &&
+      // The item that takes the text is changed from what it has published.
+      (itemId !== fix.itemId || audited.state === "published");
+    if (!fits) return { outcome: "fault", fault: "not_at_version", itemId };
+  }
+  const publishedVersionId = items.get(fix.itemId)?.published?.id;
+  if (publishedVersionId === undefined) {
+    return { outcome: "fault", fault: "not_at_version", itemId: fix.itemId };
+  }
+  return { outcome: "ready", fix, publishedVersionId };
+}
+
+// ----- Publishing a merge -----
+
+/**
+ * The items the publication of a version archives: the ones the version of a
+ * merge records, each once, in lower case and in the order of their ids (the
+ * order every statement that locks several items uses), never the item that
+ * is published itself. A version that is not a merge archives nothing.
+ */
+export function auditMergeArchiveIds(
+  recorded: readonly string[] | null | undefined,
+  publishedItemId: string,
+): string[] {
+  if (recorded === null || recorded === undefined) return [];
+  const itself = publishedItemId.toLowerCase();
+  return orderedIds(recorded).filter((id) => id !== itself);
 }
