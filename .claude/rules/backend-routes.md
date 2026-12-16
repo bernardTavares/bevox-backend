@@ -152,9 +152,12 @@ fastify.post('/customers', {
 | `GET /evaluation/questions`, `GET /evaluation/runs`, `GET /evaluation/runs/:run_id` | `operator` |
 | `POST /evaluation/questions` (201), `PATCH /evaluation/questions/:question_id` | `admin` |
 | `POST /evaluation/questions/generate` (202 com o pedido de IA), `POST /evaluation/runs` (202 com a rodada) | `admin` |
+| `GET /audit/runs`, `GET /audit/findings` | `operator` |
+| `POST /audit/runs` (202 com o relatório), `POST /audit/findings/:finding_id/ignore`, `…/apply`, `…/merge` | `admin` |
+| `GET /audit/messages`, `POST /audit/messages` (202 com a mensagem) | `admin` |
 
 - **Montador da organização** (`routes.ts`), nesta ordem: `requireOrganizationActor()`, `requireOrganizationScope()`, `requireOrganizationRole({ minimum, module: "faq" })` e, nas escritas, `requireIdempotency()`. Entram o login, a pessoa de um parceiro e a chave do parceiro.
-- **Montador de staff** (`staff.routes.ts`): os três papéis leem; `bevox_admin` e `bevox_support` escrevem, com `reason` no corpo ao lado dos campos da rota. O motivo é tirado do corpo antes de a rota conferi-lo. Organização inexistente, `deleted` ou fora do formato: 404. Escrita em organização desligada: 403 `ORGANIZATION_DISABLED`; a leitura funciona. Sem guarda de idempotência, como as outras rotas de staff.
+- **Montador de staff** (`staff.routes.ts`): os três papéis leem; `bevox_admin` e `bevox_support` escrevem, com `reason` no corpo ao lado dos campos da rota. Uma leitura cujo mínimo é `admin` (hoje, só a conversa com o auditor) é aberta só a `bevox_admin` e `bevox_support` (`staffRolesOf`): o que o operador da organização não lê, o observador também não lê. O motivo é tirado do corpo antes de a rota conferi-lo. Organização inexistente, `deleted` ou fora do formato: 404. Escrita em organização desligada: 403 `ORGANIZATION_DISABLED`; a leitura funciona. Sem guarda de idempotência, como as outras rotas de staff.
 - Toda escrita num item existente leva `base_revision`. Revisão que não é a atual: 409 `FAQ_VERSION_CONFLICT`, com `current_revision`.
 - Outras recusas: 409 `FAQ_INVALID_STATE` (o estado do item não permite a ação), 409 `FAQ_ANSWER_REQUIRED` (publicar sem resposta), 409 `FAQ_ITEM_LIMIT` (teto de itens). Item de outra organização ou inexistente: o mesmo 404.
 - **Só de staff** (`FAQ_STAFF_ROUTES`, fora de `FAQ_ROUTES`): `POST /resync-all`, para `bevox_admin` e `bevox_support`, com `reason`. Responde `{ requested, reconciled }`; 409 `FAQ_INVALID_STATE` com a sincronização desligada; 502 `UPSTREAM_UNAVAILABLE` quando o pedido de reconciliação não entra na fila (nada é marcado).
@@ -171,6 +174,17 @@ fastify.post('/customers', {
   - **Publicar pede confirmação** quando a avaliação da alteração pede: `POST /items/:item_id/publish` tem corpo próprio (`base_revision` e o opcional `confirm_evaluation`); as outras transições recusam o campo como desconhecido. Sem a confirmação, 409 `FAQ_EVALUATION_CONFIRMATION_REQUIRED` com `details` `state` (`running`, `failed`, `worse`, `missing`), `run_id`, `worsened_count` e `question_ids`. A recusa vem depois de `FAQ_VERSION_CONFLICT`, `FAQ_INVALID_STATE` e `FAQ_ANSWER_REQUIRED`, e nunca leva texto de pergunta, de resposta ou do juiz.
   - `POST /items/bulk` aceita `confirm_evaluation` só com `publish` (com outra ação é 400). O resultado de cada item traz `evaluation`: nulo, ou o que confirmar quando o item foi recusado com aquele código.
   - A versão traz `evaluation` (a rodada da alteração: `running`, `done`, `failed` ou `skipped`, com os totais); o item e a linha da lista trazem `confidence`; `GET /items` aceita `confidence_below` (1 a 100); o resumo traz `evaluation`.
+- **Auditor** (`CLAUDE.md` §15):
+  - As cinco escritas levam a guarda de idempotência no montador da organização. No de staff, ignorar, aplicar e mesclar levam `reason` (o corpo não tem outro campo); pedir um relatório e mandar mensagem **não levam** (`staffReason: false`).
+  - Nenhuma das três ações leva `base_revision`: um achado não tem revisão, e o achado estar aberto é a prova de que os textos não mudaram.
+  - `GET /audit/findings` filtra por `state`, `type`, `severity`, `origin` e `item_id`, e ordena pelos mais graves primeiro. `GET /audit/runs` e `GET /audit/messages` são páginas, as mais novas primeiro.
+  - Recusas de pedir um relatório, nesta ordem: 503 `FAQ_AI_DISABLED`; 409 `FAQ_INVALID_STATE` com `details.reason` `audit_running`; 429 (limite do dia, com `Retry-After`); 409 com `nothing_to_compare` ou `too_many_items` (com `details.limit`); 502 `UPSTREAM_UNAVAILABLE` quando o job não entra na fila longa.
+  - Recusas das três ações: 404 para achado de outra organização ou inexistente (a mesma resposta); 400 para `finding_id` fora do formato; 409 `FAQ_INVALID_STATE` com `details.action` (`ignore`, `apply`, `merge`) e `details.reason`: `finding_not_open` (com `details.state`), `fix_unavailable`, `pending_change` (com `details.item_id`).
+  - Aplicar e mesclar respondem o achado e o item (`FaqAuditFindingAction`); a versão criada já está em revisão. A versão traz `audit_finding_id` e `merge_archive` (os itens que a publicação arquivaria, com a pergunta e o estado de cada um).
+  - Recusas de mandar mensagem, nesta ordem: 503 `FAQ_AI_DISABLED`; 429 (limite do dia); 404 quando um dos `item_ids` não é item da organização; 502 `UPSTREAM_UNAVAILABLE` quando o job não entra na fila.
+  - O relatório e a mensagem não são lidos em `GET /ai/requests/:request_id` (o mesmo 404 de um pedido desconhecido): cada um tem as rotas dele.
+  - O resumo traz `audit`; o item e a linha da lista trazem `open_findings`; `validated` deixa de fora o item que está num achado aberto de contradição.
+  - Nenhuma recusa leva texto de pergunta, de resposta, de explicação, de correção ou de mensagem.
 - Corpos e respostas são componentes `Faq*` no OpenAPI, fechados. Os corpos de staff são componentes próprios (`FaqStaff*`), com `reason`. `test/unit/openapi-faq-contract.test.ts` lê `FAQ_ROUTES` e `FAQ_STAFF_ROUTES`: rota nova que não está nos dois prefixos do contrato, ou formato que diverge, falha o teste ou o `pnpm typecheck`.
 
 ## Pedido recusado antes do handler
