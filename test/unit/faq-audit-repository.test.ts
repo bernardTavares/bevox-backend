@@ -64,6 +64,9 @@ const OTHER_FINDING = "01890a5d-ac96-774b-bcce-b3020a300007";
 const USER_ID = "01890a5d-ac96-774b-bcce-b3020a300008";
 const PG_TEXT = "2026-03-01 12:30:45.123+00";
 const ISO = "2026-03-01T12:30:45.123Z";
+/** The deadline of a request, as the driver hands it and as it is shown. */
+const DEADLINE_PG_TEXT = "2026-03-01 13:30:45.123+00";
+const DEADLINE_ISO = "2026-03-01T13:30:45.123Z";
 
 /** In the explanation and in the fix of a finding: content. */
 const MARKER = "MARKER-audit-statement-1f6a";
@@ -114,11 +117,12 @@ const RUN_ROW = {
   error_code: null,
   requested_by_type: "user",
   requested_by_id: USER_ID,
+  deadline_at: DEADLINE_PG_TEXT,
   finished_at: PG_TEXT,
 };
 
 const RUNS_OF =
-  'SELECT r.id, r.organization_id, r.published_count, r.in_review_count, r.in_review_left_out, r.audited, r.skipped, r."groups", r.groups_left_out, r.findings_left_out, r.findings_new, r.findings_known, r.findings_stale, r.created_at, a.state, a.error_code, a.requested_by_type, a.requested_by_id, a.finished_at FROM faq_audit_runs r JOIN faq_ai_requests a ON a.id = r.id AND a.organization_id = r.organization_id WHERE r.organization_id = $1';
+  'SELECT r.id, r.organization_id, r.published_count, r.in_review_count, r.in_review_left_out, r.audited, r.skipped, r."groups", r.groups_left_out, r.findings_left_out, r.findings_new, r.findings_known, r.findings_stale, r.created_at, a.state, a.error_code, a.requested_by_type, a.requested_by_id, a.deadline_at, a.finished_at FROM faq_audit_runs r JOIN faq_ai_requests a ON a.id = r.id AND a.organization_id = r.organization_id WHERE r.organization_id = $1';
 
 const FINDING_COLUMNS =
   "f.id, f.organization_id, f.origin, f.run_id, f.type, f.severity, f.state, f.explanation, f.item_ids, f.version_ids, f.fix_kind, f.fix_item_id, f.fix_archive_item_ids, f.fix_question, f.fix_answer, f.state_changed_at, f.state_changed_by_type, f.state_changed_by_id, f.applied_version_id, f.created_at";
@@ -649,6 +653,7 @@ describe("listFaqAuditRunsPage", () => {
             state: "queued",
             requested_by_type: "staff",
             requested_by_id: null,
+            deadline_at: new Date(DEADLINE_ISO),
             finished_at: null,
           },
         ],
@@ -666,6 +671,7 @@ describe("listFaqAuditRunsPage", () => {
     expect(page.rows[0]).toEqual({
       ...RUN_ROW,
       created_at: new Date(ISO),
+      deadline_at: new Date(DEADLINE_ISO),
       finished_at: new Date(ISO),
     });
     expect(page.rows[1]).toMatchObject({
@@ -674,6 +680,7 @@ describe("listFaqAuditRunsPage", () => {
       findings_new: null,
       requested_by_type: "staff",
       requested_by_id: null,
+      deadline_at: new Date(DEADLINE_ISO),
       finished_at: null,
     });
   });
@@ -863,7 +870,12 @@ describe("summarizeFaqAudit", () => {
     expect(summary).toEqual({
       open_findings: 5,
       open_contradictions: 2,
-      last_run: { ...RUN_ROW, created_at: new Date(ISO), finished_at: new Date(ISO) },
+      last_run: {
+        ...RUN_ROW,
+        created_at: new Date(ISO),
+        deadline_at: new Date(DEADLINE_ISO),
+        finished_at: new Date(ISO),
+      },
       queued_run_id: FINDING,
     });
   });

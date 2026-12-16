@@ -87,6 +87,8 @@ export interface FaqAuditRunRow extends FaqAuditReportRow {
   error_code: string | null;
   requested_by_type: FaqAuthorType;
   requested_by_id: string | null;
+  /** Until when a result is awaited; past it the request fails with `timeout`. */
+  deadline_at: Date;
   finished_at: Date | null;
 }
 
@@ -230,6 +232,8 @@ export interface FaqAuditMessageView extends FaqAuditMessageRow {
   request_state: FaqAiState;
   /** Why the request of the turn failed: a short code, never a message. */
   request_error_code: string | null;
+  /** Until when a result of the request of the turn is awaited. */
+  request_deadline_at: Date;
   /** An id that names no item of the organization is not among them. */
   items: FaqAuditMessageItemRow[];
   finding: FaqAuditFindingView | null;
@@ -313,6 +317,7 @@ function toRunRow(row: unknown): FaqAuditRunRow | null {
     error_code: textOrNull(r["error_code"]),
     requested_by_type: String(r["requested_by_type"]) as FaqAuthorType,
     requested_by_id: textOrNull(r["requested_by_id"]),
+    deadline_at: asDate(r["deadline_at"]),
     finished_at: asDateOrNull(r["finished_at"]),
   };
 }
@@ -942,7 +947,8 @@ function runsOf(organizationId: string): SQL {
                     r.in_review_left_out, r.audited, r.skipped, r."groups", r.groups_left_out,
                     r.findings_left_out, r.findings_new, r.findings_known, r.findings_stale,
                     r.created_at,
-                    a.state, a.error_code, a.requested_by_type, a.requested_by_id, a.finished_at
+                    a.state, a.error_code, a.requested_by_type, a.requested_by_id,
+                    a.deadline_at, a.finished_at
                FROM faq_audit_runs r
                JOIN faq_ai_requests a ON a.id = r.id AND a.organization_id = r.organization_id
               WHERE r.organization_id = ${organizationId}`;
@@ -1230,10 +1236,10 @@ export async function keepFaqAuditChatCounts(
   return res.rows.length > 0;
 }
 
-/** The organization's messages, each with where the request of its turn stands. */
+/** The organization's messages, each with where the request of its turn stands and its deadline. */
 function messagesOf(organizationId: string): SQL {
   return sql`SELECT ${MESSAGE_SELECT}, a.state AS request_state,
-                    a.error_code AS request_error_code
+                    a.error_code AS request_error_code, a.deadline_at AS request_deadline_at
                FROM faq_audit_messages m
                JOIN faq_ai_requests a
                  ON a.id = m.request_id AND a.organization_id = m.organization_id
@@ -1341,6 +1347,7 @@ async function withItemsAndFindings(
       ...toMessageRow(row),
       request_state: String(r["request_state"]) as FaqAiState,
       request_error_code: textOrNull(r["request_error_code"]),
+      request_deadline_at: asDate(r["request_deadline_at"]),
     };
   });
   const items = await itemsOfMessages(

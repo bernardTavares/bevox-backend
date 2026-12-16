@@ -409,6 +409,7 @@ vi.mock("@/modules/faq/audit.repository.js", () => {
       ...structuredClone(message),
       request_state: request.state,
       request_error_code: request.error_code,
+      request_deadline_at: request.deadline_at,
       items,
       finding: finding ? findingView(finding) : null,
     };
@@ -955,9 +956,14 @@ describe("requestAuditMessage", () => {
       created_at: DB_NOW,
       request_state: "queued",
       request_error_code: null,
+      request_deadline_at: new Date(DB_NOW.getTime() + 120_000),
       items: [],
       finding: null,
     });
+    // The message shows the deadline of its request: until when to wait for the answer.
+    expect(toFaqAuditMessage(message).deadline_at).toBe(
+      new Date(DB_NOW.getTime() + 120_000).toISOString(),
+    );
     // The request: of the kind `audit_chat`, by who wrote, about no item, with
     // the deadline of the short requests.
     expect(stored(message.request_id)).toMatchObject({
@@ -2000,6 +2006,7 @@ describe("listAuditMessages", () => {
     expect(Object.keys(shown[0]!).sort()).toEqual([
       "author",
       "created_at",
+      "deadline_at",
       "error_code",
       "finding",
       "id",
@@ -2016,6 +2023,13 @@ describe("listAuditMessages", () => {
     expect(shown[2]).toMatchObject({ text: `Answer of turn 1. ${MARKER}` });
     // The question and the answer of a turn share its request.
     expect(shown[2]!.request_id).toBe(shown[3]!.request_id);
+    // A message of a person shows the deadline of its request, whatever its state; an answer, none.
+    expect(shown.map((m) => [m.role, m.deadline_at])).toEqual([
+      ["user", new Date(minutes(10).getTime() + 120_000).toISOString()],
+      ["user", new Date(minutes(20).getTime() + 120_000).toISOString()],
+      ["assistant", null],
+      ["user", new Date(minutes(30).getTime() + 120_000).toISOString()],
+    ]);
   });
 
   it("a message of a person shows who wrote it; an answer has no author", async () => {

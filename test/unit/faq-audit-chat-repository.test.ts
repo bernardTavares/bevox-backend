@@ -49,6 +49,9 @@ const ANSWER = "01890a5d-ac96-774b-bcce-b3020a500008";
 const USER_ID = "01890a5d-ac96-774b-bcce-b3020a500009";
 const PG_TEXT = "2026-03-01 12:30:45.123+00";
 const ISO = "2026-03-01T12:30:45.123Z";
+/** The deadline of the request of a turn, as the driver hands it and as it is shown. */
+const DEADLINE_PG_TEXT = "2026-03-01 12:32:45.123+00";
+const DEADLINE_ISO = "2026-03-01T12:32:45.123Z";
 
 /** In every message, and in the explanation and the fix of a finding: content. */
 const MARKER = "MARKER-audit-chat-statement-7b1c";
@@ -66,7 +69,7 @@ function sent(call = 0): { sql: string; params: unknown[] } {
 const MESSAGE_COLUMNS =
   "m.id, m.organization_id, m.role, m.text, m.request_id, m.author_type, m.author_id, m.item_ids, m.finding_id, m.created_at";
 
-const MESSAGES_OF = `SELECT ${MESSAGE_COLUMNS}, a.state AS request_state, a.error_code AS request_error_code FROM faq_audit_messages m JOIN faq_ai_requests a ON a.id = m.request_id AND a.organization_id = m.organization_id WHERE m.organization_id = $1`;
+const MESSAGES_OF = `SELECT ${MESSAGE_COLUMNS}, a.state AS request_state, a.error_code AS request_error_code, a.deadline_at AS request_deadline_at FROM faq_audit_messages m JOIN faq_ai_requests a ON a.id = m.request_id AND a.organization_id = m.organization_id WHERE m.organization_id = $1`;
 
 const ITEMS_OF_MESSAGES =
   "SELECT m.id AS message_id, u.item_id, h.question, (i.archived_at IS NOT NULL) AS archived, pub.id AS published_version_id, pen.state AS pending_state FROM faq_audit_messages m CROSS JOIN LATERAL unnest(m.item_ids) WITH ORDINALITY AS u(item_id, ord) JOIN faq_items i ON i.id = u.item_id AND i.organization_id = m.organization_id LEFT JOIN faq_item_versions pub ON pub.item_id = i.id AND pub.organization_id = i.organization_id AND pub.state = 'published' LEFT JOIN faq_item_versions pen ON pen.item_id = i.id AND pen.organization_id = i.organization_id AND pen.state IN ('draft', 'in_review') JOIN LATERAL ( SELECT hv.question FROM faq_item_versions hv WHERE hv.item_id = i.id AND hv.organization_id = i.organization_id ORDER BY CASE WHEN hv.state IN ('draft', 'in_review') THEN 0 WHEN hv.state = 'published' THEN 1 ELSE 2 END, hv.number DESC LIMIT 1 ) h ON true WHERE m.organization_id = $1 AND m.id = ANY(";
@@ -91,6 +94,7 @@ const QUESTION_ROW = {
   created_at: PG_TEXT,
   request_state: "done",
   request_error_code: null,
+  request_deadline_at: DEADLINE_PG_TEXT,
 };
 
 /** The answer to it, which points at a finding. */
@@ -107,6 +111,7 @@ const ANSWER_ROW = {
   created_at: PG_TEXT,
   request_state: "done",
   request_error_code: null,
+  request_deadline_at: DEADLINE_PG_TEXT,
 };
 
 /** The finding the answer points at, as the driver hands its row. */
@@ -240,7 +245,12 @@ describe("insertFaqAuditMessage", () => {
     " RETURNING id, organization_id, role, text, request_id, author_type, author_id, item_ids, finding_id, created_at";
 
   it("inserts the message of a person, with who wrote it and the items named", async () => {
-    const { request_state: _state, request_error_code: _code, ...row } = QUESTION_ROW;
+    const {
+      request_state: _state,
+      request_error_code: _code,
+      request_deadline_at: _deadline,
+      ...row
+    } = QUESTION_ROW;
     execute.mockResolvedValueOnce({ rows: [row] });
 
     const message = await insertFaqAuditMessage(db, {
@@ -276,7 +286,12 @@ describe("insertFaqAuditMessage", () => {
   });
 
   it("inserts an answer with no author, no item and the finding it points at", async () => {
-    const { request_state: _state, request_error_code: _code, ...row } = ANSWER_ROW;
+    const {
+      request_state: _state,
+      request_error_code: _code,
+      request_deadline_at: _deadline,
+      ...row
+    } = ANSWER_ROW;
     execute.mockResolvedValueOnce({ rows: [{ ...row, item_ids: [] }] });
 
     const message = await insertFaqAuditMessage(db, {
@@ -540,6 +555,7 @@ describe("listFaqAuditMessagesPage", () => {
       created_at: new Date(ISO),
       request_state: "done",
       request_error_code: null,
+      request_deadline_at: new Date(DEADLINE_ISO),
       items: [
         {
           item_id: OTHER_ITEM,
@@ -606,6 +622,7 @@ describe("listFaqAuditMessagesPage", () => {
         created_at: new Date(ISO),
         request_state: "failed",
         request_error_code: "timeout",
+        request_deadline_at: new Date(DEADLINE_ISO),
         items: [],
         finding: null,
       },
@@ -646,6 +663,7 @@ describe("readFaqAuditMessage", () => {
     expect(message).toMatchObject({
       id: MESSAGE,
       request_state: "done",
+      request_deadline_at: new Date(DEADLINE_ISO),
       items: [],
       finding: null,
     });

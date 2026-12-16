@@ -142,6 +142,7 @@ function runOf(report: FaqAuditReportRow, request: FaqAiRequestRow): FaqAuditRun
     error_code: request.error_code,
     requested_by_type: request.requested_by_type,
     requested_by_id: request.requested_by_id,
+    deadline_at: request.deadline_at,
     finished_at: request.finished_at,
   };
 }

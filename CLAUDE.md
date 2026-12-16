@@ -854,7 +854,9 @@ pedido continua em `ai-requests.ts`.
   proposta, quando vem, vira um achado aberto de origem `chat` (ou aponta
   para um aberto igual), mesmo que exista um ignorado igual. Proposta
   velha ou com item de fora é descartada e a resposta fica. A mensagem
-  não aparece em `/ai/requests/:request_id`.
+  não aparece em `/ai/requests/:request_id`. Como a rodada, o relatório e
+  a mensagem de uma pessoa mostram `deadline_at`, o prazo do pedido (na
+  resposta do auditor, nulo).
 - **"Validada"** no resumo: a versão publicada foi validada como
   consistente **e** o item não está em nenhum achado aberto de
   contradição. O resumo traz `audit` (achados abertos, contradições

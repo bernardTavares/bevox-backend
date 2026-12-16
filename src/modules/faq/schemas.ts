@@ -719,10 +719,10 @@ export type FaqEvaluationSummary = z.infer<typeof FaqEvaluationSummarySchema>;
 
 /**
  * A report of the auditor, as an answer shows it. `state`, `error_code`,
- * `requested_at`, `finished_at` and `requested_by` are of the request the
- * report is. The three counts of what was sent are there from the start; the
- * eight of what came back are null until the result is applied. Never a
- * text: the explanations and the fixes are in the findings.
+ * `requested_at`, `deadline_at`, `finished_at` and `requested_by` are of the
+ * request the report is. The three counts of what was sent are there from the
+ * start; the eight of what came back are null until the result is applied.
+ * Never a text: the explanations and the fixes are in the findings.
  */
 export const FaqAuditRunSchema = z.strictObject({
   id: z.string().uuid(),
@@ -730,6 +730,8 @@ export const FaqAuditRunSchema = z.strictObject({
   /** Why the report failed; null unless `state` is `failed`. */
   error_code: z.enum(AI_ERRORS).nullable(),
   requested_at: isoDate,
+  /** Until when a result is awaited; past it the report fails with `timeout`. */
+  deadline_at: isoDate,
   finished_at: isoDate.nullable(),
   requested_by: z.strictObject({ type: FaqAuthorTypeSchema, id: z.string().uuid().nullable() }),
   published_count: z.number().int(),
@@ -868,6 +870,8 @@ export const FaqAuditMessageSchema = z.strictObject({
   state: z.enum(AI_STATES),
   /** Why the request of the turn failed; null unless `state` is `failed`. */
   error_code: z.enum(AI_ERRORS).nullable(),
+  /** Until when the answer to a message of a person is awaited; null on an answer. */
+  deadline_at: isoDate.nullable(),
   author: z
     .strictObject({ type: FaqAuthorTypeSchema, id: z.string().uuid().nullable() })
     .nullable(),
@@ -1563,6 +1567,7 @@ function auditRunOf(row: FaqAuditRunRow): unknown {
     state: row.state,
     error_code: row.state === "failed" ? row.error_code : null,
     requested_at: iso(row.created_at),
+    deadline_at: iso(row.deadline_at),
     finished_at: iso(row.finished_at),
     requested_by: { type: row.requested_by_type, id: row.requested_by_id },
     published_count: row.published_count,
@@ -1685,6 +1690,8 @@ function auditMessageOf(view: FaqAuditMessageView): unknown {
     request_id: view.request_id,
     state: ofPerson ? view.request_state : "done",
     error_code: ofPerson && view.request_state === "failed" ? view.request_error_code : null,
+    // Until when to wait for the answer: only a message of a person waits for one.
+    deadline_at: ofPerson ? iso(view.request_deadline_at) : null,
     // Who and what come together: only a message of a person has an author.
     author:
       !ofPerson || view.author_type === null

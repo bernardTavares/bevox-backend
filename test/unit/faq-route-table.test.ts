@@ -144,6 +144,8 @@ const OTHER_ITEM = "01890a5d-ac96-774b-bcce-b302099ae009";
 const MESSAGE = "01890a5d-ac96-774b-bcce-b302099ae00a";
 const ANSWER = "01890a5d-ac96-774b-bcce-b302099ae00b";
 const ISO = "2026-01-02T03:04:05.000Z";
+/** Until when the result of a request of the auditor is awaited. */
+const DEADLINE_ISO = "2026-01-02T03:19:05.000Z";
 
 const CALLER: FaqCaller = {
   author: { kind: "user", userId: USER_ID },
@@ -379,6 +381,7 @@ function auditRunRow(over: Partial<FaqAuditRunRow> = {}): FaqAuditRunRow {
     error_code: null,
     requested_by_type: "user",
     requested_by_id: USER_ID,
+    deadline_at: new Date(DEADLINE_ISO),
     finished_at: null,
     ...over,
   };
@@ -446,6 +449,7 @@ function messageView(over: Partial<FaqAuditMessageView> = {}): FaqAuditMessageVi
     created_at: new Date(ISO),
     request_state: "queued",
     request_error_code: null,
+    request_deadline_at: new Date(DEADLINE_ISO),
     items: [
       {
         item_id: ITEM,
@@ -1614,6 +1618,7 @@ describe("the routes of the auditor", () => {
       state: "queued",
       error_code: null,
       requested_at: ISO,
+      deadline_at: DEADLINE_ISO,
       finished_at: null,
       requested_by: { type: "user", id: USER_ID },
       published_count: 4,
@@ -1770,6 +1775,7 @@ describe("the routes of the auditor", () => {
         request_id: REQUEST,
         state: "queued",
         error_code: null,
+        deadline_at: DEADLINE_ISO,
         author: { type: "user", id: USER_ID },
         items: [{ item_id: ITEM, question: "What are your opening hours?", status: "published" }],
         finding: null,
@@ -1835,6 +1841,7 @@ describe("the routes of the auditor", () => {
         role: "assistant",
         state: "done",
         error_code: null,
+        deadline_at: null,
         author: null,
         items: [],
         finding: toFaqAuditFinding(findingView()),
@@ -1855,6 +1862,16 @@ describe("the routes of the auditor", () => {
       expect(
         toFaqAuditMessage(messageView({ role: "assistant", author_type: null, author_id: null })),
       ).toMatchObject({ state: "done", error_code: null, author: null });
+      // The deadline is the request's on a message of a person, whatever its state; an answer has none.
+      for (const state of ["queued", "done", "failed"] as const) {
+        expect(toFaqAuditMessage(messageView({ request_state: state })).deadline_at).toBe(
+          DEADLINE_ISO,
+        );
+      }
+      expect(
+        toFaqAuditMessage(messageView({ role: "assistant", author_type: null, author_id: null }))
+          .deadline_at,
+      ).toBeNull();
       // A value outside what an answer can show is a server fault, not a silent pass.
       const bad: Array<Partial<FaqAuditMessageView>> = [
         { role: "system" as FaqAuditMessageView["role"] },

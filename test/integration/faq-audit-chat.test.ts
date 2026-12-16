@@ -150,6 +150,7 @@ interface MessageBody {
   request_id: string;
   state: string;
   error_code: string | null;
+  deadline_at: string | null;
   author: { type: string; id: string | null } | null;
   items: Array<{ item_id: string; question: string; status: string }>;
   finding: FindingBody | null;
@@ -825,6 +826,7 @@ const MESSAGE_KEYS = [
   "request_id",
   "state",
   "error_code",
+  "deadline_at",
   "author",
   "items",
   "finding",
@@ -865,6 +867,8 @@ describe("who may write to the auditor and read the conversation", () => {
       result_json: null,
     });
     expect(request.deadline_at.getTime() - request.created_at.getTime()).toBe(120_000);
+    // The message shows the deadline of its request: until when to wait for the answer.
+    expect(message.deadline_at).toBe(request.deadline_at.toISOString());
     const { question, answer } = await turnRows(message.request_id);
     expect(question).toMatchObject({
       id: message.id,
@@ -1359,6 +1363,8 @@ describe("the answer to a message", () => {
       request_id: message.request_id,
       state: "done",
       error_code: null,
+      // An answer waits for nothing.
+      deadline_at: null,
       author: null,
       items: [
         { item_id: c.id, question: c.pending!.question, status: "in_review" },
@@ -1699,6 +1705,7 @@ describe("the answer to a message", () => {
 
     const request = await requestRow(message.request_id);
     expect(request.deadline_at.getTime() - request.created_at.getTime()).toBe(600_000);
+    expect(message.deadline_at).toBe(request.deadline_at.toISOString());
     expect(await sync.runFaqSweep(new Date(Date.now() + 590_000))).toMatchObject({
       ai_timed_out: 0,
     });

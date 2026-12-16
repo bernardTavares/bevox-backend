@@ -15765,7 +15765,8 @@ export interface components {
          *     organization that are alike, and answers what it finds between them
          *     (`FaqAuditFinding`). `state`: `queued` (on its way; nothing says
          *     when the work starts), `done` or `failed` (see `error_code`). Read
-         *     the list of reports again until it is `done` or `failed`.
+         *     the list of reports again until it is `done` or `failed`; by
+         *     `deadline_at` at the latest it is one of the two.
          *     `error_code`: `invalid_payload`, `embedding_failed`, `store_failed`,
          *     `internal`, `llm_failed` and `llm_invalid_output` are the reasons of
          *     the AI; `timeout`: no result came by the deadline; `not_queued`: the
@@ -15802,6 +15803,11 @@ export interface components {
             error_code: "invalid_payload" | "embedding_failed" | "store_failed" | "internal" | "llm_failed" | "llm_invalid_output" | "timeout" | "not_queued" | null;
             /** Format: date-time */
             requested_at: string;
+            /**
+             * Format: date-time
+             * @description Until when a result is awaited; past it the report fails with `timeout`.
+             */
+            deadline_at: string;
             /**
              * Format: date-time
              * @description When the report became `done` or `failed`; null while it is `queued`.
@@ -15998,6 +16004,9 @@ export interface components {
          *     (the answer is the message of the auditor with the same
          *     `request_id`) or `failed` (see `error_code`; there is no answer:
          *     send the message again, as a new one). An answer is always `done`.
+         *     `deadline_at`: for a message of a person, until when the answer is
+         *     awaited; by then the message is `done` or `failed`. Null for an
+         *     answer.
          *     `error_code`: `invalid_payload`, `embedding_failed`, `store_failed`,
          *     `internal`, `llm_failed` and `llm_invalid_output` are the reasons of
          *     the AI; `timeout`: no result came by the deadline; `not_queued`: the
@@ -16033,6 +16042,11 @@ export interface components {
              * @enum {string|null}
              */
             error_code: "invalid_payload" | "embedding_failed" | "store_failed" | "internal" | "llm_failed" | "llm_invalid_output" | "timeout" | "not_queued" | null;
+            /**
+             * Format: date-time
+             * @description Until when the answer to a message of a person is awaited; null for an answer.
+             */
+            deadline_at: string | null;
             /** @description Who wrote a message of a person; null for an answer. */
             author: {
                 /** @enum {string} */

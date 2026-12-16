@@ -371,6 +371,7 @@ vi.mock("@/modules/faq/audit.repository.js", () => {
       error_code: request.error_code,
       requested_by_type: request.requested_by_type,
       requested_by_id: request.requested_by_id,
+      deadline_at: request.deadline_at,
       finished_at: request.finished_at,
     };
   };
@@ -1015,8 +1016,11 @@ describe("requestAuditRun", () => {
       error_code: null,
       requested_by_type: "user",
       requested_by_id: USER_ID,
+      deadline_at: new Date(DB_NOW.getTime() + 900_000),
       finished_at: null,
     });
+    // The report shows the deadline of its request, as a round shows its own.
+    expect(toFaqAuditRun(run).deadline_at).toBe(new Date(DB_NOW.getTime() + 900_000).toISOString());
     // The request: of the kind `audit`, by who asked, about no item, with the deadline of a report.
     expect(stored(run.id)).toMatchObject({
       kind: "audit",
@@ -1136,6 +1140,7 @@ describe("requestAuditRun", () => {
     h.env.FAQ_AI_AUDIT_TIMEOUT_SECONDS = 1800;
     const run = await requestAuditRun(ORG, callerOf("admin"));
     expect(stored(run.id).deadline_at).toEqual(new Date(DB_NOW.getTime() + 1_800_000));
+    expect(run.deadline_at).toEqual(new Date(DB_NOW.getTime() + 1_800_000));
   });
 
   it("writes in the organization's language, or in the fallback without one", async () => {

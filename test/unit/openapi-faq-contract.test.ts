@@ -1317,6 +1317,7 @@ describe("openapi contract — FAQ routes", () => {
       "state",
       "error_code",
       "requested_at",
+      "deadline_at",
       "finished_at",
       "requested_by",
       ...sent,
@@ -1325,7 +1326,9 @@ describe("openapi contract — FAQ routes", () => {
       expect(component, field).toMatch(new RegExp(`^ {8}- ${field}$`, "m"));
       expect(component, field).toMatch(new RegExp(`^ {8}${field}:`, "m"));
     }
-    expect(component.match(/^ {8}- /gm)).toHaveLength(17);
+    expect(component.match(/^ {8}- /gm)).toHaveLength(18);
+    // Until when the result of its request is awaited, as a round shows its own.
+    expect(component).toMatch(/^ {8}deadline_at:\n {10}type: string\n {10}format: date-time$/m);
     expect(component).toMatch(/^ {6}additionalProperties: false$/m);
     expect(component).toMatch(
       /^ {8}state:\n {10}type: string\n {10}enum: \[queued, done, failed\]$/m,
@@ -1342,7 +1345,7 @@ describe("openapi contract — FAQ routes", () => {
       );
     }
     // No explanation and no fix: those are in the findings.
-    expect(component).not.toMatch(/^ {8}(explanation|fix|findings|usage|deadline_at):/m);
+    expect(component).not.toMatch(/^ {8}(explanation|fix|findings|usage):/m);
   });
 
   it("the list of findings takes its filters and the page on both sides, the most severe first", () => {
@@ -1814,6 +1817,7 @@ describe("openapi contract — FAQ routes", () => {
       "request_id",
       "state",
       "error_code",
+      "deadline_at",
       "author",
       "items",
       "finding",
@@ -1829,12 +1833,16 @@ describe("openapi contract — FAQ routes", () => {
       /^ {8}state:\n {10}type: string\n {10}enum: \[queued, done, failed\]$/m,
     );
     expect(component).toMatch(/^ {8}author:[\s\S]*- type: "null"/m);
+    // The deadline of the request of the turn on a message of a person; null on an answer.
+    expect(component).toMatch(
+      /^ {8}deadline_at:\n {10}type: \[string, "null"\]\n {10}format: date-time$/m,
+    );
     expect(component).toContain('$ref: "#/components/schemas/FaqAuditMessageItem"');
     expect(component).toMatch(
       /^ {8}finding:[\s\S]*\$ref: "#\/components\/schemas\/FaqAuditFinding"[\s\S]*- type: "null"/m,
     );
     // Never who is not its author, and nothing of the request but its state.
-    expect(component).not.toMatch(/^ {8}(usage|deadline_at|organization_id|finding_id|item_ids):/m);
+    expect(component).not.toMatch(/^ {8}(usage|organization_id|finding_id|item_ids):/m);
 
     const item = componentBlock("FaqAuditMessageItem");
     expect(item).toMatch(/^ {6}required: \[item_id, question, status\]$/m);
@@ -2335,6 +2343,8 @@ export type FaqContractAssertions = [
   Expect<Same<NonNullable<Api["FaqAuditRun"]["error_code"]>, FaqAiErrorCode>>,
   Expect<Same<Api["FaqAuditRun"]["requested_by"]["type"], FaqAuthorType>>,
   Expect<Same<Api["FaqAuditRun"]["requested_by"], Api["FaqEvaluationRun"]["requested_by"]>>,
+  // A report shows its deadline as a round shows its own.
+  Expect<Same<Api["FaqAuditRun"]["deadline_at"], Api["FaqEvaluationRun"]["deadline_at"]>>,
   Expect<Same<Api["FaqAuditFinding"]["type"], FaqAuditFindingType>>,
   Expect<Same<Api["FaqAuditFinding"]["severity"], FaqAuditSeverity>>,
   Expect<Same<Api["FaqAuditFinding"]["state"], FaqAuditFindingState>>,
@@ -2394,6 +2404,8 @@ export type FaqContractAssertions = [
   Expect<Same<NonNullable<Api["FaqAuditMessage"]["author"]>, Api["FaqAuditRun"]["requested_by"]>>,
   Expect<Same<Api["FaqAuditMessage"]["finding"], Api["FaqAuditFinding"] | null>>,
   Expect<Same<Api["FaqAuditMessage"]["items"], Api["FaqAuditMessageItem"][]>>,
+  // The deadline of the request of the turn, on a message of a person; null on an answer.
+  Expect<Same<Api["FaqAuditMessage"]["deadline_at"], string | null>>,
   Expect<Same<Api["FaqAuditMessageItem"]["status"], Api["FaqItemSummary"]["status"]>>,
   // An item of a message is shown as an item the publication of a merge archives is.
   Expect<Same<Api["FaqAuditMessageItem"], Api["FaqVersionMergeItem"]>>,

@@ -142,6 +142,8 @@ const VERSION = "01890a5d-ac96-774b-bcce-b302099af00b";
 const CHANGE = "01890a5d-ac96-774b-bcce-b302099af00c";
 const MESSAGE = "01890a5d-ac96-774b-bcce-b302099af00d";
 const ISO = "2026-01-02T03:04:05.000Z";
+/** Until when the result of a request of the auditor is awaited. */
+const DEADLINE_ISO = "2026-01-02T03:19:05.000Z";
 
 /** A request that calls a model, as the service hands it to a route. */
 const REQUEST_ROW = {
@@ -196,6 +198,7 @@ const AUDIT_RUN_ROW = {
   error_code: null,
   requested_by_type: "staff",
   requested_by_id: STAFF_ID,
+  deadline_at: new Date(DEADLINE_ISO),
   finished_at: null,
 } as const;
 
@@ -243,6 +246,7 @@ const MESSAGE_VIEW = {
   created_at: new Date(ISO),
   request_state: "queued",
   request_error_code: null,
+  request_deadline_at: new Date(DEADLINE_ISO),
   items: [],
   finding: null,
 } as const;
@@ -1591,6 +1595,7 @@ describe("the auditor, on both mounts", () => {
     expect(asked.json()).toMatchObject({
       id: AUDIT_RUN,
       state: "queued",
+      deadline_at: DEADLINE_ISO,
       published_count: 3,
       in_review_count: 1,
       findings_new: null,
@@ -1785,6 +1790,7 @@ describe("the conversation with the auditor, on both mounts", () => {
       request_id: REQUEST,
       state: "queued",
       error_code: null,
+      deadline_at: DEADLINE_ISO,
       author: { type: "staff", id: STAFF_ID },
       items: [],
       finding: null,

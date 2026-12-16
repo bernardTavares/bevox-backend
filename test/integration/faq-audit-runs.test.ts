@@ -134,6 +134,7 @@ interface AuditRunBody {
   state: string;
   error_code: string | null;
   requested_at: string;
+  deadline_at: string;
   finished_at: string | null;
   requested_by: { type: string; id: string | null };
   published_count: number;
@@ -941,6 +942,7 @@ const RUN_KEYS = [
   "state",
   "error_code",
   "requested_at",
+  "deadline_at",
   "finished_at",
   "requested_by",
   "published_count",
@@ -1018,6 +1020,8 @@ describe("who may ask for a report and read what the auditor found", () => {
     });
     expect(request.deadline_at.getTime() - request.created_at.getTime()).toBe(900_000);
     expect(run.requested_at).toBe(request.created_at.toISOString());
+    // The report shows the deadline of its request: until when to read it again.
+    expect(run.deadline_at).toBe(request.deadline_at.toISOString());
 
     expect(await listRuns(org)).toEqual({
       data: [run],
@@ -1618,6 +1622,7 @@ describe("the result of a report", () => {
       id: run.id,
       state: "done",
       error_code: null,
+      deadline_at: closed.deadline_at.toISOString(),
       finished_at: closed.finished_at!.toISOString(),
       ...counts,
     });
@@ -1994,10 +1999,13 @@ describe("the result of a report", () => {
 
     const request = await requestRow(run.id);
     expect(request.deadline_at.getTime() - request.created_at.getTime()).toBe(120_000);
+    expect(run.deadline_at).toBe(request.deadline_at.toISOString());
     expect(await sync.runFaqSweep(new Date(Date.now() + 121_000))).toMatchObject({
       ai_timed_out: 1,
     });
     expect((await listRuns(org)).data[0]!.error_code).toBe("timeout");
+    // The deadline stays what it was once the report failed by it.
+    expect((await listRuns(org)).data[0]!.deadline_at).toBe(request.deadline_at.toISOString());
   });
 
   it("repeated, unknown, of another organization: concluded without effect, and nothing is applied twice", async () => {
