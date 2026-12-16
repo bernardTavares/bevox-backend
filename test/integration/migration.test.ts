@@ -719,6 +719,9 @@ describe("0029 FAQ items and versions", () => {
       { column_name: "created_at", data_type: "timestamp with time zone", is_nullable: "NO" },
       { column_name: "created_by_id", data_type: "uuid", is_nullable: "YES" },
       { column_name: "created_by_type", data_type: "text", is_nullable: "NO" },
+      // The two evaluation columns were added by 0033 (see below).
+      { column_name: "evaluation_run_id", data_type: "uuid", is_nullable: "YES" },
+      { column_name: "evaluation_skip", data_type: "text", is_nullable: "YES" },
       { column_name: "id", data_type: "uuid", is_nullable: "NO" },
       { column_name: "item_id", data_type: "uuid", is_nullable: "NO" },
       { column_name: "keywords", data_type: "ARRAY", is_nullable: "NO" },
@@ -1890,7 +1893,8 @@ describe("0032 FAQ requests that call a model, and what triage and validation st
     ]);
   });
 
-  it("the kind is one of three, without the prefix of the queue", async () => {
+  // 0033 added `generate_questions` and `evaluation` to the kinds (see below).
+  it("the kind is one of the three of 0032, without the prefix of the queue", async () => {
     expect(await constraintDef("faq_ai_requests_kind_check")).toMatch(
       /kind.*'suggest_answer'.*'validate'.*'triage'/s,
     );
@@ -2445,6 +2449,1304 @@ describe("0032 FAQ requests that call a model, and what triage and validation st
     } finally {
       rmSync(before, { recursive: true, force: true });
       await aiPool.end();
+    }
+  });
+});
+
+describe("0033 FAQ test questions, evaluation rounds and what they store", () => {
+  const EVALUATION_TAG = "0033_faq_evaluation";
+  const EVALUATION_DB = "bevox_faq_evaluation_test";
+  const CHECK_VIOLATION = "23514";
+  const NOT_NULL_VIOLATION = "23502";
+  const FOREIGN_KEY_VIOLATION = "23503";
+  const UNIQUE_VIOLATION = "23505";
+  const AUTHOR_TYPES = ["user", "partner", "partner_person", "staff", "system"];
+
+  type Column = { type: string; nullable: boolean; fallback: string | null };
+
+  /** The columns of a table by name, whatever their order. */
+  async function columnsOf(table: string, names?: string[]): Promise<Record<string, Column>> {
+    const { rows } = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT column_name, data_type, is_nullable, column_default
+         FROM information_schema.columns
+        WHERE table_name = $1 AND ($2::text[] IS NULL OR column_name::text = ANY($2::text[]))`,
+      [table, names ?? null],
+    );
+    return Object.fromEntries(
+      rows.map((r) => [
+        r.column_name,
+        { type: r.data_type, nullable: r.is_nullable === "YES", fallback: r.column_default },
+      ]),
+    );
+  }
+
+  const nullable = (type: string): Column => ({ type, nullable: true, fallback: null });
+  const required = (type: string, fallback: string | null = null): Column => ({
+    type,
+    nullable: false,
+    fallback,
+  });
+  const TIMESTAMP = "timestamp with time zone";
+
+  async function foreignKeysOf(table: string) {
+    const { rows } = await pool.query<{ column: string; target: string; on_delete: string }>(
+      `SELECT kcu.column_name AS column, ccu.table_name AS target, rc.delete_rule AS on_delete
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name
+         JOIN information_schema.constraint_column_usage ccu
+           ON ccu.constraint_name = tc.constraint_name
+         JOIN information_schema.referential_constraints rc
+           ON rc.constraint_name = tc.constraint_name
+        WHERE tc.table_name = $1 AND tc.constraint_type = 'FOREIGN KEY'
+        ORDER BY kcu.column_name`,
+      [table],
+    );
+    return rows;
+  }
+
+  /** The columns of the primary key of a table, in the order of the key. */
+  async function primaryKeyOf(table: string): Promise<string[]> {
+    const { rows } = await pool.query<{ column_name: string }>(
+      `SELECT kcu.column_name
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name
+        WHERE tc.table_name = $1 AND tc.constraint_type = 'PRIMARY KEY'
+        ORDER BY kcu.ordinal_position`,
+      [table],
+    );
+    return rows.map((r) => r.column_name);
+  }
+
+  async function indexDef(name: string) {
+    const { rows } = await pool.query<{ indexdef: string; indisunique: boolean }>(
+      `SELECT i.indexdef, x.indisunique
+         FROM pg_indexes i
+         JOIN pg_class c ON c.relname = i.indexname
+         JOIN pg_index x ON x.indexrelid = c.oid
+        WHERE i.indexname = $1`,
+      [name],
+    );
+    expect(rows, `index ${name}`).toHaveLength(1);
+    return rows[0]!;
+  }
+
+  async function indexNamesOf(table: string): Promise<string[]> {
+    const { rows } = await pool.query<{ indexname: string }>(
+      `SELECT indexname FROM pg_indexes WHERE tablename = $1`,
+      [table],
+    );
+    return rows.map((r) => r.indexname).sort();
+  }
+
+  async function constraintDef(name: string): Promise<string> {
+    const { rows } = await pool.query<{ def: string }>(
+      `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = $1`,
+      [name],
+    );
+    expect(rows, `constraint ${name}`).toHaveLength(1);
+    return rows[0]!.def;
+  }
+
+  async function newId(): Promise<string> {
+    return (await pool.query<{ id: string }>(`SELECT uuid_generate_v7() AS id`)).rows[0]!.id;
+  }
+
+  async function newOrganization(): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+       VALUES (uuid_generate_v7(),'Org FAQ','Org FAQ','clinic','America/Sao_Paulo','BRL','pt-BR')
+       RETURNING id`,
+    );
+    return rows[0]!.id;
+  }
+
+  async function newItem(org: string): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_items (id, organization_id, source, created_by_type)
+       VALUES (uuid_generate_v7(), $1, 'form', 'system') RETURNING id`,
+      [org],
+    );
+    return rows[0]!.id;
+  }
+
+  async function newVersion(item: string, org: string, number = 1): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_item_versions
+         (id, item_id, organization_id, number, state, question, question_key, created_by_type)
+       VALUES (uuid_generate_v7(), $1, $2, $3, 'superseded', 'Do you open on Saturdays?',
+               'do you open on saturdays?', 'system')
+       RETURNING id`,
+      [item, org, number],
+    );
+    return rows[0]!.id;
+  }
+
+  /** A request that calls a model, queued. */
+  async function newAiRequest(org: string, kind = "evaluation"): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type, deadline_at)
+       VALUES (uuid_generate_v7(), $1, $2, 'system', now() + interval '30 minutes')
+       RETURNING id`,
+      [org, kind],
+    );
+    return rows[0]!.id;
+  }
+
+  let sequence = 0;
+
+  type QuestionFields = {
+    text?: string | null;
+    textKey?: string | null;
+    expectation?: string | null;
+    item?: string | null;
+    expectedText?: string | null;
+    origin?: string | null;
+    createdByType?: string | null;
+    lastPassed?: boolean | null;
+    lastOutcome?: string | null;
+    lastEvaluated?: boolean;
+  };
+
+  /** A test question; by default one that expects a handoff, with a text of its own. */
+  async function newQuestion(org: string, fields: QuestionFields = {}): Promise<string> {
+    sequence += 1;
+    const text = fields.text === undefined ? `Do you sell gift cards? (${sequence})` : fields.text;
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_evaluation_questions
+         (id, organization_id, "text", text_key, expectation, item_id, expected_text, origin,
+          created_by_type, last_passed, last_outcome, last_evaluated_at)
+       VALUES (uuid_generate_v7(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+               CASE WHEN $11::boolean THEN now() END)
+       RETURNING id`,
+      [
+        org,
+        text,
+        fields.textKey === undefined ? (text === null ? null : text.toLowerCase()) : fields.textKey,
+        fields.expectation === undefined ? "handoff" : fields.expectation,
+        fields.item ?? null,
+        fields.expectedText ?? null,
+        fields.origin === undefined ? "manual" : fields.origin,
+        fields.createdByType === undefined ? "user" : fields.createdByType,
+        fields.lastPassed ?? null,
+        fields.lastOutcome ?? null,
+        fields.lastEvaluated ?? false,
+      ],
+    );
+    return rows[0]!.id;
+  }
+
+  type RunFields = {
+    id?: string;
+    mode?: string | null;
+    trigger?: string | null;
+    contentVersion?: number | null;
+    questionCount?: number | null;
+  };
+
+  /** An evaluation round, on a request of its own unless `id` names one. */
+  async function newRun(org: string, fields: RunFields = {}): Promise<string> {
+    const id = fields.id ?? (await newAiRequest(org));
+    await pool.query(
+      `INSERT INTO faq_evaluation_runs
+         (id, organization_id, mode, "trigger", content_version, question_count)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [
+        id,
+        org,
+        fields.mode === undefined ? "full" : fields.mode,
+        fields.trigger === undefined ? "requested" : fields.trigger,
+        fields.contentVersion === undefined ? 0 : fields.contentVersion,
+        fields.questionCount === undefined ? 1 : fields.questionCount,
+      ],
+    );
+    return id;
+  }
+
+  type ResultFields = {
+    expect?: string | null;
+    passedBefore?: boolean | null;
+    outcome?: string | null;
+    handoffCause?: string | null;
+    reason?: string | null;
+    answer?: string | null;
+  };
+
+  function newResult(org: string, run: string, question: string, fields: ResultFields = {}) {
+    return pool.query(
+      `INSERT INTO faq_evaluation_results
+         (run_id, question_id, organization_id, expect, passed_before, outcome, handoff_cause,
+          reason, answer)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        run,
+        question,
+        org,
+        fields.expect === undefined ? "answer" : fields.expect,
+        fields.passedBefore ?? null,
+        fields.outcome ?? null,
+        fields.handoffCause ?? null,
+        fields.reason ?? null,
+        fields.answer ?? null,
+      ],
+    );
+  }
+
+  async function countWhere(table: string, column: string, id: string): Promise<number> {
+    const { rows } = await pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM ${table} WHERE ${column} = $1`,
+      [id],
+    );
+    return rows[0]!.n;
+  }
+
+  it("creates the four tables", async () => {
+    const { rows } = await pool.query<{ table_name: string }>(
+      `SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name LIKE 'faq_evaluation_%'
+        ORDER BY table_name`,
+    );
+    expect(rows.map((r) => r.table_name)).toEqual([
+      "faq_evaluation_questions",
+      "faq_evaluation_results",
+      "faq_evaluation_runs",
+      "faq_evaluation_state",
+    ]);
+  });
+
+  // ----- faq_evaluation_questions -----
+
+  it("faq_evaluation_questions has its columns, active by default", async () => {
+    expect(await columnsOf("faq_evaluation_questions")).toEqual({
+      id: required("uuid"),
+      organization_id: required("uuid"),
+      text: required("text"),
+      text_key: required("text"),
+      expectation: required("text"),
+      item_id: nullable("uuid"),
+      expected_text: nullable("text"),
+      origin: required("text"),
+      active: required("boolean", "true"),
+      last_run_id: nullable("uuid"),
+      last_passed: nullable("boolean"),
+      last_outcome: nullable("text"),
+      last_evaluated_at: nullable(TIMESTAMP),
+      created_by_type: required("text"),
+      created_by_id: nullable("uuid"),
+      created_at: required(TIMESTAMP, "now()"),
+      updated_at: required(TIMESTAMP, "now()"),
+    });
+    expect(await primaryKeyOf("faq_evaluation_questions")).toEqual(["id"]);
+  });
+
+  it("a new question is active and has no result yet", async () => {
+    const org = await newOrganization();
+    const { rows } = await pool.query(
+      `INSERT INTO faq_evaluation_questions
+         (id, organization_id, "text", text_key, expectation, origin, created_by_type)
+       VALUES (uuid_generate_v7(), $1, 'Do you sell gift cards?', 'do you sell gift cards?',
+               'handoff', 'manual', 'user')
+       RETURNING active, item_id, expected_text, last_run_id, last_passed, last_outcome,
+                 last_evaluated_at, created_by_id, created_at IS NOT NULL AS has_created_at,
+                 updated_at IS NOT NULL AS has_updated_at`,
+      [org],
+    );
+    expect(rows).toEqual([
+      {
+        active: true,
+        item_id: null,
+        expected_text: null,
+        last_run_id: null,
+        last_passed: null,
+        last_outcome: null,
+        last_evaluated_at: null,
+        created_by_id: null,
+        has_created_at: true,
+        has_updated_at: true,
+      },
+    ]);
+  });
+
+  it("a question needs its organization, its text and key, its expectation, its origin and its author", async () => {
+    const org = await newOrganization();
+    for (const fields of [
+      { text: null, textKey: "a question" },
+      { textKey: null },
+      { expectation: null },
+      { origin: null },
+      { createdByType: null },
+    ] as QuestionFields[]) {
+      await expect(
+        newQuestion(org, fields),
+        JSON.stringify(Object.keys(fields)),
+      ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+    }
+    await expect(
+      pool.query(
+        `INSERT INTO faq_evaluation_questions
+           (id, "text", text_key, expectation, origin, created_by_type)
+         VALUES (uuid_generate_v7(), 'A question?', 'a question?', 'handoff', 'manual', 'user')`,
+      ),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+  });
+
+  it("a question belongs to its organization and goes with the item it refers to", async () => {
+    expect(await foreignKeysOf("faq_evaluation_questions")).toEqual([
+      { column: "item_id", target: "faq_items", on_delete: "CASCADE" },
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+    ]);
+
+    const org = await newOrganization();
+    const item = await newItem(org);
+    const ofItem = await newQuestion(org, { expectation: "item", item });
+    const withText = await newQuestion(org, {
+      expectation: "text",
+      item,
+      expectedText: "From nine to one.",
+    });
+    const alone = await newQuestion(org);
+
+    // An item that does not exist is refused.
+    await expect(
+      newQuestion(org, { expectation: "item", item: await newId() }),
+    ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+
+    // An organization with a question cannot be deleted.
+    await expect(
+      pool.query(`DELETE FROM organizations WHERE id = $1`, [org]),
+    ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+
+    // The item takes the questions that refer to it, whatever they expect.
+    await pool.query(`DELETE FROM faq_items WHERE id = $1`, [item]);
+    expect(await countWhere("faq_evaluation_questions", "id", ofItem)).toBe(0);
+    expect(await countWhere("faq_evaluation_questions", "id", withText)).toBe(0);
+    expect(await countWhere("faq_evaluation_questions", "id", alone)).toBe(1);
+  });
+
+  it("the round of the last result and the author are only recorded: no foreign key", async () => {
+    const org = await newOrganization();
+    const question = await newQuestion(org);
+    await pool.query(
+      `UPDATE faq_evaluation_questions
+          SET last_run_id = uuid_generate_v7(), last_passed = true, last_outcome = 'handoff',
+              last_evaluated_at = now(), created_by_id = uuid_generate_v7()
+        WHERE id = $1`,
+      [question],
+    );
+  });
+
+  it("the text has 1 to 500 characters, and the expected text 1 to 4000", async () => {
+    expect(await constraintDef("faq_evaluation_questions_text_check")).toMatch(
+      /char_length\("?text"?\).*1.*500/s,
+    );
+    expect(await constraintDef("faq_evaluation_questions_expected_text_check")).toMatch(
+      /expected_text IS NULL.*char_length\(expected_text\).*1.*4000/s,
+    );
+    const org = await newOrganization();
+    await newQuestion(org, { text: "q".repeat(500) });
+    for (const text of ["", "q".repeat(501)]) {
+      await expect(newQuestion(org, { text, textKey: `key ${text.length}` })).rejects.toMatchObject(
+        { code: CHECK_VIOLATION, constraint: "faq_evaluation_questions_text_check" },
+      );
+    }
+    await newQuestion(org, { expectation: "text", expectedText: "e".repeat(4000) });
+    for (const expectedText of ["", "e".repeat(4001)]) {
+      await expect(
+        newQuestion(org, { expectation: "text", expectedText }),
+        String(expectedText.length),
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_evaluation_questions_expected_text_check",
+      });
+    }
+  });
+
+  it("the expectation is item, text or handoff, and each carries what it is held against", async () => {
+    expect(await constraintDef("faq_evaluation_questions_expectation_check")).toMatch(
+      /expectation.*'item'.*'text'.*'handoff'/s,
+    );
+    expect(await constraintDef("faq_evaluation_questions_item_expectation_check")).toMatch(
+      /expectation <> 'item'.*item_id IS NOT NULL.*expected_text IS NULL/s,
+    );
+    expect(await constraintDef("faq_evaluation_questions_text_expectation_check")).toMatch(
+      /expectation <> 'text'.*expected_text IS NOT NULL/s,
+    );
+    expect(await constraintDef("faq_evaluation_questions_handoff_expectation_check")).toMatch(
+      /expectation <> 'handoff'.*item_id IS NULL.*expected_text IS NULL/s,
+    );
+
+    const org = await newOrganization();
+    const item = await newItem(org);
+    const refused = (fields: QuestionFields, constraint: string) =>
+      expect(newQuestion(org, fields), JSON.stringify(fields)).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint,
+      });
+
+    for (const expectation of ["answer", "none", ""]) {
+      await refused({ expectation }, "faq_evaluation_questions_expectation_check");
+    }
+
+    // item: the item, and no text of its own.
+    await newQuestion(org, { expectation: "item", item });
+    await refused({ expectation: "item" }, "faq_evaluation_questions_item_expectation_check");
+    await refused(
+      { expectation: "item", item, expectedText: "From nine to one." },
+      "faq_evaluation_questions_item_expectation_check",
+    );
+
+    // text: the text; the item is optional.
+    await newQuestion(org, { expectation: "text", expectedText: "From nine to one." });
+    await newQuestion(org, { expectation: "text", item, expectedText: "From nine to one." });
+    await refused({ expectation: "text" }, "faq_evaluation_questions_text_expectation_check");
+    await refused({ expectation: "text", item }, "faq_evaluation_questions_text_expectation_check");
+
+    // handoff: neither.
+    await newQuestion(org, { expectation: "handoff" });
+    await refused(
+      { expectation: "handoff", item },
+      "faq_evaluation_questions_handoff_expectation_check",
+    );
+    await refused(
+      { expectation: "handoff", expectedText: "We do not sell them." },
+      "faq_evaluation_questions_handoff_expectation_check",
+    );
+
+    // A question cannot change what it expects without what goes with it.
+    const question = await newQuestion(org, { expectation: "item", item });
+    await expect(
+      pool.query(`UPDATE faq_evaluation_questions SET expectation = 'handoff' WHERE id = $1`, [
+        question,
+      ]),
+    ).rejects.toMatchObject({ code: CHECK_VIOLATION });
+    await pool.query(
+      `UPDATE faq_evaluation_questions SET expectation = 'handoff', item_id = NULL WHERE id = $1`,
+      [question],
+    );
+  });
+
+  it("the origin is generated, usage or manual, and the author one of the five types", async () => {
+    expect(await constraintDef("faq_evaluation_questions_origin_check")).toMatch(
+      /origin.*'generated'.*'usage'.*'manual'/s,
+    );
+    expect(await constraintDef("faq_evaluation_questions_created_by_type_check")).toMatch(
+      /created_by_type.*'user'.*'partner'.*'partner_person'.*'staff'.*'system'/s,
+    );
+    const org = await newOrganization();
+    for (const origin of ["generated", "usage", "manual"]) await newQuestion(org, { origin });
+    for (const origin of ["form", "import", ""]) {
+      await expect(newQuestion(org, { origin }), origin).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_evaluation_questions_origin_check",
+      });
+    }
+    for (const createdByType of AUTHOR_TYPES) await newQuestion(org, { createdByType });
+    for (const createdByType of ["customer", "ai", ""]) {
+      await expect(newQuestion(org, { createdByType }), createdByType).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_evaluation_questions_created_by_type_check",
+      });
+    }
+  });
+
+  it("the last outcome is answered or handoff, and passed comes together with its date", async () => {
+    expect(await constraintDef("faq_evaluation_questions_last_outcome_check")).toMatch(
+      /last_outcome IS NULL.*'answered'.*'handoff'/s,
+    );
+    expect(await constraintDef("faq_evaluation_questions_last_result_check")).toMatch(
+      /last_passed IS NULL\) = \(last_evaluated_at IS NULL/,
+    );
+    const org = await newOrganization();
+    await newQuestion(org, { lastPassed: true, lastOutcome: "answered", lastEvaluated: true });
+    await newQuestion(org, { lastPassed: false, lastOutcome: "handoff", lastEvaluated: true });
+    // Measured, with no outcome recorded.
+    await newQuestion(org, { lastPassed: false, lastEvaluated: true });
+    for (const lastOutcome of ["answer", "passed", ""]) {
+      await expect(
+        newQuestion(org, { lastPassed: true, lastOutcome, lastEvaluated: true }),
+        lastOutcome,
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_evaluation_questions_last_outcome_check",
+      });
+    }
+    // Passed without its date, and a date without passed.
+    await expect(newQuestion(org, { lastPassed: true })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_evaluation_questions_last_result_check",
+    });
+    await expect(newQuestion(org, { lastEvaluated: true })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_evaluation_questions_last_result_check",
+    });
+  });
+
+  it("an organization has one question per text key; another organization may have the same", async () => {
+    const index = await indexDef("faq_evaluation_questions_org_text_key_uniq");
+    expect(index.indisunique).toBe(true);
+    expect(index.indexdef).toMatch(/\(organization_id, text_key\)/);
+    expect(index.indexdef).not.toMatch(/WHERE/i);
+
+    const org = await newOrganization();
+    const other = await newOrganization();
+    await newQuestion(org, { text: "Do you open on Sundays?", textKey: "do you open on sundays?" });
+    await expect(
+      newQuestion(org, { text: "do you open  on Sundays?", textKey: "do you open on sundays?" }),
+    ).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+      constraint: "faq_evaluation_questions_org_text_key_uniq",
+    });
+    await newQuestion(other, {
+      text: "Do you open on Sundays?",
+      textKey: "do you open on sundays?",
+    });
+  });
+
+  it("faq_evaluation_questions has its indexes", async () => {
+    const active = await indexDef("faq_evaluation_questions_org_active_idx");
+    expect(active.indisunique).toBe(false);
+    expect(active.indexdef).toMatch(/\(organization_id, active\)/);
+    const item = await indexDef("faq_evaluation_questions_item_idx");
+    expect(item.indisunique).toBe(false);
+    expect(item.indexdef).toMatch(/\(item_id\)/);
+    expect(await indexNamesOf("faq_evaluation_questions")).toEqual([
+      "faq_evaluation_questions_item_idx",
+      "faq_evaluation_questions_org_active_idx",
+      "faq_evaluation_questions_org_text_key_uniq",
+      "faq_evaluation_questions_pkey",
+    ]);
+  });
+
+  // ----- faq_evaluation_runs -----
+
+  it("faq_evaluation_runs has its columns, and none for the state, the deadline or the consumption", async () => {
+    expect(await columnsOf("faq_evaluation_runs")).toEqual({
+      id: required("uuid"),
+      organization_id: required("uuid"),
+      mode: required("text"),
+      trigger: required("text"),
+      content_version: required("integer"),
+      question_count: required("integer"),
+      evaluated_count: nullable("integer"),
+      passed_before: nullable("integer"),
+      measured_before: nullable("integer"),
+      passed_after: nullable("integer"),
+      measured_after: nullable("integer"),
+      worsened_count: nullable("integer"),
+      profile: nullable("text"),
+      answer_model: nullable("text"),
+      judge_model: nullable("text"),
+      created_at: required(TIMESTAMP, "now()"),
+    });
+    expect(await primaryKeyOf("faq_evaluation_runs")).toEqual(["id"]);
+  });
+
+  it("a round is the request of the same id, and goes with it", async () => {
+    expect(await foreignKeysOf("faq_evaluation_runs")).toEqual([
+      { column: "id", target: "faq_ai_requests", on_delete: "CASCADE" },
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+    ]);
+
+    const org = await newOrganization();
+    // A round without a request of that id is refused, and so is one without an id.
+    await expect(newRun(org, { id: await newId() })).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+      constraint: "faq_evaluation_runs_id_faq_ai_requests_id_fk",
+    });
+    await expect(
+      pool.query(
+        `INSERT INTO faq_evaluation_runs
+           (organization_id, mode, "trigger", content_version, question_count)
+         VALUES ($1, 'full', 'requested', 0, 1)`,
+        [org],
+      ),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+
+    const request = await newAiRequest(org);
+    const run = await newRun(org, { id: request });
+    expect(run).toBe(request);
+    // One round per request.
+    await expect(newRun(org, { id: request })).rejects.toMatchObject({ code: UNIQUE_VIOLATION });
+
+    // An organization with a round cannot be deleted.
+    await expect(
+      pool.query(`DELETE FROM organizations WHERE id = $1`, [org]),
+    ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+
+    await pool.query(`DELETE FROM faq_ai_requests WHERE id = $1`, [request]);
+    expect(await countWhere("faq_evaluation_runs", "id", run)).toBe(0);
+  });
+
+  it("a new round has nothing of its result yet", async () => {
+    const org = await newOrganization();
+    const run = await newRun(org, { mode: "review", trigger: "submit", questionCount: 12 });
+    const { rows } = await pool.query(
+      `SELECT mode, "trigger", content_version, question_count, evaluated_count, passed_before,
+              measured_before, passed_after, measured_after, worsened_count, profile,
+              answer_model, judge_model, created_at IS NOT NULL AS has_created_at
+         FROM faq_evaluation_runs WHERE id = $1`,
+      [run],
+    );
+    expect(rows).toEqual([
+      {
+        mode: "review",
+        trigger: "submit",
+        content_version: 0,
+        question_count: 12,
+        evaluated_count: null,
+        passed_before: null,
+        measured_before: null,
+        passed_after: null,
+        measured_after: null,
+        worsened_count: null,
+        profile: null,
+        answer_model: null,
+        judge_model: null,
+        has_created_at: true,
+      },
+    ]);
+  });
+
+  it("a round needs its organization, its mode, its trigger, its content version and its question count", async () => {
+    const org = await newOrganization();
+    for (const fields of [
+      { mode: null },
+      { trigger: null },
+      { contentVersion: null },
+      { questionCount: null },
+    ] as RunFields[]) {
+      await expect(newRun(org, fields), JSON.stringify(fields)).rejects.toMatchObject({
+        code: NOT_NULL_VIOLATION,
+      });
+    }
+    const request = await newAiRequest(org);
+    await expect(
+      pool.query(
+        `INSERT INTO faq_evaluation_runs (id, mode, "trigger", content_version, question_count)
+         VALUES ($1, 'full', 'requested', 0, 1)`,
+        [request],
+      ),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+  });
+
+  it("the mode is full or review, and the trigger requested, generator or submit", async () => {
+    expect(await constraintDef("faq_evaluation_runs_mode_check")).toMatch(
+      /mode.*'full'.*'review'/s,
+    );
+    expect(await constraintDef("faq_evaluation_runs_trigger_check")).toMatch(
+      /trigger.*'requested'.*'generator'.*'submit'/s,
+    );
+    const org = await newOrganization();
+    for (const mode of ["full", "review"]) await newRun(org, { mode });
+    for (const mode of ["partial", "ai.evaluate", ""]) {
+      await expect(newRun(org, { mode }), mode).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_evaluation_runs_mode_check",
+      });
+    }
+    for (const trigger of ["requested", "generator", "submit"]) await newRun(org, { trigger });
+    for (const trigger of ["manual", "publish", ""]) {
+      await expect(newRun(org, { trigger }), trigger).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_evaluation_runs_trigger_check",
+      });
+    }
+  });
+
+  it("no count of a round is negative", async () => {
+    const org = await newOrganization();
+    await expect(newRun(org, { contentVersion: -1 })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_evaluation_runs_content_version_check",
+    });
+    await expect(newRun(org, { questionCount: -1 })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_evaluation_runs_question_count_check",
+    });
+    await newRun(org, { contentVersion: 0, questionCount: 0 });
+
+    const run = await newRun(org, { contentVersion: 7, questionCount: 200 });
+    for (const column of [
+      "evaluated_count",
+      "passed_before",
+      "measured_before",
+      "passed_after",
+      "measured_after",
+      "worsened_count",
+    ]) {
+      expect(await constraintDef(`faq_evaluation_runs_${column}_check`), column).toMatch(
+        new RegExp(`${column} IS NULL.*${column} >= 0`, "s"),
+      );
+      await expect(
+        pool.query(`UPDATE faq_evaluation_runs SET ${column} = -1 WHERE id = $1`, [run]),
+        column,
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: `faq_evaluation_runs_${column}_check`,
+      });
+      await pool.query(`UPDATE faq_evaluation_runs SET ${column} = 0 WHERE id = $1`, [run]);
+    }
+    // What a result brings.
+    await pool.query(
+      `UPDATE faq_evaluation_runs
+          SET evaluated_count = 200, passed_before = 150, measured_before = 180,
+              passed_after = 170, measured_after = 200, worsened_count = 3,
+              profile = 'attendant', answer_model = 'example/model-small',
+              judge_model = 'example/model-large'
+        WHERE id = $1`,
+      [run],
+    );
+  });
+
+  it("faq_evaluation_runs has its indexes", async () => {
+    const created = await indexDef("faq_evaluation_runs_org_created_idx");
+    expect(created.indisunique).toBe(false);
+    expect(created.indexdef).toMatch(/\(organization_id, created_at\)/);
+    const window = await indexDef("faq_evaluation_runs_org_mode_trigger_created_idx");
+    expect(window.indisunique).toBe(false);
+    expect(window.indexdef).toMatch(/\(organization_id, mode, "?trigger"?, created_at\)/);
+    expect(await indexNamesOf("faq_evaluation_runs")).toEqual([
+      "faq_evaluation_runs_org_created_idx",
+      "faq_evaluation_runs_org_mode_trigger_created_idx",
+      "faq_evaluation_runs_pkey",
+    ]);
+  });
+
+  // ----- faq_evaluation_results -----
+
+  it("faq_evaluation_results has its columns, with no item found by default", async () => {
+    expect(await columnsOf("faq_evaluation_results")).toEqual({
+      run_id: required("uuid"),
+      question_id: required("uuid"),
+      organization_id: required("uuid"),
+      expect: required("text"),
+      passed_before: nullable("boolean"),
+      evaluated: nullable("boolean"),
+      outcome: nullable("text"),
+      handoff_cause: nullable("text"),
+      passed: nullable("boolean"),
+      judged: nullable("boolean"),
+      reason: nullable("text"),
+      answer: nullable("text"),
+      reference_retrieved: nullable("boolean"),
+      best_score: nullable("double precision"),
+      retrieved_item_ids: required("ARRAY", "'{}'::uuid[]"),
+    });
+    const { rows } = await pool.query(
+      `SELECT udt_name FROM information_schema.columns
+        WHERE table_name = 'faq_evaluation_results' AND column_name = 'retrieved_item_ids'`,
+    );
+    expect(rows).toEqual([{ udt_name: "_uuid" }]);
+    expect(await primaryKeyOf("faq_evaluation_results")).toEqual(["run_id", "question_id"]);
+  });
+
+  it("a row written when the round is asked for has nothing of the result yet", async () => {
+    const org = await newOrganization();
+    const run = await newRun(org);
+    const question = await newQuestion(org);
+    await newResult(org, run, question, { expect: "handoff", passedBefore: true });
+    const { rows } = await pool.query(
+      `SELECT expect, passed_before, evaluated, outcome, handoff_cause, passed, judged, reason,
+              answer, reference_retrieved, best_score, retrieved_item_ids
+         FROM faq_evaluation_results WHERE run_id = $1 AND question_id = $2`,
+      [run, question],
+    );
+    expect(rows).toEqual([
+      {
+        expect: "handoff",
+        passed_before: true,
+        evaluated: null,
+        outcome: null,
+        handoff_cause: null,
+        passed: null,
+        judged: null,
+        reason: null,
+        answer: null,
+        reference_retrieved: null,
+        best_score: null,
+        retrieved_item_ids: [],
+      },
+    ]);
+
+    // What the result brings, with the items the search found.
+    const found = [await newId(), await newId()];
+    await pool.query(
+      `UPDATE faq_evaluation_results
+          SET evaluated = true, outcome = 'answered', passed = false, judged = true,
+              reason = 'The answer gives another time.', answer = 'We open at ten.',
+              reference_retrieved = true, best_score = 0.82, retrieved_item_ids = $3::uuid[]
+        WHERE run_id = $1 AND question_id = $2`,
+      [run, question, found],
+    );
+    const after = await pool.query(
+      `SELECT best_score, retrieved_item_ids FROM faq_evaluation_results
+        WHERE run_id = $1 AND question_id = $2`,
+      [run, question],
+    );
+    // The items found are only recorded: they need not exist.
+    expect(after.rows).toEqual([{ best_score: 0.82, retrieved_item_ids: found }]);
+  });
+
+  it("a round has one row per question, and a row needs its round, its question, its organization and what was expected", async () => {
+    const org = await newOrganization();
+    const run = await newRun(org);
+    const other = await newRun(org);
+    const question = await newQuestion(org);
+    await newResult(org, run, question);
+    await expect(newResult(org, run, question)).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+      constraint: "faq_evaluation_results_run_id_question_id_pk",
+    });
+    // The same question in another round is another row.
+    await newResult(org, other, question);
+
+    await expect(
+      newResult(org, run, await newQuestion(org), { expect: null }),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+    await expect(
+      pool.query(
+        `INSERT INTO faq_evaluation_results (run_id, question_id, expect) VALUES ($1, $2, 'answer')`,
+        [run, await newQuestion(org)],
+      ),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+    await expect(
+      pool.query(`UPDATE faq_evaluation_results SET retrieved_item_ids = NULL WHERE run_id = $1`, [
+        run,
+      ]),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+  });
+
+  it("a row goes with its round and with its question, and belongs to its organization", async () => {
+    expect(await foreignKeysOf("faq_evaluation_results")).toEqual([
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+      { column: "question_id", target: "faq_evaluation_questions", on_delete: "CASCADE" },
+      { column: "run_id", target: "faq_evaluation_runs", on_delete: "CASCADE" },
+    ]);
+
+    const org = await newOrganization();
+    const run = await newRun(org);
+    const kept = await newRun(org);
+    const first = await newQuestion(org);
+    const second = await newQuestion(org);
+    await newResult(org, run, first);
+    await newResult(org, run, second);
+    await newResult(org, kept, first);
+    await newResult(org, kept, second);
+
+    // A round or a question that does not exist is refused.
+    await expect(newResult(org, await newId(), first)).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+    });
+    await expect(newResult(org, run, await newId())).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+    });
+
+    // The question takes its rows in every round.
+    await pool.query(`DELETE FROM faq_evaluation_questions WHERE id = $1`, [first]);
+    expect(await countWhere("faq_evaluation_results", "question_id", first)).toBe(0);
+    expect(await countWhere("faq_evaluation_results", "question_id", second)).toBe(2);
+
+    // The request takes its round, and the round its rows.
+    await pool.query(`DELETE FROM faq_ai_requests WHERE id = $1`, [run]);
+    expect(await countWhere("faq_evaluation_results", "run_id", run)).toBe(0);
+    expect(await countWhere("faq_evaluation_results", "run_id", kept)).toBe(1);
+  });
+
+  it("what was expected is answer or handoff; the outcome and the cause are of the contract", async () => {
+    expect(await constraintDef("faq_evaluation_results_expect_check")).toMatch(
+      /expect.*'answer'.*'handoff'/s,
+    );
+    expect(await constraintDef("faq_evaluation_results_outcome_check")).toMatch(
+      /outcome IS NULL.*'answered'.*'handoff'/s,
+    );
+    expect(await constraintDef("faq_evaluation_results_handoff_cause_check")).toMatch(
+      /handoff_cause IS NULL.*'no_match'.*'sensitive'/s,
+    );
+    const org = await newOrganization();
+    const run = await newRun(org);
+    const row = async (fields: ResultFields) => newResult(org, run, await newQuestion(org), fields);
+
+    for (const expectation of ["answer", "handoff"]) await row({ expect: expectation });
+    for (const expectation of ["item", "text", ""]) {
+      await expect(row({ expect: expectation }), expectation).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_evaluation_results_expect_check",
+      });
+    }
+    for (const outcome of ["answered", "handoff"]) await row({ outcome });
+    for (const outcome of ["answer", "failed", ""]) {
+      await expect(row({ outcome }), outcome).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_evaluation_results_outcome_check",
+      });
+    }
+    for (const handoffCause of ["no_match", "sensitive"]) {
+      await row({ outcome: "handoff", handoffCause });
+    }
+    for (const handoffCause of ["timeout", "sensitive_topic", ""]) {
+      await expect(row({ outcome: "handoff", handoffCause }), handoffCause).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_evaluation_results_handoff_cause_check",
+      });
+    }
+  });
+
+  it("the judge's sentence has at most 300 characters, and the answer at most 2000", async () => {
+    expect(await constraintDef("faq_evaluation_results_reason_check")).toMatch(
+      /reason IS NULL.*char_length\(reason\) <= 300/s,
+    );
+    expect(await constraintDef("faq_evaluation_results_answer_check")).toMatch(
+      /answer IS NULL.*char_length\(answer\) <= 2000/s,
+    );
+    const org = await newOrganization();
+    const run = await newRun(org);
+    const row = async (fields: ResultFields) => newResult(org, run, await newQuestion(org), fields);
+
+    await row({ reason: "r".repeat(300), answer: "a".repeat(2000) });
+    await expect(row({ reason: "r".repeat(301) })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_evaluation_results_reason_check",
+    });
+    await expect(row({ answer: "a".repeat(2001) })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_evaluation_results_answer_check",
+    });
+  });
+
+  it("faq_evaluation_results has the indexes of its question and of its organization", async () => {
+    const question = await indexDef("faq_evaluation_results_question_idx");
+    expect(question.indisunique).toBe(false);
+    expect(question.indexdef).toMatch(/\(question_id\)/);
+    const organization = await indexDef("faq_evaluation_results_org_idx");
+    expect(organization.indisunique).toBe(false);
+    expect(organization.indexdef).toMatch(/\(organization_id\)/);
+    // The primary key leads with the round: it is the index of that foreign key.
+    const key = await indexDef("faq_evaluation_results_run_id_question_id_pk");
+    expect(key.indisunique).toBe(true);
+    expect(key.indexdef).toMatch(/\(run_id, question_id\)/);
+    expect(await indexNamesOf("faq_evaluation_results")).toEqual([
+      "faq_evaluation_results_org_idx",
+      "faq_evaluation_results_question_idx",
+      "faq_evaluation_results_run_id_question_id_pk",
+    ]);
+  });
+
+  // ----- faq_evaluation_state -----
+
+  it("faq_evaluation_state has its columns, with the content version at zero by default", async () => {
+    expect(await columnsOf("faq_evaluation_state")).toEqual({
+      organization_id: required("uuid"),
+      content_version: required("integer", "0"),
+      content_changed_at: nullable(TIMESTAMP),
+      results_content_version: nullable("integer"),
+      results_run_id: nullable("uuid"),
+      updated_at: required(TIMESTAMP, "now()"),
+    });
+    expect(await primaryKeyOf("faq_evaluation_state")).toEqual(["organization_id"]);
+    expect(await indexNamesOf("faq_evaluation_state")).toEqual(["faq_evaluation_state_pkey"]);
+  });
+
+  it("an organization has one row of state, which starts at zero with no result", async () => {
+    expect(await foreignKeysOf("faq_evaluation_state")).toEqual([
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+    ]);
+
+    const org = await newOrganization();
+    const { rows } = await pool.query(
+      `INSERT INTO faq_evaluation_state (organization_id) VALUES ($1)
+       RETURNING content_version, content_changed_at, results_content_version, results_run_id,
+                 updated_at IS NOT NULL AS has_updated_at`,
+      [org],
+    );
+    expect(rows).toEqual([
+      {
+        content_version: 0,
+        content_changed_at: null,
+        results_content_version: null,
+        results_run_id: null,
+        has_updated_at: true,
+      },
+    ]);
+    await expect(
+      pool.query(`INSERT INTO faq_evaluation_state (organization_id) VALUES ($1)`, [org]),
+    ).rejects.toMatchObject({ code: UNIQUE_VIOLATION });
+    await expect(
+      pool.query(`INSERT INTO faq_evaluation_state (organization_id) VALUES ($1)`, [await newId()]),
+    ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+    await expect(
+      pool.query(
+        `UPDATE faq_evaluation_state SET content_version = NULL WHERE organization_id = $1`,
+        [org],
+      ),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+
+    // The content version goes up, and the round of the results is only recorded.
+    await pool.query(
+      `UPDATE faq_evaluation_state
+          SET content_version = content_version + 1, content_changed_at = now(),
+              results_content_version = 1, results_run_id = uuid_generate_v7()
+        WHERE organization_id = $1`,
+      [org],
+    );
+    // An organization with its state cannot be deleted.
+    await expect(
+      pool.query(`DELETE FROM organizations WHERE id = $1`, [org]),
+    ).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+      constraint: "faq_evaluation_state_organization_id_organizations_id_fk",
+    });
+  });
+
+  // ----- faq_item_versions -----
+
+  it("faq_item_versions has the two evaluation columns, both null on a new version", async () => {
+    expect(await columnsOf("faq_item_versions", ["evaluation_run_id", "evaluation_skip"])).toEqual({
+      evaluation_run_id: nullable("uuid"),
+      evaluation_skip: nullable("text"),
+    });
+
+    const org = await newOrganization();
+    const item = await newItem(org);
+    const version = await newVersion(item, org);
+    const { rows } = await pool.query(
+      `SELECT evaluation_run_id, evaluation_skip FROM faq_item_versions WHERE id = $1`,
+      [version],
+    );
+    expect(rows).toEqual([{ evaluation_run_id: null, evaluation_skip: null }]);
+
+    // The round is only recorded: no foreign key was added.
+    expect(await foreignKeysOf("faq_item_versions")).toEqual([
+      { column: "item_id", target: "faq_items", on_delete: "CASCADE" },
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+    ]);
+    await pool.query(
+      `UPDATE faq_item_versions SET evaluation_run_id = uuid_generate_v7() WHERE id = $1`,
+      [version],
+    );
+  });
+
+  it("a version has its round or the reason it has none, never both", async () => {
+    expect(await constraintDef("faq_item_versions_evaluation_skip_check")).toMatch(
+      /evaluation_skip IS NULL.*'limit'.*'ai_disabled'/s,
+    );
+    expect(await constraintDef("faq_item_versions_evaluation_run_or_skip_check")).toMatch(
+      /evaluation_run_id IS NULL.*evaluation_skip IS NULL/s,
+    );
+
+    const org = await newOrganization();
+    const item = await newItem(org);
+    const version = await newVersion(item, org);
+    const set = (run: boolean, skip: string | null) =>
+      pool.query(
+        `UPDATE faq_item_versions
+            SET evaluation_run_id = CASE WHEN $2::boolean THEN uuid_generate_v7() END,
+                evaluation_skip = $3
+          WHERE id = $1`,
+        [version, run, skip],
+      );
+
+    await set(true, null);
+    await set(false, "limit");
+    await set(false, "ai_disabled");
+    await set(false, null);
+
+    for (const skip of ["disabled", "no_questions", ""]) {
+      await expect(set(false, skip), skip).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_item_versions_evaluation_skip_check",
+      });
+    }
+    for (const skip of ["limit", "ai_disabled"]) {
+      await expect(set(true, skip), skip).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_item_versions_evaluation_run_or_skip_check",
+      });
+    }
+  });
+
+  // ----- faq_ai_requests -----
+
+  it("the kind of a request is one of five: the two long ones were added", async () => {
+    expect(await constraintDef("faq_ai_requests_kind_check")).toMatch(
+      /kind.*'suggest_answer'.*'validate'.*'triage'.*'generate_questions'.*'evaluation'/s,
+    );
+    const org = await newOrganization();
+    for (const kind of [
+      "suggest_answer",
+      "validate",
+      "triage",
+      "generate_questions",
+      "evaluation",
+    ]) {
+      await newAiRequest(org, kind);
+    }
+    // The name of the row is not the name on the queue.
+    for (const kind of ["evaluate", "ai.evaluate", "ai.generate_questions", "generate", ""]) {
+      await expect(newAiRequest(org, kind), kind).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_ai_requests_kind_check",
+      });
+    }
+    // Nothing else of the table changed: the same nineteen columns.
+    expect(Object.keys(await columnsOf("faq_ai_requests"))).toHaveLength(19);
+  });
+
+  // ----- On a database that already holds rows -----
+
+  it("applies on a database that already holds items, versions and requests", async () => {
+    await pool.query(`CREATE DATABASE ${EVALUATION_DB}`);
+    const evaluationPool = new pg.Pool({ connectionString: databaseUrl(EVALUATION_DB), max: 2 });
+    const before = migrationsBefore(EVALUATION_TAG);
+    try {
+      const db = drizzle(evaluationPool);
+      await migrate(db, { migrationsFolder: before });
+
+      const ids = (
+        await evaluationPool.query<
+          Record<"org" | "item" | "version" | "validated" | "suggest" | "validate", string>
+        >(
+          `SELECT uuid_generate_v7() AS org, uuid_generate_v7() AS item,
+                  uuid_generate_v7() AS version, uuid_generate_v7() AS validated,
+                  uuid_generate_v7() AS suggest, uuid_generate_v7() AS validate`,
+        )
+      ).rows[0]!;
+      await evaluationPool.query(
+        `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+         VALUES ($1,'Org FAQ','Org FAQ','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+        [ids.org],
+      );
+      await evaluationPool.query(
+        `INSERT INTO faq_items (id, organization_id, source, created_by_type, revision)
+         VALUES ($1, $2, 'form', 'system', 3)`,
+        [ids.item, ids.org],
+      );
+      await evaluationPool.query(
+        `INSERT INTO faq_item_versions
+           (id, item_id, organization_id, number, state, question, question_key, answer,
+            created_by_type)
+         VALUES ($1, $2, $3, 1, 'published', 'What are your opening hours?',
+                 'what are your opening hours?', 'From 9 to 18.', 'system')`,
+        [ids.version, ids.item, ids.org],
+      );
+      // A pending version that was validated before this migration.
+      await evaluationPool.query(
+        `INSERT INTO faq_item_versions
+           (id, item_id, organization_id, number, state, question, question_key, answer,
+            created_by_type, validation_state, validated_at, validation_request_id)
+         VALUES ($1, $2, $3, 2, 'in_review', 'What are your opening hours?',
+                 'what are your opening hours?', 'From 9 to 19.', 'system', 'consistent', now(),
+                 $4)`,
+        [ids.validated, ids.item, ids.org, ids.validate],
+      );
+      // What the code before this migration leaves: requests of the three kinds it knew.
+      await evaluationPool.query(
+        `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type, deadline_at)
+         VALUES ($1, $2, 'suggest_answer', 'user', now() + interval '2 minutes')`,
+        [ids.suggest, ids.org],
+      );
+      await evaluationPool.query(
+        `INSERT INTO faq_ai_requests
+           (id, organization_id, kind, state, requested_by_type, item_id, version_id,
+            result_json, deadline_at, finished_at)
+         VALUES ($1, $2, 'validate', 'done', 'user', $3, $4, '{"compared": 1}'::jsonb, now(),
+                 now())`,
+        [ids.validate, ids.org, ids.item, ids.validated],
+      );
+      // Before the migration the two long kinds are refused.
+      await expect(
+        evaluationPool.query(
+          `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type, deadline_at)
+           VALUES (uuid_generate_v7(), $1, 'evaluation', 'system', now())`,
+          [ids.org],
+        ),
+      ).rejects.toMatchObject({ code: CHECK_VIOLATION, constraint: "faq_ai_requests_kind_check" });
+
+      await migrate(db, { migrationsFolder: "./db/migrations" });
+
+      // Every existing version has the two new columns null, and keeps the rest.
+      const versions = await evaluationPool.query(
+        `SELECT number, state, validation_state, validation_request_id, evaluation_run_id,
+                evaluation_skip
+           FROM faq_item_versions WHERE item_id = $1 ORDER BY number`,
+        [ids.item],
+      );
+      expect(versions.rows).toEqual([
+        {
+          number: 1,
+          state: "published",
+          validation_state: null,
+          validation_request_id: null,
+          evaluation_run_id: null,
+          evaluation_skip: null,
+        },
+        {
+          number: 2,
+          state: "in_review",
+          validation_state: "consistent",
+          validation_request_id: ids.validate,
+          evaluation_run_id: null,
+          evaluation_skip: null,
+        },
+      ]);
+
+      // The requests are as they were.
+      const requests = await evaluationPool.query(
+        `SELECT kind, state FROM faq_ai_requests WHERE organization_id = $1 ORDER BY kind`,
+        [ids.org],
+      );
+      expect(requests.rows).toEqual([
+        { kind: "suggest_answer", state: "queued" },
+        { kind: "validate", state: "done" },
+      ]);
+
+      // The kind check was replaced, not lost: the new kinds are in, and an
+      // unknown one is still refused.
+      const round = await evaluationPool.query<{ id: string }>(
+        `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type, deadline_at)
+         VALUES (uuid_generate_v7(), $1, 'evaluation', 'system', now() + interval '30 minutes')
+         RETURNING id`,
+        [ids.org],
+      );
+      await evaluationPool.query(
+        `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type, deadline_at)
+         VALUES (uuid_generate_v7(), $1, 'generate_questions', 'user', now())`,
+        [ids.org],
+      );
+      await expect(
+        evaluationPool.query(
+          `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type, deadline_at)
+           VALUES (uuid_generate_v7(), $1, 'summarize', 'system', now())`,
+          [ids.org],
+        ),
+      ).rejects.toMatchObject({ code: CHECK_VIOLATION, constraint: "faq_ai_requests_kind_check" });
+
+      // The new tables are there and empty, and take a round of the organization.
+      for (const table of [
+        "faq_evaluation_questions",
+        "faq_evaluation_runs",
+        "faq_evaluation_results",
+        "faq_evaluation_state",
+      ]) {
+        const count = await evaluationPool.query(`SELECT count(*)::int AS n FROM ${table}`);
+        expect(count.rows, table).toEqual([{ n: 0 }]);
+      }
+      await evaluationPool.query(
+        `INSERT INTO faq_evaluation_runs
+           (id, organization_id, mode, "trigger", content_version, question_count)
+         VALUES ($1, $2, 'full', 'requested', 0, 0)`,
+        [round.rows[0]!.id, ids.org],
+      );
+      await evaluationPool.query(
+        `UPDATE faq_item_versions SET evaluation_run_id = $2 WHERE id = $1`,
+        [ids.validated, round.rows[0]!.id],
+      );
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await evaluationPool.end();
     }
   });
 });

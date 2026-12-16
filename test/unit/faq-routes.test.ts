@@ -11,13 +11,17 @@
  * disabled, on a write), the reason taken out of the body; the caller each
  * side builds; the import's own body limit.
  *
- * The two requests that call a model are writes that ask a staff member for
- * no reason: on the staff mount their body is the route's own, and a reason
- * in it is refused as any unknown field. They answer 202.
+ * The two requests of a person who edits an item are writes that ask a staff
+ * member for no reason: on the staff mount their body is the route's own,
+ * and a reason in it is refused as any unknown field. They answer 202. The
+ * generation of test questions answers 202 too, and takes its reason as any
+ * other write. The request for an evaluation round answers 202 with the
+ * round, and asks a staff member for no reason either.
  *
  * The service, the import, the bulk action, the two resyncs, the requests
- * that call a model and the organization's status read are replaced; the
- * real ones run in the integration tests.
+ * that call a model, the test questions of the evaluation, its rounds and
+ * the organization's status read are replaced; the real ones run in the
+ * integration tests.
  */
 import Fastify, { type FastifyInstance, type preHandlerHookHandler } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -37,7 +41,14 @@ const svc = vi.hoisted(() => ({
   resyncAll: vi.fn(),
   requestSuggestion: vi.fn(),
   requestValidation: vi.fn(),
+  requestQuestionGeneration: vi.fn(),
   getAiRequest: vi.fn(),
+  listEvaluationQuestions: vi.fn(),
+  createEvaluationQuestion: vi.fn(),
+  updateEvaluationQuestion: vi.fn(),
+  requestEvaluationRun: vi.fn(),
+  listEvaluationRuns: vi.fn(),
+  getEvaluationRun: vi.fn(),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
@@ -59,7 +70,18 @@ vi.mock("@/modules/faq/index-sync.js", () => ({
 vi.mock("@/modules/faq/ai-requests.js", () => ({
   requestSuggestion: svc.requestSuggestion,
   requestValidation: svc.requestValidation,
+  requestQuestionGeneration: svc.requestQuestionGeneration,
+  requestEvaluationRun: svc.requestEvaluationRun,
   getAiRequest: svc.getAiRequest,
+}));
+vi.mock("@/modules/faq/evaluation-runs.js", () => ({
+  listEvaluationRuns: svc.listEvaluationRuns,
+  getEvaluationRun: svc.getEvaluationRun,
+}));
+vi.mock("@/modules/faq/evaluation-questions.js", () => ({
+  listEvaluationQuestions: svc.listEvaluationQuestions,
+  createEvaluationQuestion: svc.createEvaluationQuestion,
+  updateEvaluationQuestion: svc.updateEvaluationQuestion,
 }));
 vi.mock("@/modules/organizations/repository.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -82,6 +104,8 @@ const PERSON_ID = "01890a5d-ac96-774b-bcce-b302099af003";
 const USER_ID = "01890a5d-ac96-774b-bcce-b302099af004";
 const STAFF_ID = "01890a5d-ac96-774b-bcce-b302099af005";
 const REQUEST = "01890a5d-ac96-774b-bcce-b302099af006";
+const QUESTION = "01890a5d-ac96-774b-bcce-b302099af007";
+const RUN = "01890a5d-ac96-774b-bcce-b302099af008";
 const ISO = "2026-01-02T03:04:05.000Z";
 
 /** A request that calls a model, as the service hands it to a route. */
@@ -109,7 +133,65 @@ const REQUEST_ROW = {
 const ORG_PREFIX = `/api/v1/organizations/${ORG}/faq`;
 
 /** A concrete URL of a table path. */
-const concrete = (path: string) => path.replace(":item_id", ITEM).replace(":request_id", REQUEST);
+const concrete = (path: string) =>
+  path
+    .replace(":item_id", ITEM)
+    .replace(":request_id", REQUEST)
+    .replace(":question_id", QUESTION)
+    .replace(":run_id", RUN);
+
+/** A round of the evaluation on its way, as the service hands it to a route. */
+const RUN_ROW = {
+  id: RUN,
+  organization_id: ORG,
+  mode: "full",
+  trigger: "requested",
+  content_version: 2,
+  question_count: 3,
+  evaluated_count: null,
+  passed_before: null,
+  measured_before: null,
+  passed_after: null,
+  measured_after: null,
+  worsened_count: null,
+  profile: null,
+  answer_model: null,
+  judge_model: null,
+  created_at: new Date(ISO),
+  state: "queued",
+  error_code: null,
+  requested_by_type: "staff",
+  requested_by_id: STAFF_ID,
+  input_tokens: null,
+  output_tokens: null,
+  cost_usd_micros: null,
+  model: null,
+  deadline_at: new Date(ISO),
+  finished_at: null,
+  current_content_version: 2,
+} as const;
+
+/** A test question of the evaluation, as the service hands it to a route. */
+const QUESTION_ROW = {
+  id: QUESTION,
+  organization_id: ORG,
+  text: "Are you open on Sundays?",
+  text_key: "are you open on sundays?",
+  expectation: "handoff",
+  item_id: null,
+  expected_text: null,
+  origin: "manual",
+  active: true,
+  last_run_id: null,
+  last_passed: null,
+  last_outcome: null,
+  last_evaluated_at: null,
+  created_by_type: "staff",
+  created_by_id: STAFF_ID,
+  created_at: new Date(ISO),
+  updated_at: new Date(ISO),
+  item: null,
+} as const;
 
 /** A body each route accepts, before the reason a staff write adds. */
 function bodyOf(route: FaqRoute): Record<string, unknown> | undefined {
@@ -118,6 +200,14 @@ function bodyOf(route: FaqRoute): Record<string, unknown> | undefined {
   if (route.path === "/ai/suggest-answer") return { question: "Do you deliver?" };
   // A validation takes no field.
   if (route.path === "/items/:item_id/validate") return {};
+  if (route.path === "/evaluation/questions") {
+    return { text: "Are you open on Sundays?", expectation: "handoff" };
+  }
+  if (route.path === "/evaluation/questions/:question_id") return { active: false };
+  // A generation takes no field: the server decides what to ask for.
+  if (route.path === "/evaluation/questions/generate") return {};
+  // A round takes no field: it asks every question in use.
+  if (route.path === "/evaluation/runs") return {};
   if (route.path === "/items/:item_id" && route.method === "PATCH") {
     return { base_revision: 1, answer: "We open at nine." };
   }
@@ -155,7 +245,14 @@ beforeEach(() => {
     svc.resyncAll,
     svc.requestSuggestion,
     svc.requestValidation,
+    svc.requestQuestionGeneration,
     svc.getAiRequest,
+    svc.listEvaluationQuestions,
+    svc.createEvaluationQuestion,
+    svc.updateEvaluationQuestion,
+    svc.requestEvaluationRun,
+    svc.listEvaluationRuns,
+    svc.getEvaluationRun,
   ]) {
     fn.mockRejectedValue(errors.notFound("FAQ item", ITEM));
   }
@@ -421,6 +518,265 @@ describe("the organization mount, the requests that call a model", () => {
     const badId = await app.inject({ method: "GET", url: `${ORG_PREFIX}/ai/requests/abc` });
     expect(badId.statusCode).toBe(400);
     expect(svc.getAiRequest).not.toHaveBeenCalled();
+  });
+});
+
+describe("the organization mount, the test questions of the evaluation", () => {
+  beforeEach(() => {
+    actor = { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: USER_ID };
+    role = "admin";
+  });
+
+  it("the list is a read for an operator; the three writes ask for an admin and the idempotency guard", async () => {
+    svc.listEvaluationQuestions.mockResolvedValue({ rows: [QUESTION_ROW], total: 1 });
+    svc.createEvaluationQuestion.mockResolvedValue(QUESTION_ROW);
+    svc.updateEvaluationQuestion.mockResolvedValue({ ...QUESTION_ROW, active: false });
+    svc.requestQuestionGeneration.mockResolvedValue({
+      ...REQUEST_ROW,
+      kind: "generate_questions",
+    });
+    app = await buildOrganizationApp();
+
+    const listed = await app.inject({
+      method: "GET",
+      url: `${ORG_PREFIX}/evaluation/questions?active=true&page=2&per_page=5`,
+    });
+    expect(listed.statusCode, listed.body).toBe(200);
+    expect(listed.json()).toMatchObject({
+      data: [{ id: QUESTION, expects_now: "handoff", last_result: null }],
+      pagination: { page: 2, per_page: 5, total: 1 },
+    });
+    expect(calls).toEqual(["actor", "scope", "role:operator"]);
+    expect(svc.listEvaluationQuestions.mock.calls[0]!.slice(0, 4)).toEqual([
+      ORG,
+      { active: true },
+      2,
+      5,
+    ]);
+
+    calls = [];
+    const created = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/evaluation/questions`,
+      payload: { text: "Are you open on Sundays?", expectation: "handoff" },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    expect(created.json()).toMatchObject({ id: QUESTION, origin: "manual" });
+    expect(calls).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+
+    calls = [];
+    const patched = await app.inject({
+      method: "PATCH",
+      url: `${ORG_PREFIX}/evaluation/questions/${QUESTION}`,
+      payload: { active: false },
+    });
+    expect(patched.statusCode, patched.body).toBe(200);
+    expect(patched.json()).toMatchObject({ id: QUESTION, active: false });
+    expect(calls).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+    const [org, questionId, patch, caller] = svc.updateEvaluationQuestion.mock.calls[0]!;
+    expect([org, questionId, patch]).toEqual([ORG, QUESTION, { active: false }]);
+    expect(caller.author).toEqual({ kind: "user", userId: USER_ID });
+    expect(caller.reason).toBeNull();
+
+    calls = [];
+    // No body at all: a generation takes no field.
+    const generated = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/evaluation/questions/generate`,
+    });
+    expect(generated.statusCode, generated.body).toBe(202);
+    expect(generated.json()).toMatchObject({ id: REQUEST, kind: "generate_questions" });
+    expect(calls).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+    expect(svc.requestQuestionGeneration.mock.calls[0]![0]).toBe(ORG);
+  });
+
+  it("passes the refusals on: the two of a question, the two of a generation, the limit of the day", async () => {
+    app = await buildOrganizationApp();
+    const create = () =>
+      app!.inject({
+        method: "POST",
+        url: `${ORG_PREFIX}/evaluation/questions`,
+        payload: { text: "Are you open on Sundays?", expectation: "handoff" },
+      });
+    const generate = () =>
+      app!.inject({ method: "POST", url: `${ORG_PREFIX}/evaluation/questions/generate` });
+
+    svc.createEvaluationQuestion.mockRejectedValueOnce(
+      errors.faqEvaluationQuestionExists(QUESTION),
+    );
+    const exists = await create();
+    expect(exists.statusCode).toBe(409);
+    expect(exists.json().error).toMatchObject({
+      code: "FAQ_EVALUATION_QUESTION_EXISTS",
+      details: { question_id: QUESTION },
+    });
+
+    svc.createEvaluationQuestion.mockRejectedValueOnce(errors.faqEvaluationQuestionLimit(200));
+    const full = await create();
+    expect(full.statusCode).toBe(409);
+    expect(full.json().error).toMatchObject({
+      code: "FAQ_EVALUATION_QUESTION_LIMIT",
+      details: { limit: 200 },
+    });
+
+    svc.requestQuestionGeneration.mockRejectedValueOnce(errors.faqGenerationRunning());
+    const running = await generate();
+    expect(running.statusCode).toBe(409);
+    expect(running.json().error).toMatchObject({
+      code: "FAQ_INVALID_STATE",
+      details: { action: "generate_questions", reason: "generation_running" },
+    });
+
+    svc.requestQuestionGeneration.mockRejectedValueOnce(errors.faqNothingToGenerate());
+    const nothing = await generate();
+    expect(nothing.statusCode).toBe(409);
+    expect(nothing.json().error).toMatchObject({
+      code: "FAQ_INVALID_STATE",
+      details: { action: "generate_questions", reason: "nothing_to_generate" },
+    });
+
+    svc.requestQuestionGeneration.mockRejectedValueOnce(
+      errors.rateLimited(3600, "faq-ai-generate-questions"),
+    );
+    const limited = await generate();
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers["retry-after"]).toBe("3600");
+    expect(limited.json().error).toMatchObject({
+      code: "RATE_LIMITED",
+      details: { retry_after_seconds: 3600, scope: "faq-ai-generate-questions" },
+    });
+
+    const badId = await app.inject({
+      method: "PATCH",
+      url: `${ORG_PREFIX}/evaluation/questions/abc`,
+      payload: { active: true },
+    });
+    expect(badId.statusCode).toBe(400);
+    expect(svc.updateEvaluationQuestion).not.toHaveBeenCalled();
+  });
+});
+
+describe("the organization mount, the rounds of the evaluation", () => {
+  beforeEach(() => {
+    actor = { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: USER_ID };
+    role = "admin";
+  });
+
+  it("asking for a round is a write of an admin, behind the idempotency guard, and answers 202 with the round", async () => {
+    svc.requestEvaluationRun.mockResolvedValue(RUN_ROW);
+    app = await buildOrganizationApp();
+
+    // No body at all: a round takes no field.
+    const asked = await app.inject({ method: "POST", url: `${ORG_PREFIX}/evaluation/runs` });
+
+    expect(asked.statusCode, asked.body).toBe(202);
+    expect(asked.json()).toMatchObject({
+      id: RUN,
+      mode: "full",
+      trigger: "requested",
+      state: "queued",
+      question_count: 3,
+      content_current: true,
+    });
+    expect(calls).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+    const [org, caller] = svc.requestEvaluationRun.mock.calls[0]!;
+    expect(org).toBe(ORG);
+    expect(caller.author).toEqual({ kind: "user", userId: USER_ID });
+    expect(caller.reason).toBeNull();
+  });
+
+  it("the two reads are reads of an operator: no idempotency guard", async () => {
+    svc.listEvaluationRuns.mockResolvedValue({ rows: [RUN_ROW], total: 1 });
+    svc.getEvaluationRun.mockResolvedValue({ run: RUN_ROW, results: [] });
+    app = await buildOrganizationApp();
+
+    const listed = await app.inject({
+      method: "GET",
+      url: `${ORG_PREFIX}/evaluation/runs?mode=full&per_page=5`,
+    });
+    expect(listed.statusCode, listed.body).toBe(200);
+    expect(listed.json()).toMatchObject({
+      data: [{ id: RUN }],
+      pagination: { page: 1, per_page: 5, total: 1, total_pages: 1 },
+    });
+    expect(calls).toEqual(["actor", "scope", "role:operator"]);
+    expect(svc.listEvaluationRuns.mock.calls[0]!.slice(0, 4)).toEqual([
+      ORG,
+      { mode: "full" },
+      1,
+      5,
+    ]);
+
+    calls = [];
+    const read = await app.inject({
+      method: "GET",
+      url: `${ORG_PREFIX}/evaluation/runs/${RUN}?changed=true`,
+    });
+    expect(read.statusCode, read.body).toBe(200);
+    expect(read.json()).toMatchObject({ run: { id: RUN, state: "queued" }, results: [] });
+    expect(calls).toEqual(["actor", "scope", "role:operator"]);
+    expect(svc.getEvaluationRun.mock.calls[0]!.slice(0, 3)).toEqual([ORG, RUN, { changed: true }]);
+  });
+
+  it("passes the refusals on: the limit of the day, the three reasons, turned off, the queue down", async () => {
+    app = await buildOrganizationApp();
+    const ask = () => app!.inject({ method: "POST", url: `${ORG_PREFIX}/evaluation/runs` });
+
+    svc.requestEvaluationRun.mockRejectedValueOnce(errors.rateLimited(3600, "faq-ai-evaluation"));
+    const limited = await ask();
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers["retry-after"]).toBe("3600");
+    expect(limited.json().error).toMatchObject({
+      code: "RATE_LIMITED",
+      details: { retry_after_seconds: 3600, scope: "faq-ai-evaluation" },
+    });
+
+    for (const [refusal, reason] of [
+      [errors.faqEvaluationRunning(), "evaluation_running"],
+      [errors.faqEvaluationNoQuestions(), "no_questions"],
+      [errors.faqEvaluationAgentConfigInvalid(), "agent_config_invalid"],
+    ] as const) {
+      svc.requestEvaluationRun.mockRejectedValueOnce(refusal);
+      const res = await ask();
+      expect(res.statusCode, reason).toBe(409);
+      expect(res.json().error, reason).toMatchObject({
+        code: "FAQ_INVALID_STATE",
+        details: { action: "evaluate", reason },
+      });
+    }
+
+    svc.requestEvaluationRun.mockRejectedValueOnce(errors.faqAiDisabled());
+    expect((await ask()).statusCode).toBe(503);
+
+    svc.requestEvaluationRun.mockRejectedValueOnce(
+      errors.upstreamUnavailable(undefined, {
+        dependency: "knowledge_batch_queue",
+        request_id: RUN,
+      }),
+    );
+    const down = await ask();
+    expect(down.statusCode).toBe(502);
+    expect(down.json().error).toMatchObject({
+      code: "UPSTREAM_UNAVAILABLE",
+      details: { dependency: "knowledge_batch_queue", request_id: RUN },
+    });
+  });
+
+  it("a body with a field is 400 before the service; a run id that is no UUID reaches it, and is its 404", async () => {
+    app = await buildOrganizationApp();
+    const extra = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/evaluation/runs`,
+      payload: { mode: "review" },
+    });
+    expect(extra.statusCode).toBe(400);
+    expect(svc.requestEvaluationRun).not.toHaveBeenCalled();
+
+    svc.getEvaluationRun.mockRejectedValueOnce(errors.notFound("FAQ evaluation run", "abc"));
+    const badId = await app.inject({ method: "GET", url: `${ORG_PREFIX}/evaluation/runs/abc` });
+    expect(badId.statusCode).toBe(404);
+    expect(badId.json().error.code).toBe("NOT_FOUND");
+    expect(svc.getEvaluationRun.mock.calls[0]!.slice(0, 2)).toEqual([ORG, "abc"]);
   });
 });
 
@@ -801,6 +1157,363 @@ describe("the staff mount, the requests that call a model", () => {
     expect(res.statusCode).toBe(429);
     expect(res.headers["retry-after"]).toBe("4");
     expect(errorCode(res.body)).toBe("RATE_LIMITED");
+  });
+});
+
+describe("the staff mount, the test questions of the evaluation", () => {
+  const list = () => routeOf("GET", "/evaluation/questions");
+  const create = () => routeOf("POST", "/evaluation/questions");
+  const patch = () => routeOf("PATCH", "/evaluation/questions/:question_id");
+  const generate = () => routeOf("POST", "/evaluation/questions/generate");
+
+  it("the three staff roles read the questions, of a disabled organization too", async () => {
+    svc.listEvaluationQuestions.mockResolvedValue({ rows: [QUESTION_ROW], total: 1 });
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    app = await buildStaffApp();
+    for (const staffRole of ["bevox_admin", "bevox_support", "bevox_observer"] as const) {
+      const res = await staffCall(list(), { staffRole });
+      expect(res.statusCode, `${staffRole}: ${res.body}`).toBe(200);
+      expect(res.json()).toMatchObject({ data: [{ id: QUESTION }] });
+    }
+  });
+
+  it("admin and support write with a reason, taken out of the body and passed to the service", async () => {
+    svc.createEvaluationQuestion.mockResolvedValue(QUESTION_ROW);
+    svc.updateEvaluationQuestion.mockResolvedValue({ ...QUESTION_ROW, active: false });
+    svc.requestQuestionGeneration.mockResolvedValue({
+      ...REQUEST_ROW,
+      kind: "generate_questions",
+    });
+    app = await buildStaffApp();
+
+    for (const staffRole of ["bevox_admin", "bevox_support"] as const) {
+      const created = await staffCall(create(), {
+        staffRole,
+        body: {
+          text: "Are you open on Sundays?",
+          expectation: "handoff",
+          reason: "  Example reason  ",
+        },
+      });
+      expect(created.statusCode, created.body).toBe(201);
+      const patched = await staffCall(patch(), {
+        staffRole,
+        body: { active: false, reason: "Example reason" },
+      });
+      expect(patched.statusCode, patched.body).toBe(200);
+      // A generation's body is the reason and nothing else.
+      const generated = await staffCall(generate(), {
+        staffRole,
+        body: { reason: "Example reason" },
+      });
+      expect(generated.statusCode, generated.body).toBe(202);
+      expect(generated.json()).toMatchObject({ id: REQUEST, kind: "generate_questions" });
+    }
+
+    const [org, input, caller] = svc.createEvaluationQuestion.mock.calls[1]!;
+    expect(org).toBe(ORG);
+    // The route sees only its own fields.
+    expect(input).toEqual({ text: "Are you open on Sundays?", expectation: "handoff" });
+    expect(caller.author).toEqual({ kind: "staff", staffId: STAFF_ID, role: "bevox_support" });
+    expect(caller.reason).toBe("Example reason");
+    expect(svc.updateEvaluationQuestion.mock.calls[0]!.slice(0, 3)).toEqual([
+      ORG,
+      QUESTION,
+      { active: false },
+    ]);
+    const [generatedOrg, generateCaller] = svc.requestQuestionGeneration.mock.calls[1]!;
+    expect(generatedOrg).toBe(ORG);
+    expect(generateCaller.author).toEqual({
+      kind: "staff",
+      staffId: STAFF_ID,
+      role: "bevox_support",
+    });
+    expect(generateCaller.reason).toBe("Example reason");
+  });
+
+  it("refuses each of the three writes without a reason, the generation included", async () => {
+    app = await buildStaffApp();
+    for (const r of [create(), patch(), generate()]) {
+      const res = await staffCall(r, { body: { ...bodyOf(r) } });
+      expect(res.statusCode, `${r.method} ${r.path}`).toBe(400);
+      expect(errorCode(res.body)).toBe("INVALID_INPUT");
+    }
+    // No body at all is no reason either.
+    expect((await staffCall(generate())).statusCode).toBe(400);
+    // A generation takes the reason, and no other field.
+    const extra = await staffCall(generate(), { body: { reason: "Example reason", want: 5 } });
+    expect(extra.statusCode).toBe(400);
+    expect(svc.createEvaluationQuestion).not.toHaveBeenCalled();
+    expect(svc.updateEvaluationQuestion).not.toHaveBeenCalled();
+    expect(svc.requestQuestionGeneration).not.toHaveBeenCalled();
+  });
+
+  it("refuses the observer, and a disabled organization, on the three writes", async () => {
+    app = await buildStaffApp();
+    for (const r of [create(), patch(), generate()]) {
+      const res = await staffCall(r, { staffRole: "bevox_observer", body: staffBodyOf(r) });
+      expect(res.statusCode, r.path).toBe(403);
+      expect(errorCode(res.body)).toBe("FORBIDDEN");
+    }
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    for (const r of [create(), patch(), generate()]) {
+      const res = await staffCall(r, { body: staffBodyOf(r) });
+      expect(res.statusCode, r.path).toBe(403);
+      expect(errorCode(res.body)).toBe("ORGANIZATION_DISABLED");
+    }
+    expect(svc.createEvaluationQuestion).not.toHaveBeenCalled();
+    expect(svc.requestQuestionGeneration).not.toHaveBeenCalled();
+  });
+});
+
+describe("the staff mount, the rounds of the evaluation", () => {
+  const ask = () => routeOf("POST", "/evaluation/runs");
+  const list = () => routeOf("GET", "/evaluation/runs");
+  const read = () => routeOf("GET", "/evaluation/runs/:run_id");
+
+  it("admin and support ask for a round without a reason, and get 202 with the round", async () => {
+    svc.requestEvaluationRun.mockResolvedValue(RUN_ROW);
+    app = await buildStaffApp();
+
+    for (const staffRole of ["bevox_admin", "bevox_support"] as const) {
+      // With an empty body, and with none at all.
+      const withBody = await staffCall(ask(), { staffRole, body: {} });
+      expect(withBody.statusCode, withBody.body).toBe(202);
+      const without = await staffCall(ask(), { staffRole });
+      expect(without.statusCode, without.body).toBe(202);
+      expect(without.json()).toMatchObject({
+        id: RUN,
+        state: "queued",
+        requested_by: { type: "staff", id: STAFF_ID },
+      });
+    }
+
+    const [org, caller] = svc.requestEvaluationRun.mock.calls[3]!;
+    expect(org).toBe(ORG);
+    // The staff account from the token is who asked; there is no reason to record.
+    expect(caller.author).toEqual({ kind: "staff", staffId: STAFF_ID, role: "bevox_support" });
+    expect(caller.reason).toBeNull();
+    expect(caller.atLeast("admin")).toBe(true);
+  });
+
+  it("refuses a reason as any unknown field", async () => {
+    app = await buildStaffApp();
+    const res = await staffCall(ask(), { body: { reason: "Example reason" } });
+    expect(res.statusCode).toBe(400);
+    expect(errorCode(res.body)).toBe("INVALID_INPUT");
+    expect(svc.requestEvaluationRun).not.toHaveBeenCalled();
+  });
+
+  it("refuses the observer, and a disabled organization, as on every write", async () => {
+    app = await buildStaffApp();
+    const observer = await staffCall(ask(), { staffRole: "bevox_observer", body: {} });
+    expect(observer.statusCode).toBe(403);
+    expect(errorCode(observer.body)).toBe("FORBIDDEN");
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    const disabled = await staffCall(ask(), { body: {} });
+    expect(disabled.statusCode).toBe(403);
+    expect(errorCode(disabled.body)).toBe("ORGANIZATION_DISABLED");
+    expect(svc.requestEvaluationRun).not.toHaveBeenCalled();
+  });
+
+  it("the three staff roles read the rounds, of a disabled organization too", async () => {
+    svc.listEvaluationRuns.mockResolvedValue({ rows: [RUN_ROW], total: 1 });
+    svc.getEvaluationRun.mockResolvedValue({ run: RUN_ROW, results: [] });
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    app = await buildStaffApp();
+    for (const staffRole of ["bevox_admin", "bevox_support", "bevox_observer"] as const) {
+      const listed = await staffCall(list(), { staffRole });
+      expect(listed.statusCode, `${staffRole}: ${listed.body}`).toBe(200);
+      expect(listed.json()).toMatchObject({ data: [{ id: RUN }] });
+      const one = await staffCall(read(), { staffRole });
+      expect(one.statusCode, `${staffRole}: ${one.body}`).toBe(200);
+      expect(one.json()).toMatchObject({ run: { id: RUN }, results: [] });
+    }
+    expect(svc.getEvaluationRun.mock.calls[0]!.slice(0, 2)).toEqual([ORG, RUN]);
+  });
+
+  it("passes a limit on as 429 with Retry-After", async () => {
+    svc.requestEvaluationRun.mockRejectedValueOnce(errors.rateLimited(120, "faq-ai-evaluation"));
+    app = await buildStaffApp();
+    const res = await staffCall(ask(), { body: {} });
+    expect(res.statusCode).toBe(429);
+    expect(res.headers["retry-after"]).toBe("120");
+    expect(errorCode(res.body)).toBe("RATE_LIMITED");
+  });
+});
+
+describe("the confirmation to publish, on both mounts", () => {
+  /** In the text of a question, as a careless refusal could carry it. */
+  const MARKER = "MARKER-refusal-2e91";
+  const refusal = () =>
+    errors.faqEvaluationConfirmationRequired({
+      state: "worse",
+      run_id: RUN,
+      worsened_count: 2,
+      question_ids: [QUESTION],
+    });
+  const publishRoute = () => routeOf("POST", "/items/:item_id/publish");
+  const bulkRoute = () => routeOf("POST", "/items/bulk");
+
+  beforeEach(() => {
+    actor = { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: USER_ID };
+    role = "admin";
+  });
+
+  it("the organization's publish takes confirm_evaluation next to the revision, and hands it to the service", async () => {
+    app = await buildOrganizationApp();
+    for (const [body, confirmEvaluation] of [
+      [{ base_revision: 4 }, false],
+      [{ base_revision: 4, confirm_evaluation: false }, false],
+      [{ base_revision: 4, confirm_evaluation: true }, true],
+    ] as const) {
+      svc.transitionItem.mockClear();
+      await app.inject({
+        method: "POST",
+        url: `${ORG_PREFIX}/items/${ITEM}/publish`,
+        payload: body,
+      });
+      const [org, itemId, action, baseRevision, , options] = svc.transitionItem.mock.calls[0]!;
+      expect([org, itemId, action, baseRevision]).toEqual([ORG, ITEM, "publish", 4]);
+      expect(options, JSON.stringify(body)).toEqual({ confirmEvaluation });
+    }
+  });
+
+  it("the staff's publish takes it with the reason: the reason goes to the caller, the confirmation to the service", async () => {
+    app = await buildStaffApp();
+    await staffCall(publishRoute(), {
+      staffRole: "bevox_support",
+      body: { base_revision: 4, confirm_evaluation: true, reason: "Asked by the owner" },
+    });
+    const [, , action, baseRevision, caller, options] = svc.transitionItem.mock.calls[0]!;
+    expect([action, baseRevision]).toEqual(["publish", 4]);
+    expect(caller.reason).toBe("Asked by the owner");
+    expect(options).toEqual({ confirmEvaluation: true });
+
+    // The reason is still required.
+    const noReason = await staffCall(publishRoute(), {
+      body: { base_revision: 4, confirm_evaluation: true },
+    });
+    expect(noReason.statusCode).toBe(400);
+    expect(svc.transitionItem).toHaveBeenCalledTimes(1);
+  });
+
+  it("the refusal is 409 with ids and counts, on both mounts", async () => {
+    for (const side of ["organization", "staff"] as const) {
+      app = side === "organization" ? await buildOrganizationApp() : await buildStaffApp();
+      svc.transitionItem.mockRejectedValue(refusal());
+      const res =
+        side === "organization"
+          ? await app.inject({
+              method: "POST",
+              url: `${ORG_PREFIX}/items/${ITEM}/publish`,
+              payload: { base_revision: 4 },
+            })
+          : await staffCall(publishRoute(), { body: { base_revision: 4, reason: "Why" } });
+      expect(res.statusCode, side).toBe(409);
+      const { error } = res.json() as {
+        error: { code: string; message: string; details: Record<string, unknown> };
+      };
+      expect(error.code, side).toBe("FAQ_EVALUATION_CONFIRMATION_REQUIRED");
+      expect(error.details, side).toEqual({
+        state: "worse",
+        run_id: RUN,
+        worsened_count: 2,
+        question_ids: [QUESTION],
+      });
+      expect(res.body, side).not.toContain(MARKER);
+      await app.close();
+      app = null;
+    }
+  });
+
+  it("the other transitions refuse confirm_evaluation as any unknown field, on both mounts", async () => {
+    const others = ["submit", "return-to-draft", "discard-change", "archive", "unarchive"];
+    app = await buildOrganizationApp();
+    for (const segment of others) {
+      const res = await app.inject({
+        method: "POST",
+        url: `${ORG_PREFIX}/items/${ITEM}/${segment}`,
+        payload: { base_revision: 4, confirm_evaluation: true },
+      });
+      expect(res.statusCode, segment).toBe(400);
+      expect(errorCode(res.body), segment).toBe("INVALID_INPUT");
+    }
+    await app.close();
+    app = await buildStaffApp();
+    for (const segment of others) {
+      const res = await staffCall(routeOf("POST", `/items/:item_id/${segment}`), {
+        body: { base_revision: 4, confirm_evaluation: true, reason: "Why" },
+      });
+      expect(res.statusCode, segment).toBe(400);
+    }
+    expect(svc.transitionItem).not.toHaveBeenCalled();
+  });
+
+  it("a bulk takes it for every item with the action publish, and refuses it with another, naming the field", async () => {
+    const items = [{ item_id: ITEM, base_revision: 4 }];
+    svc.bulkTransition.mockResolvedValue({
+      results: [
+        {
+          item_id: ITEM,
+          ok: false,
+          error_code: "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
+          revision: null,
+          evaluation: { state: "missing", run_id: null, worsened_count: 0, question_ids: [] },
+        },
+      ],
+    });
+
+    app = await buildOrganizationApp();
+    const asked = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/items/bulk`,
+      payload: { action: "publish", items },
+    });
+    expect(asked.statusCode).toBe(200);
+    expect(asked.json()).toEqual({
+      results: [
+        {
+          item_id: ITEM,
+          ok: false,
+          error_code: "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
+          revision: null,
+          evaluation: { state: "missing", run_id: null, worsened_count: 0, question_ids: [] },
+        },
+      ],
+    });
+    expect(svc.bulkTransition.mock.calls[0]![4]).toEqual({});
+
+    await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/items/bulk`,
+      payload: { action: "publish", items, confirm_evaluation: true },
+    });
+    expect(svc.bulkTransition.mock.calls[1]![4]).toEqual({ confirmEvaluation: true });
+
+    const refused = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/items/bulk`,
+      payload: { action: "submit", items, confirm_evaluation: true },
+    });
+    expect(refused.statusCode).toBe(400);
+    const { error } = refused.json() as {
+      error: { code: string; details: { issues: Array<{ path: string }> } };
+    };
+    expect(error.code).toBe("INVALID_INPUT");
+    expect(error.details.issues.map((issue) => issue.path)).toEqual(["confirm_evaluation"]);
+    expect(svc.bulkTransition).toHaveBeenCalledTimes(2);
+    await app.close();
+
+    // The staff's, with the reason as today.
+    app = await buildStaffApp();
+    await staffCall(bulkRoute(), {
+      body: { action: "publish", items, confirm_evaluation: true, reason: "Why" },
+    });
+    const [, action, , caller, options] = svc.bulkTransition.mock.calls[2]!;
+    expect(action).toBe("publish");
+    expect(caller.reason).toBe("Why");
+    expect(options).toEqual({ confirmEvaluation: true });
   });
 });
 

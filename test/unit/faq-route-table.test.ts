@@ -1,17 +1,18 @@
 /**
- * Unit — the FAQ route table (src/modules/faq/route-table.ts): the nineteen
- * routes, each once, and the one route only the staff has; each route's
- * minimum taken from `FAQ_MINIMUM` for what it does; writes are POST or
- * PATCH, reads GET; only the import has its own body limit; only the two
- * requests that call a model ask a staff member for no reason. Then what
- * each `handle` does with its params, query and body:
+ * Unit — the FAQ route table (src/modules/faq/route-table.ts): the
+ * twenty-six routes, each once, and the one route only the staff has; each
+ * route's minimum taken from `FAQ_MINIMUM` for what it does; writes are POST
+ * or PATCH, reads GET; only the import has its own body limit; only the two
+ * requests of a person who edits an item and the request for an evaluation
+ * round ask a staff member for no reason.
+ * Then what each `handle` does with its params, query and body:
  * parsed with the module's schemas (a bad one throws the Zod error the error
  * handler turns into a 400, before the service runs), the service called
  * with the caller, the answer built by the `to*` builder.
  *
- * The service, the import, the bulk action, the two resyncs and the requests
- * that call a model are replaced here; the real ones run in the integration
- * tests.
+ * The service, the import, the bulk action, the two resyncs, the requests
+ * that call a model, the test questions of the evaluation and its rounds are
+ * replaced here; the real ones run in the integration tests.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ZodError } from "zod";
@@ -31,7 +32,14 @@ const svc = vi.hoisted(() => ({
   resyncAll: vi.fn(),
   requestSuggestion: vi.fn(),
   requestValidation: vi.fn(),
+  requestQuestionGeneration: vi.fn(),
   getAiRequest: vi.fn(),
+  listEvaluationQuestions: vi.fn(),
+  createEvaluationQuestion: vi.fn(),
+  updateEvaluationQuestion: vi.fn(),
+  requestEvaluationRun: vi.fn(),
+  listEvaluationRuns: vi.fn(),
+  getEvaluationRun: vi.fn(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
   listItems: svc.listItems,
@@ -52,11 +60,28 @@ vi.mock("@/modules/faq/index-sync.js", () => ({
 vi.mock("@/modules/faq/ai-requests.js", () => ({
   requestSuggestion: svc.requestSuggestion,
   requestValidation: svc.requestValidation,
+  requestQuestionGeneration: svc.requestQuestionGeneration,
+  requestEvaluationRun: svc.requestEvaluationRun,
   getAiRequest: svc.getAiRequest,
 }));
+vi.mock("@/modules/faq/evaluation-runs.js", () => ({
+  listEvaluationRuns: svc.listEvaluationRuns,
+  getEvaluationRun: svc.getEvaluationRun,
+}));
+vi.mock("@/modules/faq/evaluation-questions.js", () => ({
+  listEvaluationQuestions: svc.listEvaluationQuestions,
+  createEvaluationQuestion: svc.createEvaluationQuestion,
+  updateEvaluationQuestion: svc.updateEvaluationQuestion,
+}));
 
+import type {
+  FaqEvaluationQuestionRow,
+  FaqEvaluationResultRow,
+  FaqEvaluationRunRow,
+} from "@/modules/faq/evaluation.repository.js";
 import { FAQ_MINIMUM, type FaqCaller } from "@/modules/faq/policy.js";
-import type { FaqAiRequestRow, FaqItemView, FaqVersionRow } from "@/modules/faq/repository.js";
+import { errors } from "@/shared/errors.js";
+import type { FaqAiRequestRow, FaqItemView, FaqVersionView } from "@/modules/faq/repository.js";
 import {
   FAQ_IMPORT_BODY_LIMIT,
   FAQ_ROUTES,
@@ -64,13 +89,23 @@ import {
   type FaqRoute,
   type FaqRouteContext,
 } from "@/modules/faq/route-table.js";
-import { FAQ_BULK_ACTIONS, toFaqAiRequest, toFaqItem } from "@/modules/faq/schemas.js";
+import {
+  FAQ_BULK_ACTIONS,
+  toFaqAiRequest,
+  toFaqEvaluationQuestion,
+  toFaqEvaluationRun,
+  toFaqEvaluationRunDetail,
+  toFaqItem,
+} from "@/modules/faq/schemas.js";
 
 const ORG = "01890a5d-ac96-774b-bcce-b302099ae000";
 const ITEM = "01890a5d-ac96-774b-bcce-b302099ae001";
 const V1 = "01890a5d-ac96-774b-bcce-b302099ae002";
 const USER_ID = "01890a5d-ac96-774b-bcce-b302099ae003";
 const REQUEST = "01890a5d-ac96-774b-bcce-b302099ae004";
+const QUESTION = "01890a5d-ac96-774b-bcce-b302099ae005";
+const RUN = "01890a5d-ac96-774b-bcce-b302099ae006";
+const V2 = "01890a5d-ac96-774b-bcce-b302099ae007";
 const ISO = "2026-01-02T03:04:05.000Z";
 
 const CALLER: FaqCaller = {
@@ -102,6 +137,13 @@ const EXPECTED: ReadonlyArray<
   ["POST", "/ai/suggest-answer", "suggest_answer"],
   ["POST", "/items/:item_id/validate", "validate"],
   ["GET", "/ai/requests/:request_id", "read"],
+  ["GET", "/evaluation/questions", "read"],
+  ["POST", "/evaluation/questions", "manage_evaluation"],
+  ["PATCH", "/evaluation/questions/:question_id", "manage_evaluation"],
+  ["POST", "/evaluation/questions/generate", "manage_evaluation"],
+  ["GET", "/evaluation/runs", "read"],
+  ["POST", "/evaluation/runs", "manage_evaluation"],
+  ["GET", "/evaluation/runs/:run_id", "read"],
 ];
 
 const key = (r: { method: string; path: string }) => `${r.method} ${r.path}`;
@@ -118,7 +160,7 @@ function ctx(over: Partial<FaqRouteContext> = {}): FaqRouteContext {
   return { organizationId: ORG, params: {}, query: {}, body: undefined, caller: CALLER, ...over };
 }
 
-function versionRow(over: Partial<FaqVersionRow> = {}): FaqVersionRow {
+function versionRow(over: Partial<FaqVersionView> = {}): FaqVersionView {
   return {
     id: V1,
     item_id: ITEM,
@@ -145,6 +187,8 @@ function versionRow(over: Partial<FaqVersionRow> = {}): FaqVersionRow {
     validation_json: null,
     validated_at: null,
     validation_request_id: null,
+    evaluation_skip: null,
+    evaluation_run: null,
     ...over,
   };
 }
@@ -177,6 +221,7 @@ function view(): FaqItemView {
     published: null,
     pending: draft,
     latest: draft,
+    evaluation: { measured: 0, passed: 0 },
   };
 }
 
@@ -205,6 +250,90 @@ function requestRow(over: Partial<FaqAiRequestRow> = {}): FaqAiRequestRow {
   };
 }
 
+/** A test question of the evaluation, as the repository hands it. */
+function questionRow(over: Partial<FaqEvaluationQuestionRow> = {}): FaqEvaluationQuestionRow {
+  return {
+    id: QUESTION,
+    organization_id: ORG,
+    text: "Are you open on Sundays?",
+    text_key: "are you open on sundays?",
+    expectation: "handoff",
+    item_id: null,
+    expected_text: null,
+    origin: "manual",
+    active: true,
+    last_run_id: null,
+    last_passed: null,
+    last_outcome: null,
+    last_evaluated_at: null,
+    created_by_type: "user",
+    created_by_id: USER_ID,
+    created_at: new Date(ISO),
+    updated_at: new Date(ISO),
+    item: null,
+    ...over,
+  };
+}
+
+/** A round of the evaluation on its way, as the repository hands it. */
+function runRow(over: Partial<FaqEvaluationRunRow> = {}): FaqEvaluationRunRow {
+  return {
+    id: RUN,
+    organization_id: ORG,
+    mode: "full",
+    trigger: "requested",
+    content_version: 3,
+    question_count: 1,
+    evaluated_count: null,
+    passed_before: null,
+    measured_before: null,
+    passed_after: null,
+    measured_after: null,
+    worsened_count: null,
+    profile: null,
+    answer_model: null,
+    judge_model: null,
+    created_at: new Date(ISO),
+    state: "queued",
+    error_code: null,
+    requested_by_type: "user",
+    requested_by_id: USER_ID,
+    input_tokens: null,
+    output_tokens: null,
+    cost_usd_micros: null,
+    model: null,
+    deadline_at: new Date(ISO),
+    finished_at: null,
+    current_content_version: 3,
+    ...over,
+  };
+}
+
+/** What a round measured of a question, as the repository hands it. */
+function resultRow(): FaqEvaluationResultRow {
+  return {
+    question_id: QUESTION,
+    expect: "handoff",
+    passed_before: null,
+    evaluated: true,
+    outcome: "handoff",
+    handoff_cause: "no_match",
+    passed: true,
+    judged: false,
+    reason: null,
+    answer: null,
+    retrieved_item_ids: [],
+    reference_retrieved: null,
+    best_score: null,
+    question: {
+      text: "Are you open on Sundays?",
+      expectation: "handoff",
+      item_id: null,
+      active: true,
+    },
+  };
+}
+
 async function thrown(promise: Promise<unknown>): Promise<unknown> {
   return promise.then(
     () => {
@@ -221,8 +350,8 @@ beforeEach(() => {
 // ----- The table -----
 
 describe("FAQ_ROUTES", () => {
-  it("has exactly the nineteen routes", () => {
-    expect(FAQ_ROUTES).toHaveLength(19);
+  it("has exactly the twenty-six routes", () => {
+    expect(FAQ_ROUTES).toHaveLength(26);
     expect(FAQ_ROUTES.map(key).sort()).toEqual(EXPECTED.map(([m, p]) => `${m} ${p}`).sort());
   });
 
@@ -266,18 +395,52 @@ describe("FAQ_ROUTES", () => {
 
   it("writes paths after /faq, with Fastify params", () => {
     for (const r of [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES]) {
-      expect(r.path, key(r)).toMatch(/^\/[a-z-]+(\/(:item_id|:request_id|[a-z-]+))*$/);
+      expect(r.path, key(r)).toMatch(
+        /^\/[a-z-]+(\/(:item_id|:request_id|:question_id|:run_id|[a-z-]+))*$/,
+      );
     }
   });
 
-  it("asks a staff member for no reason on the two requests that call a model, and only there", () => {
+  it("asks a staff member for no reason on the two requests of a person who edits an item and on a round, and only there", () => {
     const noReason = [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES].filter((r) => r.staffReason === false);
+    // None of the three writes any of the organization's content.
     expect(noReason.map(key).sort()).toEqual([
       "POST /ai/suggest-answer",
+      "POST /evaluation/runs",
       "POST /items/:item_id/validate",
     ]);
     // Only a write can ask for a reason at all.
     for (const r of noReason) expect(r.write, key(r)).toBe(true);
+  });
+
+  it("asks for a reason on the three writes of the evaluation, the generation included", () => {
+    for (const [method, path] of [
+      ["POST", "/evaluation/questions"],
+      ["PATCH", "/evaluation/questions/:question_id"],
+      ["POST", "/evaluation/questions/generate"],
+    ] as const) {
+      const r = route(method, path);
+      expect(r.write, key(r)).toBe(true);
+      expect(r.staffReason, key(r)).toBeUndefined();
+      expect(r.minimum, key(r)).toBe("admin");
+    }
+    expect(route("GET", "/evaluation/questions")).toMatchObject({
+      write: false,
+      minimum: "operator",
+    });
+  });
+
+  it("the rounds: asking for one is a write of whoever manages the evaluation; the two reads are of whoever reads the FAQ", () => {
+    expect(route("POST", "/evaluation/runs")).toMatchObject({
+      write: true,
+      minimum: "admin",
+      staffReason: false,
+    });
+    for (const path of ["/evaluation/runs", "/evaluation/runs/:run_id"]) {
+      const r = route("GET", path);
+      expect(r, path).toMatchObject({ write: false, minimum: "operator" });
+      expect(r.staffReason, path).toBeUndefined();
+    }
   });
 });
 
@@ -356,7 +519,6 @@ describe("the item routes", () => {
     ["submit", "submit"],
     ["return-to-draft", "return_to_draft"],
     ["discard-change", "discard_change"],
-    ["publish", "publish"],
     ["archive", "archive"],
     ["unarchive", "unarchive"],
   ] as const) {
@@ -368,16 +530,71 @@ describe("the item routes", () => {
       expect(svc.transitionItem).toHaveBeenCalledWith(ORG, ITEM, action, 2, CALLER);
       expect(res).toEqual({ status: 200, body: toFaqItem(view()) });
     });
+
+    it(`POST /items/:item_id/${segment} refuses a body with more than the base revision`, async () => {
+      for (const extra of [{ reason: "x" }, { confirm_evaluation: true }]) {
+        const err = await thrown(
+          route("POST", `/items/:item_id/${segment}`).handle(
+            ctx({ params: { item_id: ITEM }, body: { base_revision: 2, ...extra } }),
+          ),
+        );
+        expect(err, JSON.stringify(extra)).toBeInstanceOf(ZodError);
+      }
+      expect(svc.transitionItem).not.toHaveBeenCalled();
+    });
   }
 
-  it("a transition refuses a body with more than the base revision", async () => {
-    const err = await thrown(
-      route("POST", "/items/:item_id/publish").handle(
-        ctx({ params: { item_id: ITEM }, body: { base_revision: 2, reason: "x" } }),
-      ),
-    );
-    expect(err).toBeInstanceOf(ZodError);
-    expect(svc.transitionItem).not.toHaveBeenCalled();
+  describe("POST /items/:item_id/publish", () => {
+    const publish = (body: unknown) =>
+      route("POST", "/items/:item_id/publish").handle(ctx({ params: { item_id: ITEM }, body }));
+
+    it("is the transition publish, without the confirmation unless the body gives it", async () => {
+      svc.transitionItem.mockResolvedValue(view());
+
+      const res = await publish({ base_revision: 2 });
+
+      expect(svc.transitionItem).toHaveBeenCalledWith(ORG, ITEM, "publish", 2, CALLER, {
+        confirmEvaluation: false,
+      });
+      expect(res).toEqual({ status: 200, body: toFaqItem(view()) });
+    });
+
+    it("takes confirm_evaluation next to the revision: true confirms, false is the same as leaving it out", async () => {
+      svc.transitionItem.mockResolvedValue(view());
+      await publish({ base_revision: 2, confirm_evaluation: true });
+      expect(svc.transitionItem).toHaveBeenLastCalledWith(ORG, ITEM, "publish", 2, CALLER, {
+        confirmEvaluation: true,
+      });
+      await publish({ base_revision: 2, confirm_evaluation: false });
+      expect(svc.transitionItem).toHaveBeenLastCalledWith(ORG, ITEM, "publish", 2, CALLER, {
+        confirmEvaluation: false,
+      });
+    });
+
+    it("refuses a confirmation that is not a yes or a no, any other field, and a body without the revision", async () => {
+      for (const body of [
+        { base_revision: 2, confirm_evaluation: "true" },
+        { base_revision: 2, confirm_evaluation: 1 },
+        { base_revision: 2, confirm_evaluation: null },
+        { base_revision: 2, reason: "x" },
+        { confirm_evaluation: true },
+        { base_revision: 0, confirm_evaluation: true },
+      ]) {
+        expect(await thrown(publish(body)), JSON.stringify(body)).toBeInstanceOf(ZodError);
+      }
+      expect(svc.transitionItem).not.toHaveBeenCalled();
+    });
+
+    it("the refusal that asks for the confirmation is the service's, passed on as it is", async () => {
+      const refusal = errors.faqEvaluationConfirmationRequired({
+        state: "worse",
+        run_id: V1,
+        worsened_count: 1,
+        question_ids: [V2],
+      });
+      svc.transitionItem.mockRejectedValue(refusal);
+      expect(await thrown(publish({ base_revision: 2 }))).toBe(refusal);
+    });
   });
 
   it("POST /items/:item_id/resync sends the item again and answers the item", async () => {
@@ -511,14 +728,71 @@ describe("the list", () => {
           index_state: "not_indexed",
           asked_count: 7,
           last_asked_at: new Date(ISO),
+          evaluation: { measured: 0, passed: 0 },
         },
       ],
       total: 1,
     });
     const res = await route("GET", "/items").handle(ctx({ query: { sort: "asked" } }));
     expect((res.body as { data: unknown[] }).data).toEqual([
-      expect.objectContaining({ source: "usage", asked_count: 7, last_asked_at: ISO }),
+      expect.objectContaining({
+        source: "usage",
+        asked_count: 7,
+        last_asked_at: ISO,
+        confidence: null,
+      }),
     ]);
+  });
+
+  it("passes confidence_below as a number, and each line shows the confidence of its item", async () => {
+    svc.listItems.mockResolvedValue({
+      rows: [
+        {
+          id: ITEM,
+          organization_id: ORG,
+          source: "form",
+          status: "published",
+          has_pending_change: false,
+          pending_state: null,
+          head_version_id: V1,
+          question: "Do you accept cards?",
+          category: null,
+          sensitive: false,
+          revision: 3,
+          updated_at: new Date(ISO),
+          index_state: "indexed",
+          asked_count: 0,
+          last_asked_at: null,
+          evaluation: { measured: 3, passed: 1 },
+        },
+      ],
+      total: 1,
+    });
+
+    const res = await route("GET", "/items").handle(
+      ctx({ query: { confidence_below: "70", status: "published" } }),
+    );
+
+    expect(svc.listItems).toHaveBeenCalledWith(
+      ORG,
+      { confidence_below: 70, status: "published" },
+      1,
+      20,
+      CALLER,
+    );
+    expect((res.body as { data: unknown[] }).data).toEqual([
+      expect.objectContaining({ confidence: { passed: 1, measured: 3, rate: 0.3333 } }),
+    ]);
+  });
+
+  it("refuses a confidence_below that is no percentage from 1 to 100", async () => {
+    for (const value of ["0", "101", "abc", "7.5"]) {
+      const err = await thrown(
+        route("GET", "/items").handle(ctx({ query: { confidence_below: value } })),
+      );
+      expect(err, value).toBeInstanceOf(ZodError);
+    }
+    expect(svc.listItems).not.toHaveBeenCalled();
   });
 });
 
@@ -543,18 +817,101 @@ describe("import, bulk, categories and summary", () => {
 
   it("POST /items/bulk passes the action and the items", async () => {
     svc.bulkTransition.mockResolvedValue({
-      results: [{ item_id: ITEM, ok: true, error_code: null, revision: 3 }],
+      results: [{ item_id: ITEM, ok: true, error_code: null, revision: 3, evaluation: null }],
     });
     const items = [{ item_id: ITEM, base_revision: 2 }];
     const res = await route("POST", "/items/bulk").handle(
       ctx({ body: { action: "publish", items } }),
     );
-    expect(svc.bulkTransition).toHaveBeenCalledWith(ORG, "publish", items, CALLER);
+    expect(svc.bulkTransition).toHaveBeenCalledWith(ORG, "publish", items, CALLER, {});
     expect(res).toEqual({
       status: 200,
-      body: { results: [{ item_id: ITEM, ok: true, error_code: null, revision: 3 }] },
+      body: {
+        results: [{ item_id: ITEM, ok: true, error_code: null, revision: 3, evaluation: null }],
+      },
     });
   });
+
+  it("POST /items/bulk passes the confirmation of a bulk publish, as it was given", async () => {
+    svc.bulkTransition.mockResolvedValue({ results: [] });
+    const items = [{ item_id: ITEM, base_revision: 2 }];
+    for (const confirm_evaluation of [true, false]) {
+      await route("POST", "/items/bulk").handle(
+        ctx({ body: { action: "publish", items, confirm_evaluation } }),
+      );
+      expect(svc.bulkTransition).toHaveBeenLastCalledWith(ORG, "publish", items, CALLER, {
+        confirmEvaluation: confirm_evaluation,
+      });
+    }
+  });
+
+  it("POST /items/bulk refuses the confirmation with another action, naming the field, before the service runs", async () => {
+    const items = [{ item_id: ITEM, base_revision: 2 }];
+    for (const action of ["submit", "archive"]) {
+      for (const confirm_evaluation of [true, false]) {
+        const err = await thrown(
+          route("POST", "/items/bulk").handle(ctx({ body: { action, items, confirm_evaluation } })),
+        );
+        expect(err, action).toBeInstanceOf(ZodError);
+        expect((err as ZodError).issues.map((issue) => issue.path.join("."))).toEqual([
+          "confirm_evaluation",
+        ]);
+      }
+    }
+    // A confirmation that is not a yes or a no is refused with any action.
+    expect(
+      await thrown(
+        route("POST", "/items/bulk").handle(
+          ctx({ body: { action: "publish", items, confirm_evaluation: "yes" } }),
+        ),
+      ),
+    ).toBeInstanceOf(ZodError);
+    expect(svc.bulkTransition).not.toHaveBeenCalled();
+  });
+
+  it("POST /items/bulk answers what a refused publication asks to be confirmed, and no more", async () => {
+    const evaluation = { state: "worse", run_id: V1, worsened_count: 2, question_ids: [V2] };
+    svc.bulkTransition.mockResolvedValue({
+      results: [
+        {
+          item_id: ITEM,
+          ok: false,
+          error_code: "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
+          revision: null,
+          // A key that is not the format's never leaves.
+          evaluation: { ...evaluation, questions: [{ id: V2, text: "Are you open on Sundays?" }] },
+        },
+      ],
+    });
+    const res = await route("POST", "/items/bulk").handle(
+      ctx({ body: { action: "publish", items: [{ item_id: ITEM, base_revision: 2 }] } }),
+    );
+    expect(res.body).toEqual({
+      results: [
+        {
+          item_id: ITEM,
+          ok: false,
+          error_code: "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
+          revision: null,
+          evaluation,
+        },
+      ],
+    });
+  });
+
+  /** What the summary says of the evaluation, with a round done and another on its way. */
+  const EVALUATION = {
+    active_questions: 12,
+    min_questions: 50,
+    max_questions: 200,
+    measured: 10,
+    passed: 7,
+    results_current: false,
+    results_run_id: RUN,
+    last_full_run: { id: RUN, completed_at: ISO, passed: 7, measured: 10 },
+    queued_full_run_id: REQUEST,
+    queued_generation_id: null,
+  };
 
   it("GET /categories and GET /summary", async () => {
     svc.listCategories.mockResolvedValue(["Hours"]);
@@ -570,6 +927,7 @@ describe("import, bulk, categories and summary", () => {
       unanswered_waiting: 3,
       usage_candidates: 4,
       validated: 2,
+      evaluation: EVALUATION,
     });
     expect(await route("GET", "/categories").handle(ctx())).toEqual({
       status: 200,
@@ -586,6 +944,7 @@ describe("import, bulk, categories and summary", () => {
       unanswered_waiting: 3,
       usage_candidates: 4,
       validated: 2,
+      evaluation: EVALUATION,
     });
     expect(svc.summarize).toHaveBeenCalledWith(ORG, CALLER);
   });
@@ -703,7 +1062,7 @@ describe("the requests that call a model", () => {
     expect(svc.getAiRequest).not.toHaveBeenCalled();
   });
 
-  it("only these two routes answer 202", async () => {
+  it("these two routes answer 202", async () => {
     svc.requestSuggestion.mockResolvedValue(requestRow());
     svc.requestValidation.mockResolvedValue(requestRow({ kind: "validate", item_id: ITEM }));
     const suggested = await route("POST", "/ai/suggest-answer").handle(
@@ -713,5 +1072,302 @@ describe("the requests that call a model", () => {
       ctx({ params: { item_id: ITEM } }),
     );
     expect([suggested.status, validated.status]).toEqual([202, 202]);
+  });
+});
+
+describe("the test questions of the evaluation", () => {
+  it("GET /evaluation/questions passes the filters and the page, and answers a page", async () => {
+    svc.listEvaluationQuestions.mockResolvedValue({ rows: [questionRow()], total: 1 });
+
+    const res = await route("GET", "/evaluation/questions").handle(
+      ctx({
+        query: {
+          active: "true",
+          origin: "manual",
+          item_id: ITEM,
+          result: "unmeasured",
+          q: " sundays ",
+          page: "2",
+          per_page: "5",
+          other: "x",
+        },
+      }),
+    );
+
+    // A yes or no of the query string reaches the service as one.
+    expect(svc.listEvaluationQuestions).toHaveBeenCalledWith(
+      ORG,
+      { active: true, origin: "manual", item_id: ITEM, result: "unmeasured", q: "sundays" },
+      2,
+      5,
+      CALLER,
+    );
+    expect(res).toEqual({
+      status: 200,
+      body: {
+        data: [toFaqEvaluationQuestion(questionRow())],
+        pagination: { page: 2, per_page: 5, total: 1, total_pages: 1 },
+      },
+    });
+  });
+
+  it("reads the page as the list of items does: 1 and 20 by default, at most 100", async () => {
+    svc.listEvaluationQuestions.mockResolvedValue({ rows: [], total: 0 });
+    await route("GET", "/evaluation/questions").handle(ctx({ query: {} }));
+    expect(svc.listEvaluationQuestions).toHaveBeenLastCalledWith(ORG, {}, 1, 20, CALLER);
+    await route("GET", "/evaluation/questions").handle(
+      ctx({ query: { active: "false", per_page: "500" } }),
+    );
+    expect(svc.listEvaluationQuestions).toHaveBeenLastCalledWith(
+      ORG,
+      { active: false },
+      1,
+      100,
+      CALLER,
+    );
+  });
+
+  it("refuses a filter out of its list, before the service", async () => {
+    for (const query of [
+      { active: "yes" },
+      { origin: "imported" },
+      { item_id: "not-a-uuid" },
+      { result: "pending" },
+      { q: "   " },
+    ]) {
+      const err = await thrown(route("GET", "/evaluation/questions").handle(ctx({ query })));
+      expect(err, JSON.stringify(query)).toBeInstanceOf(ZodError);
+    }
+    expect(svc.listEvaluationQuestions).not.toHaveBeenCalled();
+  });
+
+  it("POST /evaluation/questions adds the question and answers 201 with it", async () => {
+    const row = questionRow();
+    svc.createEvaluationQuestion.mockResolvedValue(row);
+    const body = { text: "  Are you open on Sundays?  ", expectation: "handoff" };
+
+    const res = await route("POST", "/evaluation/questions").handle(ctx({ body }));
+
+    expect(svc.createEvaluationQuestion).toHaveBeenCalledWith(
+      ORG,
+      { text: "Are you open on Sundays?", expectation: "handoff" },
+      CALLER,
+    );
+    expect(res).toEqual({ status: 201, body: toFaqEvaluationQuestion(row) });
+    expect(res.body).toMatchObject({
+      id: QUESTION,
+      origin: "manual",
+      expects_now: "handoff",
+      last_result: null,
+    });
+  });
+
+  it("POST /evaluation/questions refuses a body that does not fit, before the service", async () => {
+    for (const body of [
+      undefined,
+      {},
+      { text: "Are you open on Sundays?" },
+      { text: "   ", expectation: "handoff" },
+      { text: "Are you open on Sundays?", expectation: "item" },
+      { text: "Are you open on Sundays?", expectation: "text" },
+      { text: "Are you open on Sundays?", expectation: "handoff", item_id: ITEM },
+      { text: "Are you open on Sundays?", expectation: "item", item_id: ITEM, expected_text: "x" },
+      { text: "Are you open on Sundays?", expectation: "handoff", origin: "generated" },
+      { text: "Are you open on Sundays?", expectation: "handoff", active: false },
+      { text: "Are you open on Sundays?", expectation: "handoff", reason: "Example reason" },
+    ]) {
+      const err = await thrown(route("POST", "/evaluation/questions").handle(ctx({ body })));
+      expect(err, JSON.stringify(body)).toBeInstanceOf(ZodError);
+    }
+    expect(svc.createEvaluationQuestion).not.toHaveBeenCalled();
+  });
+
+  it("PATCH /evaluation/questions/:question_id passes the fields, with no base revision", async () => {
+    const row = questionRow({ active: false });
+    svc.updateEvaluationQuestion.mockResolvedValue(row);
+
+    const res = await route("PATCH", "/evaluation/questions/:question_id").handle(
+      ctx({ params: { question_id: QUESTION }, body: { active: false } }),
+    );
+
+    expect(svc.updateEvaluationQuestion).toHaveBeenCalledWith(
+      ORG,
+      QUESTION,
+      { active: false },
+      CALLER,
+    );
+    expect(res).toEqual({ status: 200, body: toFaqEvaluationQuestion(row) });
+  });
+
+  it("PATCH refuses a body with no field, an unknown key, or a question id that is no UUID", async () => {
+    const patch = route("PATCH", "/evaluation/questions/:question_id");
+    for (const body of [undefined, {}, { base_revision: 1, active: true }, { origin: "usage" }]) {
+      const err = await thrown(patch.handle(ctx({ params: { question_id: QUESTION }, body })));
+      expect(err, JSON.stringify(body)).toBeInstanceOf(ZodError);
+    }
+    const badId = await thrown(
+      patch.handle(ctx({ params: { question_id: "abc" }, body: { active: true } })),
+    );
+    expect(badId).toBeInstanceOf(ZodError);
+    expect(svc.updateEvaluationQuestion).not.toHaveBeenCalled();
+  });
+
+  it("POST /evaluation/questions/generate asks for a generation and answers 202 with the request", async () => {
+    const row = requestRow({ kind: "generate_questions" });
+    svc.requestQuestionGeneration.mockResolvedValue(row);
+
+    for (const body of [undefined, {}]) {
+      const res = await route("POST", "/evaluation/questions/generate").handle(ctx({ body }));
+      expect(res).toEqual({ status: 202, body: toFaqAiRequest(row) });
+    }
+    expect(svc.requestQuestionGeneration).toHaveBeenCalledTimes(2);
+    expect(svc.requestQuestionGeneration).toHaveBeenLastCalledWith(ORG, CALLER);
+  });
+
+  it("a generation takes no field: the server decides what to ask for", async () => {
+    for (const body of [{ want: 10 }, { items: [ITEM] }, { reason: "Example reason" }, [], "x"]) {
+      const err = await thrown(
+        route("POST", "/evaluation/questions/generate").handle(ctx({ body })),
+      );
+      expect(err, JSON.stringify(body)).toBeInstanceOf(ZodError);
+    }
+    expect(svc.requestQuestionGeneration).not.toHaveBeenCalled();
+  });
+
+  it("the request of a generation that was done shows its counts", async () => {
+    svc.getAiRequest.mockResolvedValue(
+      requestRow({
+        kind: "generate_questions",
+        state: "done",
+        result_json: { written: 12, inserted: 9, skipped: 3, dropped: 1 },
+        finished_at: new Date(ISO),
+      }),
+    );
+    const res = await route("GET", "/ai/requests/:request_id").handle(
+      ctx({ params: { request_id: REQUEST } }),
+    );
+    expect(res.body).toMatchObject({
+      kind: "generate_questions",
+      state: "done",
+      item_id: null,
+      version_id: null,
+      result: { written: 12, inserted: 9, skipped: 3, dropped: 1 },
+    });
+  });
+});
+
+describe("the rounds of the evaluation", () => {
+  it("POST /evaluation/runs asks for a full round and answers 202 with the round", async () => {
+    const row = runRow();
+    svc.requestEvaluationRun.mockResolvedValue(row);
+
+    for (const body of [undefined, {}]) {
+      const res = await route("POST", "/evaluation/runs").handle(ctx({ body }));
+      expect(res).toEqual({ status: 202, body: toFaqEvaluationRun(row) });
+    }
+    expect(svc.requestEvaluationRun).toHaveBeenCalledTimes(2);
+    expect(svc.requestEvaluationRun).toHaveBeenLastCalledWith(ORG, CALLER);
+    expect(toFaqEvaluationRun(row)).toMatchObject({
+      id: RUN,
+      mode: "full",
+      trigger: "requested",
+      state: "queued",
+      requested_by: { type: "user", id: USER_ID },
+      content_current: true,
+    });
+  });
+
+  it("a round takes no field: not a mode, not its questions, not a reason", async () => {
+    for (const body of [
+      { mode: "review" },
+      { questions: [QUESTION] },
+      { reason: "Example reason" },
+      [],
+      "x",
+    ]) {
+      const err = await thrown(route("POST", "/evaluation/runs").handle(ctx({ body })));
+      expect(err, JSON.stringify(body)).toBeInstanceOf(ZodError);
+    }
+    expect(svc.requestEvaluationRun).not.toHaveBeenCalled();
+  });
+
+  it("GET /evaluation/runs passes the filter and the page, and answers the page", async () => {
+    const rows = [runRow({ state: "done", finished_at: new Date(ISO) }), runRow()];
+    svc.listEvaluationRuns.mockResolvedValue({ rows, total: 7 });
+
+    const res = await route("GET", "/evaluation/runs").handle(
+      ctx({ query: { mode: "full", page: "2", per_page: "2" } }),
+    );
+
+    expect(svc.listEvaluationRuns).toHaveBeenCalledWith(ORG, { mode: "full" }, 2, 2, CALLER);
+    expect(res).toEqual({
+      status: 200,
+      body: {
+        data: rows.map(toFaqEvaluationRun),
+        pagination: { page: 2, per_page: 2, total: 7, total_pages: 4 },
+      },
+    });
+  });
+
+  it("GET /evaluation/runs with no query lists every round, the first page", async () => {
+    svc.listEvaluationRuns.mockResolvedValue({ rows: [], total: 0 });
+    await route("GET", "/evaluation/runs").handle(ctx({ query: undefined }));
+    expect(svc.listEvaluationRuns).toHaveBeenCalledWith(ORG, {}, 1, 20, CALLER);
+  });
+
+  it("GET /evaluation/runs refuses a mode that is none of the two, before the service", async () => {
+    const err = await thrown(
+      route("GET", "/evaluation/runs").handle(ctx({ query: { mode: "partial" } })),
+    );
+    expect(err).toBeInstanceOf(ZodError);
+    expect(svc.listEvaluationRuns).not.toHaveBeenCalled();
+  });
+
+  it("GET /evaluation/runs/:run_id answers the round and its results", async () => {
+    const detail = {
+      run: runRow({ state: "done", finished_at: new Date(ISO) }),
+      results: [resultRow()],
+    };
+    svc.getEvaluationRun.mockResolvedValue(detail);
+
+    const res = await route("GET", "/evaluation/runs/:run_id").handle(
+      ctx({ params: { run_id: RUN }, query: {} }),
+    );
+
+    expect(svc.getEvaluationRun).toHaveBeenCalledWith(ORG, RUN, {}, CALLER);
+    expect(res).toEqual({ status: 200, body: toFaqEvaluationRunDetail(detail) });
+    expect(res.body).toMatchObject({
+      run: { id: RUN, state: "done" },
+      results: [{ question_id: QUESTION, outcome: "handoff", passed: true }],
+    });
+  });
+
+  it("passes `changed` as a yes or no, and refuses anything else", async () => {
+    svc.getEvaluationRun.mockResolvedValue({ run: runRow(), results: [] });
+    const read = route("GET", "/evaluation/runs/:run_id");
+
+    await read.handle(ctx({ params: { run_id: RUN }, query: { changed: "true" } }));
+    expect(svc.getEvaluationRun).toHaveBeenLastCalledWith(ORG, RUN, { changed: true }, CALLER);
+    await read.handle(ctx({ params: { run_id: RUN }, query: { changed: "false" } }));
+    expect(svc.getEvaluationRun).toHaveBeenLastCalledWith(ORG, RUN, { changed: false }, CALLER);
+
+    const err = await thrown(
+      read.handle(ctx({ params: { run_id: RUN }, query: { changed: "1" } })),
+    );
+    expect(err).toBeInstanceOf(ZodError);
+    expect(svc.getEvaluationRun).toHaveBeenCalledTimes(2);
+  });
+
+  it("hands a run id that is no UUID to the service as it came: it answers as a round that does not exist", async () => {
+    const notFound = Object.assign(new Error("not found"), { code: "NOT_FOUND" });
+    svc.getEvaluationRun.mockRejectedValue(notFound);
+
+    const err = await thrown(
+      route("GET", "/evaluation/runs/:run_id").handle(ctx({ params: { run_id: "abc" } })),
+    );
+
+    // Not the 400 of a parameter that does not parse.
+    expect(err).toBe(notFound);
+    expect(svc.getEvaluationRun).toHaveBeenCalledWith(ORG, "abc", {}, CALLER);
   });
 });

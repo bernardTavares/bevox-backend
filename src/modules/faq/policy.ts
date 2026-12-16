@@ -104,19 +104,45 @@ export const FAQ_INDEX_ERRORS: readonly FaqIndexError[] = [
 /**
  * A request that calls a language model on the harness (`ai-requests.ts`):
  * suggesting an answer for a question, validating a version against the
- * published items, or triaging a search that found nothing (`triage.ts`). On
- * the queue the kind is `ai.` and this name.
+ * published items, triaging a search that found nothing (`triage.ts`),
+ * writing test questions for the evaluation of the FAQ
+ * (`evaluation-questions.ts`), or running an evaluation round
+ * (`evaluation-runs.ts`). On the queue the kind is `ai.` and this name, but
+ * for a round, which the contract calls `ai.evaluate`.
  */
-export type FaqAiKind = "suggest_answer" | "validate" | "triage";
-export const FAQ_AI_KINDS: readonly FaqAiKind[] = ["suggest_answer", "validate", "triage"];
+export type FaqAiKind =
+  | "suggest_answer"
+  | "validate"
+  | "triage"
+  | "generate_questions"
+  | "evaluation";
+export const FAQ_AI_KINDS: readonly FaqAiKind[] = [
+  "suggest_answer",
+  "validate",
+  "triage",
+  "generate_questions",
+  "evaluation",
+];
 
 /**
- * The kinds a person asks for, and reads afterwards. A triage is opened by
- * the system and nobody waits for it: it has no minimum role and no answer
- * shows it.
+ * The kinds a person asks for, and reads afterwards as a request. A triage
+ * is opened by the system and nobody waits for it: it has no minimum role
+ * and no answer shows it. An evaluation round is read as a round, through
+ * its own routes, never as a request.
  */
-export type FaqAiAskedKind = Exclude<FaqAiKind, "triage">;
-export const FAQ_AI_ASKED_KINDS: readonly FaqAiAskedKind[] = ["suggest_answer", "validate"];
+export type FaqAiAskedKind = Exclude<FaqAiKind, "triage" | "evaluation">;
+export const FAQ_AI_ASKED_KINDS: readonly FaqAiAskedKind[] = [
+  "suggest_answer",
+  "validate",
+  "generate_questions",
+];
+
+/**
+ * The two a person asks for while editing an item. Each has a minimum role of
+ * its own (`FAQ_MINIMUM`); a generation of test questions is part of managing
+ * the evaluation.
+ */
+export type FaqAiEditingKind = Extract<FaqAiAskedKind, "suggest_answer" | "validate">;
 
 /** The language a request is written in when the organization has no usable one. */
 export const FAQ_AI_LOCALE_FALLBACK = "pt-BR";
@@ -127,6 +153,17 @@ export function faqAiLocale(locale: string | null): string {
   return tag.length >= KNOWLEDGE_LOCALE_MIN_LENGTH && tag.length <= KNOWLEDGE_LOCALE_MAX_LENGTH
     ? tag
     : FAQ_AI_LOCALE_FALLBACK;
+}
+
+/**
+ * `text` cut to `max` units, never in the middle of a character that takes
+ * two: how a request carries a text the contract takes only up to a length.
+ */
+export function cutText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const last = text.charCodeAt(max - 1);
+  const splitsPair = last >= 0xd800 && last <= 0xdbff;
+  return text.slice(0, splitsPair ? max - 1 : max);
 }
 
 /**
@@ -247,7 +284,10 @@ export function faqAuthorRef(author: AuditAuthor): { type: FaqAuthorType; id: st
 
 /** The lowest organization role for each thing the module does. */
 export const FAQ_MINIMUM: Readonly<
-  Record<"read" | "create" | "import" | "resync" | FaqAiAskedKind | FaqAction, "operator" | "admin">
+  Record<
+    "read" | "create" | "import" | "resync" | "manage_evaluation" | FaqAiEditingKind | FaqAction,
+    "operator" | "admin"
+  >
 > = Object.freeze({
   read: "operator",
   create: "operator",
@@ -265,6 +305,10 @@ export const FAQ_MINIMUM: Readonly<
   // edited: what whoever edits may ask.
   suggest_answer: "operator",
   validate: "operator",
+  // Managing the evaluation of the FAQ: its test questions (adding one,
+  // changing one, asking the AI to write them) and what comes with them.
+  // Reading them is `read`.
+  manage_evaluation: "admin",
 });
 
 /**

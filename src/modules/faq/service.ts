@@ -27,6 +27,38 @@
  * the queue (`enqueueIndexRequest`, which never fails the write). See
  * `index-sync.ts`. A save, a submission and a return to draft change nothing
  * that is published, and send nothing.
+ *
+ * A publication also takes the organization's FAQ lock, before the item's:
+ * when an item that came from use (`source` `usage`: a question customers
+ * asked that the AI could not answer) is published for the first time, its
+ * question enters the test questions of the evaluation, in the same
+ * transaction (`addUsageQuestion`, `evaluation-questions.ts`), and the
+ * ceiling of those questions is counted under that lock.
+ *
+ * A write in which a version of an item enters or leaves the state
+ * `published` also adds 1 to the organization's content version
+ * (`bumpFaqContentVersion`), in the same transaction: a publication, always,
+ * and an archiving of an item that has a published version. That version is
+ * what tells an evaluation round whether what it measured is still what is
+ * published. Nothing else adds to it: not a save, a submission, a return to
+ * draft, a discarded change, an archiving of an item with nothing published,
+ * nor an unarchiving, which gives a draft back. It is not a write to the
+ * item: the item's `revision` and `updated_at` are the write's own.
+ *
+ * A change is evaluated when it is sent to review (`evaluation-review.ts`):
+ *
+ *  - a submit starts a review round for its change, after its commit and
+ *    outside its transaction, and never fails because of it;
+ *  - a return to draft clears what the version recorded of that round, in
+ *    its own transaction;
+ *  - a publication asks for an explicit confirmation when the round of the
+ *    change shows a question got worse, failed, is still running or never
+ *    ran (`FAQ_EVALUATION_CONFIRMATION_REQUIRED`), after every refusal of
+ *    the item's own and before anything is written; a confirmed one is
+ *    recorded in its audit event;
+ *  - a publication whose round measured exactly what is then published has
+ *    that round's results taken as the questions' last ones, in the same
+ *    transaction.
  */
 
 import { env } from "@/config/env.js";
@@ -36,6 +68,15 @@ import { writeAuditEvent } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
+import { addUsageQuestion, summarizeEvaluation } from "./evaluation-questions.js";
+import {
+  confirmPublication,
+  planRoundPromotion,
+  promoteRound,
+  reviewSubmitted,
+  type FaqPublishConfirmation,
+} from "./evaluation-review.js";
+import { bumpFaqContentVersion } from "./evaluation.repository.js";
 import { enqueueIndexRequest, markIndexPending } from "./index-sync.js";
 import {
   FAQ_SOURCES,
@@ -73,6 +114,7 @@ import {
   type FaqItemView,
   type FaqVersionFields,
   type FaqVersionRow,
+  type FaqVersionView,
 } from "./repository.js";
 import {
   checkFaqInput,
@@ -84,12 +126,23 @@ import {
   type FaqItemInput,
   type FaqItemPatch,
   type FaqListFilters,
-  type FaqSummary,
+  type FaqSummaryView,
 } from "./schemas.js";
 
 export type { FaqAction, FaqCaller, FaqSource } from "./policy.js";
-export type { FaqItemSummaryRow, FaqItemView, FaqVersionRow } from "./repository.js";
-export type { FaqItemInput, FaqItemPatch, FaqListFilters, FaqSummary } from "./schemas.js";
+export type {
+  FaqItemSummaryRow,
+  FaqItemView,
+  FaqVersionRow,
+  FaqVersionView,
+} from "./repository.js";
+export type {
+  FaqItemInput,
+  FaqItemPatch,
+  FaqListFilters,
+  FaqSummary,
+  FaqSummaryView,
+} from "./schemas.js";
 
 type Json = Record<string, unknown>;
 type Transition = Exclude<FaqAction, "save">;
@@ -209,6 +262,25 @@ function changesWhatIsPublished(plan: FaqPlan): boolean {
   }
 }
 
+/**
+ * Whether the plan makes a version of the item enter or leave the state
+ * `published`, and so changes what the organization has published: a
+ * publication (a version enters it, and the one it replaces leaves it), and
+ * an archiving of an item that has a published version (that version leaves
+ * it). A discarded change that archives the item archives one that was never
+ * published, and an unarchiving gives a draft back: neither does.
+ */
+function changesContentVersion(plan: FaqPlan): boolean {
+  switch (plan.kind) {
+    case "publish":
+      return true;
+    case "archive":
+      return plan.supersede !== null;
+    default:
+      return false;
+  }
+}
+
 /** Refuses when the organization already holds as many items as it may. */
 async function checkItemLimit(tx: FaqDbOrTx, organizationId: string): Promise<void> {
   const limit = env().FAQ_MAX_ITEMS_PER_ORGANIZATION;
@@ -260,12 +332,15 @@ export async function getItem(
   return view;
 }
 
-/** The item's published and superseded versions and its pending one, newest first. */
+/**
+ * The item's published and superseded versions and its pending one, newest
+ * first, each with the evaluation of the change it is.
+ */
 export async function listVersions(
   organizationId: string,
   itemId: string,
   caller: FaqCaller,
-): Promise<FaqVersionRow[]> {
+): Promise<FaqVersionView[]> {
   requireFaqMinimum(caller, "read");
   const db = getDb();
   const view = await readFaqItem(db, organizationId, itemId);
@@ -283,13 +358,20 @@ export async function listCategories(organizationId: string, caller: FaqCaller):
 /**
  * How many items are in each status, with a pending change and pending in
  * review; what the search copy waits for; the searches that wait; the
- * candidate questions that came from use; and the items validated as
- * consistent.
+ * candidate questions that came from use; the items validated as
+ * consistent; and, of the evaluation, its test questions, their last
+ * results, its last full round and what is on its way
+ * (`summarizeEvaluation`).
  */
-export async function summarize(organizationId: string, caller: FaqCaller): Promise<FaqSummary> {
+export async function summarize(
+  organizationId: string,
+  caller: FaqCaller,
+): Promise<FaqSummaryView> {
   requireFaqMinimum(caller, "read");
   checkOrganizationId(organizationId);
-  return summarizeFaq(getDb(), organizationId);
+  const db = getDb();
+  const counts = await summarizeFaq(db, organizationId);
+  return { ...counts, evaluation: await summarizeEvaluation(db, organizationId) };
 }
 
 // ----- Writes -----
@@ -445,6 +527,22 @@ export async function saveItem(
   });
 }
 
+/** What a transition takes besides the item and its revision. */
+export interface FaqTransitionOptions {
+  /**
+   * A publication only: it goes on although the evaluation of the change
+   * asks for a confirmation. False is the same as leaving it out, and it is
+   * ignored when nothing needs confirming.
+   */
+  confirmEvaluation?: boolean;
+  /**
+   * A submit only: no review round is started here. For a caller that
+   * submits several items and starts their rounds itself, once, after them
+   * all (`bulk.ts`).
+   */
+  deferReview?: boolean;
+}
+
 /**
  * Moves the item through its lifecycle: `submit`, `return_to_draft`,
  * `discard_change`, `publish`, `archive` or `unarchive` (`planAction` says
@@ -452,9 +550,34 @@ export async function saveItem(
  * creates a draft that copies the last version ever published (without one,
  * the latest), with the caller as its author.
  *
+ * A `submit` starts the review round of its change after its commit, by the
+ * caller (`reviewSubmitted`), unless `deferReview` says the caller does it;
+ * the item it answers then shows the evaluation of the change. A round that
+ * cannot be started never fails the submit. A `return_to_draft` clears what
+ * the version recorded of its round, with the state.
+ *
+ * A `publish` is refused with `FAQ_EVALUATION_CONFIRMATION_REQUIRED` when
+ * the evaluation of the change asks for a confirmation and
+ * `confirmEvaluation` is not true (`confirmPublication`): after the refusals
+ * of `planAction`, before anything is written. A confirmed one records what
+ * was confirmed in what its audit event says of the item afterwards
+ * (`evaluation`). A publication also promotes the results of the round of
+ * the version it published, when that round measured exactly what is then
+ * published (`promoteRound`): the organization's state is read before the
+ * content version is raised.
+ *
  * When the action changes what is published, the item is marked as waiting
  * for the search copy in the same transaction and the request is put on the
  * queue after the commit. The item returned shows that state.
+ *
+ * The first publication of an item that came from use adds its question to
+ * the test questions of the evaluation, in the same transaction; it is
+ * skipped, with nothing said, when that text is already a test question or
+ * the organization has as many in use as it may.
+ *
+ * A publication, and an archiving of an item that has a published version,
+ * add 1 to the organization's content version in the same transaction, once
+ * per item written (a bulk action runs this function once per item).
  */
 export async function transitionItem(
   organizationId: string,
@@ -462,6 +585,7 @@ export async function transitionItem(
   action: Exclude<FaqAction, "save">,
   baseRevision: number,
   caller: FaqCaller,
+  options: FaqTransitionOptions = {},
 ): Promise<FaqItemView> {
   if (!TRANSITIONS.includes(action)) {
     throw errors.invalidInput(`action: must be one of ${TRANSITIONS.join(", ")}`, {
@@ -476,13 +600,23 @@ export async function transitionItem(
 
   const { view: changed, request } = await getDb().transaction(async (tx) => {
     // The organization's FAQ lock comes before the item's, as in a creation.
-    if (action === "unarchive") await lockFaqOrganization(tx, organizationId);
+    // An unarchive counts the items under it; a publication may add a test
+    // question, and counts those.
+    if (action === "unarchive" || action === "publish") {
+      await lockFaqOrganization(tx, organizationId);
+    }
     const view = await readFaqItem(tx, organizationId, itemId, { forUpdate: true });
     if (!view) throw itemNotFound(itemId);
     const plan = planAction(faqItemStateOf(view), action, base_revision);
+    // What a confirmed publication records; null when nothing was confirmed.
+    let confirmation: FaqPublishConfirmation | null = null;
+    // The version a publication publishes: the pending one, read under the lock.
+    let publishing: FaqVersionView | null = null;
 
     switch (plan.kind) {
       case "set_pending_state":
+        // Back to draft, the statement also clears what the version recorded
+        // of its evaluation: the round was of the change as it was submitted.
         await setFaqVersionState(tx, organizationId, plan.versionId, plan.to, author);
         break;
 
@@ -491,13 +625,36 @@ export async function transitionItem(
         if (plan.archiveItem) await archiveFaqItemRow(tx, organizationId, itemId, author);
         break;
 
-      case "publish":
+      case "publish": {
+        publishing = view.pending;
+        if (publishing === null || publishing.id !== plan.versionId) {
+          throw errors.internal("faq: the version to publish is not the pending one");
+        }
+        // After every refusal of the plan, and before anything is written.
+        confirmation = await confirmPublication(
+          tx,
+          organizationId,
+          publishing,
+          options.confirmEvaluation === true,
+        );
+        // A question customers asked, answered in public for the first time:
+        // no version of the item was ever published before this one.
+        const firstOfUsage =
+          view.item.source === "usage" &&
+          (await lastPublishedFaqVersion(tx, organizationId, itemId)) === null;
         // Superseded first: an item holds at most one published version.
         if (plan.supersede !== null) {
           await setFaqVersionState(tx, organizationId, plan.supersede, "superseded", author);
         }
         await setFaqVersionState(tx, organizationId, plan.versionId, "published", author);
+        if (firstOfUsage) {
+          await addUsageQuestion(tx, organizationId, {
+            itemId,
+            text: headVersion(view).question,
+          });
+        }
         break;
+      }
 
       case "archive":
         if (plan.supersede !== null) {
@@ -530,6 +687,15 @@ export async function transitionItem(
         throw errors.internal(`faq: unexpected plan for ${action}: ${plan.kind}`);
     }
     await touchFaqItem(tx, organizationId, itemId);
+    if (changesContentVersion(plan)) {
+      // Read before the content version is raised: whether the round of the
+      // published version measured what is published from now on.
+      const promotion =
+        publishing === null ? null : await planRoundPromotion(tx, organizationId, publishing);
+      // What the organization has published is another content now.
+      const contentVersion = await bumpFaqContentVersion(tx, organizationId);
+      if (promotion !== null) await promoteRound(tx, organizationId, promotion, contentVersion);
+    }
     // After the revision's step: the request carries the item's new revision.
     const request = changesWhatIsPublished(plan)
       ? await markIndexPending(tx, organizationId, itemId)
@@ -545,7 +711,10 @@ export async function transitionItem(
         action: TRANSITION_AUDIT_ACTION[action],
         reason: faqCallerReason(caller),
         before: snapshot(view),
-        after: snapshot(after),
+        after:
+          confirmation === null
+            ? snapshot(after)
+            : { ...snapshot(after), evaluation: confirmation },
       },
       caller.author,
     );
@@ -554,5 +723,10 @@ export async function transitionItem(
 
   // The write is done; a queue that does not answer is left to the sweep.
   if (request) await enqueueIndexRequest(request);
+  // The change is in review: its round is started now, outside the item's
+  // transaction, and whatever becomes of it the submit stands.
+  if (action === "submit" && options.deferReview !== true) {
+    return reviewSubmitted(organizationId, changed, author);
+  }
   return changed;
 }

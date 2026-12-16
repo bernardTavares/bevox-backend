@@ -30,6 +30,9 @@ export const ERROR_CODES = [
   "FAQ_ANSWER_REQUIRED",
   "FAQ_ITEM_LIMIT",
   "FAQ_AI_DISABLED",
+  "FAQ_EVALUATION_QUESTION_EXISTS",
+  "FAQ_EVALUATION_QUESTION_LIMIT",
+  "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
   "INTERNAL",
 ] as const;
 
@@ -59,6 +62,9 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   FAQ_ANSWER_REQUIRED: 409,
   FAQ_ITEM_LIMIT: 409,
   FAQ_AI_DISABLED: 503,
+  FAQ_EVALUATION_QUESTION_EXISTS: 409,
+  FAQ_EVALUATION_QUESTION_LIMIT: 409,
+  FAQ_EVALUATION_CONFIRMATION_REQUIRED: 409,
   INTERNAL: 500,
 };
 
@@ -266,6 +272,99 @@ export const errors = {
     new AppError({
       code: "FAQ_AI_DISABLED",
       message: "The FAQ requests that call a language model are turned off (FAQ_AI_ENABLED=false)",
+    }),
+
+  /**
+   * The organization already has a test question of its FAQ evaluation with
+   * this text (trimmed, inner whitespace collapsed, lower-cased): that one.
+   */
+  faqEvaluationQuestionExists: (questionId: string) =>
+    new AppError({
+      code: "FAQ_EVALUATION_QUESTION_EXISTS",
+      message: "The organization already has a test question with this text",
+      details: { question_id: questionId },
+    }),
+
+  /** The organization already has as many active test questions as it may. */
+  faqEvaluationQuestionLimit: (limit: number) =>
+    new AppError({
+      code: "FAQ_EVALUATION_QUESTION_LIMIT",
+      message: `The organization has reached its limit of ${limit} active test questions`,
+      details: { limit },
+    }),
+
+  /** A generation of test questions of the organization is still on its way. */
+  faqGenerationRunning: () =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "A generation of test questions is already on its way for this organization",
+      details: { action: "generate_questions", reason: "generation_running" },
+    }),
+
+  /**
+   * There is nothing to ask a generation for: no room for one more active
+   * test question, or nothing to write about.
+   */
+  faqNothingToGenerate: () =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "There is no test question to generate for this organization now",
+      details: { action: "generate_questions", reason: "nothing_to_generate" },
+    }),
+
+  /** A full evaluation round of the organization is still on its way. */
+  faqEvaluationRunning: () =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "An evaluation round is already on its way for this organization",
+      details: { action: "evaluate", reason: "evaluation_running" },
+    }),
+
+  /** There is nothing to ask an evaluation round: the organization has no test question in use. */
+  faqEvaluationNoQuestions: () =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "The organization has no test question in use to evaluate",
+      details: { action: "evaluate", reason: "no_questions" },
+    }),
+
+  /**
+   * The agent profiles stored for the organization are not valid, so a round
+   * cannot answer as its agent would. Nothing of the profiles is said here.
+   */
+  faqEvaluationAgentConfigInvalid: () =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "The agent configuration stored for this organization is not valid",
+      details: { action: "evaluate", reason: "agent_config_invalid" },
+    }),
+
+  /**
+   * The evaluation of the change being published asks for a confirmation:
+   * its round is still on its way, ended with no result, shows a question
+   * that got worse, or never ran. The publication goes on once the caller
+   * confirms it. One fixed message, and ids and counts only: an error is
+   * logged, so it never carries the text of a question, of an answer or of a
+   * judge's sentence.
+   */
+  faqEvaluationConfirmationRequired: (details: {
+    state: "running" | "failed" | "worse" | "missing";
+    /** The round of the change; null when it has none. */
+    run_id: string | null;
+    /** The questions that passed before the round and fail in it; 0 unless `worse`. */
+    worsened_count: number;
+    /** Those questions, at most fifty; empty unless `worse`. */
+    question_ids: string[];
+  }) =>
+    new AppError({
+      code: "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
+      message: "The evaluation of this change asks for a confirmation before it is published",
+      details: {
+        state: details.state,
+        run_id: details.run_id,
+        worsened_count: details.worsened_count,
+        question_ids: [...details.question_ids],
+      },
     }),
 
   internal: (message: string, cause?: unknown) =>

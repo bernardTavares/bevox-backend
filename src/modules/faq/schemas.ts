@@ -10,18 +10,38 @@
  *  - `faqItemPatchSchema`: a save, with `base_revision` and at least one
  *    field; `answer: null` and `category: null` clear the field.
  *  - `faqBaseRevisionSchema`: the body of a transition, `{ base_revision }`.
+ *  - `faqPublishSchema`: the body of a publication, `base_revision` and the
+ *    optional `confirm_evaluation`. Only a publication takes it: on any
+ *    other transition it is an unknown key.
  *  - `faqListQuerySchema`: the list's filters and its order (not strict:
  *    `page` and `per_page` sit next to them and go through the pagination
  *    schema).
  *  - `faqImportSchema`: an import, a CSV text or a list of items (each
  *    line is judged in `import.ts` with `faqItemCreateSchema`).
  *  - `faqBulkSchema`: a bulk action, 1 to 500 items with their
- *    `base_revision`, no item twice.
+ *    `base_revision`, no item twice; `confirm_evaluation`, for every item of
+ *    the request, only with the action `publish`.
  *  - `faqResyncSchema`: the body of a resync (of one item, or of the whole
  *    organization): no field.
  *  - `faqAiSuggestAnswerSchema`: the question to suggest an answer for, with
  *    an optional category and the item it is for.
  *  - `faqAiValidateSchema`: the body of a validation: no field.
+ *  - `faqEvaluationQuestionCreateSchema`: a new test question of the
+ *    evaluation, in one of three formats by what it expects of the AI.
+ *  - `faqEvaluationQuestionPatchSchema`: a change to a test question, at
+ *    least one field; `item_id: null` and `expected_text: null` clear the
+ *    field. Whether the result is a valid question as a whole is judged by
+ *    the service, against the question as it is stored.
+ *  - `faqEvaluationQuestionListQuerySchema`: the filters of the list of test
+ *    questions (not strict, as the list of items).
+ *  - `faqEvaluationGenerateSchema`: the body of a request to generate test
+ *    questions: no field.
+ *  - `faqEvaluationRunRequestSchema`: the body of a request for an
+ *    evaluation round: no field.
+ *  - `faqEvaluationRunListQuerySchema`: the filter of the list of rounds (not
+ *    strict, as the other lists).
+ *  - `faqEvaluationRunQuerySchema`: what the read of one round takes from the
+ *    query: whether only the questions whose result changed are wanted.
  *
  * Every text is trimmed before it is measured and stored, and a text that is
  * empty after trimming is refused.
@@ -36,6 +56,19 @@ import { z } from "zod";
 import { paginated } from "@/modules/staff-ops/schemas.js";
 import { errors } from "@/shared/errors.js";
 
+import {
+  itemConfidence,
+  questionExpects,
+  versionEvaluation,
+  type FaqEvaluatedItem,
+  type FaqItemConfidence,
+  type FaqPublishRefusal,
+} from "./evaluation-policy.js";
+import type {
+  FaqEvaluationQuestionRow,
+  FaqEvaluationResultRow,
+  FaqEvaluationRunRow,
+} from "./evaluation.repository.js";
 import type { FaqImportLine } from "./import.js";
 import { headVersionId, itemStatus, type FaqItemState } from "./policy.js";
 import type {
@@ -44,6 +77,7 @@ import type {
   FaqItemView,
   FaqSummaryCounts,
   FaqVersionRow,
+  FaqVersionView,
 } from "./repository.js";
 
 export const FAQ_QUESTION_MAX = 500;
@@ -52,6 +86,8 @@ export const FAQ_CATEGORY_MAX = 80;
 export const FAQ_KEYWORDS_MAX = 20;
 export const FAQ_KEYWORD_MAX = 60;
 export const FAQ_QUERY_MAX = 200;
+/** The text a test question is held against: it has the limit of an answer. */
+export const FAQ_EXPECTED_TEXT_MAX = FAQ_ANSWER_MAX;
 
 const ITEM_STATUSES = ["draft", "in_review", "published", "archived"] as const;
 const PENDING_STATES = ["draft", "in_review"] as const;
@@ -70,7 +106,7 @@ const VALIDATION_STATES = ["consistent", "findings"] as const;
 const FINDING_TYPES = ["contradiction", "overlap", "ambiguity"] as const;
 const LIST_SORTS = ["updated", "asked"] as const;
 // The kinds a person asks for. A triage, which the system opens, is not shown.
-const AI_KINDS = ["suggest_answer", "validate"] as const;
+const AI_KINDS = ["suggest_answer", "validate", "generate_questions"] as const;
 const AI_STATES = ["queued", "done", "failed"] as const;
 const AI_ERRORS = [
   "invalid_payload",
@@ -82,6 +118,21 @@ const AI_ERRORS = [
   "timeout",
   "not_queued",
 ] as const;
+const EVALUATION_EXPECTATIONS = ["item", "text", "handoff"] as const;
+const EVALUATION_ORIGINS = ["manual", "generated", "usage"] as const;
+const EVALUATION_EXPECTS = ["answer", "handoff"] as const;
+const EVALUATION_OUTCOMES = ["answered", "handoff"] as const;
+const EVALUATION_RESULT_FILTERS = ["passed", "failed", "unmeasured"] as const;
+const EVALUATION_MODES = ["full", "review"] as const;
+const EVALUATION_TRIGGERS = ["requested", "generator", "submit"] as const;
+const EVALUATION_HANDOFF_CAUSES = ["no_match", "sensitive"] as const;
+const EVALUATION_SKIPS = ["limit", "ai_disabled"] as const;
+const VERSION_EVALUATION_STATES = ["running", "done", "failed", "skipped"] as const;
+const PUBLISH_GATE_STATES = ["running", "failed", "worse", "missing"] as const;
+
+/** The lowest and the highest percentage `confidence_below` takes. */
+export const FAQ_CONFIDENCE_BELOW_MIN = 1;
+export const FAQ_CONFIDENCE_BELOW_MAX = 100;
 
 // ----- Inputs -----
 
@@ -133,9 +184,39 @@ export const faqBaseRevisionSchema = z.strictObject({ base_revision: baseRevisio
 export type FaqBaseRevisionRequest = z.infer<typeof faqBaseRevisionSchema>;
 
 /**
+ * The body of a publication: the item's revision the caller read, and
+ * whether the caller confirms a publication that the evaluation of the
+ * change asks to be confirmed (its round shows a question got worse, failed,
+ * is still running or never ran). `false` is the same as leaving it out, and
+ * it is ignored when nothing needs confirming.
+ */
+export const faqPublishSchema = z.strictObject({
+  base_revision: baseRevisionField,
+  confirm_evaluation: z.boolean().optional(),
+});
+export type FaqPublishRequest = z.infer<typeof faqPublishSchema>;
+
+/**
+ * A whole number of a query string (digits only), or the value it was
+ * already read as, from `min` to `max`.
+ */
+const integerParam = (min: number, max: number) =>
+  z
+    .union([
+      z.number(),
+      z
+        .string()
+        .regex(/^\d{1,9}$/)
+        .transform(Number),
+    ])
+    .pipe(z.number().int().min(min).max(max));
+
+/**
  * Not strict: `page` and `per_page` sit next to the filters. `sort` is the
  * order of the page: `updated` (the most recently changed first) when it is
- * left out, or `asked` (the most asked first).
+ * left out, or `asked` (the most asked first). `confidence_below` is a
+ * percentage from 1 to 100: only the items that have a confidence, and one
+ * below it.
  */
 export const faqListQuerySchema = z.object({
   status: z.enum(ITEM_STATUSES).optional(),
@@ -144,8 +225,9 @@ export const faqListQuerySchema = z.object({
   source: z.enum(SOURCES).optional(),
   q: text(FAQ_QUERY_MAX).optional(),
   sort: z.enum(LIST_SORTS).optional(),
+  confidence_below: integerParam(FAQ_CONFIDENCE_BELOW_MIN, FAQ_CONFIDENCE_BELOW_MAX).optional(),
 });
-export type FaqListFilters = z.infer<typeof faqListQuerySchema>;
+export type FaqListFilters = z.output<typeof faqListQuerySchema>;
 
 /**
  * The body of an import: a CSV text (`content`, the first record is the
@@ -164,17 +246,28 @@ export type FaqBulkAction = (typeof FAQ_BULK_ACTIONS)[number];
 /** How many items one bulk action may name. */
 export const FAQ_BULK_MAX = 500;
 
-/** A bulk action: the action, and each item with the revision the caller read. */
-export const faqBulkSchema = z.strictObject({
-  action: z.enum(FAQ_BULK_ACTIONS),
-  items: z
-    .array(z.strictObject({ item_id: z.string().uuid(), base_revision: baseRevisionField }))
-    .min(1)
-    .max(FAQ_BULK_MAX)
-    .refine((items) => new Set(items.map((i) => i.item_id.toLowerCase())).size === items.length, {
-      message: "must not repeat an item_id",
-    }),
-});
+/**
+ * A bulk action: the action, and each item with the revision the caller
+ * read. `confirm_evaluation` confirms the publication of every item of the
+ * request, as on the publication of one item: it goes only with the action
+ * `publish`, and with any other it is refused, whatever its value.
+ */
+export const faqBulkSchema = z
+  .strictObject({
+    action: z.enum(FAQ_BULK_ACTIONS),
+    items: z
+      .array(z.strictObject({ item_id: z.string().uuid(), base_revision: baseRevisionField }))
+      .min(1)
+      .max(FAQ_BULK_MAX)
+      .refine((items) => new Set(items.map((i) => i.item_id.toLowerCase())).size === items.length, {
+        message: "must not repeat an item_id",
+      }),
+    confirm_evaluation: z.boolean().optional(),
+  })
+  .refine((body) => body.confirm_evaluation === undefined || body.action === "publish", {
+    path: ["confirm_evaluation"],
+    message: "only with the action publish",
+  });
 export type FaqBulkRequest = z.infer<typeof faqBulkSchema>;
 
 /**
@@ -204,6 +297,120 @@ export type FaqAiSuggestAnswerRequest = z.infer<typeof faqAiSuggestAnswerSchema>
  */
 export const faqAiValidateSchema = z.strictObject({});
 export type FaqAiValidateRequest = z.infer<typeof faqAiValidateSchema>;
+
+const expectedTextField = text(FAQ_EXPECTED_TEXT_MAX);
+
+/**
+ * A new test question of the evaluation, in one of three formats by what it
+ * expects of the AI: the answer of an item (`item`, with the item), a text a
+ * person wrote (`text`, with the text; the item it is about is optional), or
+ * the customer handed to a person (`handoff`, with neither). Each format is
+ * strict: a field the expectation does not take is refused as any unknown
+ * key.
+ */
+export const faqEvaluationQuestionCreateSchema = z.discriminatedUnion("expectation", [
+  z.strictObject({
+    text: questionField,
+    expectation: z.literal("item"),
+    item_id: z.string().uuid(),
+  }),
+  z.strictObject({
+    text: questionField,
+    expectation: z.literal("text"),
+    expected_text: expectedTextField,
+    item_id: z.string().uuid().optional(),
+  }),
+  z.strictObject({
+    text: questionField,
+    expectation: z.literal("handoff"),
+  }),
+]);
+export type FaqEvaluationQuestionInput = z.infer<typeof faqEvaluationQuestionCreateSchema>;
+
+const QUESTION_PATCH_FIELDS = [
+  "text",
+  "expectation",
+  "item_id",
+  "expected_text",
+  "active",
+] as const;
+
+/**
+ * A change to a test question: at least one field. A question has no
+ * revision, so the body carries no `base_revision`. `item_id: null` and
+ * `expected_text: null` clear the field. The question that results must be a
+ * valid one as a whole: the service judges it, against the question as it is
+ * stored.
+ */
+export const faqEvaluationQuestionPatchSchema = z
+  .strictObject({
+    text: questionField.optional(),
+    expectation: z.enum(EVALUATION_EXPECTATIONS).optional(),
+    item_id: z.string().uuid().nullable().optional(),
+    expected_text: expectedTextField.nullable().optional(),
+    active: z.boolean().optional(),
+  })
+  .refine((body) => QUESTION_PATCH_FIELDS.some((field) => body[field] !== undefined), {
+    message: "at least one field to change",
+  });
+export type FaqEvaluationQuestionPatch = z.infer<typeof faqEvaluationQuestionPatchSchema>;
+
+/** A yes or no of a query string, or the value it was already read as. */
+const booleanParam = z.union([
+  z.boolean(),
+  z.enum(["true", "false"]).transform((value) => value === "true"),
+]);
+
+/**
+ * The filters of the list of test questions. Not strict: `page` and
+ * `per_page` sit next to them. `result` filters by the last result of a
+ * question: it passed, it failed, or it was never measured.
+ */
+export const faqEvaluationQuestionListQuerySchema = z.object({
+  active: booleanParam.optional(),
+  origin: z.enum(EVALUATION_ORIGINS).optional(),
+  item_id: z.string().uuid().optional(),
+  result: z.enum(EVALUATION_RESULT_FILTERS).optional(),
+  q: text(FAQ_QUERY_MAX).optional(),
+});
+export type FaqEvaluationQuestionListFilters = z.output<
+  typeof faqEvaluationQuestionListQuerySchema
+>;
+
+/**
+ * The body of a request to generate test questions: no field. What is asked
+ * for is decided by the server, from what the organization has.
+ */
+export const faqEvaluationGenerateSchema = z.strictObject({});
+export type FaqEvaluationGenerateRequest = z.infer<typeof faqEvaluationGenerateSchema>;
+
+/**
+ * The body of a request for an evaluation round: no field. A round asks
+ * every test question in use, against what is published. The same on both
+ * mounts: a staff member gives no `reason` here, and one is refused as any
+ * unknown key.
+ */
+export const faqEvaluationRunRequestSchema = z.strictObject({});
+export type FaqEvaluationRunRequest = z.infer<typeof faqEvaluationRunRequestSchema>;
+
+/**
+ * The filter of the list of rounds. Not strict: `page` and `per_page` sit
+ * next to it.
+ */
+export const faqEvaluationRunListQuerySchema = z.object({
+  mode: z.enum(EVALUATION_MODES).optional(),
+});
+export type FaqEvaluationRunListFilters = z.output<typeof faqEvaluationRunListQuerySchema>;
+
+/**
+ * What the read of one round takes from the query. `changed`: only the
+ * questions the round evaluated whose result is not what it was before;
+ * every question of the round when it is left out or `false`.
+ */
+export const faqEvaluationRunQuerySchema = z.object({
+  changed: booleanParam.optional(),
+});
+export type FaqEvaluationRunQuery = z.output<typeof faqEvaluationRunQuerySchema>;
 
 /**
  * Parses `value`, or throws `INVALID_INPUT` naming the first field at fault
@@ -246,6 +453,27 @@ export const FaqVersionValidationSchema = z.strictObject({
 });
 export type FaqVersionValidation = z.infer<typeof FaqVersionValidationSchema>;
 
+/**
+ * The evaluation of the change a version is, as the version shows it: where
+ * it stands (`running` while its round is on its way, `done`, `failed`, or
+ * `skipped` when no round was made), why none was made (`skip`), the round,
+ * the code of the round's request when it failed, and the totals of the
+ * round, null unless it is `done`. Counts and codes: never a text.
+ */
+export const FaqVersionEvaluationSchema = z.strictObject({
+  state: z.enum(VERSION_EVALUATION_STATES),
+  skip: z.enum(EVALUATION_SKIPS).nullable(),
+  run_id: z.string().uuid().nullable(),
+  error_code: z.enum(AI_ERRORS).nullable(),
+  evaluated_count: z.number().int().nullable(),
+  passed_before: z.number().int().nullable(),
+  measured_before: z.number().int().nullable(),
+  passed_after: z.number().int().nullable(),
+  measured_after: z.number().int().nullable(),
+  worsened_count: z.number().int().nullable(),
+});
+export type FaqVersionEvaluationShown = z.infer<typeof FaqVersionEvaluationSchema>;
+
 export const FaqVersionSchema = z.strictObject({
   id: z.string().uuid(),
   number: z.number().int(),
@@ -262,6 +490,8 @@ export const FaqVersionSchema = z.strictObject({
   published_at: isoDate.nullable(),
   /** Null when the version was never validated, or was saved since. */
   validation: FaqVersionValidationSchema.nullable(),
+  /** Null when the version has neither a round nor a reason no round was made. */
+  evaluation: FaqVersionEvaluationSchema.nullable(),
 });
 export type FaqVersion = z.infer<typeof FaqVersionSchema>;
 
@@ -278,6 +508,17 @@ export const FaqItemIndexSchema = z.strictObject({
 });
 export type FaqItemIndex = z.infer<typeof FaqItemIndexSchema>;
 
+/**
+ * How far an item can be trusted to be answered well: of the test questions
+ * in use that refer to it and have a last result (`measured`), how many
+ * passed, and the two as a rate from 0 to 1, rounded to four decimal places.
+ */
+export const FaqItemConfidenceSchema = z.strictObject({
+  passed: z.number().int(),
+  measured: z.number().int(),
+  rate: z.number(),
+});
+
 export const FaqItemSchema = z.strictObject({
   id: z.string().uuid(),
   organization_id: z.string().uuid(),
@@ -293,6 +534,8 @@ export const FaqItemSchema = z.strictObject({
   /** How many times customers asked what the item asks, and when last. */
   asked_count: z.number().int(),
   last_asked_at: isoDate.nullable(),
+  /** Null for an archived item, one with nothing published, and one no question measured. */
+  confidence: FaqItemConfidenceSchema.nullable(),
   archived_at: isoDate.nullable(),
   created_at: isoDate,
   updated_at: isoDate,
@@ -314,6 +557,8 @@ export const FaqItemSummarySchema = z.strictObject({
   index_state: z.enum(INDEX_STATES),
   asked_count: z.number().int(),
   last_asked_at: isoDate.nullable(),
+  /** As on the item: null when there is none to show. */
+  confidence: FaqItemConfidenceSchema.nullable(),
 });
 export type FaqItemSummary = z.infer<typeof FaqItemSummarySchema>;
 
@@ -334,6 +579,37 @@ export type FaqVersionList = z.infer<typeof FaqVersionListSchema>;
 export const FaqCategoriesSchema = z.strictObject({ categories: z.array(z.string()) });
 export type FaqCategories = z.infer<typeof FaqCategoriesSchema>;
 
+/** The full round that was done most recently: when, and what it added up to. */
+export const FaqEvaluationLastFullRunSchema = z.strictObject({
+  id: z.string().uuid(),
+  completed_at: isoDate,
+  passed: z.number().int(),
+  measured: z.number().int(),
+});
+
+/**
+ * The evaluation, in the summary: how many test questions are in use, and
+ * the least and the most an evaluation takes; of the ones in use, how many
+ * have a last result (`measured`) and how many of those passed; whether
+ * those last results are of what is published now (`results_current`, null
+ * while no round's results are held) and the round they are of; the full
+ * round that was done most recently; and what is on its way, a full round
+ * and a generation of test questions.
+ */
+export const FaqEvaluationSummarySchema = z.strictObject({
+  active_questions: z.number().int(),
+  min_questions: z.number().int(),
+  max_questions: z.number().int(),
+  measured: z.number().int(),
+  passed: z.number().int(),
+  results_current: z.boolean().nullable(),
+  results_run_id: z.string().uuid().nullable(),
+  last_full_run: FaqEvaluationLastFullRunSchema.nullable(),
+  queued_full_run_id: z.string().uuid().nullable(),
+  queued_generation_id: z.string().uuid().nullable(),
+});
+export type FaqEvaluationSummary = z.infer<typeof FaqEvaluationSummarySchema>;
+
 export const FaqSummarySchema = z.strictObject({
   draft: z.number().int(),
   in_review: z.number().int(),
@@ -348,8 +624,14 @@ export const FaqSummarySchema = z.strictObject({
   usage_candidates: z.number().int(),
   /** Items whose published version was validated with nothing to point out. */
   validated: z.number().int(),
+  evaluation: FaqEvaluationSummarySchema,
 });
 export type FaqSummary = z.infer<typeof FaqSummarySchema>;
+
+/** What the summary is built from: the counts of the items, and the evaluation's. */
+export interface FaqSummaryView extends FaqSummaryCounts {
+  evaluation: FaqEvaluationSummary;
+}
 
 /** What a resync of the whole organization did. */
 export const FaqResyncAllResultSchema = z.strictObject({
@@ -385,6 +667,21 @@ export const FaqAiValidateResultSchema = z.strictObject({
 export type FaqAiValidateResult = z.infer<typeof FaqAiValidateResultSchema>;
 
 /**
+ * What a generation of test questions produced, as counts: how many
+ * questions the result brought (`written`), how many of them entered the
+ * organization's set (`inserted`) and how many did not (`skipped`: the text
+ * already existed, the item is no longer the organization's, or the set was
+ * full), and how many the harness itself left out (`dropped`). Never a text.
+ */
+export const FaqAiGenerateQuestionsResultSchema = z.strictObject({
+  written: z.number().int(),
+  inserted: z.number().int(),
+  skipped: z.number().int(),
+  dropped: z.number().int(),
+});
+export type FaqAiGenerateQuestionsResult = z.infer<typeof FaqAiGenerateQuestionsResultSchema>;
+
+/**
  * A request that calls a language model, as an answer shows it: where it
  * stands, what it is about, and, once it ended, what it produced or why it
  * failed. Never who asked, and never the text the request was about.
@@ -396,7 +693,13 @@ export const FaqAiRequestSchema = z.strictObject({
   item_id: z.string().uuid().nullable(),
   version_id: z.string().uuid().nullable(),
   /** The result of the kind; null unless `state` is `done`. */
-  result: z.union([FaqAiSuggestAnswerResultSchema, FaqAiValidateResultSchema]).nullable(),
+  result: z
+    .union([
+      FaqAiSuggestAnswerResultSchema,
+      FaqAiValidateResultSchema,
+      FaqAiGenerateQuestionsResultSchema,
+    ])
+    .nullable(),
   /** Null unless `state` is `failed`. */
   error_code: z.enum(AI_ERRORS).nullable(),
   /** Null when no model was called, or not yet. */
@@ -406,6 +709,133 @@ export const FaqAiRequestSchema = z.strictObject({
   finished_at: isoDate.nullable(),
 });
 export type FaqAiRequest = z.infer<typeof FaqAiRequestSchema>;
+
+/** The last result of a test question: whether it passed, what the AI did, when, and in which round. */
+export const FaqEvaluationLastResultSchema = z.strictObject({
+  passed: z.boolean(),
+  outcome: z.enum(EVALUATION_OUTCOMES),
+  evaluated_at: isoDate,
+  run_id: z.string().uuid(),
+});
+export type FaqEvaluationLastResult = z.infer<typeof FaqEvaluationLastResultSchema>;
+
+/**
+ * A test question of the evaluation, as an answer shows it. `item_question`
+ * is the question of the item it refers to, as it is now, for display.
+ * `expects_now` is what a round over what is published would expect of it
+ * today (`questionExpects`): it is computed, never stored.
+ */
+export const FaqEvaluationQuestionSchema = z.strictObject({
+  id: z.string().uuid(),
+  text: z.string(),
+  expectation: z.enum(EVALUATION_EXPECTATIONS),
+  item_id: z.string().uuid().nullable(),
+  item_question: z.string().nullable(),
+  expected_text: z.string().nullable(),
+  origin: z.enum(EVALUATION_ORIGINS),
+  active: z.boolean(),
+  expects_now: z.enum(EVALUATION_EXPECTS),
+  /** Null when the question was never measured. */
+  last_result: FaqEvaluationLastResultSchema.nullable(),
+  created_at: isoDate,
+  updated_at: isoDate,
+});
+export type FaqEvaluationQuestion = z.infer<typeof FaqEvaluationQuestionSchema>;
+
+export const FaqEvaluationQuestionPageSchema = z.strictObject({
+  data: z.array(FaqEvaluationQuestionSchema),
+  pagination: z.strictObject({
+    page: z.number().int(),
+    per_page: z.number().int(),
+    total: z.number().int(),
+    total_pages: z.number().int(),
+  }),
+});
+export type FaqEvaluationQuestionPage = z.infer<typeof FaqEvaluationQuestionPageSchema>;
+
+/**
+ * An evaluation round, as an answer shows it. `state`, `error`,
+ * `requested_by`, `usage`, `deadline_at` and `finished_at` are of the
+ * request the round is. `content_current`: nothing the organization has
+ * published changed since the round was asked for. The totals and the names
+ * of the profile and the models are null until the result is applied. Never
+ * a text: the answers and the judge's sentences are in the round's results.
+ */
+export const FaqEvaluationRunSchema = z.strictObject({
+  id: z.string().uuid(),
+  organization_id: z.string().uuid(),
+  mode: z.enum(EVALUATION_MODES),
+  trigger: z.enum(EVALUATION_TRIGGERS),
+  state: z.enum(AI_STATES),
+  /** Why the round failed; null unless `state` is `failed`. */
+  error_code: z.enum(AI_ERRORS).nullable(),
+  requested_by: z.strictObject({ type: FaqAuthorTypeSchema, id: z.string().uuid().nullable() }),
+  content_version: z.number().int(),
+  content_current: z.boolean(),
+  question_count: z.number().int(),
+  evaluated_count: z.number().int().nullable(),
+  passed_before: z.number().int().nullable(),
+  measured_before: z.number().int().nullable(),
+  passed_after: z.number().int().nullable(),
+  measured_after: z.number().int().nullable(),
+  worsened_count: z.number().int().nullable(),
+  profile: z.string().nullable(),
+  answer_model: z.string().nullable(),
+  judge_model: z.string().nullable(),
+  /** Null when no model was called, or not yet. */
+  usage: FaqAiUsageSchema.nullable(),
+  created_at: isoDate,
+  deadline_at: isoDate,
+  finished_at: isoDate.nullable(),
+});
+export type FaqEvaluationRun = z.infer<typeof FaqEvaluationRunSchema>;
+
+export const FaqEvaluationRunPageSchema = z.strictObject({
+  data: z.array(FaqEvaluationRunSchema),
+  pagination: z.strictObject({
+    page: z.number().int(),
+    per_page: z.number().int(),
+    total: z.number().int(),
+    total_pages: z.number().int(),
+  }),
+});
+export type FaqEvaluationRunPage = z.infer<typeof FaqEvaluationRunPageSchema>;
+
+/**
+ * What a round measured of one question: the question as it is now, what the
+ * round expected of it, whether it passed before the round, and what the
+ * result said. `answer` is what the AI answered and `reason` the sentence of
+ * the judge: the organization's content.
+ */
+export const FaqEvaluationResultSchema = z.strictObject({
+  question_id: z.string().uuid(),
+  question: z.strictObject({
+    text: z.string(),
+    expectation: z.enum(EVALUATION_EXPECTATIONS),
+    item_id: z.string().uuid().nullable(),
+    active: z.boolean(),
+  }),
+  expect: z.enum(EVALUATION_EXPECTS),
+  passed_before: z.boolean().nullable(),
+  evaluated: z.boolean(),
+  outcome: z.enum(EVALUATION_OUTCOMES).nullable(),
+  handoff_cause: z.enum(EVALUATION_HANDOFF_CAUSES).nullable(),
+  passed: z.boolean().nullable(),
+  judged: z.boolean(),
+  reason: z.string().nullable(),
+  answer: z.string().nullable(),
+  retrieved_item_ids: z.array(z.string().uuid()),
+  reference_retrieved: z.boolean().nullable(),
+  best_score: z.number().nullable(),
+});
+export type FaqEvaluationResult = z.infer<typeof FaqEvaluationResultSchema>;
+
+/** One round with its results: empty until the round is `done`. */
+export const FaqEvaluationRunDetailSchema = z.strictObject({
+  run: FaqEvaluationRunSchema,
+  results: z.array(FaqEvaluationResultSchema),
+});
+export type FaqEvaluationRunDetail = z.infer<typeof FaqEvaluationRunDetailSchema>;
 
 export const FaqImportResultSchema = z.strictObject({
   created: z.number().int().min(0),
@@ -422,6 +852,25 @@ export const FaqImportResultSchema = z.strictObject({
 });
 export type FaqImportResult = z.infer<typeof FaqImportResultSchema>;
 
+/**
+ * What a publication asks to be confirmed: the details of
+ * `FAQ_EVALUATION_CONFIRMATION_REQUIRED`, and what a bulk publish says of an
+ * item it refused with that code. `state`: the round of the change is still
+ * on its way (`running`), ended with no result (`failed`), shows a question
+ * that got worse (`worse`), or never ran (`missing`). Ids and counts: never
+ * a text.
+ */
+export const FaqEvaluationConfirmationSchema = z.strictObject({
+  state: z.enum(PUBLISH_GATE_STATES),
+  /** The round of the change; null when it has none. */
+  run_id: z.string().uuid().nullable(),
+  /** The questions that passed before the round and fail in it; 0 unless `worse`. */
+  worsened_count: z.number().int(),
+  /** Those questions, at most fifty; empty unless `worse`. */
+  question_ids: z.array(z.string().uuid()),
+});
+export type FaqEvaluationConfirmation = z.infer<typeof FaqEvaluationConfirmationSchema>;
+
 export const FaqBulkResultSchema = z.strictObject({
   results: z.array(
     z.strictObject({
@@ -429,6 +878,8 @@ export const FaqBulkResultSchema = z.strictObject({
       ok: z.boolean(),
       error_code: z.string().nullable(),
       revision: z.number().int().nullable(),
+      /** Null but for an item refused with `FAQ_EVALUATION_CONFIRMATION_REQUIRED`. */
+      evaluation: FaqEvaluationConfirmationSchema.nullable(),
     }),
   ),
 });
@@ -498,7 +949,25 @@ function validationOf(row: FaqVersionRow): unknown {
   };
 }
 
-export function toFaqVersion(row: FaqVersionRow): FaqVersion {
+/** What a version shows of its evaluation, with only its declared keys; null when there is none. */
+function versionEvaluationOf(row: FaqVersionView): unknown {
+  const shown = versionEvaluation({ skip: row.evaluation_skip, round: row.evaluation_run });
+  if (shown === null) return null;
+  return {
+    state: shown.state,
+    skip: shown.skip,
+    run_id: shown.run_id,
+    error_code: shown.error_code,
+    evaluated_count: shown.evaluated_count,
+    passed_before: shown.passed_before,
+    measured_before: shown.measured_before,
+    passed_after: shown.passed_after,
+    measured_after: shown.measured_after,
+    worsened_count: shown.worsened_count,
+  };
+}
+
+export function toFaqVersion(row: FaqVersionView): FaqVersion {
   return parseOrFault(
     FaqVersionSchema,
     {
@@ -516,6 +985,7 @@ export function toFaqVersion(row: FaqVersionRow): FaqVersion {
       submitted_at: iso(row.submitted_at),
       published_at: iso(row.published_at),
       validation: validationOf(row),
+      evaluation: versionEvaluationOf(row),
     },
     "version",
   );
@@ -547,8 +1017,20 @@ function aiResultOf(row: FaqAiRequestRow): unknown {
         },
         "validation",
       );
+    case "generate_questions":
+      return parseOrFault(
+        FaqAiGenerateQuestionsResultSchema,
+        {
+          written: stored["written"],
+          inserted: stored["inserted"],
+          skipped: stored["skipped"],
+          dropped: stored["dropped"],
+        },
+        "generation",
+      );
     default:
-      // A kind no answer shows: a triage, which the system opens.
+      // A kind no answer shows as a request: a triage, which the system
+      // opens, and an evaluation round, which is read as a round.
       throw errors.internal("faq: unexpected ai request shape");
   }
 }
@@ -582,6 +1064,13 @@ export function toFaqAiRequest(row: FaqAiRequestRow): FaqAiRequest {
   );
 }
 
+/** The confidence an answer shows, with only its three declared keys. */
+function confidenceOf(confidence: FaqItemConfidence | null): unknown {
+  return confidence === null
+    ? null
+    : { passed: confidence.passed, measured: confidence.measured, rate: confidence.rate };
+}
+
 export function toFaqItem(view: FaqItemView): FaqItem {
   const state = faqItemStateOf(view);
   const { status, has_pending_change, pending_state } = itemStatus(state);
@@ -606,6 +1095,14 @@ export function toFaqItem(view: FaqItemView): FaqItem {
       },
       asked_count: view.item.asked_count,
       last_asked_at: iso(view.item.last_asked_at),
+      confidence: confidenceOf(
+        itemConfidence({
+          archived: state.archived,
+          published: state.published !== null,
+          measured: view.evaluation.measured,
+          passed: view.evaluation.passed,
+        }),
+      ),
       archived_at: iso(view.item.archived_at),
       created_at: iso(view.item.created_at),
       updated_at: iso(view.item.updated_at),
@@ -632,6 +1129,15 @@ export function toFaqItemSummary(row: FaqItemSummaryRow): FaqItemSummary {
       index_state: row.index_state,
       asked_count: row.asked_count,
       last_asked_at: iso(row.last_asked_at),
+      // A line shows `published` only for an item that is not archived and has a published version.
+      confidence: confidenceOf(
+        itemConfidence({
+          archived: row.status === "archived",
+          published: row.status === "published",
+          measured: row.evaluation.measured,
+          passed: row.evaluation.passed,
+        }),
+      ),
     },
     "item summary",
   );
@@ -650,7 +1156,7 @@ export function toFaqItemPage(
   );
 }
 
-export function toFaqVersionList(rows: readonly FaqVersionRow[]): FaqVersionList {
+export function toFaqVersionList(rows: readonly FaqVersionView[]): FaqVersionList {
   return { versions: rows.map(toFaqVersion) };
 }
 
@@ -681,12 +1187,32 @@ export function toFaqImportResult(result: {
   );
 }
 
+/**
+ * What a refused publication asks to be confirmed, from the details of its
+ * refusal (`FAQ_EVALUATION_CONFIRMATION_REQUIRED`), with only its declared
+ * keys. Details of another shape are a server fault.
+ */
+export function toFaqPublishRefusal(details: unknown): FaqPublishRefusal {
+  const said = objectOf(details);
+  return parseOrFault(
+    FaqEvaluationConfirmationSchema,
+    {
+      state: said["state"],
+      run_id: said["run_id"],
+      worsened_count: said["worsened_count"],
+      question_ids: said["question_ids"],
+    },
+    "publication refusal",
+  );
+}
+
 export function toFaqBulkResult(result: {
   results: ReadonlyArray<{
     item_id: string;
     ok: boolean;
     error_code: string | null;
     revision: number | null;
+    evaluation: FaqPublishRefusal | null;
   }>;
 }): FaqBulkResult {
   return parseOrFault(
@@ -697,13 +1223,27 @@ export function toFaqBulkResult(result: {
         ok: r.ok,
         error_code: r.error_code,
         revision: r.revision,
+        evaluation: r.evaluation === null ? null : toFaqPublishRefusal(r.evaluation),
       })),
     },
     "bulk result",
   );
 }
 
-export function toFaqSummary(counts: FaqSummaryCounts): FaqSummary {
+/** The last full round as the summary shows it, with only its declared keys; null when there is none. */
+function lastFullRunOf(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  const run = objectOf(value);
+  return {
+    id: run["id"],
+    completed_at: iso(run["completed_at"] as Date | string | null),
+    passed: run["passed"],
+    measured: run["measured"],
+  };
+}
+
+export function toFaqSummary(counts: FaqSummaryView): FaqSummary {
+  const evaluation = objectOf(counts.evaluation);
   return parseOrFault(
     FaqSummarySchema,
     {
@@ -718,8 +1258,166 @@ export function toFaqSummary(counts: FaqSummaryCounts): FaqSummary {
       unanswered_waiting: counts.unanswered_waiting,
       usage_candidates: counts.usage_candidates,
       validated: counts.validated,
+      evaluation: {
+        active_questions: evaluation["active_questions"],
+        min_questions: evaluation["min_questions"],
+        max_questions: evaluation["max_questions"],
+        measured: evaluation["measured"],
+        passed: evaluation["passed"],
+        results_current: evaluation["results_current"],
+        results_run_id: evaluation["results_run_id"],
+        last_full_run: lastFullRunOf(evaluation["last_full_run"]),
+        queued_full_run_id: evaluation["queued_full_run_id"],
+        queued_generation_id: evaluation["queued_generation_id"],
+      },
     },
     "summary",
+  );
+}
+
+/**
+ * The item a test question refers to, in the state that is published: what a
+ * round over what is published evaluates. Null when the question refers to
+ * no item.
+ */
+export function faqEvaluatedItemOf(row: FaqEvaluationQuestionRow): FaqEvaluatedItem | null {
+  return row.item === null ? null : { archived: row.item.archived, version: row.item.published };
+}
+
+export function toFaqEvaluationQuestion(row: FaqEvaluationQuestionRow): FaqEvaluationQuestion {
+  return parseOrFault(
+    FaqEvaluationQuestionSchema,
+    {
+      id: row.id,
+      text: row.text,
+      expectation: row.expectation,
+      item_id: row.item_id,
+      item_question: row.item === null ? null : row.item.question,
+      expected_text: row.expected_text,
+      origin: row.origin,
+      active: row.active,
+      expects_now: questionExpects(row, faqEvaluatedItemOf(row)).expect,
+      // Whether it passed and when it was measured come together.
+      last_result:
+        row.last_passed === null
+          ? null
+          : {
+              passed: row.last_passed,
+              outcome: row.last_outcome,
+              evaluated_at: iso(row.last_evaluated_at),
+              run_id: row.last_run_id,
+            },
+      created_at: iso(row.created_at),
+      updated_at: iso(row.updated_at),
+    },
+    "evaluation question",
+  );
+}
+
+export function toFaqEvaluationQuestionPage(
+  rows: readonly FaqEvaluationQuestionRow[],
+  page: number,
+  perPage: number,
+  total: number,
+): FaqEvaluationQuestionPage {
+  return parseOrFault(
+    FaqEvaluationQuestionPageSchema,
+    paginated(rows.map(toFaqEvaluationQuestion), page, perPage, total),
+    "evaluation question page",
+  );
+}
+
+/** A round as an answer shows it: the declared keys of the round and of its request. */
+function evaluationRunOf(row: FaqEvaluationRunRow): unknown {
+  return {
+    id: row.id,
+    organization_id: row.organization_id,
+    mode: row.mode,
+    trigger: row.trigger,
+    state: row.state,
+    error_code: row.state === "failed" ? row.error_code : null,
+    requested_by: { type: row.requested_by_type, id: row.requested_by_id },
+    content_version: row.content_version,
+    content_current: row.content_version === row.current_content_version,
+    question_count: row.question_count,
+    evaluated_count: row.evaluated_count,
+    passed_before: row.passed_before,
+    measured_before: row.measured_before,
+    passed_after: row.passed_after,
+    measured_after: row.measured_after,
+    worsened_count: row.worsened_count,
+    profile: row.profile,
+    answer_model: row.answer_model,
+    judge_model: row.judge_model,
+    // The four come together: a result with usage names its model.
+    usage:
+      row.model === null
+        ? null
+        : {
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cost_usd_micros: row.cost_usd_micros,
+            model: row.model,
+          },
+    created_at: iso(row.created_at),
+    deadline_at: iso(row.deadline_at),
+    finished_at: iso(row.finished_at),
+  };
+}
+
+export function toFaqEvaluationRun(row: FaqEvaluationRunRow): FaqEvaluationRun {
+  return parseOrFault(FaqEvaluationRunSchema, evaluationRunOf(row), "evaluation run");
+}
+
+export function toFaqEvaluationRunPage(
+  rows: readonly FaqEvaluationRunRow[],
+  page: number,
+  perPage: number,
+  total: number,
+): FaqEvaluationRunPage {
+  return parseOrFault(
+    FaqEvaluationRunPageSchema,
+    paginated(rows.map(evaluationRunOf), page, perPage, total),
+    "evaluation run page",
+  );
+}
+
+/**
+ * What a round measured of one question. A row the result did not fill reads
+ * as not evaluated and not judged.
+ */
+function evaluationResultOf(row: FaqEvaluationResultRow): unknown {
+  return {
+    question_id: row.question_id,
+    question: {
+      text: row.question.text,
+      expectation: row.question.expectation,
+      item_id: row.question.item_id,
+      active: row.question.active,
+    },
+    expect: row.expect,
+    passed_before: row.passed_before,
+    evaluated: row.evaluated ?? false,
+    outcome: row.outcome,
+    handoff_cause: row.handoff_cause,
+    passed: row.passed,
+    judged: row.judged ?? false,
+    reason: row.reason,
+    answer: row.answer,
+    retrieved_item_ids: [...row.retrieved_item_ids],
+    reference_retrieved: row.reference_retrieved,
+    best_score: row.best_score,
+  };
+}
+
+export function toFaqEvaluationRunDetail(detail: {
+  run: FaqEvaluationRunRow;
+  results: readonly FaqEvaluationResultRow[];
+}): FaqEvaluationRunDetail {
+  return parseOrFault(
+    FaqEvaluationRunDetailSchema,
+    { run: evaluationRunOf(detail.run), results: detail.results.map(evaluationResultOf) },
+    "evaluation run detail",
   );
 }
 

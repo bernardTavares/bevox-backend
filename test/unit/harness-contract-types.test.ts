@@ -31,9 +31,23 @@ import {
   TracesCallbackSchema,
   type TracesCallbackAnswer,
 } from "@/integration/harness-callbacks.schema.js";
+import type { DispatchPayload } from "@/integration/harness-dispatch.schema.js";
 import { HarnessHeartbeatSchema } from "@/integration/harness-heartbeat.js";
 import {
+  type AiEvaluateChange,
+  type AiEvaluatePayload,
+  type AiEvaluateQuestion,
+  type AiEvaluateResult,
+  type AiEvaluateResultEntry,
+  type AiGeneratedQuestion,
+  type AiGenerateQuestionsPayload,
+  type AiGenerateQuestionsResult,
   type KNOWLEDGE_AI_REQUEST_KINDS,
+  type KNOWLEDGE_BATCH_REQUEST_KINDS,
+  type KNOWLEDGE_EVALUATE_EXPECTATIONS,
+  type KNOWLEDGE_EVALUATE_HANDOFF_CAUSES,
+  type KNOWLEDGE_EVALUATE_MODES,
+  type KNOWLEDGE_EVALUATE_OUTCOMES,
   type KNOWLEDGE_FINDING_TYPES,
   type KNOWLEDGE_INDEX_ERROR_CODES,
   type KNOWLEDGE_INDEX_REQUEST_KINDS,
@@ -42,12 +56,25 @@ import {
   type KNOWLEDGE_TRIAGE_OUTCOMES,
   type KNOWLEDGE_VALIDATE_VERDICTS,
   type KnowledgeAiRequestKind,
+  type KnowledgeBatchRequestKind,
+  type KnowledgeEvaluateExpectation,
+  type KnowledgeEvaluateHandoffCause,
+  type KnowledgeEvaluateMode,
+  type KnowledgeEvaluateOutcome,
   type KnowledgeIndexErrorCode,
   type KnowledgeIndexRequestKind,
   type KnowledgeRequestKind,
   type KnowledgeResultErrorCode,
   type KnowledgeResultStatus,
   type KnowledgeUsage,
+  aiEvaluateChangeSchema,
+  aiEvaluatePayloadSchema,
+  aiEvaluateQuestionSchema,
+  aiEvaluateResultEntrySchema,
+  aiEvaluateResultSchema,
+  aiGeneratedQuestionSchema,
+  aiGenerateQuestionsPayloadSchema,
+  aiGenerateQuestionsResultSchema,
   aiSuggestAnswerPayloadSchema,
   aiSuggestAnswerResultSchema,
   aiTriagePayloadSchema,
@@ -251,7 +278,8 @@ describe("harness contract: /complete", () => {
   });
 });
 
-// --- Knowledge queues (harness contract 1.3.0, model tasks since 1.4.0) --------
+// --- Knowledge queues (harness contract 1.3.0, model tasks since 1.4.0, ------
+// --- test questions and evaluation rounds since 1.5.0) -----------------------
 
 type ContractRequest = components["schemas"]["KnowledgeRequest"];
 type ContractUpsert = components["schemas"]["KnowledgeIndexUpsertPayload"];
@@ -265,6 +293,20 @@ type ContractSuggestResult = components["schemas"]["KnowledgeAiSuggestAnswerResu
 type ContractValidateResult = components["schemas"]["KnowledgeAiValidateResult"];
 type ContractTriageResult = components["schemas"]["KnowledgeAiTriageResult"];
 type ContractUsage = components["schemas"]["KnowledgeUsage"];
+// The contract says in an `anyOf` that a generation asks for something (an
+// item, or a question outside the base). The generator writes that as two
+// more members of the type, which are not payloads of their own: the payload
+// is the member that has the three fields. What the `anyOf` says is checked
+// at run time, below.
+type ContractGeneratePayload = Extract<
+  components["schemas"]["KnowledgeAiGenerateQuestionsPayload"],
+  { locale: string }
+>;
+type ContractEvaluatePayload = components["schemas"]["KnowledgeAiEvaluatePayload"];
+type ContractEvaluateQuestion = components["schemas"]["KnowledgeAiEvaluateQuestion"];
+type ContractGenerateResult = components["schemas"]["KnowledgeAiGenerateQuestionsResult"];
+type ContractEvaluateResult = components["schemas"]["KnowledgeAiEvaluateResult"];
+type ContractAgentConfig = components["schemas"]["AgentConfig"];
 type BackendSuggestResult = z.infer<typeof aiSuggestAnswerResultSchema>;
 type BackendValidateResult = z.infer<typeof aiValidateResultSchema>;
 type BackendTriageResult = z.infer<typeof aiTriageResultSchema>;
@@ -290,13 +332,33 @@ export type KnowledgeQueueAssertions = [
   Expect<Equal<ContractRequest["organization_id"], BackendRequest["organization_id"]>>,
   Expect<Equal<ContractRequest["kind"], BackendRequest["kind"]>>,
   Expect<Equal<ContractRequest["kind"], KnowledgeRequestKind>>,
-  Expect<Equal<ContractRequest["payload"], BackendRequest["payload"]>>,
+  // The payload of a request is one of eight, and each of the eight is
+  // compared with its mirror: the three here, the three of a model below
+  // (`KnowledgeAiAssertions`) and the two long ones after them
+  // (`KnowledgeBatchAssertions`). A ninth payload in the contract fails here.
+  Expect<
+    Equal<
+      ContractRequest["payload"],
+      | ContractUpsert
+      | ContractDelete
+      | ContractReconcile
+      | ContractSuggestPayload
+      | ContractValidatePayload
+      | ContractTriagePayload
+      | components["schemas"]["KnowledgeAiGenerateQuestionsPayload"]
+      | ContractEvaluatePayload
+    >
+  >,
   // Each kind carries its own payload.
   Expect<Equal<BackendRequestOf<"index.upsert">["payload"], ContractUpsert>>,
   Expect<Equal<BackendRequestOf<"index.delete">["payload"], ContractDelete>>,
   Expect<Equal<BackendRequestOf<"index.reconcile">["payload"], ContractReconcile>>,
-  // Every request the backend builds is a request of the contract.
-  Expect<BackendRequest extends ContractRequest ? true : false>,
+  // Every request the backend builds is a request of the contract. An
+  // `ai.evaluate` is the exception to the letter: its `agent_config` is read
+  // with the schema of the dispatch, whose type does not spell out the
+  // profiles (they are checked at run time). It is compared piece by piece
+  // in `KnowledgeBatchAssertions`.
+  Expect<Exclude<BackendRequest, { kind: "ai.evaluate" }> extends ContractRequest ? true : false>,
   // The result: the same statuses, the same kinds, the same ids.
   Expect<Equal<ContractResult["status"], BackendResult["status"]>>,
   Expect<Equal<ContractResult["status"], KnowledgeResultStatus>>,
@@ -332,11 +394,17 @@ type ContractFinding = ContractValidateResult["findings"][number];
 // two queues, what each one carries and answers, what a model consumed, and
 // two more reasons to fail.
 export type KnowledgeAiAssertions = [
-  // The six kinds are the three of the search copy and the three of a model.
+  // The kinds are the three of the search copy and the ones of a model: the
+  // three short ones and, since 1.5.0, the two long ones of the batch queue.
   Expect<Equal<KnowledgeIndexRequestKind, (typeof KNOWLEDGE_INDEX_REQUEST_KINDS)[number]>>,
   Expect<Equal<KnowledgeAiRequestKind, (typeof KNOWLEDGE_AI_REQUEST_KINDS)[number]>>,
   Expect<Equal<ContractRequest["kind"], KnowledgeIndexRequestKind | KnowledgeAiRequestKind>>,
-  Expect<Equal<KnowledgeAiRequestKind, "ai.suggest_answer" | "ai.validate" | "ai.triage">>,
+  Expect<
+    Equal<
+      KnowledgeAiRequestKind,
+      "ai.suggest_answer" | "ai.validate" | "ai.triage" | KnowledgeBatchRequestKind
+    >
+  >,
   // The three payloads: same fields, same types, all required.
   Expect<Equal<ContractSuggestPayload, z.infer<typeof aiSuggestAnswerPayloadSchema>>>,
   Expect<Equal<ContractValidatePayload, z.infer<typeof aiValidatePayloadSchema>>>,
@@ -386,6 +454,125 @@ export type KnowledgeAiAssertions = [
   Expect<Equal<(typeof KNOWLEDGE_LLM_ERROR_CODES)[number], "llm_failed" | "llm_invalid_output">>,
 ];
 
+// The contract ties `reference` to `expect` with a `oneOf` next to the
+// fields, which the generated type writes as an intersection. This is the
+// same type with each format written out as one object.
+type Flat<T> = T extends unknown ? { [K in keyof T]: T[K] } : never;
+type EvaluateOf<T, M extends KnowledgeEvaluateMode> = Extract<T, { mode: M }>;
+type ContractChange = EvaluateOf<ContractEvaluatePayload, "review">["changes"][number];
+type ContractResultEntry = ContractEvaluateResult["results"][number];
+type BackendGenerateResult = z.infer<typeof aiGenerateQuestionsResultSchema>;
+type BackendEvaluatePayload = z.infer<typeof aiEvaluatePayloadSchema>;
+type BackendEvaluateQuestion = z.infer<typeof aiEvaluateQuestionSchema>;
+type BackendEvaluateResult = z.infer<typeof aiEvaluateResultSchema>;
+type BackendResultEntry = z.infer<typeof aiEvaluateResultEntrySchema>;
+type BackendAgentConfig = BackendEvaluatePayload["agent_config"];
+type WithoutAgentConfig<T> = T extends unknown ? Omit<T, "agent_config"> : never;
+
+// Test questions and evaluation rounds (contract 1.5.0): two long kinds that
+// travel on a third queue, what each one carries and answers.
+export type KnowledgeBatchAssertions = [
+  // The two kinds, and no other.
+  Expect<Equal<KnowledgeBatchRequestKind, (typeof KNOWLEDGE_BATCH_REQUEST_KINDS)[number]>>,
+  Expect<Equal<KnowledgeBatchRequestKind, "ai.generate_questions" | "ai.evaluate">>,
+  Expect<KnowledgeBatchRequestKind extends ContractRequest["kind"] ? true : false>,
+
+  // A generation: same fields, same types, all required.
+  Expect<Equal<ContractGeneratePayload, z.infer<typeof aiGenerateQuestionsPayloadSchema>>>,
+  Expect<Equal<ContractGeneratePayload, AiGenerateQuestionsPayload>>,
+  Expect<Equal<BackendRequestOf<"ai.generate_questions">["payload"], ContractGeneratePayload>>,
+
+  // A round: the two modes, each with its own keys. Only a review round has
+  // `changes`.
+  Expect<Equal<ContractEvaluatePayload["mode"], BackendEvaluatePayload["mode"]>>,
+  Expect<Equal<ContractEvaluatePayload["mode"], (typeof KNOWLEDGE_EVALUATE_MODES)[number]>>,
+  Expect<Equal<ContractEvaluatePayload["mode"], KnowledgeEvaluateMode>>,
+  Expect<
+    Equal<
+      keyof EvaluateOf<ContractEvaluatePayload, "full">,
+      keyof EvaluateOf<BackendEvaluatePayload, "full">
+    >
+  >,
+  Expect<
+    Equal<
+      keyof EvaluateOf<ContractEvaluatePayload, "review">,
+      keyof EvaluateOf<BackendEvaluatePayload, "review">
+    >
+  >,
+  Expect<"changes" extends keyof EvaluateOf<BackendEvaluatePayload, "full"> ? false : true>,
+  Expect<Equal<ContractEvaluatePayload["locale"], BackendEvaluatePayload["locale"]>>,
+  Expect<Equal<BackendRequestOf<"ai.evaluate">["payload"], AiEvaluatePayload>>,
+  Expect<Equal<BackendEvaluatePayload, AiEvaluatePayload>>,
+  // A test question: the same five fields, and the reference a text exactly
+  // with an expected answer.
+  Expect<Equal<Flat<ContractEvaluateQuestion>, BackendEvaluateQuestion>>,
+  Expect<Equal<Flat<ContractEvaluateQuestion>, AiEvaluateQuestion>>,
+  Expect<
+    Equal<
+      Flat<ContractEvaluatePayload["questions"][number]>,
+      BackendEvaluatePayload["questions"][number]
+    >
+  >,
+  Expect<Equal<ContractEvaluateQuestion["expect"], BackendEvaluateQuestion["expect"]>>,
+  Expect<
+    Equal<ContractEvaluateQuestion["expect"], (typeof KNOWLEDGE_EVALUATE_EXPECTATIONS)[number]>
+  >,
+  Expect<Equal<ContractEvaluateQuestion["expect"], KnowledgeEvaluateExpectation>>,
+  Expect<Equal<Extract<BackendEvaluateQuestion, { expect: "answer" }>["reference"], string>>,
+  Expect<Equal<Extract<BackendEvaluateQuestion, { expect: "handoff" }>["reference"], null>>,
+  // A pending change: the content of an `index.upsert` without its revision.
+  Expect<Equal<ContractChange, z.infer<typeof aiEvaluateChangeSchema>>>,
+  Expect<Equal<ContractChange, AiEvaluateChange>>,
+  Expect<Equal<ContractChange, EvaluateOf<BackendEvaluatePayload, "review">["changes"][number]>>,
+  Expect<Equal<ContractChange, Omit<ContractUpsert, "revision">>>,
+  // `agent_config` is the one of a dispatch: the very type the dispatch
+  // payload has, with no key the contract does not declare, and with the two
+  // texts a dispatch always sends.
+  Expect<Equal<BackendAgentConfig, DispatchPayload["agent_config"]>>,
+  Expect<keyof BackendAgentConfig extends keyof Declared<ContractAgentConfig> ? true : false>,
+  Expect<
+    Pick<BackendAgentConfig, "default_model" | "system_prompt"> extends Pick<
+      ContractAgentConfig,
+      "default_model" | "system_prompt"
+    >
+      ? true
+      : false
+  >,
+  // Apart from it, every round the backend builds is a round of the contract.
+  Expect<
+    WithoutAgentConfig<BackendEvaluatePayload> extends WithoutAgentConfig<ContractEvaluatePayload>
+      ? true
+      : false
+  >,
+
+  // The two results: the fields the contract declares, and no other.
+  Expect<Equal<Declared<ContractGenerateResult>, BackendGenerateResult>>,
+  Expect<Equal<Declared<ContractGenerateResult>, AiGenerateQuestionsResult>>,
+  Expect<Equal<Declared<ContractEvaluateResult>, BackendEvaluateResult>>,
+  Expect<Equal<Declared<ContractEvaluateResult>, AiEvaluateResult>>,
+  // Every result the backend accepts is one the contract describes.
+  Expect<BackendGenerateResult extends ContractGenerateResult ? true : false>,
+  Expect<BackendEvaluateResult extends ContractEvaluateResult ? true : false>,
+  // One question a generation wrote, and one entry of a round.
+  Expect<
+    Equal<ContractGenerateResult["questions"][number], z.infer<typeof aiGeneratedQuestionSchema>>
+  >,
+  Expect<Equal<ContractGenerateResult["questions"][number], AiGeneratedQuestion>>,
+  Expect<Equal<ContractResultEntry, BackendResultEntry>>,
+  Expect<Equal<ContractResultEntry, AiEvaluateResultEntry>>,
+  Expect<
+    Equal<NonNullable<ContractResultEntry["outcome"]>, (typeof KNOWLEDGE_EVALUATE_OUTCOMES)[number]>
+  >,
+  Expect<Equal<NonNullable<ContractResultEntry["outcome"]>, KnowledgeEvaluateOutcome>>,
+  Expect<
+    Equal<
+      NonNullable<ContractResultEntry["handoff_cause"]>,
+      (typeof KNOWLEDGE_EVALUATE_HANDOFF_CAUSES)[number]
+    >
+  >,
+  Expect<Equal<NonNullable<ContractResultEntry["handoff_cause"]>, KnowledgeEvaluateHandoffCause>>,
+];
+
 describe("harness contract: knowledge queue messages", () => {
   const ids = {
     request_id: "5d1c9e2a-3b4f-4a6d-8c7e-9f0a1b2c3d4e",
@@ -422,6 +609,121 @@ describe("harness contract: knowledge queue messages", () => {
     cost_usd_micros: null,
     model: "example/model-small",
   };
+  const question = "c4d5e6f7-0a1b-4c2d-8e3f-4a5b6c7d8e9f";
+  const otherQuestion = "d5e6f7a8-1b2c-4d3e-9f4a-5b6c7d8e9f0a";
+  const generatePayload: ContractGeneratePayload = {
+    locale: "en-US",
+    items: [
+      {
+        item_id: item,
+        question: "What are your opening hours?",
+        answer: "We open at nine, Monday to Friday.",
+        sensitive: false,
+        want: 3,
+        existing: ["What time do you open?"],
+      },
+    ],
+    off_base: { want: 2, existing: ["Do you sell gift cards?"] },
+  };
+  const roundQuestions: ContractEvaluateQuestion[] = [
+    {
+      question_id: question,
+      text: "What time do you open?",
+      expect: "answer",
+      reference: "We open at nine, Monday to Friday.",
+      item_id: item,
+    },
+    {
+      question_id: otherQuestion,
+      text: "Do you sell gift cards?",
+      expect: "handoff",
+      reference: null,
+      item_id: null,
+    },
+  ];
+  const roundAgent: ContractAgentConfig = {
+    system_prompt: "You are the assistant of a clinic.",
+    default_model: "example/model-small",
+    agents: {
+      attendant: { system_prompt: "You are the attendant.", tools: ["search-faq"] },
+    },
+    routing: { default: "attendant", complaint: "human" },
+  };
+  const fullRound: ContractEvaluatePayload = {
+    mode: "full",
+    locale: "en-US",
+    agent_config: roundAgent,
+    questions: roundQuestions,
+  };
+  const roundChange: ContractChange = {
+    item_id: item,
+    version_id: version,
+    question: "What are your opening hours?",
+    answer: "We open at nine, Monday to Saturday.",
+    keywords: ["hours", "opening"],
+    category: "Service",
+    sensitive: false,
+  };
+  const reviewRound: ContractEvaluatePayload = {
+    mode: "review",
+    locale: "en-US",
+    agent_config: roundAgent,
+    questions: roundQuestions,
+    changes: [roundChange],
+  };
+  const generated: ContractGenerateResult = {
+    questions: [
+      { text: "Which days are you open?", item_id: item },
+      { text: "Do you accept cryptocurrency?", item_id: null },
+    ],
+    dropped: 1,
+  };
+  const evaluated: ContractEvaluateResult = {
+    profile: "attendant",
+    answer_model: "example/model-small",
+    judge_model: "example/model-large",
+    results: [
+      {
+        question_id: question,
+        evaluated: true,
+        outcome: "answered",
+        handoff_cause: null,
+        passed: true,
+        judged: true,
+        reason: "The answer gives the same hours as the reference.",
+        answer: "We open at nine, Monday to Friday.",
+        retrieved_item_ids: [item],
+        reference_retrieved: true,
+        best_score: 0.82,
+      },
+      {
+        question_id: otherQuestion,
+        evaluated: true,
+        outcome: "handoff",
+        handoff_cause: "no_match",
+        passed: true,
+        judged: false,
+        reason: null,
+        answer: null,
+        retrieved_item_ids: [],
+        reference_retrieved: null,
+        best_score: null,
+      },
+      {
+        question_id: "e6f7a8b9-2c3d-4e4f-8a5b-6c7d8e9f0a1b",
+        evaluated: false,
+        outcome: null,
+        handoff_cause: null,
+        passed: null,
+        judged: false,
+        reason: null,
+        answer: null,
+        retrieved_item_ids: [item],
+        reference_retrieved: null,
+        best_score: 0.74,
+      },
+    ],
+  };
 
   const requests: Array<[string, ContractRequest]> = [
     [
@@ -447,6 +749,15 @@ describe("harness contract: knowledge queue messages", () => {
     ["ai.suggest_answer (1.4.0)", { ...ids, kind: "ai.suggest_answer", payload: suggestPayload }],
     ["ai.validate (1.4.0)", { ...ids, kind: "ai.validate", payload: validatePayload }],
     ["ai.triage (1.4.0)", { ...ids, kind: "ai.triage", payload: triagePayload }],
+    [
+      "ai.generate_questions (1.5.0)",
+      { ...ids, kind: "ai.generate_questions", payload: generatePayload },
+    ],
+    ["ai.evaluate of a full round (1.5.0)", { ...ids, kind: "ai.evaluate", payload: fullRound }],
+    [
+      "ai.evaluate of a review round (1.5.0)",
+      { ...ids, kind: "ai.evaluate", payload: reviewRound },
+    ],
   ];
 
   it.each(requests)("accepts a contract-shaped request: %s", (_label, request) => {
@@ -529,6 +840,29 @@ describe("harness contract: knowledge queue messages", () => {
         error: { code: "llm_failed", message: "The model could not be called." },
       },
     ],
+    [
+      "done ai.generate_questions (1.5.0)",
+      {
+        ...ids,
+        kind: "ai.generate_questions",
+        status: "done",
+        result: generated,
+        usage: modelUsage,
+      },
+    ],
+    [
+      "done ai.evaluate, with the model that answered in usage (1.5.0)",
+      { ...ids, kind: "ai.evaluate", status: "done", result: evaluated, usage: modelUsage },
+    ],
+    [
+      "failed ai.evaluate (1.5.0)",
+      {
+        ...ids,
+        kind: "ai.evaluate",
+        status: "failed",
+        error: { code: "store_failed", message: "The search copy could not be read or written." },
+      },
+    ],
   ];
 
   it.each(results)("accepts a contract-shaped result: %s", (_label, result) => {
@@ -597,6 +931,105 @@ describe("harness contract: knowledge queue messages", () => {
     for (const result of impossible) {
       expect(aiValidateResultSchema.safeParse(result).success, result.verdict).toBe(false);
     }
+  });
+
+  it("accepts the payloads of the two long kinds written with the contract's types (1.5.0)", () => {
+    expect(aiGenerateQuestionsPayloadSchema.parse(generatePayload)).toEqual(generatePayload);
+    expect(aiEvaluatePayloadSchema.parse(fullRound)).toEqual(fullRound);
+    expect(aiEvaluatePayloadSchema.parse(reviewRound)).toEqual(reviewRound);
+    for (const entry of roundQuestions) {
+      expect(aiEvaluateQuestionSchema.parse(entry)).toEqual(entry);
+    }
+    expect(aiEvaluateChangeSchema.parse(roundChange)).toEqual(roundChange);
+  });
+
+  it("accepts the results of the two long kinds written with the contract's types (1.5.0)", () => {
+    expect(aiGenerateQuestionsResultSchema.parse(generated)).toEqual(generated);
+    expect(aiEvaluateResultSchema.parse(evaluated)).toEqual(evaluated);
+    for (const entry of evaluated.results) {
+      expect(aiEvaluateResultEntrySchema.parse(entry)).toEqual(entry);
+    }
+    expect(aiGeneratedQuestionSchema.parse(generated.questions[0])).toEqual(generated.questions[0]);
+    // No profile and no judge: the platform's defaults answered, and every
+    // question went to a person.
+    const unjudged: ContractEvaluateResult = {
+      profile: null,
+      answer_model: "example/model-small",
+      judge_model: null,
+      results: [evaluated.results[1]!],
+    };
+    expect(aiEvaluateResultSchema.parse(unjudged)).toEqual(unjudged);
+  });
+
+  it("refuses what the contract's type alone would let through: a generation that asks for nothing", () => {
+    // The generated type cannot say that the wants add up to something and
+    // to at most 300; the contract's prose and its `anyOf` do.
+    const nothing: ContractGeneratePayload = {
+      locale: "en-US",
+      items: [],
+      off_base: { want: 0, existing: [] },
+    };
+    const tooMuch: ContractGeneratePayload = {
+      locale: "en-US",
+      items: Array.from({ length: 38 }, (_unused, i) => ({
+        ...generatePayload.items[0]!,
+        item_id: `00000000-0000-7000-9000-${i.toString(16).padStart(12, "0")}`,
+        want: 8,
+      })),
+      off_base: { want: 0, existing: [] },
+    };
+    expect(aiGenerateQuestionsPayloadSchema.safeParse(nothing).success).toBe(false);
+    expect(aiGenerateQuestionsPayloadSchema.safeParse(tooMuch).success).toBe(false);
+    const request: ContractRequest = { ...ids, kind: "ai.generate_questions", payload: nothing };
+    expect(knowledgeRequestSchema.safeParse(request).success).toBe(false);
+  });
+
+  it("refuses what the contract's type alone would let through: an id twice in a round", () => {
+    const sameQuestion: ContractEvaluatePayload = {
+      ...fullRound,
+      questions: [roundQuestions[0]!, { ...roundQuestions[1]!, question_id: question }],
+    };
+    expect(aiEvaluatePayloadSchema.safeParse(sameQuestion).success).toBe(false);
+    const sameItem: ContractEvaluatePayload = {
+      ...reviewRound,
+      changes: [roundChange, { ...roundChange, version_id: question }],
+    };
+    expect(aiEvaluatePayloadSchema.safeParse(sameItem).success).toBe(false);
+  });
+
+  it("refuses what the contract's type alone would let through: an entry against its own rules", () => {
+    // The generated type of an entry is eleven independent fields; the
+    // contract's prose ties them.
+    type Entry = ContractEvaluateResult["results"][number];
+    const [judged, handedOff, skipped] = evaluated.results as [Entry, Entry, Entry];
+    const impossible: Array<[string, Entry]> = [
+      ["not evaluated, with an outcome", { ...skipped, outcome: "answered" }],
+      ["not evaluated, and passed", { ...skipped, passed: true }],
+      ["not evaluated, and judged", { ...skipped, judged: true }],
+      ["evaluated, without an outcome", { ...handedOff, outcome: null, handoff_cause: null }],
+      ["evaluated, without passed", { ...judged, passed: null }],
+      ["a handoff without its cause", { ...handedOff, handoff_cause: null }],
+      ["an answer with the cause of a handoff", { ...judged, handoff_cause: "sensitive" }],
+      ["a judged handoff", { ...handedOff, judged: true, reason: "It should have answered." }],
+      ["a judged answer without the judge's sentence", { ...judged, reason: null }],
+      ["a judged answer without the answer", { ...judged, answer: null }],
+      ["a sentence of a judge nobody called", { ...judged, judged: false }],
+    ];
+    for (const [label, entry] of impossible) {
+      expect(aiEvaluateResultEntrySchema.safeParse(entry).success, label).toBe(false);
+      expect(
+        aiEvaluateResultSchema.safeParse({ ...evaluated, results: [entry] }).success,
+        label,
+      ).toBe(false);
+    }
+  });
+
+  it("refuses a round whose profiles a dispatch would refuse, which the contract's type lets through", () => {
+    const lost: ContractEvaluatePayload = {
+      ...fullRound,
+      agent_config: { ...roundAgent, routing: { default: "nobody" } },
+    };
+    expect(aiEvaluatePayloadSchema.safeParse(lost).success).toBe(false);
   });
 });
 

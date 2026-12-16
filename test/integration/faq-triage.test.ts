@@ -1714,6 +1714,20 @@ describe("what came from use, in the list and the summary", () => {
       unanswered_waiting: 1,
       usage_candidates: 2,
       validated: 2,
+      // No test question of the evaluation; the least and the most by default.
+      evaluation: {
+        active_questions: 0,
+        min_questions: 50,
+        max_questions: 200,
+        // No round ever ran: nothing measured, nothing held, nothing on its way.
+        measured: 0,
+        passed: 0,
+        results_current: null,
+        results_run_id: null,
+        last_full_run: null,
+        queued_full_run_id: null,
+        queued_generation_id: null,
+      },
     });
   });
 

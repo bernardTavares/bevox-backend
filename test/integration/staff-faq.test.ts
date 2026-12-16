@@ -246,12 +246,18 @@ function sample(
 ): { url: string; body: unknown } {
   const url = faqUrl(
     organizationId,
-    route.path.replace(":item_id", itemId).replace(":request_id", newId()),
+    route.path
+      .replace(":item_id", itemId)
+      .replace(":request_id", newId())
+      .replace(":question_id", newId())
+      .replace(":run_id", newId()),
   );
   if (!route.write) return { url, body: undefined };
   // A request that calls a model: its own fields, and no reason.
   if (route.path === "/ai/suggest-answer") return { url, body: { question: QUESTION } };
   if (route.path.endsWith("/validate")) return { url, body: {} };
+  // A round of the evaluation: no field, and no reason either.
+  if (route.path === "/evaluation/runs") return { url, body: {} };
   let body: Record<string, unknown> = { base_revision: 1 };
   if (route.path === "/items") body = { question: QUESTION };
   if (route.method === "PATCH") body = { base_revision: 1, answer: ANSWER };
@@ -261,6 +267,10 @@ function sample(
   }
   // A resync takes the reason and no other field.
   if (route.path.endsWith("/resync")) body = {};
+  // The test questions of the evaluation; a generation takes the reason only.
+  if (route.path === "/evaluation/questions") body = { text: QUESTION, expectation: "handoff" };
+  if (route.path === "/evaluation/questions/:question_id") body = { active: false };
+  if (route.path === "/evaluation/questions/generate") body = {};
   return { url, body: { ...body, reason: REASON } };
 }
 
@@ -303,8 +313,9 @@ describe("writes", () => {
   it("the observer gets 403 on every write", async () => {
     const org = await seedOrganization();
     const writes = routes.filter((r) => r.write);
-    // Nineteen routes: six reads and thirteen writes.
-    expect(writes).toHaveLength(13);
+    // Twenty-six routes: nine reads and seventeen writes.
+    expect(routes).toHaveLength(26);
+    expect(writes).toHaveLength(17);
     for (const route of writes) {
       const { url, body } = sample(route, org);
       const res = await call(route.method, url, "observer", body);

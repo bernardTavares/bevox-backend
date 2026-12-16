@@ -18,7 +18,7 @@ import {
   FAQ_AI_STATES,
   FAQ_VALIDATION_STATES,
 } from "@/modules/faq/policy.js";
-import type { FaqAiRequestRow, FaqVersionRow } from "@/modules/faq/repository.js";
+import type { FaqAiRequestRow, FaqVersionView } from "@/modules/faq/repository.js";
 import {
   faqAiSuggestAnswerSchema,
   faqAiValidateSchema,
@@ -78,7 +78,7 @@ function requestRow(over: Partial<FaqAiRequestRow> = {}): FaqAiRequestRow {
   };
 }
 
-function version(over: Partial<FaqVersionRow> = {}): FaqVersionRow {
+function version(over: Partial<FaqVersionView> = {}): FaqVersionView {
   return {
     id: VERSION,
     item_id: ITEM,
@@ -105,6 +105,8 @@ function version(over: Partial<FaqVersionRow> = {}): FaqVersionRow {
     validation_json: null,
     validated_at: null,
     validation_request_id: null,
+    evaluation_skip: null,
+    evaluation_run: null,
     ...over,
   };
 }
@@ -250,7 +252,7 @@ describe("toFaqVersion, the validation", () => {
       );
     }
     const badState = version({
-      validation_state: "unsure" as FaqVersionRow["validation_state"],
+      validation_state: "unsure" as FaqVersionView["validation_state"],
       validation_json: { compared: 0, findings: [] },
       validated_at: new Date(LATER),
     });

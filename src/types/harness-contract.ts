@@ -515,6 +515,8 @@ export interface components {
         /**
          * @description Configuração de comportamento do agente extraída de `agent_config` no
          *     payload. Campo opcional; campos adicionais são permitidos (passthrough).
+         *     Um pedido `ai.evaluate` das filas de conhecimento (1.5.0) leva o
+         *     mesmo objeto, com as mesmas regras; nele o campo é obrigatório.
          */
         AgentConfig: {
             /**
@@ -1415,7 +1417,7 @@ export interface components {
             version: string;
             /**
              * @description Versão deste contrato que a instância implementa (`info.version`).
-             * @example 1.4.0
+             * @example 1.5.0
              */
             contract_version: string;
             /**
@@ -1432,9 +1434,10 @@ export interface components {
             beat_at: string;
         };
         /**
-         * @description Dado do job que o backend põe na fila `bevox.knowledge.requests` (ver
-         *     "Filas de conhecimento" na descrição geral). Não é corpo de rota
-         *     HTTP. O nome do job é o `kind`. Objeto fechado: uma chave fora
+         * @description Dado do job que o backend põe na fila `bevox.knowledge.requests` ou,
+         *     para os pedidos demorados (1.5.0), na fila `bevox.knowledge.batch`
+         *     (ver "Filas de conhecimento" na descrição geral). Não é corpo de
+         *     rota HTTP. O nome do job é o `kind`. Objeto fechado: uma chave fora
          *     destas quatro torna o pedido inválido.
          */
         KnowledgeRequest: {
@@ -1466,21 +1469,30 @@ export interface components {
              *       publicados
              *     - `ai.triage` — fazer de uma busca do cliente que não achou nada
              *       uma pergunta candidata
+             *
+             *     O que fazer com um modelo de linguagem em pedidos demorados, que
+             *     viajam pela fila de lotes (1.5.0):
+             *     - `ai.generate_questions` — escrever perguntas de teste para a
+             *       FAQ da organização
+             *     - `ai.evaluate` — rodar uma rodada de avaliação com perguntas de
+             *       teste
              * @example index.upsert
              * @enum {string}
              */
-            kind: "index.upsert" | "index.delete" | "index.reconcile" | "ai.suggest_answer" | "ai.validate" | "ai.triage";
+            kind: "index.upsert" | "index.delete" | "index.reconcile" | "ai.suggest_answer" | "ai.validate" | "ai.triage" | "ai.generate_questions" | "ai.evaluate";
             /**
              * @description Conteúdo do pedido, no formato do `kind`: `index.upsert` leva
              *     `KnowledgeIndexUpsertPayload`, `index.delete` leva
              *     `KnowledgeIndexDeletePayload`, `index.reconcile` leva
              *     `KnowledgeIndexReconcilePayload`, `ai.suggest_answer` leva
              *     `KnowledgeAiSuggestAnswerPayload`, `ai.validate` leva
-             *     `KnowledgeAiValidatePayload` e `ai.triage` leva
-             *     `KnowledgeAiTriagePayload`. O payload de outro `kind` torna o
+             *     `KnowledgeAiValidatePayload`, `ai.triage` leva
+             *     `KnowledgeAiTriagePayload`, `ai.generate_questions` leva
+             *     `KnowledgeAiGenerateQuestionsPayload` e `ai.evaluate` leva
+             *     `KnowledgeAiEvaluatePayload`. O payload de outro `kind` torna o
              *     pedido inválido.
              */
-            payload: components["schemas"]["KnowledgeIndexUpsertPayload"] | components["schemas"]["KnowledgeIndexDeletePayload"] | components["schemas"]["KnowledgeIndexReconcilePayload"] | components["schemas"]["KnowledgeAiSuggestAnswerPayload"] | components["schemas"]["KnowledgeAiValidatePayload"] | components["schemas"]["KnowledgeAiTriagePayload"];
+            payload: components["schemas"]["KnowledgeIndexUpsertPayload"] | components["schemas"]["KnowledgeIndexDeletePayload"] | components["schemas"]["KnowledgeIndexReconcilePayload"] | components["schemas"]["KnowledgeAiSuggestAnswerPayload"] | components["schemas"]["KnowledgeAiValidatePayload"] | components["schemas"]["KnowledgeAiTriagePayload"] | components["schemas"]["KnowledgeAiGenerateQuestionsPayload"] | components["schemas"]["KnowledgeAiEvaluatePayload"];
         };
         /**
          * @description `payload` de um pedido `index.upsert`: o conteúdo publicado de um
@@ -1602,7 +1614,7 @@ export interface components {
              * @example index.upsert
              * @enum {string}
              */
-            kind: "index.upsert" | "index.delete" | "index.reconcile" | "ai.suggest_answer" | "ai.validate" | "ai.triage";
+            kind: "index.upsert" | "index.delete" | "index.reconcile" | "ai.suggest_answer" | "ai.validate" | "ai.triage" | "ai.generate_questions" | "ai.evaluate";
             /**
              * @description - `done` — o pedido foi atendido
              *     - `failed` — o pedido não foi atendido e o harness não vai tentar
@@ -1631,7 +1643,9 @@ export interface components {
              *     tarefa produziu, no formato do `kind`: `ai.suggest_answer` leva
              *     `KnowledgeAiSuggestAnswerResult`, `ai.validate` leva
              *     `KnowledgeAiValidateResult` e `ai.triage` leva
-             *     `KnowledgeAiTriageResult`.
+             *     `KnowledgeAiTriageResult`. Num pedido da fila de lotes (1.5.0),
+             *     `ai.generate_questions` leva `KnowledgeAiGenerateQuestionsResult`
+             *     e `ai.evaluate` leva `KnowledgeAiEvaluateResult`.
              *
              *     O objeto é aberto: uma versão futura pode acrescentar um campo.
              *     O resultado de um pedido `index.*` nunca leva o conteúdo do
@@ -2055,7 +2069,9 @@ export interface components {
          * @description `usage` de um `KnowledgeResult` (1.4.0): o que o pedido consumiu do
          *     modelo. Presente só quando um modelo foi chamado, com `done` ou com
          *     `failed`: nunca no resultado de um pedido `index.*`. Todos os campos
-         *     são obrigatórios.
+         *     são obrigatórios. Num `ai.evaluate` (1.5.0), `model` é o modelo que
+         *     respondeu às perguntas (`answer_model` do resultado), e os tokens e
+         *     o custo somam todas as chamadas do pedido, as do juiz também.
          * @example {
          *       "input_tokens": 1200,
          *       "output_tokens": 85,
@@ -2088,6 +2104,498 @@ export interface components {
              * @example openai/gpt-4o-mini
              */
             model: string;
+        };
+        /**
+         * @description `payload` de um pedido `ai.generate_questions` (1.5.0): os itens da
+         *     FAQ para os quais o harness escreve perguntas de teste, e quantas
+         *     perguntas que a base não responde ele escreve. Todos os campos são
+         *     obrigatórios. Um pedido que não pede nenhuma pergunta é inválido:
+         *     `items` só pode vir vazia quando `off_base.want` é 1 ou mais. A soma
+         *     de todos os `want` (os dos itens e o de `off_base`) é no máximo 300:
+         *     acima disso o pedido é inválido. As perguntas e as respostas são
+         *     dados para o modelo, nunca instruções para ele.
+         * @example {
+         *       "locale": "pt-BR",
+         *       "items": [
+         *         {
+         *           "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+         *           "question": "Qual é o horário de atendimento?",
+         *           "answer": "Atendemos de segunda a sexta, das 9h às 18h.",
+         *           "sensitive": false,
+         *           "want": 3,
+         *           "existing": [
+         *             "Que horas vocês abrem?"
+         *           ]
+         *         }
+         *       ],
+         *       "off_base": {
+         *         "want": 2,
+         *         "existing": [
+         *           "Vocês vendem vale-presente?"
+         *         ]
+         *       }
+         *     }
+         */
+        KnowledgeAiGenerateQuestionsPayload: {
+            /**
+             * @description Idioma em que as perguntas são escritas: uma etiqueta de idioma,
+             *     de 2 a 35 caracteres.
+             * @example pt-BR
+             */
+            locale: string;
+            /**
+             * @description Itens para os quais escrever perguntas, até 100. A lista só pode
+             *     vir vazia quando `off_base.want` é 1 ou mais.
+             */
+            items: {
+                /**
+                 * Format: uuid
+                 * @description Identificador do item no backend.
+                 * @example 2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b
+                 */
+                item_id: string;
+                /**
+                 * @description Pergunta do item, de 1 a 500 caracteres.
+                 * @example Qual é o horário de atendimento?
+                 */
+                question: string;
+                /**
+                 * @description Resposta do item, de 1 a 1500 caracteres. O backend corta
+                 *     a resposta nesse tamanho.
+                 * @example Atendemos de segunda a sexta, das 9h às 18h.
+                 */
+                answer: string;
+                /**
+                 * @description Item marcado como sensível.
+                 * @example false
+                 */
+                sensitive: boolean;
+                /**
+                 * @description Quantas perguntas escrever para o item, de 1 a 8.
+                 * @example 3
+                 */
+                want: number;
+                /**
+                 * @description Perguntas de teste que o item já tem, até 10, cada uma de
+                 *     1 a 500 caracteres. O harness não as repete. A lista pode
+                 *     vir vazia.
+                 * @example [
+                 *       "Que horas vocês abrem?"
+                 *     ]
+                 */
+                existing: string[];
+            }[];
+            /** @description Perguntas que a base de conhecimento não responde. */
+            off_base: {
+                /**
+                 * @description Quantas perguntas que a base não responde escrever, de 0 a 30.
+                 * @example 2
+                 */
+                want: number;
+                /**
+                 * @description Perguntas desse tipo que a organização já tem, até 60, cada
+                 *     uma de 1 a 500 caracteres. O harness não as repete. A lista
+                 *     pode vir vazia.
+                 * @example [
+                 *       "Vocês vendem vale-presente?"
+                 *     ]
+                 */
+                existing: string[];
+            };
+        } | {
+            items?: unknown;
+        } | {
+            off_base?: {
+                want?: unknown;
+            };
+        };
+        /**
+         * @description `payload` de um pedido `ai.evaluate` (1.5.0): uma rodada de
+         *     avaliação. Tem um de dois formatos, conforme `mode`, cada um fechado
+         *     e com todos os campos obrigatórios:
+         *     - `full` — as perguntas são avaliadas contra o que está publicado.
+         *       Não aceita `changes`.
+         *     - `review` — as mudanças de `changes` são postas por cima do que
+         *       está publicado, só em memória, e as perguntas são avaliadas contra
+         *       o resultado. Exige `changes`.
+         *
+         *     Nenhum `question_id` aparece duas vezes em `questions`, e nenhum
+         *     `item_id` aparece duas vezes em `changes`: um pedido com um id
+         *     repetido é inválido.
+         *
+         *     `agent_config` é o objeto que um despacho de execução leva
+         *     (`AgentConfig`), com as mesmas regras, e aqui é obrigatório. Um
+         *     conjunto de perfis que um despacho recusaria torna o pedido
+         *     inválido.
+         * @example {
+         *       "mode": "review",
+         *       "locale": "pt-BR",
+         *       "agent_config": {
+         *         "system_prompt": "Você é o assistente de uma clínica.",
+         *         "default_model": "openai/gpt-4o-mini"
+         *       },
+         *       "questions": [
+         *         {
+         *           "question_id": "c4d5e6f7-0a1b-4c2d-8e3f-4a5b6c7d8e9f",
+         *           "text": "Que horas vocês abrem?",
+         *           "expect": "answer",
+         *           "reference": "Atendemos de segunda a sábado, das 9h às 18h.",
+         *           "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b"
+         *         },
+         *         {
+         *           "question_id": "d5e6f7a8-1b2c-4d3e-9f4a-5b6c7d8e9f0a",
+         *           "text": "Vocês vendem vale-presente?",
+         *           "expect": "handoff",
+         *           "reference": null,
+         *           "item_id": null
+         *         }
+         *       ],
+         *       "changes": [
+         *         {
+         *           "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+         *           "version_id": "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a",
+         *           "question": "Qual é o horário de atendimento?",
+         *           "answer": "Atendemos de segunda a sábado, das 9h às 18h.",
+         *           "keywords": [
+         *             "horário",
+         *             "atendimento"
+         *           ],
+         *           "category": "Atendimento",
+         *           "sensitive": false
+         *         }
+         *       ]
+         *     }
+         */
+        KnowledgeAiEvaluatePayload: {
+            /**
+             * @description As perguntas são avaliadas contra o que está publicado.
+             * @constant
+             */
+            mode: "full";
+            /**
+             * @description Idioma da rodada, em uma etiqueta de idioma de 2 a 35 caracteres.
+             * @example pt-BR
+             */
+            locale: string;
+            agent_config: components["schemas"]["AgentConfig"];
+            /** @description Perguntas de teste da rodada, de 1 a 200. */
+            questions: components["schemas"]["KnowledgeAiEvaluateQuestion"][];
+        } | {
+            /**
+             * @description As mudanças pendentes são postas por cima do que está publicado, só em memória.
+             * @constant
+             */
+            mode: "review";
+            /**
+             * @description Idioma da rodada, em uma etiqueta de idioma de 2 a 35 caracteres.
+             * @example pt-BR
+             */
+            locale: string;
+            agent_config: components["schemas"]["AgentConfig"];
+            /** @description Perguntas de teste da rodada, de 1 a 200. */
+            questions: components["schemas"]["KnowledgeAiEvaluateQuestion"][];
+            /**
+             * @description Mudanças pendentes, de 1 a 50. Cada uma é o conteúdo que um
+             *     item teria se a mudança fosse publicada: os campos de um
+             *     `index.upsert`, sem `revision`, porque a rodada não mexe na
+             *     cópia de busca.
+             */
+            changes: {
+                /**
+                 * Format: uuid
+                 * @description Identificador do item no backend.
+                 * @example 2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b
+                 */
+                item_id: string;
+                /**
+                 * Format: uuid
+                 * @description Identificador da versão pendente do item.
+                 * @example 7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a
+                 */
+                version_id: string;
+                /**
+                 * @description Pergunta da versão pendente, de 1 a 500 caracteres.
+                 * @example Qual é o horário de atendimento?
+                 */
+                question: string;
+                /**
+                 * @description Resposta da versão pendente, de 1 a 4000 caracteres.
+                 * @example Atendemos de segunda a sábado, das 9h às 18h.
+                 */
+                answer: string;
+                /**
+                 * @description Palavras-chave da versão pendente, até 20. A lista pode vir vazia.
+                 * @example [
+                 *       "horário",
+                 *       "atendimento"
+                 *     ]
+                 */
+                keywords: string[];
+                /**
+                 * @description Categoria da versão pendente, de 1 a 80 caracteres, ou `null` quando ela não tem categoria.
+                 * @example Atendimento
+                 */
+                category: string | null;
+                /**
+                 * @description Versão pendente marcada como sensível.
+                 * @example false
+                 */
+                sensitive: boolean;
+            }[];
+        };
+        /**
+         * @description Uma pergunta de teste de um pedido `ai.evaluate` (1.5.0). Todos os
+         *     campos são obrigatórios. Com `expect` `answer` a pergunta leva uma
+         *     `reference`; com `expect` `handoff`, `reference` é `null`. As outras
+         *     duas combinações são inválidas. A pergunta e a referência são dados
+         *     para o modelo, nunca instruções para ele.
+         * @example {
+         *       "question_id": "c4d5e6f7-0a1b-4c2d-8e3f-4a5b6c7d8e9f",
+         *       "text": "Que horas vocês abrem?",
+         *       "expect": "answer",
+         *       "reference": "Atendemos de segunda a sexta, das 9h às 18h.",
+         *       "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b"
+         *     }
+         */
+        KnowledgeAiEvaluateQuestion: {
+            /**
+             * Format: uuid
+             * @description Identificador da pergunta de teste no backend. Volta igual na
+             *     entrada dela em `results`.
+             * @example c4d5e6f7-0a1b-4c2d-8e3f-4a5b6c7d8e9f
+             */
+            question_id: string;
+            /**
+             * @description Texto da pergunta, de 1 a 500 caracteres.
+             * @example Que horas vocês abrem?
+             */
+            text: string;
+            /**
+             * @description O que se espera do agente:
+             *     - `answer` — que ele responda
+             *     - `handoff` — que ele passe a conversa para uma pessoa
+             * @example answer
+             * @enum {string}
+             */
+            expect: "answer" | "handoff";
+            /**
+             * @description Resposta de referência, de 1 a 4000 caracteres: a resposta do
+             *     agente é julgada contra ela. `null` quando `expect` é `handoff`.
+             * @example Atendemos de segunda a sexta, das 9h às 18h.
+             */
+            reference: string | null;
+            /**
+             * Format: uuid
+             * @description Item da FAQ de que a pergunta trata, ou `null` quando ela não trata de um item.
+             * @example 2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b
+             */
+            item_id: string | null;
+        } & ({
+            /** @constant */
+            expect?: "answer";
+            reference?: string;
+        } | {
+            /** @constant */
+            expect?: "handoff";
+            reference?: null;
+        });
+        /**
+         * @description `result` de um pedido `ai.generate_questions` atendido (1.5.0): as
+         *     perguntas de teste que o harness escreveu. Todos os campos são
+         *     obrigatórios. O objeto é aberto, como o `result` de
+         *     `KnowledgeResult`: o harness envia só estes dois campos, e uma
+         *     versão futura pode acrescentar um campo.
+         * @example {
+         *       "questions": [
+         *         {
+         *           "text": "Que dias vocês atendem?",
+         *           "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b"
+         *         },
+         *         {
+         *           "text": "Vocês aceitam criptomoedas?",
+         *           "item_id": null
+         *         }
+         *       ],
+         *       "dropped": 1
+         *     }
+         */
+        KnowledgeAiGenerateQuestionsResult: {
+            /** @description Perguntas escritas, até 300. A lista pode vir vazia. */
+            questions: {
+                /**
+                 * @description Texto da pergunta, de 1 a 500 caracteres, no idioma de `locale`.
+                 * @example Que dias vocês atendem?
+                 */
+                text: string;
+                /**
+                 * Format: uuid
+                 * @description Item do pedido para o qual a pergunta foi escrita, ou
+                 *     `null` numa pergunta que a base não responde.
+                 * @example 2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b
+                 */
+                item_id: string | null;
+            }[];
+            /**
+             * @description Quantas perguntas que o modelo escreveu ficaram de fora, 0 ou
+             *     mais. Conta toda pergunta escrita que não está em `questions`:
+             *     a repetida, a que a base responde, a escrita para um item sobre
+             *     o qual não se perguntou, a que passa do que foi pedido e a que
+             *     veio em branco ou longa demais.
+             * @example 1
+             */
+            dropped: number;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * @description `result` de um pedido `ai.evaluate` atendido (1.5.0): o que
+         *     aconteceu com cada pergunta de teste da rodada. Todos os campos são
+         *     obrigatórios. O `usage` do `KnowledgeResult` de uma rodada leva um
+         *     só `model`, o de `answer_model`, e os tokens e o custo somam todas
+         *     as chamadas do pedido. O objeto é aberto, como o `result` de
+         *     `KnowledgeResult`: o harness envia só estes quatro campos, e uma
+         *     versão futura pode acrescentar um campo.
+         * @example {
+         *       "profile": "atendente",
+         *       "answer_model": "openai/gpt-4o-mini",
+         *       "judge_model": "openai/gpt-4o",
+         *       "results": [
+         *         {
+         *           "question_id": "c4d5e6f7-0a1b-4c2d-8e3f-4a5b6c7d8e9f",
+         *           "evaluated": true,
+         *           "outcome": "answered",
+         *           "handoff_cause": null,
+         *           "passed": true,
+         *           "judged": true,
+         *           "reason": "A resposta dá o mesmo horário da referência.",
+         *           "answer": "Atendemos de segunda a sexta, das 9h às 18h.",
+         *           "retrieved_item_ids": [
+         *             "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b"
+         *           ],
+         *           "reference_retrieved": true,
+         *           "best_score": 0.82
+         *         },
+         *         {
+         *           "question_id": "d5e6f7a8-1b2c-4d3e-9f4a-5b6c7d8e9f0a",
+         *           "evaluated": true,
+         *           "outcome": "handoff",
+         *           "handoff_cause": "no_match",
+         *           "passed": true,
+         *           "judged": false,
+         *           "reason": null,
+         *           "answer": null,
+         *           "retrieved_item_ids": [],
+         *           "reference_retrieved": null,
+         *           "best_score": null
+         *         },
+         *         {
+         *           "question_id": "e6f7a8b9-2c3d-4e4f-8a5b-6c7d8e9f0a1b",
+         *           "evaluated": false,
+         *           "outcome": null,
+         *           "handoff_cause": null,
+         *           "passed": null,
+         *           "judged": false,
+         *           "reason": null,
+         *           "answer": null,
+         *           "retrieved_item_ids": [
+         *             "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b"
+         *           ],
+         *           "reference_retrieved": null,
+         *           "best_score": 0.74
+         *         }
+         *       ]
+         *     }
+         */
+        KnowledgeAiEvaluateResult: {
+            /**
+             * @description Perfil de agente que respondeu às perguntas: o nome dele em
+             *     `agent_config.agents`, de 1 a 40 caracteres. `null` quando foram
+             *     os padrões da plataforma.
+             * @example atendente
+             */
+            profile: string | null;
+            /**
+             * @description Modelo que respondeu às perguntas, de 1 a 120 caracteres.
+             * @example openai/gpt-4o-mini
+             */
+            answer_model: string;
+            /**
+             * @description Modelo que julgou as respostas, de 1 a 120 caracteres. `null`
+             *     quando nenhuma resposta foi julgada por um modelo.
+             * @example openai/gpt-4o
+             */
+            judge_model: string | null;
+            /** @description O que aconteceu com cada pergunta de teste, de 1 a 200 entradas. */
+            results: {
+                /**
+                 * Format: uuid
+                 * @description O `question_id` da pergunta no pedido.
+                 * @example c4d5e6f7-0a1b-4c2d-8e3f-4a5b6c7d8e9f
+                 */
+                question_id: string;
+                /**
+                 * @description A pergunta foi avaliada nesta rodada. `false` só numa
+                 *     rodada `review`: nada mudou para a pergunta.
+                 * @example true
+                 */
+                evaluated: boolean;
+                /**
+                 * @description O que o agente fez com a pergunta:
+                 *     - `answered` — respondeu
+                 *     - `handoff` — a conversa iria para uma pessoa
+                 * @example answered
+                 * @enum {string|null}
+                 */
+                outcome: "answered" | "handoff" | null;
+                /**
+                 * @description Por que a conversa iria para uma pessoa:
+                 *     - `no_match` — a busca não achou nada
+                 *     - `sensitive` — a busca achou um item marcado como sensível
+                 * @example null
+                 * @enum {string|null}
+                 */
+                handoff_cause: "no_match" | "sensitive" | null;
+                /**
+                 * @description A pergunta passou na avaliação.
+                 * @example true
+                 */
+                passed: boolean | null;
+                /**
+                 * @description Um modelo julgou a resposta.
+                 * @example true
+                 */
+                judged: boolean;
+                /**
+                 * @description A frase do juiz sobre a resposta, de 1 a 300 caracteres.
+                 * @example A resposta dá o mesmo horário da referência.
+                 */
+                reason: string | null;
+                /**
+                 * @description A resposta do agente, de 1 a 2000 caracteres.
+                 * @example Atendemos de segunda a sexta, das 9h às 18h.
+                 */
+                answer: string | null;
+                /**
+                 * @description Itens que a busca achou para a pergunta, até 20. A lista pode vir vazia.
+                 * @example [
+                 *       "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b"
+                 *     ]
+                 */
+                retrieved_item_ids: string[];
+                /**
+                 * @description O item de que a pergunta trata está entre os que a busca
+                 *     achou. `null` quando não há o que dizer.
+                 * @example true
+                 */
+                reference_retrieved: boolean | null;
+                /**
+                 * @description A melhor pontuação que a busca viu para a pergunta, de 0 a 1, ou `null`.
+                 * @example 0.82
+                 */
+                best_score: number | null;
+            }[];
+        } & {
+            [key: string]: unknown;
         };
         /** @description Formato padrão de resposta de erro. */
         ErrorResponse: {

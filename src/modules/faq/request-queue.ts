@@ -1,8 +1,13 @@
 /**
- * Putting a request on the knowledge requests queue, for every kind of
- * request the FAQ sends the harness: the ones that keep the search copy in
- * step (`index-sync.ts`) and the ones that call a language model
+ * Putting a request on its knowledge queue, for every kind of request the
+ * FAQ sends the harness: the ones that keep the search copy in step
+ * (`index-sync.ts`) and the ones that call a language model
  * (`ai-requests.ts`).
+ *
+ * The kind chooses the queue, never the caller: a request of one of the two
+ * long kinds (`KNOWLEDGE_BATCH_REQUEST_KINDS`, harness contract 1.5.0) goes
+ * to the batch queue, so that a task of minutes never holds the short
+ * requests; every other goes to the requests queue.
  *
  * `enqueueKnowledgeRequest` never throws and never logs. It says whether the
  * request reached the queue, and whoever asked decides what a failure means:
@@ -12,19 +17,29 @@
  * not depend on Redis. After a failure, while the queue is still not
  * connected, the next requests are not even tried for
  * `INDEX_ENQUEUE_PAUSE_MS`, whatever their kind: a bulk action must not wait
- * once per item for a Redis that is down. A job given up on may still reach
- * the queue when Redis comes back; the harness takes a repeated or late
- * request without harm, and the backend drops the result of a request it
- * already closed.
+ * once per item for a Redis that is down. Each of the two queues has its own
+ * connection and so its own pause: the failure of one says nothing of
+ * whether the other is connected. A job given up on may still reach the
+ * queue when Redis comes back; the harness takes a repeated or late request
+ * without harm, and the backend drops the result of a request it already
+ * closed.
  *
  * What is said about a failure is the class of the error and its short code,
  * never its text: the text of a queue error can quote the job's data.
  */
 
-import type { JobsOptions } from "bullmq";
+import type { JobsOptions, Queue } from "bullmq";
 
-import type { KnowledgeRequest } from "@/integration/knowledge-messages.schema.js";
-import { getKnowledgeRequestsQueue, knowledgeRequestsQueueReady } from "@/lib/queues.js";
+import {
+  isKnowledgeBatchKind,
+  type KnowledgeRequest,
+} from "@/integration/knowledge-messages.schema.js";
+import {
+  getKnowledgeBatchQueue,
+  getKnowledgeRequestsQueue,
+  knowledgeBatchQueueReady,
+  knowledgeRequestsQueueReady,
+} from "@/lib/queues.js";
 import { sqlStateOf } from "@/shared/sqlstate.js";
 
 /** How long a write waits for the queue to take its request. */
@@ -64,29 +79,56 @@ export type EnqueueFailure = { error: string; code?: string };
 
 export type EnqueueOutcome = { queued: true } | { queued: false; failure: EnqueueFailure };
 
-/** Until when a queue that is not connected is not waited for. */
-let enqueuePausedUntil = 0;
+/** One of the two queues a request can go to, and the pause after its last failure. */
+interface EnqueueLane {
+  queue(): Queue;
+  /** Whether the queue is connected to Redis right now. */
+  ready(): boolean;
+  /** Until when the queue, while it is not connected, is not waited for. */
+  pausedUntil: number;
+}
+
+// The queues are opened on their first request: the getters are called, not
+// held, so that a process that never sends a long request never opens the
+// batch queue.
+const requestsLane: EnqueueLane = {
+  queue: () => getKnowledgeRequestsQueue(),
+  ready: () => knowledgeRequestsQueueReady(),
+  pausedUntil: 0,
+};
+const batchLane: EnqueueLane = {
+  queue: () => getKnowledgeBatchQueue(),
+  ready: () => knowledgeBatchQueueReady(),
+  pausedUntil: 0,
+};
+
+/** The queue of a request: the batch queue for the two long kinds, the requests queue otherwise. */
+function laneOf(request: KnowledgeRequest): EnqueueLane {
+  return isKnowledgeBatchKind(request.kind) ? batchLane : requestsLane;
+}
 
 /**
- * Puts the request on the queue, the kind as the job's name, with the job
- * options given (the caller chooses them by kind, the request id as
- * `jobId`). Says whether the queue took it; never throws.
+ * Puts the request on the queue of its kind, the kind as the job's name,
+ * with the job options given (the caller chooses them by kind, the request
+ * id as `jobId`). Says whether the queue took it; never throws.
  *
  * `failure.error` is `queue_unreachable` when the request was not even tried
- * (the pause after an earlier failure), `timeout` when the queue did not
- * answer in time, and otherwise the class of the queue's error.
+ * (the pause after an earlier failure of that queue), `timeout` when the
+ * queue did not answer in time, and otherwise the class of the queue's
+ * error.
  */
 export async function enqueueKnowledgeRequest(
   request: KnowledgeRequest,
   jobOptions: JobsOptions,
 ): Promise<EnqueueOutcome> {
-  if (Date.now() < enqueuePausedUntil && !knowledgeRequestsQueueReady()) {
+  const lane = laneOf(request);
+  if (Date.now() < lane.pausedUntil && !lane.ready()) {
     return { queued: false, failure: { error: "queue_unreachable" } };
   }
 
   let timer: NodeJS.Timeout | undefined;
   try {
-    const adding = getKnowledgeRequestsQueue().add(request.kind, request, jobOptions);
+    const adding = lane.queue().add(request.kind, request, jobOptions);
     // Given up on after the wait: whatever it does later is nobody's to handle.
     adding.catch(() => undefined);
     await Promise.race([
@@ -95,10 +137,10 @@ export async function enqueueKnowledgeRequest(
         timer = setTimeout(() => reject(new EnqueueTimeout()), INDEX_ENQUEUE_WAIT_MS);
       }),
     ]);
-    enqueuePausedUntil = 0;
+    lane.pausedUntil = 0;
     return { queued: true };
   } catch (err) {
-    enqueuePausedUntil = Date.now() + INDEX_ENQUEUE_PAUSE_MS;
+    lane.pausedUntil = Date.now() + INDEX_ENQUEUE_PAUSE_MS;
     return {
       queued: false,
       failure: err instanceof EnqueueTimeout ? { error: "timeout" } : indexErrorFields(err),
@@ -108,7 +150,8 @@ export async function enqueueKnowledgeRequest(
   }
 }
 
-/** Forgets the pause after a failed enqueue. Tests only. */
+/** Forgets the pause after a failed enqueue, of both queues. Tests only. */
 export function __resetIndexEnqueueForTests(): void {
-  enqueuePausedUntil = 0;
+  requestsLane.pausedUntil = 0;
+  batchLane.pausedUntil = 0;
 }

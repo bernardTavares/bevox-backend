@@ -51,6 +51,13 @@
  *    all four null; the state and the date come together.
  *    `validation_request_id` has no foreign key: it records which request it
  *    was, whatever happens to that row.
+ *  - `faq_item_versions.evaluation_run_id` and `evaluation_skip`: the
+ *    evaluation round that evaluated the version when it went to review
+ *    (`faq_evaluation_runs.id`), or why no round was made for it, a short
+ *    code: `limit` (the organization was at its limit of the day) or
+ *    `ai_disabled`. A version has one of the two or neither, never both.
+ *    `evaluation_run_id` has no foreign key: it records which round it was,
+ *    whatever happens to that row.
  *  - `faq_unanswered`: the waiting line of searches of the knowledge base
  *    that found nothing during an execution (`knowledge_gaps` of the
  *    `/complete` callback, harness contract 1.3.0). One row per search:
@@ -68,8 +75,11 @@
  *  - `faq_ai_requests`: one row per request that calls a language model on
  *    the harness (harness contract 1.4.0): suggesting an answer for a
  *    question (`suggest_answer`), validating a version against the published
- *    items (`validate`) and triaging an unanswered search (`triage`). The
- *    row's `id` is the `request_id` on the knowledge requests queue. It says
+ *    items (`validate`) and triaging an unanswered search (`triage`); and,
+ *    since contract 1.5.0, the two long requests of the batch queue: writing
+ *    test questions for the organization's FAQ (`generate_questions`) and
+ *    running an evaluation round (`evaluation`). The row's `id` is the
+ *    `request_id` on the knowledge queue the request travels on. It says
  *    who asked, what the request is about (`item_id`, `version_id` with the
  *    time the version was last changed when the request was made, or
  *    `unanswered_id`), where it stands (`queued`, `done` with `result_json`,
@@ -81,6 +91,54 @@
  *    The text a request is about is not stored here: no question, no
  *    instructions, no text of a customer search. A request goes with the
  *    item, the version or the search it is about.
+ *  - `faq_evaluation_questions`: the test questions of an organization, which
+ *    its evaluation rounds ask. Each has its text and the normalized key of
+ *    it (`text_key`: trimmed, inner whitespace collapsed, lower-cased, as
+ *    `question_key`), unique in the organization. `expectation` says what the
+ *    AI's answer is held against: the answer of the item the question refers
+ *    to (`item`, with `item_id` and no `expected_text`), an expected text
+ *    (`text`, with `expected_text`; `item_id` is optional), or nothing,
+ *    because the AI must hand the customer to a person (`handoff`, with
+ *    neither). `origin` says where the question came from: `generated`
+ *    (written by the AI), `usage` (from what customers asked) or `manual`
+ *    (written by a person). `active`, true by default, says whether the
+ *    question is in use. `last_*` is its last result: which round measured
+ *    it, whether it passed, what the AI did (`answered` or `handoff`) and
+ *    when; all four are null until it is measured, and `last_passed` comes
+ *    together with `last_evaluated_at`. `last_run_id` has no foreign key: it
+ *    records which round it was. A question goes with the item it refers to.
+ *  - `faq_evaluation_runs`: one row per evaluation round (harness contract
+ *    1.5.0). A round is the AI request of the same id (`faq_ai_requests`,
+ *    kind `evaluation`): its state, its deadline, its error and what the
+ *    models consumed are the request's, never repeated here, and the round
+ *    goes with its request. The row says the `mode` (`full`, against what is
+ *    published, or `review`, with pending changes laid over it), what made
+ *    it run (`trigger`: a person asked for it, `requested`; it ran by itself
+ *    after test questions were generated, `generator`; or it ran by itself
+ *    when a change went to review, `submit`), the organization's content
+ *    version when it was asked for and how many questions it carried. What
+ *    the result brought is null until that result is applied: how many
+ *    questions were evaluated, how many passed and how many were measured
+ *    before and after, how many got worse, and the agent profile and the
+ *    two models that answered and judged.
+ *  - `faq_evaluation_results`: one row per question of a round. `expect`
+ *    (what was expected of the question in that round, `answer` or
+ *    `handoff`) and `passed_before` (the question's last result at that
+ *    moment; null when it had none) are written when the round is asked
+ *    for. The rest is null until the result arrives: whether the question
+ *    was evaluated, what the AI did and why it handed off, whether it
+ *    passed, whether a model judged the answer, the judge's sentence, the
+ *    answer, whether the item the question refers to was among the ones the
+ *    search found, and the best score the search saw. `retrieved_item_ids`
+ *    are the items the search found: ids only recorded, with no foreign
+ *    key. A row goes with its round and with its question.
+ *  - `faq_evaluation_state`: one row per organization. `content_version` goes
+ *    up by one every time what the organization has published changes (a
+ *    publication, the archiving of a published item), and
+ *    `content_changed_at` says when it last did. `results_content_version`
+ *    is the content version the questions' last results correspond to, and
+ *    `results_run_id` the round they are of (no foreign key: it records
+ *    which round it was); both are null while there are none.
  */
 
 import { sql } from "drizzle-orm";
@@ -93,9 +151,11 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
+  uuid,
 } from "drizzle-orm/pg-core";
 
 import { executions } from "./executions.js";
@@ -210,6 +270,12 @@ export const faqItemVersions = pgTable(
     // The request that validated it (`faq_ai_requests.id`). No foreign key:
     // it records which request it was.
     validationRequestId: uuidFk("validation_request_id"),
+    // The round that evaluated the version when it went to review
+    // (`faq_evaluation_runs.id`). No foreign key: it records which round it
+    // was.
+    evaluationRunId: uuidFk("evaluation_run_id"),
+    // Why no round was made for the version, a short code: limit | ai_disabled
+    evaluationSkip: text("evaluation_skip"),
   },
   (t) => ({
     stateCk: check(
@@ -248,6 +314,15 @@ export const faqItemVersions = pgTable(
     validationDateCk: check(
       "faq_item_versions_validation_date_check",
       sql`(${t.validationState} IS NULL) = (${t.validatedAt} IS NULL)`,
+    ),
+    evaluationSkipCk: check(
+      "faq_item_versions_evaluation_skip_check",
+      sql`${t.evaluationSkip} IS NULL OR ${t.evaluationSkip} IN ('limit','ai_disabled')`,
+    ),
+    // A version has its round or the reason it has none, never both.
+    evaluationRunOrSkipCk: check(
+      "faq_item_versions_evaluation_run_or_skip_check",
+      sql`${t.evaluationRunId} IS NULL OR ${t.evaluationSkip} IS NULL`,
     ),
     // Also serves as the index of the item FK.
     numberUniq: uniqueIndex("faq_item_versions_item_number_uniq").on(t.itemId, t.number),
@@ -336,12 +411,12 @@ export const faqUnanswered = pgTable(
 export const faqAiRequests = pgTable(
   "faq_ai_requests",
   {
-    // Also the `request_id` of the request on the knowledge requests queue.
+    // Also the `request_id` of the request on its knowledge queue.
     id: uuidv7PrimaryKey(),
     organizationId: organizationIdFk()
       .notNull()
       .references(() => organizations.id, { onDelete: "restrict" }),
-    // suggest_answer | validate | triage
+    // suggest_answer | validate | triage | generate_questions | evaluation
     kind: text("kind").notNull(),
     // queued | done | failed
     state: text("state").notNull().default("queued"),
@@ -374,7 +449,7 @@ export const faqAiRequests = pgTable(
   (t) => ({
     kindCk: check(
       "faq_ai_requests_kind_check",
-      sql`${t.kind} IN ('suggest_answer','validate','triage')`,
+      sql`${t.kind} IN ('suggest_answer','validate','triage','generate_questions','evaluation')`,
     ),
     stateCk: check("faq_ai_requests_state_check", sql`${t.state} IN ('queued','done','failed')`),
     requestedByCk: check(
@@ -419,6 +494,264 @@ export const faqAiRequests = pgTable(
   }),
 );
 
+export const faqEvaluationQuestions = pgTable(
+  "faq_evaluation_questions",
+  {
+    id: uuidv7PrimaryKey(),
+    organizationId: organizationIdFk()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    text: text("text").notNull(),
+    // The text trimmed, inner whitespace collapsed, lower-cased.
+    textKey: text("text_key").notNull(),
+    // What the AI's answer is held against: item | text | handoff
+    expectation: text("expectation").notNull(),
+    // The item the question refers to. The question goes with it.
+    itemId: uuidFk("item_id").references(() => faqItems.id, { onDelete: "cascade" }),
+    expectedText: text("expected_text"),
+    // generated | usage | manual
+    origin: text("origin").notNull(),
+    // Whether the question is in use.
+    active: boolean("active").notNull().default(true),
+    // The last result of the question; all four null until it is measured.
+    // The round has no foreign key: it records which round it was.
+    lastRunId: uuidFk("last_run_id"),
+    lastPassed: boolean("last_passed"),
+    // answered | handoff
+    lastOutcome: text("last_outcome"),
+    lastEvaluatedAt: timestamp("last_evaluated_at", { withTimezone: true, mode: "date" }),
+    // user | partner | partner_person | staff | system
+    createdByType: text("created_by_type").notNull(),
+    createdById: uuidFk("created_by_id"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => ({
+    textCk: check(
+      "faq_evaluation_questions_text_check",
+      sql`char_length(${t.text}) BETWEEN 1 AND 500`,
+    ),
+    expectationCk: check(
+      "faq_evaluation_questions_expectation_check",
+      sql`${t.expectation} IN ('item','text','handoff')`,
+    ),
+    expectedTextCk: check(
+      "faq_evaluation_questions_expected_text_check",
+      sql`${t.expectedText} IS NULL OR char_length(${t.expectedText}) BETWEEN 1 AND 4000`,
+    ),
+    // Held against the answer of an item: the item, and no text of its own.
+    itemExpectationCk: check(
+      "faq_evaluation_questions_item_expectation_check",
+      sql`${t.expectation} <> 'item' OR (${t.itemId} IS NOT NULL AND ${t.expectedText} IS NULL)`,
+    ),
+    // Held against an expected text: the text. The item is optional.
+    textExpectationCk: check(
+      "faq_evaluation_questions_text_expectation_check",
+      sql`${t.expectation} <> 'text' OR ${t.expectedText} IS NOT NULL`,
+    ),
+    // The AI must hand over: neither an item nor a text.
+    handoffExpectationCk: check(
+      "faq_evaluation_questions_handoff_expectation_check",
+      sql`${t.expectation} <> 'handoff' OR (${t.itemId} IS NULL AND ${t.expectedText} IS NULL)`,
+    ),
+    originCk: check(
+      "faq_evaluation_questions_origin_check",
+      sql`${t.origin} IN ('generated','usage','manual')`,
+    ),
+    lastOutcomeCk: check(
+      "faq_evaluation_questions_last_outcome_check",
+      sql`${t.lastOutcome} IS NULL OR ${t.lastOutcome} IN ('answered','handoff')`,
+    ),
+    // Whether the question passed and when it was measured come together.
+    lastResultCk: check(
+      "faq_evaluation_questions_last_result_check",
+      sql`(${t.lastPassed} IS NULL) = (${t.lastEvaluatedAt} IS NULL)`,
+    ),
+    createdByCk: check(
+      "faq_evaluation_questions_created_by_type_check",
+      sql`${t.createdByType} IN ('user','partner','partner_person','staff','system')`,
+    ),
+    // One question per text in an organization. Also serves as an index of
+    // the organization FK.
+    orgTextKeyUniq: uniqueIndex("faq_evaluation_questions_org_text_key_uniq").on(
+      t.organizationId,
+      t.textKey,
+    ),
+    // The questions of an organization that are asked.
+    orgActiveIdx: index("faq_evaluation_questions_org_active_idx").on(t.organizationId, t.active),
+    // The index of the item FK.
+    itemIdx: index("faq_evaluation_questions_item_idx").on(t.itemId),
+  }),
+);
+
+export const faqEvaluationRuns = pgTable(
+  "faq_evaluation_runs",
+  {
+    // The round is the AI request of the same id, and goes with it. Never
+    // generated here: it is the id the request already has.
+    id: uuidFk("id")
+      .primaryKey()
+      .references(() => faqAiRequests.id, { onDelete: "cascade" }),
+    organizationId: organizationIdFk()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    // full | review
+    mode: text("mode").notNull(),
+    // What made the round run: requested | generator | submit
+    trigger: text("trigger").notNull(),
+    // The organization's content version (`faq_evaluation_state`) when the
+    // round was asked for.
+    contentVersion: integer("content_version").notNull(),
+    questionCount: integer("question_count").notNull(),
+    // What the result brought; all null until it is applied.
+    evaluatedCount: integer("evaluated_count"),
+    passedBefore: integer("passed_before"),
+    measuredBefore: integer("measured_before"),
+    passedAfter: integer("passed_after"),
+    measuredAfter: integer("measured_after"),
+    worsenedCount: integer("worsened_count"),
+    // The agent profile that answered, and the models that answered and judged.
+    profile: text("profile"),
+    answerModel: text("answer_model"),
+    judgeModel: text("judge_model"),
+    createdAt: createdAt(),
+  },
+  (t) => ({
+    modeCk: check("faq_evaluation_runs_mode_check", sql`${t.mode} IN ('full','review')`),
+    triggerCk: check(
+      "faq_evaluation_runs_trigger_check",
+      sql`${t.trigger} IN ('requested','generator','submit')`,
+    ),
+    contentVersionCk: check(
+      "faq_evaluation_runs_content_version_check",
+      sql`${t.contentVersion} >= 0`,
+    ),
+    questionCountCk: check(
+      "faq_evaluation_runs_question_count_check",
+      sql`${t.questionCount} >= 0`,
+    ),
+    evaluatedCountCk: check(
+      "faq_evaluation_runs_evaluated_count_check",
+      sql`${t.evaluatedCount} IS NULL OR ${t.evaluatedCount} >= 0`,
+    ),
+    passedBeforeCk: check(
+      "faq_evaluation_runs_passed_before_check",
+      sql`${t.passedBefore} IS NULL OR ${t.passedBefore} >= 0`,
+    ),
+    measuredBeforeCk: check(
+      "faq_evaluation_runs_measured_before_check",
+      sql`${t.measuredBefore} IS NULL OR ${t.measuredBefore} >= 0`,
+    ),
+    passedAfterCk: check(
+      "faq_evaluation_runs_passed_after_check",
+      sql`${t.passedAfter} IS NULL OR ${t.passedAfter} >= 0`,
+    ),
+    measuredAfterCk: check(
+      "faq_evaluation_runs_measured_after_check",
+      sql`${t.measuredAfter} IS NULL OR ${t.measuredAfter} >= 0`,
+    ),
+    worsenedCountCk: check(
+      "faq_evaluation_runs_worsened_count_check",
+      sql`${t.worsenedCount} IS NULL OR ${t.worsenedCount} >= 0`,
+    ),
+    // The rounds of an organization, by the time they were asked for.
+    orgCreatedIdx: index("faq_evaluation_runs_org_created_idx").on(t.organizationId, t.createdAt),
+    // The rounds of a kind an organization asked for in a window of time.
+    orgModeTriggerCreatedIdx: index("faq_evaluation_runs_org_mode_trigger_created_idx").on(
+      t.organizationId,
+      t.mode,
+      t.trigger,
+      t.createdAt,
+    ),
+  }),
+);
+
+export const faqEvaluationResults = pgTable(
+  "faq_evaluation_results",
+  {
+    // The row goes with its round and with its question.
+    runId: uuidFk("run_id")
+      .notNull()
+      .references(() => faqEvaluationRuns.id, { onDelete: "cascade" }),
+    questionId: uuidFk("question_id")
+      .notNull()
+      .references(() => faqEvaluationQuestions.id, { onDelete: "cascade" }),
+    organizationId: organizationIdFk()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    // Written when the round is asked for. What was expected of the question
+    // in that round: answer | handoff
+    expect: text("expect").notNull(),
+    // The question's last result at that moment; null when it had none.
+    passedBefore: boolean("passed_before"),
+    // Written when the result arrives; null until then.
+    evaluated: boolean("evaluated"),
+    // answered | handoff
+    outcome: text("outcome"),
+    // no_match | sensitive
+    handoffCause: text("handoff_cause"),
+    passed: boolean("passed"),
+    // A model judged the answer.
+    judged: boolean("judged"),
+    // The sentence of the judge.
+    reason: text("reason"),
+    // The answer of the AI.
+    answer: text("answer"),
+    // The item the question refers to was among the ones the search found.
+    referenceRetrieved: boolean("reference_retrieved"),
+    // The best score the search saw; null when it saw none.
+    bestScore: doublePrecision("best_score"),
+    // The items the search found. No foreign key: they are only recorded.
+    retrievedItemIds: uuid("retrieved_item_ids")
+      .array()
+      .notNull()
+      .default(sql`'{}'::uuid[]`),
+  },
+  (t) => ({
+    // One row per question of a round. Also serves as the index of the round FK.
+    pk: primaryKey({ columns: [t.runId, t.questionId] }),
+    expectCk: check(
+      "faq_evaluation_results_expect_check",
+      sql`${t.expect} IN ('answer','handoff')`,
+    ),
+    outcomeCk: check(
+      "faq_evaluation_results_outcome_check",
+      sql`${t.outcome} IS NULL OR ${t.outcome} IN ('answered','handoff')`,
+    ),
+    handoffCauseCk: check(
+      "faq_evaluation_results_handoff_cause_check",
+      sql`${t.handoffCause} IS NULL OR ${t.handoffCause} IN ('no_match','sensitive')`,
+    ),
+    reasonCk: check(
+      "faq_evaluation_results_reason_check",
+      sql`${t.reason} IS NULL OR char_length(${t.reason}) <= 300`,
+    ),
+    answerCk: check(
+      "faq_evaluation_results_answer_check",
+      sql`${t.answer} IS NULL OR char_length(${t.answer}) <= 2000`,
+    ),
+    // The index of the question FK.
+    questionIdx: index("faq_evaluation_results_question_idx").on(t.questionId),
+    // The index of the organization FK.
+    orgIdx: index("faq_evaluation_results_org_idx").on(t.organizationId),
+  }),
+);
+
+export const faqEvaluationState = pgTable("faq_evaluation_state", {
+  organizationId: organizationIdFk()
+    .primaryKey()
+    .references(() => organizations.id, { onDelete: "restrict" }),
+  // Goes up by one every time what the organization has published changes.
+  contentVersion: integer("content_version").notNull().default(0),
+  contentChangedAt: timestamp("content_changed_at", { withTimezone: true, mode: "date" }),
+  // The content version the questions' last results correspond to.
+  resultsContentVersion: integer("results_content_version"),
+  // The round those results are of. No foreign key: it records which round
+  // it was.
+  resultsRunId: uuidFk("results_run_id"),
+  updatedAt: updatedAt(),
+});
+
 export type FaqItem = typeof faqItems.$inferSelect;
 export type NewFaqItem = typeof faqItems.$inferInsert;
 export type FaqItemVersion = typeof faqItemVersions.$inferSelect;
@@ -427,3 +760,11 @@ export type FaqUnanswered = typeof faqUnanswered.$inferSelect;
 export type NewFaqUnanswered = typeof faqUnanswered.$inferInsert;
 export type FaqAiRequest = typeof faqAiRequests.$inferSelect;
 export type NewFaqAiRequest = typeof faqAiRequests.$inferInsert;
+export type FaqEvaluationQuestion = typeof faqEvaluationQuestions.$inferSelect;
+export type NewFaqEvaluationQuestion = typeof faqEvaluationQuestions.$inferInsert;
+export type FaqEvaluationRun = typeof faqEvaluationRuns.$inferSelect;
+export type NewFaqEvaluationRun = typeof faqEvaluationRuns.$inferInsert;
+export type FaqEvaluationResult = typeof faqEvaluationResults.$inferSelect;
+export type NewFaqEvaluationResult = typeof faqEvaluationResults.$inferInsert;
+export type FaqEvaluationState = typeof faqEvaluationState.$inferSelect;
+export type NewFaqEvaluationState = typeof faqEvaluationState.$inferInsert;

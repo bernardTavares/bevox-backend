@@ -8,7 +8,7 @@
  * organization is 403 `ORGANIZATION_DISABLED`),
  * `requireOrganizationRole({ minimum, module: "faq" })` with the route's
  * minimum, and on writes `requireIdempotency()` (the `Idempotency-Key`
- * header is required), the two requests that call a language model included.
+ * header is required), the requests that call a language model included.
  *
  * The caller the service receives:
  *

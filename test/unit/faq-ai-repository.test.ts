@@ -530,7 +530,7 @@ describe("a version's validation in the statements of the versions", () => {
     const view = await readFaqItem(db, ORG, ITEM);
 
     expect(sent(1).sql).toContain(
-      "validation_state, validation_json, validated_at, validation_request_id",
+      "v.validation_state, v.validation_json, v.validated_at, v.validation_request_id",
     );
     expect(view!.pending).toMatchObject({
       validation_state: "consistent",

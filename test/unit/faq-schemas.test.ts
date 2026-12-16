@@ -12,7 +12,7 @@ import type {
   FaqItemRow,
   FaqItemSummaryRow,
   FaqItemView,
-  FaqVersionRow,
+  FaqVersionView,
 } from "@/modules/faq/repository.js";
 import {
   checkFaqInput,
@@ -288,6 +288,21 @@ describe("faqListQuerySchema", () => {
       expect(parses(faqListQuerySchema, { sort }), sort).toBe(false);
     }
   });
+
+  it("confidence_below: a whole percentage from 1 to 100, as the query string writes it or as a number", () => {
+    expect(faqListQuerySchema.parse({ confidence_below: "70" })).toEqual({ confidence_below: 70 });
+    expect(faqListQuerySchema.parse({ confidence_below: 1 })).toEqual({ confidence_below: 1 });
+    expect(faqListQuerySchema.parse({ confidence_below: "100" })).toEqual({
+      confidence_below: 100,
+    });
+    // It combines with the other filters.
+    expect(
+      faqListQuerySchema.parse({ confidence_below: "50", status: "published", sort: "asked" }),
+    ).toEqual({ confidence_below: 50, status: "published", sort: "asked" });
+    for (const value of ["0", "101", "-5", "7.5", "70%", "", " 70", "seventy", 0, 101, 7.5, true]) {
+      expect(parses(faqListQuerySchema, { confidence_below: value }), String(value)).toBe(false);
+    }
+  });
 });
 
 describe("checkFaqInput", () => {
@@ -307,7 +322,7 @@ describe("checkFaqInput", () => {
 
 // ----- Answers -----
 
-function version(overrides: Partial<FaqVersionRow> = {}): FaqVersionRow {
+function version(overrides: Partial<FaqVersionView> = {}): FaqVersionView {
   return {
     id: V1,
     item_id: ITEM,
@@ -334,6 +349,8 @@ function version(overrides: Partial<FaqVersionRow> = {}): FaqVersionRow {
     validation_json: null,
     validated_at: null,
     validation_request_id: null,
+    evaluation_skip: null,
+    evaluation_run: null,
     ...overrides,
   };
 }
@@ -391,6 +408,8 @@ describe("toFaqVersion", () => {
       published_at: ISO,
       // Never validated. What a validation shows is in faq-ai-schemas.test.ts.
       validation: null,
+      // Never sent to review. What an evaluation shows is in faq-evaluation-review-schemas.test.ts.
+      evaluation: null,
     });
   });
 
@@ -406,12 +425,12 @@ describe("toFaqVersion", () => {
   });
 
   it("a row that does not fit is an error, not a silent pass", () => {
-    const bad = version({ state: "bogus" as FaqVersionRow["state"] });
+    const bad = version({ state: "bogus" as FaqVersionView["state"] });
     const err = thrown(() => toFaqVersion(bad));
     expect(err?.code).toBe("INTERNAL");
     const badDate = version({ created_at: "not a date" as unknown as Date });
     expect(thrown(() => toFaqVersion(badDate))?.code).toBe("INTERNAL");
-    const badAuthor = version({ created_by_type: "cli" as FaqVersionRow["created_by_type"] });
+    const badAuthor = version({ created_by_type: "cli" as FaqVersionView["created_by_type"] });
     expect(thrown(() => toFaqVersion(badAuthor))?.code).toBe("INTERNAL");
   });
 });
@@ -430,7 +449,13 @@ describe("faqItemStateOf and toFaqItem", () => {
     submitted_by_type: "user",
     submitted_by_id: USER_ID,
   });
-  const view: FaqItemView = { item: itemRow(), published, pending, latest: pending };
+  const view: FaqItemView = {
+    item: itemRow(),
+    published,
+    pending,
+    latest: pending,
+    evaluation: { measured: 0, passed: 0 },
+  };
 
   it("builds what the rules need from a view", () => {
     expect(faqItemStateOf(view)).toEqual({
@@ -564,6 +589,7 @@ describe("faqItemStateOf and toFaqItem", () => {
       published: null,
       pending: null,
       latest,
+      evaluation: { measured: 3, passed: 2 },
     };
     expect(toFaqItem(archived)).toMatchObject({
       status: "archived",
@@ -573,7 +599,21 @@ describe("faqItemStateOf and toFaqItem", () => {
       published: null,
       pending: null,
       archived_at: ISO,
+      // An archived item shows no confidence, whatever its questions last did.
+      confidence: null,
     });
+  });
+
+  it("shows the confidence of a published item: how many measured questions passed, and the rate", () => {
+    expect(toFaqItem(view).confidence).toBeNull();
+    const measured: FaqItemView = { ...view, evaluation: { measured: 3, passed: 2 } };
+    expect(toFaqItem(measured).confidence).toEqual({ passed: 2, measured: 3, rate: 0.6667 });
+    expect(Object.keys(toFaqItem(measured))).toContain("confidence");
+    // Nothing published: the AI answers nothing from the item.
+    const draft: FaqItemView = { ...measured, published: null };
+    expect(toFaqItem(draft).confidence).toBeNull();
+    const bad: FaqItemView = { ...view, evaluation: { measured: 2.5, passed: 1 } };
+    expect(thrown(() => toFaqItem(bad))?.code).toBe("INTERNAL");
   });
 
   it("dates as text give the same answer", () => {
@@ -582,6 +622,7 @@ describe("faqItemStateOf and toFaqItem", () => {
       published: asText(published),
       pending: asText(pending),
       latest: asText(pending),
+      evaluation: { measured: 0, passed: 0 },
     };
     expect(toFaqItem(textView)).toEqual(toFaqItem(view));
   });
@@ -614,6 +655,7 @@ describe("toFaqItemSummary and toFaqItemPage", () => {
     index_state: "pending",
     asked_count: 0,
     last_asked_at: null,
+    evaluation: { measured: 0, passed: 0 },
   };
 
   it("leaves the declared fields only", () => {
@@ -632,8 +674,25 @@ describe("toFaqItemSummary and toFaqItemPage", () => {
       index_state: "pending",
       asked_count: 0,
       last_asked_at: null,
+      confidence: null,
     });
     expect(toFaqItemSummary(asText(row))).toEqual(toFaqItemSummary(row));
+  });
+
+  it("a line shows the confidence of a published item, and none of any other", () => {
+    const published: FaqItemSummaryRow = {
+      ...row,
+      status: "published",
+      pending_state: null,
+      evaluation: { measured: 4, passed: 1 },
+    };
+    expect(toFaqItemSummary(published).confidence).toEqual({ passed: 1, measured: 4, rate: 0.25 });
+    expect(
+      toFaqItemSummary({ ...published, evaluation: { measured: 0, passed: 0 } }).confidence,
+    ).toBeNull();
+    for (const status of ["draft", "in_review", "archived"] as const) {
+      expect(toFaqItemSummary({ ...published, status }).confidence, status).toBeNull();
+    }
   });
 
   it("a candidate that came from use shows its askings", () => {
@@ -681,6 +740,20 @@ describe("toFaqVersionList, toFaqCategories, toFaqSummary", () => {
     expect(toFaqCategories(["Billing", "Hours"])).toEqual({ categories: ["Billing", "Hours"] });
   });
 
+  /** The evaluation of an organization that never ran a round. */
+  const noRounds = {
+    active_questions: 12,
+    min_questions: 50,
+    max_questions: 200,
+    measured: 0,
+    passed: 0,
+    results_current: null,
+    results_run_id: null,
+    last_full_run: null,
+    queued_full_run_id: null,
+    queued_generation_id: null,
+  };
+
   it("counts, as integers", () => {
     const counts = {
       draft: 1,
@@ -694,12 +767,67 @@ describe("toFaqVersionList, toFaqCategories, toFaqSummary", () => {
       unanswered_waiting: 5,
       usage_candidates: 2,
       validated: 1,
+      evaluation: noRounds,
     };
     expect(toFaqSummary(counts)).toEqual(counts);
     expect(thrown(() => toFaqSummary({ ...counts, draft: 1.5 }))?.code).toBe("INTERNAL");
     expect(thrown(() => toFaqSummary({ ...counts, index_failed: 0.5 }))?.code).toBe("INTERNAL");
     expect(thrown(() => toFaqSummary({ ...counts, usage_candidates: 0.5 }))?.code).toBe("INTERNAL");
     expect(thrown(() => toFaqSummary({ ...counts, validated: Number.NaN }))?.code).toBe("INTERNAL");
+  });
+
+  it("says of the evaluation its questions, their last results, its last full round and what is on its way", () => {
+    const counts = {
+      draft: 0,
+      in_review: 0,
+      published: 0,
+      archived: 0,
+      with_pending_change: 0,
+      pending_in_review: 0,
+      index_pending: 0,
+      index_failed: 0,
+      unanswered_waiting: 0,
+      usage_candidates: 0,
+      validated: 0,
+      evaluation: { ...noRounds, active_questions: 0 },
+    };
+    expect(toFaqSummary(counts).evaluation).toEqual({ ...noRounds, active_questions: 0 });
+
+    const measured = {
+      active_questions: 40,
+      min_questions: 50,
+      max_questions: 200,
+      measured: 38,
+      passed: 31,
+      results_current: false,
+      results_run_id: V1,
+      last_full_run: { id: V1, completed_at: ISO, passed: 31, measured: 38 },
+      queued_full_run_id: V2,
+      queued_generation_id: ITEM,
+    };
+    expect(toFaqSummary({ ...counts, evaluation: measured }).evaluation).toEqual(measured);
+
+    // Only the declared keys leave, of the evaluation and of its last full round.
+    const extra = {
+      ...measured,
+      running: true,
+      last_full_run: { ...measured.last_full_run, answer_model: "example/model" },
+    };
+    expect(toFaqSummary({ ...counts, evaluation: extra }).evaluation).toEqual(measured);
+    for (const evaluation of [
+      { ...measured, active_questions: 0.5 },
+      { ...measured, results_current: "yes" },
+      { ...measured, results_run_id: "abc" },
+      { ...measured, last_full_run: { ...measured.last_full_run, completed_at: "yesterday" } },
+      { ...measured, queued_full_run_id: 7 },
+      { active_questions: 0, min_questions: 50, max_questions: 200 },
+      null,
+    ]) {
+      expect(
+        thrown(() => toFaqSummary({ ...counts, evaluation: evaluation as never }))?.code,
+        JSON.stringify(evaluation),
+      ).toBe("INTERNAL");
+    }
   });
 });
 
