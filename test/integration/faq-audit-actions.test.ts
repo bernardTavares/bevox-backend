@@ -1832,7 +1832,10 @@ describe("publishing a merge", () => {
         },
       });
     }
-    const [publication] = await auditOf(org, "faq.item_published");
+    // The item that stays was published once before: the publication of the merge is its last.
+    const publication = (await auditOf(org, "faq.item_published"))
+      .filter((e) => e.entity_id === a.id)
+      .at(-1);
     expect(publication).toMatchObject({
       entity_id: a.id,
       actor_type: "user",
@@ -1895,10 +1898,11 @@ describe("publishing a merge", () => {
       sorted((await auditOf(org, "faq.item_archived")).map((e) => String(e.entity_id))),
     ).toEqual(archive);
     const published = await auditOf(org, "faq.item_published");
-    const ofMerge = published.find((e) => e.entity_id === a.id)!;
+    // Each item was published once before: the publication of this request is its last.
+    const ofMerge = published.filter((e) => e.entity_id === a.id).at(-1)!;
     expect(ofMerge.after_json).toMatchObject({ archived_item_ids: archive, moved_questions: 1 });
     // The publication of the other item says nothing of a merge.
-    const ofPlain = published.find((e) => e.entity_id === plain.id)!;
+    const ofPlain = published.filter((e) => e.entity_id === plain.id).at(-1)!;
     expect(ofPlain.after_json).not.toHaveProperty("archived_item_ids");
     expect(ofPlain.after_json).not.toHaveProperty("moved_questions");
   });
@@ -1934,7 +1938,9 @@ describe("publishing a merge", () => {
       actor_id: userId,
       after_json: { merged_into_item_id: a.id },
     });
-    const [publication] = await auditOf(org, "faq.item_published");
+    const publication = (await auditOf(org, "faq.item_published"))
+      .filter((e) => e.entity_id === a.id)
+      .at(-1);
     expect(publication!.after_json).toMatchObject({
       archived_item_ids: [c.id],
       moved_questions: 0,

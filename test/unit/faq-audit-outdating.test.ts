@@ -545,8 +545,9 @@ describe("which findings", () => {
 
     expect(kept.state).toBe("open");
     expect(view.open_findings).toBe(1);
-    // Before the writes, after them, and once more because a finding was outdated.
-    expect(h.events.filter((e) => e === "read-item")).toHaveLength(3);
+    // With no lock before the publication's locks, under the lock before the
+    // writes, after them, and once more because a finding was outdated.
+    expect(h.events.filter((e) => e === "read-item")).toHaveLength(4);
     const order = (name: string) => h.events.lastIndexOf(name);
     expect(order("outdate-findings")).toBeGreaterThan(order("touch"));
     expect(order("audit:faq.item_published")).toBeGreaterThan(order("outdate-findings"));

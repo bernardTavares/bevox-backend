@@ -2899,6 +2899,9 @@ describe("the confirmation to publish", () => {
       expect(h.events).toEqual([
         "begin",
         "lock-organization",
+        // Read with no lock first: a publication learns here which items it
+        // has to lock together with its own.
+        "read-item",
         "lock-item",
         "count-questions",
         "rollback",

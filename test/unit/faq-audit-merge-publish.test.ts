@@ -494,7 +494,7 @@ describe("the publication of a merge", () => {
     expect(order(`archive-item:${ITEM_C}`)).toBeLessThan(order("commit"));
   });
 
-  it("locks the organization, the item that is published, then the items to archive in the order of their ids", async () => {
+  it("locks the organization, then the item that is published and the items to archive together, in the order of their ids", async () => {
     // Recorded out of order.
     seedMerge([ITEM_C, ITEM_A]);
 
@@ -502,6 +502,11 @@ describe("the publication of a merge", () => {
 
     expect(h.events.filter((e) => e.startsWith("lock-"))).toEqual([
       "lock-organization",
+      // One statement for them all, in the order of their ids: whoever locks
+      // several items with no organization's lock takes them in that order.
+      `lock-items:${ITEM_A},${STAYS},${ITEM_C}`,
+      // Then the item itself, and the items to archive that are the
+      // organization's: rows this transaction already holds.
       `lock-item:${STAYS}`,
       `lock-items:${ITEM_A},${ITEM_C}`,
     ]);
@@ -539,8 +544,18 @@ describe("the publication of a merge", () => {
     await expect(transitionItem(ORG, STAYS, "publish", 3, ADMIN)).rejects.toMatchObject({
       code: "FAQ_ANSWER_REQUIRED",
     });
-    // A refused publication locks no other item.
-    expect(h.events.filter((e) => e.startsWith("lock-items:"))).toEqual([]);
+    // A refused publication holds the rows and writes nothing.
+    expect(
+      h.events.filter(
+        (e) =>
+          e.startsWith("version:") ||
+          e.startsWith("touch:") ||
+          e.startsWith("content-version:") ||
+          e.startsWith("mark-index:") ||
+          e.startsWith("archive-item:") ||
+          e.startsWith("audit:"),
+      ),
+    ).toEqual([]);
     expect(itemOf(ITEM_A).archived_at).toBeNull();
 
     versionOf(MERGE).answer = "One answer for them all.";
@@ -1092,12 +1107,15 @@ describe("a bulk publication", () => {
       "begin",
       "commit",
     ]);
-    // Each transaction: the organization, its item, then the item it archives.
+    // Each transaction: the organization, its item and the item it archives
+    // together in the order of their ids, then the rows it already holds.
     expect(h.events.filter((e) => e.startsWith("lock-"))).toEqual([
       "lock-organization",
+      `lock-items:${ITEM_A},${STAYS}`,
       `lock-item:${STAYS}`,
       `lock-items:${ITEM_A}`,
       "lock-organization",
+      `lock-items:${ITEM_C},${ITEM_D}`,
       `lock-item:${ITEM_D}`,
       `lock-items:${ITEM_C}`,
     ]);

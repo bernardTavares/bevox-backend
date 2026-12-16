@@ -78,10 +78,10 @@
  *
  * The publication of a merge locks more than one item, under the
  * organization's FAQ lock, as the merge action and the application of a
- * report's result do: its own item first, then the items to archive in the
- * order of their ids (`lockFaqItems`). Those rows are locked before the
- * publication writes anything, and the items are archived after its own
- * writes: a transition of one of them that is on its way ends first and is
+ * report's result do: its own item and the items to archive, all in the
+ * order of their ids, in one statement (`lockFaqItems`). Those rows are
+ * locked before the publication writes anything, and the items are archived
+ * after its own writes: a transition of one of them that is on its way ends first and is
  * then seen as it left the item, instead of waiting for what the publication
  * already wrote while the publication waits for its row.
  */
@@ -766,6 +766,22 @@ export async function transitionItem(
     // question, and counts those.
     if (action === "unarchive" || action === "publish") {
       await lockFaqOrganization(tx, organizationId);
+    }
+    if (action === "publish") {
+      // The version of a merge: its item and the items it archives are
+      // locked together, in the order of their ids, before the item's own
+      // row is locked alone. Whoever locks several items without the
+      // organization's lock (a resync of the whole organization) takes them
+      // in that order too, so the two never wait for each other. The pending
+      // version is read with no lock first; under the organization's lock no
+      // other merge can be recorded on the item in between, since recording
+      // one takes that lock.
+      const unlocked = await readFaqItem(tx, organizationId, itemId);
+      const recorded = auditMergeArchiveIds(
+        unlocked?.pending?.merge_archive_item_ids ?? null,
+        itemId,
+      );
+      if (recorded.length > 0) await lockFaqItems(tx, organizationId, [itemId, ...recorded]);
     }
     const view = await readFaqItem(tx, organizationId, itemId, { forUpdate: true });
     if (!view) throw itemNotFound(itemId);
