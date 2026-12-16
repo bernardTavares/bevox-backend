@@ -42,6 +42,12 @@
  *    strict, as the other lists).
  *  - `faqEvaluationRunQuerySchema`: what the read of one round takes from the
  *    query: whether only the questions whose result changed are wanted.
+ *  - `faqAuditRunRequestSchema`: the body of a request for a report of the
+ *    auditor: no field.
+ *  - `faqAuditFindingListQuerySchema`: the filters of the list of findings
+ *    (not strict, as the other lists).
+ *  - `faqAuditFindingIgnoreSchema`: the body of the request that sets a
+ *    finding aside: no field.
  *
  * Every text is trimmed before it is measured and stored, and a text that is
  * empty after trimming is refused.
@@ -56,6 +62,11 @@ import { z } from "zod";
 import { paginated } from "@/modules/staff-ops/schemas.js";
 import { errors } from "@/shared/errors.js";
 
+import type {
+  FaqAuditFindingView,
+  FaqAuditRunRow,
+  FaqAuditSummaryRow,
+} from "./audit.repository.js";
 import {
   itemConfidence,
   questionExpects,
@@ -129,6 +140,10 @@ const EVALUATION_HANDOFF_CAUSES = ["no_match", "sensitive"] as const;
 const EVALUATION_SKIPS = ["limit", "ai_disabled"] as const;
 const VERSION_EVALUATION_STATES = ["running", "done", "failed", "skipped"] as const;
 const PUBLISH_GATE_STATES = ["running", "failed", "worse", "missing"] as const;
+const AUDIT_SEVERITIES = ["high", "medium", "low"] as const;
+const AUDIT_FINDING_STATES = ["open", "ignored", "applied", "outdated"] as const;
+const AUDIT_FINDING_ORIGINS = ["report", "chat"] as const;
+const AUDIT_FIX_KINDS = ["rewrite", "merge"] as const;
 
 /** The lowest and the highest percentage `confidence_below` takes. */
 export const FAQ_CONFIDENCE_BELOW_MIN = 1;
@@ -413,6 +428,35 @@ export const faqEvaluationRunQuerySchema = z.object({
 export type FaqEvaluationRunQuery = z.output<typeof faqEvaluationRunQuerySchema>;
 
 /**
+ * The body of a request for a report of the auditor: no field. A report
+ * reads every published item and the items in review. The same on both
+ * mounts: a staff member gives no `reason` here, and one is refused as any
+ * unknown key.
+ */
+export const faqAuditRunRequestSchema = z.strictObject({});
+export type FaqAuditRunRequest = z.infer<typeof faqAuditRunRequestSchema>;
+
+/**
+ * The filters of the list of findings. Not strict: `page` and `per_page`
+ * sit next to them. `item_id` keeps the findings that name that item.
+ */
+export const faqAuditFindingListQuerySchema = z.object({
+  state: z.enum(AUDIT_FINDING_STATES).optional(),
+  type: z.enum(FINDING_TYPES).optional(),
+  severity: z.enum(AUDIT_SEVERITIES).optional(),
+  origin: z.enum(AUDIT_FINDING_ORIGINS).optional(),
+  item_id: z.string().uuid().optional(),
+});
+export type FaqAuditFindingListFilters = z.output<typeof faqAuditFindingListQuerySchema>;
+
+/**
+ * The body of the request that sets a finding aside: no field. A finding
+ * has no revision, so it carries no `base_revision`.
+ */
+export const faqAuditFindingIgnoreSchema = z.strictObject({});
+export type FaqAuditFindingIgnoreRequest = z.infer<typeof faqAuditFindingIgnoreSchema>;
+
+/**
  * Parses `value`, or throws `INVALID_INPUT` naming the first field at fault
  * (`details.field`), as the organizations module does.
  */
@@ -536,6 +580,8 @@ export const FaqItemSchema = z.strictObject({
   last_asked_at: isoDate.nullable(),
   /** Null for an archived item, one with nothing published, and one no question measured. */
   confidence: FaqItemConfidenceSchema.nullable(),
+  /** How many open findings of the auditor name the item. */
+  open_findings: z.number().int(),
   archived_at: isoDate.nullable(),
   created_at: isoDate,
   updated_at: isoDate,
@@ -559,6 +605,8 @@ export const FaqItemSummarySchema = z.strictObject({
   last_asked_at: isoDate.nullable(),
   /** As on the item: null when there is none to show. */
   confidence: FaqItemConfidenceSchema.nullable(),
+  /** As on the item: how many open findings of the auditor name it. */
+  open_findings: z.number().int(),
 });
 export type FaqItemSummary = z.infer<typeof FaqItemSummarySchema>;
 
@@ -610,6 +658,126 @@ export const FaqEvaluationSummarySchema = z.strictObject({
 });
 export type FaqEvaluationSummary = z.infer<typeof FaqEvaluationSummarySchema>;
 
+/**
+ * A report of the auditor, as an answer shows it. `state`, `error_code`,
+ * `requested_at`, `finished_at` and `requested_by` are of the request the
+ * report is. The three counts of what was sent are there from the start; the
+ * eight of what came back are null until the result is applied. Never a
+ * text: the explanations and the fixes are in the findings.
+ */
+export const FaqAuditRunSchema = z.strictObject({
+  id: z.string().uuid(),
+  state: z.enum(AI_STATES),
+  /** Why the report failed; null unless `state` is `failed`. */
+  error_code: z.enum(AI_ERRORS).nullable(),
+  requested_at: isoDate,
+  finished_at: isoDate.nullable(),
+  requested_by: z.strictObject({ type: FaqAuthorTypeSchema, id: z.string().uuid().nullable() }),
+  published_count: z.number().int(),
+  in_review_count: z.number().int(),
+  in_review_left_out: z.number().int(),
+  audited: z.number().int().nullable(),
+  skipped: z.number().int().nullable(),
+  groups: z.number().int().nullable(),
+  groups_left_out: z.number().int().nullable(),
+  findings_left_out: z.number().int().nullable(),
+  findings_new: z.number().int().nullable(),
+  findings_known: z.number().int().nullable(),
+  findings_stale: z.number().int().nullable(),
+});
+export type FaqAuditRun = z.infer<typeof FaqAuditRunSchema>;
+
+export const FaqAuditRunPageSchema = z.strictObject({
+  data: z.array(FaqAuditRunSchema),
+  pagination: z.strictObject({
+    page: z.number().int(),
+    per_page: z.number().int(),
+    total: z.number().int(),
+    total_pages: z.number().int(),
+  }),
+});
+export type FaqAuditRunPage = z.infer<typeof FaqAuditRunPageSchema>;
+
+/**
+ * One item of a finding: the version of it the finding is about, the
+ * question of that version, and the status of the item now, as the list of
+ * items says it.
+ */
+export const FaqAuditFindingItemSchema = z.strictObject({
+  item_id: z.string().uuid(),
+  version_id: z.string().uuid(),
+  question: z.string(),
+  status: z.enum(ITEM_STATUSES),
+});
+export type FaqAuditFindingItem = z.infer<typeof FaqAuditFindingItemSchema>;
+
+/**
+ * What a finding proposes: the new text of one item (`rewrite`), or one text
+ * for the item that stays while the others are archived (`merge`). `item_id`
+ * is the item that takes the text; `archive_item_ids` is empty for a
+ * rewrite. `question` and `answer` are the organization's content.
+ */
+export const FaqAuditFindingFixSchema = z.strictObject({
+  kind: z.enum(AUDIT_FIX_KINDS),
+  item_id: z.string().uuid(),
+  archive_item_ids: z.array(z.string().uuid()),
+  question: z.string(),
+  answer: z.string(),
+});
+export type FaqAuditFindingFix = z.infer<typeof FaqAuditFindingFixSchema>;
+
+/**
+ * A finding of the auditor, as an answer shows it: a problem between items,
+ * each at the version that was read. `explanation` and the fix are the
+ * organization's content. `state_changed_by` says who took the finding out
+ * of `open`, and is null while it is open.
+ */
+export const FaqAuditFindingSchema = z.strictObject({
+  id: z.string().uuid(),
+  origin: z.enum(AUDIT_FINDING_ORIGINS),
+  /** The report it came from; null unless it came from one. */
+  run_id: z.string().uuid().nullable(),
+  type: z.enum(FINDING_TYPES),
+  severity: z.enum(AUDIT_SEVERITIES),
+  state: z.enum(AUDIT_FINDING_STATES),
+  explanation: z.string(),
+  items: z.array(FaqAuditFindingItemSchema),
+  /** Null when the auditor proposes nothing for the finding. */
+  fix: FaqAuditFindingFixSchema.nullable(),
+  created_at: isoDate,
+  state_changed_at: isoDate.nullable(),
+  state_changed_by: z
+    .strictObject({ type: FaqAuthorTypeSchema, id: z.string().uuid().nullable() })
+    .nullable(),
+  /** The version an applied finding created. */
+  applied_version_id: z.string().uuid().nullable(),
+});
+export type FaqAuditFinding = z.infer<typeof FaqAuditFindingSchema>;
+
+export const FaqAuditFindingPageSchema = z.strictObject({
+  data: z.array(FaqAuditFindingSchema),
+  pagination: z.strictObject({
+    page: z.number().int(),
+    per_page: z.number().int(),
+    total: z.number().int(),
+    total_pages: z.number().int(),
+  }),
+});
+export type FaqAuditFindingPage = z.infer<typeof FaqAuditFindingPageSchema>;
+
+/**
+ * The auditor, in the summary: how many findings are open and how many of
+ * them are contradictions; the newest report that was done, as the list of
+ * reports shows one; and the report on its way.
+ */
+export const FaqAuditSummarySchema = z.strictObject({
+  open_findings: z.number().int(),
+  open_contradictions: z.number().int(),
+  last_run: FaqAuditRunSchema.nullable(),
+  queued_run_id: z.string().uuid().nullable(),
+});
+export type FaqAuditSummary = z.infer<typeof FaqAuditSummarySchema>;
+
 export const FaqSummarySchema = z.strictObject({
   draft: z.number().int(),
   in_review: z.number().int(),
@@ -622,15 +790,23 @@ export const FaqSummarySchema = z.strictObject({
   unanswered_waiting: z.number().int(),
   /** Candidate questions that came from use: never published, not archived. */
   usage_candidates: z.number().int(),
-  /** Items whose published version was validated with nothing to point out. */
+  /**
+   * Items whose published version was validated with nothing to point out,
+   * and that are in no open finding of type `contradiction`.
+   */
   validated: z.number().int(),
   evaluation: FaqEvaluationSummarySchema,
+  audit: FaqAuditSummarySchema,
 });
 export type FaqSummary = z.infer<typeof FaqSummarySchema>;
 
-/** What the summary is built from: the counts of the items, and the evaluation's. */
+/**
+ * What the summary is built from: the counts of the items, the evaluation's,
+ * and what the auditor's tables say.
+ */
 export interface FaqSummaryView extends FaqSummaryCounts {
   evaluation: FaqEvaluationSummary;
+  audit: FaqAuditSummaryRow;
 }
 
 /** What a resync of the whole organization did. */
@@ -1030,7 +1206,8 @@ function aiResultOf(row: FaqAiRequestRow): unknown {
       );
     default:
       // A kind no answer shows as a request: a triage, which the system
-      // opens, and an evaluation round, which is read as a round.
+      // opens, an evaluation round, which is read as a round, and a report
+      // of the auditor, which is read as a report.
       throw errors.internal("faq: unexpected ai request shape");
   }
 }
@@ -1103,6 +1280,7 @@ export function toFaqItem(view: FaqItemView): FaqItem {
           passed: view.evaluation.passed,
         }),
       ),
+      open_findings: view.open_findings,
       archived_at: iso(view.item.archived_at),
       created_at: iso(view.item.created_at),
       updated_at: iso(view.item.updated_at),
@@ -1138,6 +1316,7 @@ export function toFaqItemSummary(row: FaqItemSummaryRow): FaqItemSummary {
           passed: row.evaluation.passed,
         }),
       ),
+      open_findings: row.open_findings,
     },
     "item summary",
   );
@@ -1242,6 +1421,107 @@ function lastFullRunOf(value: unknown): unknown {
   };
 }
 
+/** A report as an answer shows it: the declared keys of the report and of its request. */
+function auditRunOf(row: FaqAuditRunRow): unknown {
+  return {
+    id: row.id,
+    state: row.state,
+    error_code: row.state === "failed" ? row.error_code : null,
+    requested_at: iso(row.created_at),
+    finished_at: iso(row.finished_at),
+    requested_by: { type: row.requested_by_type, id: row.requested_by_id },
+    published_count: row.published_count,
+    in_review_count: row.in_review_count,
+    in_review_left_out: row.in_review_left_out,
+    audited: row.audited,
+    skipped: row.skipped,
+    groups: row.groups,
+    groups_left_out: row.groups_left_out,
+    findings_left_out: row.findings_left_out,
+    findings_new: row.findings_new,
+    findings_known: row.findings_known,
+    findings_stale: row.findings_stale,
+  };
+}
+
+export function toFaqAuditRun(row: FaqAuditRunRow): FaqAuditRun {
+  return parseOrFault(FaqAuditRunSchema, auditRunOf(row), "audit run");
+}
+
+export function toFaqAuditRunPage(
+  rows: readonly FaqAuditRunRow[],
+  page: number,
+  perPage: number,
+  total: number,
+): FaqAuditRunPage {
+  return parseOrFault(
+    FaqAuditRunPageSchema,
+    paginated(rows.map(auditRunOf), page, perPage, total),
+    "audit run page",
+  );
+}
+
+/**
+ * A finding as an answer shows it. The status of each of its items is the
+ * one the list of items shows for it now (`itemStatus`).
+ */
+function auditFindingOf(view: FaqAuditFindingView): unknown {
+  return {
+    id: view.id,
+    origin: view.origin,
+    run_id: view.run_id,
+    type: view.type,
+    severity: view.severity,
+    state: view.state,
+    explanation: view.explanation,
+    items: view.items.map((item) => ({
+      item_id: item.item_id,
+      version_id: item.version_id,
+      question: item.question,
+      status: itemStatus({
+        archived: item.archived,
+        published: item.published_version_id === null ? null : { id: item.published_version_id },
+        pending: item.pending_state === null ? null : { state: item.pending_state },
+      }).status,
+    })),
+    fix:
+      view.fix === null
+        ? null
+        : {
+            kind: view.fix.kind,
+            item_id: view.fix.item_id,
+            archive_item_ids: [...view.fix.archive_item_ids],
+            question: view.fix.question,
+            answer: view.fix.answer,
+          },
+    created_at: iso(view.created_at),
+    state_changed_at: iso(view.state_changed_at),
+    // Who and when come together: nobody changed the state of an open finding.
+    state_changed_by:
+      view.state_changed_by_type === null
+        ? null
+        : { type: view.state_changed_by_type, id: view.state_changed_by_id },
+    applied_version_id: view.applied_version_id,
+  };
+}
+
+export function toFaqAuditFinding(view: FaqAuditFindingView): FaqAuditFinding {
+  return parseOrFault(FaqAuditFindingSchema, auditFindingOf(view), "audit finding");
+}
+
+export function toFaqAuditFindingPage(
+  rows: readonly FaqAuditFindingView[],
+  page: number,
+  perPage: number,
+  total: number,
+): FaqAuditFindingPage {
+  return parseOrFault(
+    FaqAuditFindingPageSchema,
+    paginated(rows.map(auditFindingOf), page, perPage, total),
+    "audit finding page",
+  );
+}
+
 export function toFaqSummary(counts: FaqSummaryView): FaqSummary {
   const evaluation = objectOf(counts.evaluation);
   return parseOrFault(
@@ -1269,6 +1549,12 @@ export function toFaqSummary(counts: FaqSummaryView): FaqSummary {
         last_full_run: lastFullRunOf(evaluation["last_full_run"]),
         queued_full_run_id: evaluation["queued_full_run_id"],
         queued_generation_id: evaluation["queued_generation_id"],
+      },
+      audit: {
+        open_findings: counts.audit.open_findings,
+        open_contradictions: counts.audit.open_contradictions,
+        last_run: counts.audit.last_run === null ? null : auditRunOf(counts.audit.last_run),
+        queued_run_id: counts.audit.queued_run_id,
       },
     },
     "summary",

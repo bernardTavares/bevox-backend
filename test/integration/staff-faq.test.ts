@@ -250,7 +250,8 @@ function sample(
       .replace(":item_id", itemId)
       .replace(":request_id", newId())
       .replace(":question_id", newId())
-      .replace(":run_id", newId()),
+      .replace(":run_id", newId())
+      .replace(":finding_id", newId()),
   );
   if (!route.write) return { url, body: undefined };
   // A request that calls a model: its own fields, and no reason.
@@ -258,6 +259,8 @@ function sample(
   if (route.path.endsWith("/validate")) return { url, body: {} };
   // A round of the evaluation: no field, and no reason either.
   if (route.path === "/evaluation/runs") return { url, body: {} };
+  // A report of the auditor: the same.
+  if (route.path === "/audit/runs") return { url, body: {} };
   let body: Record<string, unknown> = { base_revision: 1 };
   if (route.path === "/items") body = { question: QUESTION };
   if (route.method === "PATCH") body = { base_revision: 1, answer: ANSWER };
@@ -271,6 +274,8 @@ function sample(
   if (route.path === "/evaluation/questions") body = { text: QUESTION, expectation: "handoff" };
   if (route.path === "/evaluation/questions/:question_id") body = { active: false };
   if (route.path === "/evaluation/questions/generate") body = {};
+  // Setting a finding of the auditor aside takes the reason only.
+  if (route.path === "/audit/findings/:finding_id/ignore") body = {};
   return { url, body: { ...body, reason: REASON } };
 }
 
@@ -313,9 +318,9 @@ describe("writes", () => {
   it("the observer gets 403 on every write", async () => {
     const org = await seedOrganization();
     const writes = routes.filter((r) => r.write);
-    // Twenty-six routes: nine reads and seventeen writes.
-    expect(routes).toHaveLength(26);
-    expect(writes).toHaveLength(17);
+    // Thirty routes: eleven reads and nineteen writes.
+    expect(routes).toHaveLength(30);
+    expect(writes).toHaveLength(19);
     for (const route of writes) {
       const { url, body } = sample(route, org);
       const res = await call(route.method, url, "observer", body);

@@ -466,16 +466,18 @@ describe("what came from use, in the reads", () => {
     const counts = await summarizeFaq(db, ORG);
 
     const { sql, params } = sent();
-    // Not archived, with a published version whose last validation found nothing.
+    // Not archived, with a published version whose last validation found
+    // nothing, and in no open finding of the auditor that says it contradicts
+    // another item (test/unit/faq-audit-repository.test.ts).
     expect(sql).toContain(
-      "count(*) FILTER (WHERE s.status = 'published' AND s.published_validation_state = 'consistent')::int AS validated",
+      "count(*) FILTER (WHERE s.status = 'published' AND s.published_validation_state = 'consistent' AND oc.item_id IS NULL)::int AS validated",
     );
     expect(sql).toContain("pub.validation_state AS published_validation_state");
     // From use, never published, not archived.
     expect(sql).toContain(
       `(SELECT count(*) FROM faq_items c WHERE c.organization_id = $2 AND c.source = 'usage' AND c.archived_at IS NULL AND ${NEVER_PUBLISHED("c")})::int AS usage_candidates`,
     );
-    expect(params).toEqual([ORG, ORG, ORG]);
+    expect(params).toEqual([ORG, ORG, ORG, ORG]);
     expect(counts).toMatchObject({ usage_candidates: 3, validated: 2, unanswered_waiting: 6 });
   });
 

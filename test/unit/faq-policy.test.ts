@@ -375,7 +375,7 @@ describe("planAction", () => {
 });
 
 describe("FAQ_MINIMUM", () => {
-  it("reading, importing and the editing actions need an operator; publishing, archiving, resyncing and managing the evaluation an admin", () => {
+  it("reading, importing and the editing actions need an operator; publishing, archiving, resyncing and managing the evaluation and the auditor an admin", () => {
     expect(FAQ_MINIMUM).toEqual({
       read: "operator",
       create: "operator",
@@ -391,12 +391,18 @@ describe("FAQ_MINIMUM", () => {
       suggest_answer: "operator",
       validate: "operator",
       manage_evaluation: "admin",
+      manage_audit: "admin",
     });
   });
 
   it("managing the evaluation needs what publishing needs; reading its questions, what reading needs", () => {
     expect(FAQ_MINIMUM.manage_evaluation).toBe(FAQ_MINIMUM.publish);
     expect(FAQ_MINIMUM.read).toBe("operator");
+  });
+
+  it("asking for a report of the auditor and setting a finding aside need what publishing needs", () => {
+    expect(FAQ_MINIMUM.manage_audit).toBe(FAQ_MINIMUM.publish);
+    expect(FAQ_MINIMUM.manage_audit).toBe(FAQ_MINIMUM.manage_evaluation);
   });
 
   it("asking for a suggestion or a validation needs what editing needs", () => {
@@ -451,31 +457,31 @@ describe("the states of an item in the search copy", () => {
 });
 
 describe("the requests that call a model", () => {
-  it("are of the five kinds of the contract that call a model, the auditor aside", () => {
+  it("are of the six kinds of the contract that call a model, the conversation with the auditor aside", () => {
     expect(FAQ_AI_KINDS).toEqual([
       "suggest_answer",
       "validate",
       "triage",
       "generate_questions",
       "evaluation",
+      "audit",
     ]);
     // By the same names as on the queue, but for a round: the contract calls
-    // it `ai.evaluate`. The two kinds of the auditor (contract 1.6.0) are not
-    // kinds of a request here yet.
+    // it `ai.evaluate`. A message to the auditor (`ai.audit_chat`, contract
+    // 1.6.0) is not a kind of a request here yet.
     expect(
       FAQ_AI_KINDS.map((kind) => (kind === "evaluation" ? "ai.evaluate" : `ai.${kind}`)),
-    ).toEqual(
-      KNOWLEDGE_AI_REQUEST_KINDS.filter((kind) => kind !== "ai.audit" && kind !== "ai.audit_chat"),
-    );
+    ).toEqual(KNOWLEDGE_AI_REQUEST_KINDS.filter((kind) => kind !== "ai.audit_chat"));
   });
 
-  it("a person asks for three of them and reads them as requests; a triage and a round are not read that way", () => {
+  it("a person asks for three of them and reads them as requests; a triage, a round and a report are not read that way", () => {
     expect(FAQ_AI_ASKED_KINDS).toEqual(["suggest_answer", "validate", "generate_questions"]);
     for (const kind of FAQ_AI_ASKED_KINDS) expect(FAQ_AI_KINDS).toContain(kind);
-    // A triage is opened by the system; a round is read through its own routes.
+    // A triage is opened by the system; a round and a report of the auditor
+    // are read through their own routes.
     expect(
       FAQ_AI_KINDS.filter((kind) => !FAQ_AI_ASKED_KINDS.some((asked) => asked === kind)),
-    ).toEqual(["triage", "evaluation"]);
+    ).toEqual(["triage", "evaluation", "audit"]);
   });
 
   it("carry a text the contract takes only up to a length cut to it, never in the middle of a character", () => {

@@ -455,6 +455,7 @@ describe("faqItemStateOf and toFaqItem", () => {
     pending,
     latest: pending,
     evaluation: { measured: 0, passed: 0 },
+    open_findings: 0,
   };
 
   it("builds what the rules need from a view", () => {
@@ -493,6 +494,14 @@ describe("faqItemStateOf and toFaqItem", () => {
       indexed_at: null,
       error: null,
     });
+  });
+
+  it("counts the open findings of the auditor that name it", () => {
+    expect(toFaqItem(view).open_findings).toBe(0);
+    expect(toFaqItem({ ...view, open_findings: 2 }).open_findings).toBe(2);
+    expect(Object.keys(toFaqItem(view))).toContain("open_findings");
+    const bad: FaqItemView = { ...view, open_findings: Number.NaN };
+    expect(thrown(() => toFaqItem(bad))?.code).toBe("INTERNAL");
   });
 
   it("shows how many times customers asked it, and when last", () => {
@@ -590,6 +599,7 @@ describe("faqItemStateOf and toFaqItem", () => {
       pending: null,
       latest,
       evaluation: { measured: 3, passed: 2 },
+      open_findings: 0,
     };
     expect(toFaqItem(archived)).toMatchObject({
       status: "archived",
@@ -623,6 +633,7 @@ describe("faqItemStateOf and toFaqItem", () => {
       pending: asText(pending),
       latest: asText(pending),
       evaluation: { measured: 0, passed: 0 },
+      open_findings: 0,
     };
     expect(toFaqItem(textView)).toEqual(toFaqItem(view));
   });
@@ -656,6 +667,7 @@ describe("toFaqItemSummary and toFaqItemPage", () => {
     asked_count: 0,
     last_asked_at: null,
     evaluation: { measured: 0, passed: 0 },
+    open_findings: 0,
   };
 
   it("leaves the declared fields only", () => {
@@ -675,8 +687,14 @@ describe("toFaqItemSummary and toFaqItemPage", () => {
       asked_count: 0,
       last_asked_at: null,
       confidence: null,
+      open_findings: 0,
     });
     expect(toFaqItemSummary(asText(row))).toEqual(toFaqItemSummary(row));
+  });
+
+  it("a line counts the open findings of the auditor that name its item", () => {
+    expect(toFaqItemSummary({ ...row, open_findings: 3 }).open_findings).toBe(3);
+    expect(thrown(() => toFaqItemSummary({ ...row, open_findings: 0.5 }))?.code).toBe("INTERNAL");
   });
 
   it("a line shows the confidence of a published item, and none of any other", () => {
@@ -754,6 +772,14 @@ describe("toFaqVersionList, toFaqCategories, toFaqSummary", () => {
     queued_generation_id: null,
   };
 
+  /** The auditor of an organization that never asked for a report. */
+  const noAudit = {
+    open_findings: 0,
+    open_contradictions: 0,
+    last_run: null,
+    queued_run_id: null,
+  };
+
   it("counts, as integers", () => {
     const counts = {
       draft: 1,
@@ -768,6 +794,7 @@ describe("toFaqVersionList, toFaqCategories, toFaqSummary", () => {
       usage_candidates: 2,
       validated: 1,
       evaluation: noRounds,
+      audit: noAudit,
     };
     expect(toFaqSummary(counts)).toEqual(counts);
     expect(thrown(() => toFaqSummary({ ...counts, draft: 1.5 }))?.code).toBe("INTERNAL");
@@ -790,6 +817,7 @@ describe("toFaqVersionList, toFaqCategories, toFaqSummary", () => {
       usage_candidates: 0,
       validated: 0,
       evaluation: { ...noRounds, active_questions: 0 },
+      audit: noAudit,
     };
     expect(toFaqSummary(counts).evaluation).toEqual({ ...noRounds, active_questions: 0 });
 

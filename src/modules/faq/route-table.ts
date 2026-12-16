@@ -33,6 +33,10 @@
  * | GET   /evaluation/runs                   | read              | 200 page of rounds      |
  * | POST  /evaluation/runs                   | manage_evaluation | 202 the round           |
  * | GET   /evaluation/runs/:run_id           | read              | 200 the round, results  |
+ * | GET   /audit/runs                        | read              | 200 page of reports     |
+ * | POST  /audit/runs                        | manage_audit      | 202 the report          |
+ * | GET   /audit/findings                    | read              | 200 page of findings    |
+ * | POST  /audit/findings/:finding_id/ignore | manage_audit      | 200 the finding         |
  *
  * `GET /items` takes the filters and the order of the page (`sort`: `updated`
  * or `asked`) from the query. The candidate questions that came from use are
@@ -79,6 +83,16 @@
  * organization's and for an id that is no UUID: its `run_id` is handed to the
  * service as it came.
  *
+ * The auditor (`audit-runs.ts`): `POST /audit/runs` asks for a report and
+ * answers 202 with the report, which is read in the list of the reports
+ * until it is `done` or `failed` (never at `/ai/requests`: a report is not
+ * read as a request). As a round, it writes none of the organization's
+ * content, so a staff member gives no reason for it (`staffReason: false`).
+ * The list of findings takes its filters from the query. Setting a finding
+ * aside (`ignore`) has no field of its own and no `base_revision`: a finding
+ * has no revision. It changes what the organization keeps, so a staff member
+ * gives a reason for it as for any other write.
+ *
  * `FAQ_STAFF_ROUTES` holds what only the staff mount has, in the same form:
  *
  * | Method and path                       | Answer                              |
@@ -96,11 +110,13 @@ import { paginationSchema } from "@/modules/staff-ops/schemas.js";
 
 import {
   getAiRequest,
+  requestAuditRun,
   requestEvaluationRun,
   requestQuestionGeneration,
   requestSuggestion,
   requestValidation,
 } from "./ai-requests.js";
+import { ignoreAuditFinding, listAuditFindings, listAuditRuns } from "./audit-runs.js";
 import { bulkTransition } from "./bulk.js";
 import {
   createEvaluationQuestion,
@@ -115,6 +131,9 @@ import {
   FAQ_BULK_ACTIONS,
   faqAiSuggestAnswerSchema,
   faqAiValidateSchema,
+  faqAuditFindingIgnoreSchema,
+  faqAuditFindingListQuerySchema,
+  faqAuditRunRequestSchema,
   faqBaseRevisionSchema,
   faqBulkSchema,
   faqEvaluationGenerateSchema,
@@ -131,6 +150,10 @@ import {
   faqPublishSchema,
   faqResyncSchema,
   toFaqAiRequest,
+  toFaqAuditFinding,
+  toFaqAuditFindingPage,
+  toFaqAuditRun,
+  toFaqAuditRunPage,
   toFaqBulkResult,
   toFaqCategories,
   toFaqEvaluationQuestion,
@@ -193,6 +216,7 @@ type Transition = Exclude<FaqAction, "save">;
 const itemParamsSchema = z.object({ item_id: z.string().uuid() });
 const requestParamsSchema = z.object({ request_id: z.string().uuid() });
 const questionParamsSchema = z.object({ question_id: z.string().uuid() });
+const findingParamsSchema = z.object({ finding_id: z.string().uuid() });
 
 function itemIdOf(params: Record<string, string>): string {
   return itemParamsSchema.parse(params).item_id;
@@ -204,6 +228,10 @@ function requestIdOf(params: Record<string, string>): string {
 
 function questionIdOf(params: Record<string, string>): string {
   return questionParamsSchema.parse(params).question_id;
+}
+
+function findingIdOf(params: Record<string, string>): string {
+  return findingParamsSchema.parse(params).finding_id;
 }
 
 function ok(body: unknown): { status: 200; body: unknown } {
@@ -510,6 +538,65 @@ export const FAQ_ROUTES: readonly FaqRoute[] = Object.freeze([
         caller,
       );
       return ok(toFaqEvaluationRunDetail(detail));
+    },
+  },
+  {
+    // The reports of the auditor, the newest first.
+    method: "GET",
+    path: "/audit/runs",
+    minimum: FAQ_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, query, caller }) {
+      const { page, perPage } = paginationSchema.parse(query ?? {});
+      const { rows, total } = await listAuditRuns(organizationId, page, perPage, caller);
+      return ok(toFaqAuditRunPage(rows, page, perPage, total));
+    },
+  },
+  {
+    // Asks for a report of the auditor: the published items and the ones in
+    // review are compared, and what is found between them comes later, as
+    // findings. The body has no field (it may be absent), and a staff member
+    // gives no reason: asking writes none of the organization's content.
+    method: "POST",
+    path: "/audit/runs",
+    minimum: FAQ_MINIMUM.manage_audit,
+    write: true,
+    staffReason: false,
+    async handle({ organizationId, body, caller }) {
+      faqAuditRunRequestSchema.parse(body ?? {});
+      return accepted(toFaqAuditRun(await requestAuditRun(organizationId, caller)));
+    },
+  },
+  {
+    // The findings of the auditor, the most severe first, then the newest.
+    method: "GET",
+    path: "/audit/findings",
+    minimum: FAQ_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, query, caller }) {
+      const filters = faqAuditFindingListQuerySchema.parse(query ?? {});
+      const { page, perPage } = paginationSchema.parse(query ?? {});
+      const { rows, total } = await listAuditFindings(
+        organizationId,
+        filters,
+        page,
+        perPage,
+        caller,
+      );
+      return ok(toFaqAuditFindingPage(rows, page, perPage, total));
+    },
+  },
+  {
+    // Sets an open finding aside. A finding has no revision: no
+    // `base_revision`, and the body has no field (it may be absent).
+    method: "POST",
+    path: "/audit/findings/:finding_id/ignore",
+    minimum: FAQ_MINIMUM.manage_audit,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const findingId = findingIdOf(params);
+      faqAuditFindingIgnoreSchema.parse(body ?? {});
+      return ok(toFaqAuditFinding(await ignoreAuditFinding(organizationId, findingId, caller)));
     },
   },
 ] satisfies FaqRoute[]);

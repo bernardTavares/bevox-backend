@@ -8,7 +8,8 @@
  * writing test questions for the evaluation of the FAQ, and running an
  * evaluation round over them. Their requests travel on the batch queue (the
  * kind chooses the queue, `request-queue.ts`), and their results come back
- * as every other.
+ * as every other. Since contract 1.6.0 a third long one travels there: a
+ * report of the auditor, which looks for problems between the items.
  *
  * A request is a row of `faq_ai_requests` and a job on the requests queue;
  * the row's id is the job's `request_id`. It is `queued` until the harness
@@ -33,6 +34,11 @@
  *    (`faq_evaluation_runs`), not the requests of the kind. What the round
  *    asks is decided by `prepareEvaluationRound` (`evaluation-runs.ts`). No
  *    audit event: the rows are the record.
+ *  - `requestAuditRun`: a person asks for a report of the auditor. An
+ *    organization has at most one report on its way, and that is looked at
+ *    before the day's limit. What the report is asked with is decided by
+ *    `prepareAuditReport` (`audit-runs.ts`). No audit event: the rows are
+ *    the record.
  *  - `startGeneratorRound`: the system asks for a full round, after a
  *    generation that added questions. It counts against no limit, and says
  *    what happened instead of refusing.
@@ -59,7 +65,8 @@
  *    that added questions by a round over the organization's set.
  *  - `closeOverdueAiRequests`: the deadline, run by the FAQ sweep.
  *  - `getAiRequest`: the row, for whoever waits. A triage is never shown,
- *    and neither is a round, which is read through its own routes.
+ *    and neither is a round nor a report of the auditor, which are read
+ *    through their own routes.
  *
  * A validation that was done is also written on the version it was about,
  * but only if that version is still as it was when the request was made. It
@@ -80,6 +87,12 @@
  * (`checkEvaluationResult`), before the statement that closes it. A result
  * that does not agree closes the request as failed, with nothing written.
  *
+ * A done report of the auditor is checked the same way (`checkAuditResult`,
+ * `audit-runs.ts`: every item its findings name is the organization's) and
+ * then applied in the transaction that closes the request
+ * (`applyAuditResult`): the findings that are new are written, and the
+ * report takes the counts.
+ *
  * Each kind is one entry of `AI_KINDS`: its name on the queue, its limit and
  * what counts against it, its deadline, its job options, how its result is
  * read, what a done result must agree with, what of it the row keeps and
@@ -95,9 +108,11 @@
  * customer speech, so its row keeps the decision and never that question.
  * So is a generation: the questions it writes go to the organization's set,
  * and its row keeps how many. And so is a round: the answers and the judge's
- * sentences go to the rows of its results, and its request keeps counts. A
- * log line carries ids, the kind, the state, counts, tokens, the names of
- * the models and short codes.
+ * sentences go to the rows of its results, and its request keeps counts. And
+ * so is a report of the auditor: the explanations and the fixes go to the
+ * rows of its findings, and its request keeps counts. A log line carries
+ * ids, the kind, the state, counts, tokens, the names of the models and
+ * short codes.
  */
 
 import type { JobsOptions } from "bullmq";
@@ -107,6 +122,9 @@ import { env } from "@/config/env.js";
 import { getDb } from "@/db/client.js";
 import type { AgentConfigWire } from "@/integration/agent-profiles.schema.js";
 import {
+  aiAuditFindingSchema,
+  aiAuditFixSchema,
+  aiAuditResultSchema,
   aiEvaluateResultEntrySchema,
   aiEvaluateResultSchema,
   aiGenerateQuestionsResultSchema,
@@ -119,6 +137,7 @@ import {
   KNOWLEDGE_SERVICE_NAME_MAX_LENGTH,
   KNOWLEDGE_SERVICES_MAX_ITEMS,
   knowledgeRequestSchema,
+  type AiAuditResult,
   type AiEvaluateResult,
   type AiGenerateQuestionsResult,
   type AiSuggestAnswerPayload,
@@ -144,6 +163,13 @@ import { errors } from "@/shared/errors.js";
 import { logger } from "@/shared/logger.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
+import {
+  applyAuditResult,
+  checkAuditResult,
+  prepareAuditReport,
+  type FaqAuditApplied,
+  type FaqAuditRunRow,
+} from "./audit-runs.js";
 import type {
   FaqEvaluationMode,
   FaqEvaluationSkip,
@@ -227,6 +253,8 @@ export const FAQ_AI_TRIAGE_WINDOW_SECONDS = 86_400;
 export const FAQ_AI_GENERATE_WINDOW_SECONDS = 86_400;
 /** The window the limit of the evaluation rounds a person asks for is counted in: one day. */
 export const FAQ_AI_EVALUATION_WINDOW_SECONDS = 86_400;
+/** The window the limit of the reports of the auditor is counted in: one day. */
+export const FAQ_AI_AUDIT_WINDOW_SECONDS = 86_400;
 /** Organizations one run of the sweep starts a triage for at most; the next run takes the rest. */
 export const FAQ_AI_TRIAGE_SWEEP_BATCH_SIZE = 100;
 /** Overdue requests one statement of the sweep closes. */
@@ -431,6 +459,39 @@ function readEvaluateResult(result: Json): AiResultRead<AiEvaluateResult> {
   return readWith(aiEvaluateResultSchema, known);
 }
 
+const AUDIT_RESULT_KEYS = Object.keys(aiAuditResultSchema.shape);
+// The schema of a finding is refined, and still an object: its fields are its shape.
+const AUDIT_FINDING_KEYS = Object.keys(aiAuditFindingSchema.shape);
+/** The keys of each of the two formats of a fix, by the kind that names it. */
+const AUDIT_FIX_KEYS = new Map<string, string[]>(
+  aiAuditFixSchema.options.map((format) => [format.shape.kind.value, Object.keys(format.shape)]),
+);
+
+/**
+ * The contract closes neither the result, nor a finding, nor its fix: the
+ * known keys of the three are read. The items of a finding are closed.
+ */
+function readAuditResult(result: Json): AiResultRead<AiAuditResult> {
+  const known = knownKeys(result, AUDIT_RESULT_KEYS);
+  const findings = known["findings"];
+  if (Array.isArray(findings)) {
+    known["findings"] = findings.map((entry: unknown) => {
+      if (!isPlainObject(entry)) return entry;
+      const finding = knownKeys(entry, AUDIT_FINDING_KEYS);
+      const fix = finding["fix"];
+      if (isPlainObject(fix)) {
+        const kind = fix["kind"];
+        const keys = typeof kind === "string" ? AUDIT_FIX_KEYS.get(kind) : undefined;
+        // Without a kind this version knows there is no format to read the
+        // fix by: only the kind is looked at, and the schema refuses it.
+        finding["fix"] = knownKeys(fix, keys ?? ["kind"]);
+      }
+      return finding;
+    });
+  }
+  return readWith(aiAuditResultSchema, known);
+}
+
 // ----- The kinds -----
 
 /** How many requests count against a limit inside its window, the oldest of them, and the clock. */
@@ -503,6 +564,7 @@ const AI_KINDS: {
   triage: AiKindSpec<AiTriageResult>;
   generate_questions: AskedKindSpec<AiGenerateQuestionsResult, FaqGenerationApplied>;
   evaluation: AskedKindSpec<AiEvaluateResult, FaqEvaluationApplied>;
+  audit: AskedKindSpec<AiAuditResult, FaqAuditApplied>;
 } = {
   suggest_answer: {
     wire: "ai.suggest_answer",
@@ -616,6 +678,37 @@ const AI_KINDS: {
     // The rows of the round take the result and, of a full round, the
     // questions their last one.
     afterDone: (tx, request, result) => applyEvaluationResult(tx, request, result),
+  },
+  audit: {
+    wire: "ai.audit",
+    // Every report an organization asked for in the window counts, whatever
+    // became of it: each is one request of the kind.
+    limit: () => env().FAQ_AI_AUDIT_PER_DAY,
+    windowSeconds: FAQ_AI_AUDIT_WINDOW_SECONDS,
+    scope: "faq-ai-audit",
+    timeoutSeconds: () => env().FAQ_AI_AUDIT_TIMEOUT_SECONDS,
+    // A long request: it travels on the batch queue, and is tried once.
+    jobOptions: KNOWLEDGE_BATCH_REQUEST_JOB_OPTIONS,
+    readResult: readAuditResult,
+    // What a log line says of a report is what was done with it (`afterDone`).
+    counts: () => ({}),
+    // Counts, never an explanation nor a fix. The row is closed with what
+    // the result brought and nothing written yet: `afterDone` writes what was.
+    kept: (result) => ({
+      audited: result.audited,
+      skipped: result.skipped,
+      groups: result.groups,
+      groups_left_out: result.groups_left_out,
+      findings_left_out: result.findings_left_out,
+      findings_new: 0,
+      findings_known: 0,
+      findings_stale: 0,
+    }),
+    // Every item a finding names is the organization's: known only with the
+    // tables in hand.
+    agrees: (tx, request, result) => checkAuditResult(tx, request, result),
+    // The findings that are new are written, and the report takes the counts.
+    afterDone: (tx, request, result) => applyAuditResult(tx, request, result),
   },
 };
 
@@ -946,10 +1039,80 @@ export async function requestQuestionGeneration(
 }
 
 /**
+ * Asks for a report of the auditor: the harness compares the items of the
+ * organization that are alike, and answers what it finds between them. The
+ * answer is the report, `queued`; whoever asked reads it through the routes
+ * of the reports until it is `done` or `failed`.
+ *
+ * Refuses, in this order:
+ *
+ *  1. `FAQ_AI_DISABLED` (503) when the requests that call a model are turned
+ *     off;
+ *  2. `FAQ_INVALID_STATE` (409), `audit_running`, while a report of the
+ *     organization is on its way: one at a time;
+ *  3. `RATE_LIMITED` (429) when the organization asked for
+ *     `FAQ_AI_AUDIT_PER_DAY` reports in the last 24 hours, whatever became
+ *     of them;
+ *  4. `FAQ_INVALID_STATE` (409), `nothing_to_compare`, with fewer than two
+ *     items that are published or in review; and `too_many_items`, with more
+ *     published items than one request carries (`details.limit`);
+ *  5. `UPSTREAM_UNAVAILABLE` (502) when the job cannot be put on the batch
+ *     queue: the request is left `failed` with `not_queued`.
+ *
+ * None of the first four writes a row. A request the contract does not take
+ * is a server fault, and nothing is queued. The report has
+ * `FAQ_AI_AUDIT_TIMEOUT_SECONDS` to be answered. Asking is recorded in no
+ * audit event: the report is the record, with who asked.
+ *
+ * In one transaction, under the organization's FAQ lock: the report on its
+ * way, the limit, what the report is asked with (`prepareAuditReport`), then
+ * the request row, `queued`, by whoever asked and about no item, and the
+ * report with the same id. After the commit the job goes on the batch queue.
+ */
+export async function requestAuditRun(
+  organizationId: string,
+  caller: FaqCaller,
+): Promise<FaqAuditRunRow> {
+  requireFaqMinimum(caller, "manage_audit");
+  requireAiEnabled();
+  const spec = AI_KINDS.audit;
+  const requestedBy = faqAuthorRef(caller.author);
+
+  const { row, request, run } = await getDb().transaction(async (tx) => {
+    if (!(await lockFaqOrganization(tx, organizationId))) {
+      throw errors.notFound("Organization", organizationId);
+    }
+    if (await hasQueuedFaqAiRequest(tx, organizationId, "audit")) {
+      throw errors.faqAuditRunning();
+    }
+    const verdict = await limitVerdict(tx, "audit", spec, organizationId);
+    if (!verdict.allowed) throw errors.rateLimited(verdict.retryAfterSeconds, spec.scope);
+
+    const locale = await readFaqOrganizationLocale(tx, organizationId);
+    const prepared = await prepareAuditReport(tx, organizationId, { locale });
+    if (!prepared.ready) {
+      throw prepared.reason === "too_many_items"
+        ? errors.faqAuditTooManyItems(prepared.limit)
+        : errors.faqAuditNothingToCompare();
+    }
+    const inserted = await insertRequestRow(tx, "audit", spec, organizationId, requestedBy, {
+      itemId: null,
+      versionId: null,
+      payload: prepared.payload,
+    });
+    return { ...inserted, run: await prepared.opened(inserted.row) };
+  });
+
+  await sendAiRequest(spec, row, request);
+  return run;
+}
+
+/**
  * The organization's request, for whoever waits for it. A request of
  * another organization, one that does not exist and one of a kind that is
- * not read as a request (a triage, which the system opens, and an
- * evaluation round, which is read as a round) get the same `NOT_FOUND`.
+ * not read as a request (a triage, which the system opens, an evaluation
+ * round, which is read as a round, and a report of the auditor, which is
+ * read as a report) get the same `NOT_FOUND`.
  */
 export async function getAiRequest(
   organizationId: string,
@@ -1792,6 +1955,15 @@ async function applyWith<R, A extends object>(
  * with `internal` and writes nothing else. Of the result the row keeps
  * counts, never an answer nor a sentence of the judge.
  *
+ * A report of the auditor that was done is checked before the request is
+ * closed (`checkAuditResult`: every item its findings name is the
+ * organization's) and then applied in the same transaction
+ * (`applyAuditResult`): a finding about a version that is no longer current
+ * is stale, one the organization already has open or ignored is known, and
+ * every other is written. A result that does not agree closes the request as
+ * `failed` with `internal`, and nothing of it is kept. Of the result the row
+ * keeps counts, never an explanation nor a fix.
+ *
  * An unexpected error (the database is down) is thrown, with nothing half
  * applied: the queue tries the result again.
  */
@@ -1833,6 +2005,8 @@ export async function applyAiResult(result: KnowledgeResult): Promise<AiResultOu
     }
     case "evaluation":
       return (await applyWith(kind, AI_KINDS.evaluation, result)).outcome;
+    case "audit":
+      return (await applyWith(kind, AI_KINDS.audit, result)).outcome;
   }
 }
 

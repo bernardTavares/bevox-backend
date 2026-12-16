@@ -106,31 +106,35 @@ export const FAQ_INDEX_ERRORS: readonly FaqIndexError[] = [
  * suggesting an answer for a question, validating a version against the
  * published items, triaging a search that found nothing (`triage.ts`),
  * writing test questions for the evaluation of the FAQ
- * (`evaluation-questions.ts`), or running an evaluation round
- * (`evaluation-runs.ts`). On the queue the kind is `ai.` and this name, but
- * for a round, which the contract calls `ai.evaluate`.
+ * (`evaluation-questions.ts`), running an evaluation round
+ * (`evaluation-runs.ts`), or writing a report of the auditor
+ * (`audit-runs.ts`). On the queue the kind is `ai.` and this name, but for a
+ * round, which the contract calls `ai.evaluate`.
  */
 export type FaqAiKind =
   | "suggest_answer"
   | "validate"
   | "triage"
   | "generate_questions"
-  | "evaluation";
+  | "evaluation"
+  | "audit";
 export const FAQ_AI_KINDS: readonly FaqAiKind[] = [
   "suggest_answer",
   "validate",
   "triage",
   "generate_questions",
   "evaluation",
+  "audit",
 ];
 
 /**
  * The kinds a person asks for, and reads afterwards as a request. A triage
  * is opened by the system and nobody waits for it: it has no minimum role
  * and no answer shows it. An evaluation round is read as a round, through
- * its own routes, never as a request.
+ * its own routes, never as a request, and so is a report of the auditor,
+ * read as a report.
  */
-export type FaqAiAskedKind = Exclude<FaqAiKind, "triage" | "evaluation">;
+export type FaqAiAskedKind = Exclude<FaqAiKind, "triage" | "evaluation" | "audit">;
 export const FAQ_AI_ASKED_KINDS: readonly FaqAiAskedKind[] = [
   "suggest_answer",
   "validate",
@@ -285,7 +289,14 @@ export function faqAuthorRef(author: AuditAuthor): { type: FaqAuthorType; id: st
 /** The lowest organization role for each thing the module does. */
 export const FAQ_MINIMUM: Readonly<
   Record<
-    "read" | "create" | "import" | "resync" | "manage_evaluation" | FaqAiEditingKind | FaqAction,
+    | "read"
+    | "create"
+    | "import"
+    | "resync"
+    | "manage_evaluation"
+    | "manage_audit"
+    | FaqAiEditingKind
+    | FaqAction,
     "operator" | "admin"
   >
 > = Object.freeze({
@@ -309,6 +320,9 @@ export const FAQ_MINIMUM: Readonly<
   // changing one, asking the AI to write them) and what comes with them.
   // Reading them is `read`.
   manage_evaluation: "admin",
+  // Managing what the auditor found: asking for a report, and setting a
+  // finding aside. Reading the reports and the findings is `read`.
+  manage_audit: "admin",
 });
 
 /**
@@ -350,7 +364,11 @@ export interface FaqItemState {
  * An item that is not archived always has a published or a pending version;
  * one with neither (which no action leaves behind) reads as `draft`.
  */
-export function itemStatus(item: FaqItemState): {
+export function itemStatus(
+  item: Pick<FaqItemState, "archived" | "published"> & {
+    pending: { state: "draft" | "in_review" } | null;
+  },
+): {
   status: FaqItemStatus;
   has_pending_change: boolean;
   pending_state: "draft" | "in_review" | null;

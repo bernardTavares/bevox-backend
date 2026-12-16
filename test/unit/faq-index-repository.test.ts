@@ -457,8 +457,9 @@ describe("the reads that show the search copy", () => {
     expect(sql).toContain(
       "(SELECT count(*) FROM faq_unanswered u WHERE u.organization_id = $1 AND u.status = 'waiting')::int AS unanswered_waiting",
     );
-    // The waiting line, the candidates and the items are all the organization's.
-    expect(params).toEqual([ORG, ORG, ORG]);
+    // The waiting line, the candidates, the items and the open findings of
+    // the auditor are all the organization's.
+    expect(params).toEqual([ORG, ORG, ORG, ORG]);
     expect(counts).toEqual({
       draft: 1,
       in_review: 0,

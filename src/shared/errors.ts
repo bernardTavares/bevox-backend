@@ -339,6 +339,41 @@ export const errors = {
       details: { action: "evaluate", reason: "agent_config_invalid" },
     }),
 
+  /** A report of the auditor of the organization's FAQ is still on its way. */
+  faqAuditRunning: () =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "A report of the auditor is already on its way for this organization",
+      details: { action: "audit", reason: "audit_running" },
+    }),
+
+  /**
+   * There is nothing for the auditor to compare: the organization has fewer
+   * than two items that are published or in review.
+   */
+  faqAuditNothingToCompare: () =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "The organization has fewer than two items to compare",
+      details: { action: "audit", reason: "nothing_to_compare" },
+    }),
+
+  /** The organization has more published items than one report of the auditor takes. */
+  faqAuditTooManyItems: (limit: number) =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: `The organization has more than the ${limit} published items one report takes`,
+      details: { action: "audit", reason: "too_many_items", limit },
+    }),
+
+  /** The finding of the auditor is not open any more: there is nothing to set aside. */
+  faqAuditFindingNotOpen: (state: string) =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: `The finding is ${state}, not open`,
+      details: { action: "ignore", reason: "finding_not_open", state },
+    }),
+
   /**
    * The evaluation of the change being published asks for a confirmation:
    * its round is still on its way, ended with no result, shows a question

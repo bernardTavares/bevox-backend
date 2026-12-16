@@ -59,6 +59,12 @@
  *  - a publication whose round measured exactly what is then published has
  *    that round's results taken as the questions' last ones, in the same
  *    transaction.
+ *
+ * Every transition also tells the auditor (`audit-runs.ts`): in its
+ * transaction, after its writes and with the item's row locked, the findings
+ * that are about a text of the item that is no longer current become
+ * outdated (`outdateItemFindings`). A save does not: it never changes which
+ * text of an item a report is about.
  */
 
 import { env } from "@/config/env.js";
@@ -68,6 +74,7 @@ import { writeAuditEvent } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
+import { outdateItemFindings, summarizeAudit } from "./audit-runs.js";
 import { addUsageQuestion, summarizeEvaluation } from "./evaluation-questions.js";
 import {
   confirmPublication,
@@ -359,9 +366,10 @@ export async function listCategories(organizationId: string, caller: FaqCaller):
  * How many items are in each status, with a pending change and pending in
  * review; what the search copy waits for; the searches that wait; the
  * candidate questions that came from use; the items validated as
- * consistent; and, of the evaluation, its test questions, their last
- * results, its last full round and what is on its way
- * (`summarizeEvaluation`).
+ * consistent that no open finding says contradict another item; of the
+ * evaluation, its test questions, their last results, its last full round
+ * and what is on its way (`summarizeEvaluation`); and, of the auditor, its
+ * open findings, its last report and the one on its way (`summarizeAudit`).
  */
 export async function summarize(
   organizationId: string,
@@ -371,7 +379,11 @@ export async function summarize(
   checkOrganizationId(organizationId);
   const db = getDb();
   const counts = await summarizeFaq(db, organizationId);
-  return { ...counts, evaluation: await summarizeEvaluation(db, organizationId) };
+  return {
+    ...counts,
+    evaluation: await summarizeEvaluation(db, organizationId),
+    audit: await summarizeAudit(db, organizationId),
+  };
 }
 
 // ----- Writes -----
@@ -578,6 +590,13 @@ export interface FaqTransitionOptions {
  * A publication, and an archiving of an item that has a published version,
  * add 1 to the organization's content version in the same transaction, once
  * per item written (a bulk action runs this function once per item).
+ *
+ * Whatever the action, the findings of the auditor that are about a text of
+ * the item that is no longer current become outdated in the same
+ * transaction, once the item is as the action leaves it: the open ones that
+ * name a version that is not the item's audited version any more and, on a
+ * return to draft, the ignored ones that name the version that left review.
+ * The item returned counts its open findings after that.
  */
 export async function transitionItem(
   organizationId: string,
@@ -701,7 +720,16 @@ export async function transitionItem(
       ? await markIndexPending(tx, organizationId, itemId)
       : null;
 
-    const after = await mustRead(tx, organizationId, itemId);
+    let after = await mustRead(tx, organizationId, itemId);
+    // What the auditor found about a text of the item that is no longer
+    // current is outdated now, with the item as the action left it.
+    const outdated = await outdateItemFindings(
+      tx,
+      after,
+      plan.kind === "set_pending_state" && plan.to === "draft" ? plan.versionId : null,
+    );
+    // The item answered counts the findings that are still open.
+    if (outdated > 0) after = await mustRead(tx, organizationId, itemId);
     await writeAuditEvent(
       tx,
       {

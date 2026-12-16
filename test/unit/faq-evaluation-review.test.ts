@@ -267,6 +267,11 @@ function viewOf(version: StoredVersion): FaqVersionView {
 const versionsOfItem = (itemId: string) =>
   [...h.versions.values()].filter((version) => version.item_id === itemId);
 
+// What a transition makes of the findings of the auditor is not this file's:
+// no item here has one (test/unit/faq-audit-outdating.test.ts).
+vi.mock("@/modules/faq/audit.repository.js", () => ({
+  outdateFaqAuditFindings: async () => 0,
+}));
 vi.mock("@/modules/faq/repository.js", () => ({
   isFaqId: (value: unknown) => typeof value === "string" && UUID_SHAPE.test(value),
   lockFaqOrganization: async (_db: unknown, organizationId: string) => {
@@ -302,6 +307,7 @@ vi.mock("@/modules/faq/repository.js", () => ({
       pending: pending ? viewOf(pending) : null,
       latest: viewOf(latest),
       evaluation: { measured: 0, passed: 0 },
+      open_findings: 0,
     };
   },
   listFaqVersions: async (_db: unknown, organizationId: string, itemId: string) =>

@@ -1,18 +1,19 @@
 /**
- * Unit — the FAQ route table (src/modules/faq/route-table.ts): the
- * twenty-six routes, each once, and the one route only the staff has; each
- * route's minimum taken from `FAQ_MINIMUM` for what it does; writes are POST
- * or PATCH, reads GET; only the import has its own body limit; only the two
- * requests of a person who edits an item and the request for an evaluation
- * round ask a staff member for no reason.
+ * Unit — the FAQ route table (src/modules/faq/route-table.ts): the thirty
+ * routes, each once, and the one route only the staff has; each route's
+ * minimum taken from `FAQ_MINIMUM` for what it does; writes are POST or
+ * PATCH, reads GET; only the import has its own body limit; only the two
+ * requests of a person who edits an item, the request for an evaluation
+ * round and the request for a report of the auditor ask a staff member for
+ * no reason.
  * Then what each `handle` does with its params, query and body:
  * parsed with the module's schemas (a bad one throws the Zod error the error
  * handler turns into a 400, before the service runs), the service called
  * with the caller, the answer built by the `to*` builder.
  *
  * The service, the import, the bulk action, the two resyncs, the requests
- * that call a model, the test questions of the evaluation and its rounds are
- * replaced here; the real ones run in the integration tests.
+ * that call a model, the test questions of the evaluation, its rounds and the
+ * auditor are replaced here; the real ones run in the integration tests.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ZodError } from "zod";
@@ -40,6 +41,10 @@ const svc = vi.hoisted(() => ({
   requestEvaluationRun: vi.fn(),
   listEvaluationRuns: vi.fn(),
   getEvaluationRun: vi.fn(),
+  requestAuditRun: vi.fn(),
+  listAuditRuns: vi.fn(),
+  listAuditFindings: vi.fn(),
+  ignoreAuditFinding: vi.fn(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
   listItems: svc.listItems,
@@ -62,7 +67,13 @@ vi.mock("@/modules/faq/ai-requests.js", () => ({
   requestValidation: svc.requestValidation,
   requestQuestionGeneration: svc.requestQuestionGeneration,
   requestEvaluationRun: svc.requestEvaluationRun,
+  requestAuditRun: svc.requestAuditRun,
   getAiRequest: svc.getAiRequest,
+}));
+vi.mock("@/modules/faq/audit-runs.js", () => ({
+  listAuditRuns: svc.listAuditRuns,
+  listAuditFindings: svc.listAuditFindings,
+  ignoreAuditFinding: svc.ignoreAuditFinding,
 }));
 vi.mock("@/modules/faq/evaluation-runs.js", () => ({
   listEvaluationRuns: svc.listEvaluationRuns,
@@ -74,6 +85,7 @@ vi.mock("@/modules/faq/evaluation-questions.js", () => ({
   updateEvaluationQuestion: svc.updateEvaluationQuestion,
 }));
 
+import type { FaqAuditFindingView, FaqAuditRunRow } from "@/modules/faq/audit.repository.js";
 import type {
   FaqEvaluationQuestionRow,
   FaqEvaluationResultRow,
@@ -92,6 +104,8 @@ import {
 import {
   FAQ_BULK_ACTIONS,
   toFaqAiRequest,
+  toFaqAuditFinding,
+  toFaqAuditRun,
   toFaqEvaluationQuestion,
   toFaqEvaluationRun,
   toFaqEvaluationRunDetail,
@@ -106,6 +120,8 @@ const REQUEST = "01890a5d-ac96-774b-bcce-b302099ae004";
 const QUESTION = "01890a5d-ac96-774b-bcce-b302099ae005";
 const RUN = "01890a5d-ac96-774b-bcce-b302099ae006";
 const V2 = "01890a5d-ac96-774b-bcce-b302099ae007";
+const FINDING = "01890a5d-ac96-774b-bcce-b302099ae008";
+const OTHER_ITEM = "01890a5d-ac96-774b-bcce-b302099ae009";
 const ISO = "2026-01-02T03:04:05.000Z";
 
 const CALLER: FaqCaller = {
@@ -144,6 +160,10 @@ const EXPECTED: ReadonlyArray<
   ["GET", "/evaluation/runs", "read"],
   ["POST", "/evaluation/runs", "manage_evaluation"],
   ["GET", "/evaluation/runs/:run_id", "read"],
+  ["GET", "/audit/runs", "read"],
+  ["POST", "/audit/runs", "manage_audit"],
+  ["GET", "/audit/findings", "read"],
+  ["POST", "/audit/findings/:finding_id/ignore", "manage_audit"],
 ];
 
 const key = (r: { method: string; path: string }) => `${r.method} ${r.path}`;
@@ -222,6 +242,7 @@ function view(): FaqItemView {
     pending: draft,
     latest: draft,
     evaluation: { measured: 0, passed: 0 },
+    open_findings: 0,
   };
 }
 
@@ -309,6 +330,79 @@ function runRow(over: Partial<FaqEvaluationRunRow> = {}): FaqEvaluationRunRow {
   };
 }
 
+/** A report of the auditor on its way, as the repository hands it. */
+function auditRunRow(over: Partial<FaqAuditRunRow> = {}): FaqAuditRunRow {
+  return {
+    id: RUN,
+    organization_id: ORG,
+    published_count: 4,
+    in_review_count: 1,
+    in_review_left_out: 0,
+    audited: null,
+    skipped: null,
+    groups: null,
+    groups_left_out: null,
+    findings_left_out: null,
+    findings_new: null,
+    findings_known: null,
+    findings_stale: null,
+    created_at: new Date(ISO),
+    state: "queued",
+    error_code: null,
+    requested_by_type: "user",
+    requested_by_id: USER_ID,
+    finished_at: null,
+    ...over,
+  };
+}
+
+/** An open finding between two items, with a fix, as the repository hands it. */
+function findingView(over: Partial<FaqAuditFindingView> = {}): FaqAuditFindingView {
+  return {
+    id: FINDING,
+    organization_id: ORG,
+    origin: "report",
+    run_id: RUN,
+    type: "contradiction",
+    severity: "high",
+    state: "open",
+    explanation: "The two items give different opening hours.",
+    item_ids: [ITEM, OTHER_ITEM],
+    version_ids: [V1, V2],
+    fix: {
+      kind: "rewrite",
+      item_id: ITEM,
+      archive_item_ids: [],
+      question: "What are your opening hours?",
+      answer: "We open at nine, from Monday to Saturday.",
+    },
+    state_changed_at: null,
+    state_changed_by_type: null,
+    state_changed_by_id: null,
+    applied_version_id: null,
+    created_at: new Date(ISO),
+    items: [
+      {
+        item_id: ITEM,
+        version_id: V1,
+        question: "What are your opening hours?",
+        archived: false,
+        published_version_id: V1,
+        pending_state: null,
+      },
+      {
+        item_id: OTHER_ITEM,
+        version_id: V2,
+        question: "When do you open?",
+        archived: false,
+        published_version_id: null,
+        pending_state: "in_review",
+      },
+    ],
+    ...over,
+  };
+}
+
 /** What a round measured of a question, as the repository hands it. */
 function resultRow(): FaqEvaluationResultRow {
   return {
@@ -350,8 +444,9 @@ beforeEach(() => {
 // ----- The table -----
 
 describe("FAQ_ROUTES", () => {
-  it("has exactly the twenty-six routes", () => {
-    expect(FAQ_ROUTES).toHaveLength(26);
+  it("has exactly the thirty routes, nineteen of them writes", () => {
+    expect(FAQ_ROUTES).toHaveLength(30);
+    expect(FAQ_ROUTES.filter((r) => r.write)).toHaveLength(19);
     expect(FAQ_ROUTES.map(key).sort()).toEqual(EXPECTED.map(([m, p]) => `${m} ${p}`).sort());
   });
 
@@ -396,16 +491,17 @@ describe("FAQ_ROUTES", () => {
   it("writes paths after /faq, with Fastify params", () => {
     for (const r of [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES]) {
       expect(r.path, key(r)).toMatch(
-        /^\/[a-z-]+(\/(:item_id|:request_id|:question_id|:run_id|[a-z-]+))*$/,
+        /^\/[a-z-]+(\/(:item_id|:request_id|:question_id|:run_id|:finding_id|[a-z-]+))*$/,
       );
     }
   });
 
-  it("asks a staff member for no reason on the two requests of a person who edits an item and on a round, and only there", () => {
+  it("asks a staff member for no reason on the two requests of a person who edits an item, on a round and on a report, and only there", () => {
     const noReason = [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES].filter((r) => r.staffReason === false);
-    // None of the three writes any of the organization's content.
+    // None of the four writes any of the organization's content.
     expect(noReason.map(key).sort()).toEqual([
       "POST /ai/suggest-answer",
+      "POST /audit/runs",
       "POST /evaluation/runs",
       "POST /items/:item_id/validate",
     ]);
@@ -437,6 +533,30 @@ describe("FAQ_ROUTES", () => {
       staffReason: false,
     });
     for (const path of ["/evaluation/runs", "/evaluation/runs/:run_id"]) {
+      const r = route("GET", path);
+      expect(r, path).toMatchObject({ write: false, minimum: "operator" });
+      expect(r.staffReason, path).toBeUndefined();
+    }
+  });
+});
+
+describe("the routes of the auditor, in the table", () => {
+  it("asking for a report is a write of whoever manages the auditor, with no reason from the staff", () => {
+    expect(route("POST", "/audit/runs")).toMatchObject({
+      write: true,
+      minimum: "admin",
+      staffReason: false,
+    });
+  });
+
+  it("setting a finding aside is a write of whoever manages the auditor, and takes the staff's reason", () => {
+    const r = route("POST", "/audit/findings/:finding_id/ignore");
+    expect(r).toMatchObject({ write: true, minimum: "admin" });
+    expect(r.staffReason).toBeUndefined();
+  });
+
+  it("the two reads are of whoever reads the FAQ", () => {
+    for (const path of ["/audit/runs", "/audit/findings"]) {
       const r = route("GET", path);
       expect(r, path).toMatchObject({ write: false, minimum: "operator" });
       expect(r.staffReason, path).toBeUndefined();
@@ -729,6 +849,7 @@ describe("the list", () => {
           asked_count: 7,
           last_asked_at: new Date(ISO),
           evaluation: { measured: 0, passed: 0 },
+          open_findings: 2,
         },
       ],
       total: 1,
@@ -740,6 +861,8 @@ describe("the list", () => {
         asked_count: 7,
         last_asked_at: ISO,
         confidence: null,
+        // How many open findings of the auditor name the item.
+        open_findings: 2,
       }),
     ]);
   });
@@ -764,6 +887,7 @@ describe("the list", () => {
           asked_count: 0,
           last_asked_at: null,
           evaluation: { measured: 3, passed: 1 },
+          open_findings: 0,
         },
       ],
       total: 1,
@@ -928,6 +1052,12 @@ describe("import, bulk, categories and summary", () => {
       usage_candidates: 4,
       validated: 2,
       evaluation: EVALUATION,
+      audit: {
+        open_findings: 5,
+        open_contradictions: 2,
+        last_run: auditRunRow({ state: "done", finished_at: new Date(ISO) }),
+        queued_run_id: REQUEST,
+      },
     });
     expect(await route("GET", "/categories").handle(ctx())).toEqual({
       status: 200,
@@ -945,6 +1075,13 @@ describe("import, bulk, categories and summary", () => {
       usage_candidates: 4,
       validated: 2,
       evaluation: EVALUATION,
+      audit: {
+        open_findings: 5,
+        open_contradictions: 2,
+        // The last report as the list of reports shows one.
+        last_run: toFaqAuditRun(auditRunRow({ state: "done", finished_at: new Date(ISO) })),
+        queued_run_id: REQUEST,
+      },
     });
     expect(svc.summarize).toHaveBeenCalledWith(ORG, CALLER);
   });
@@ -1369,5 +1506,155 @@ describe("the rounds of the evaluation", () => {
     // Not the 400 of a parameter that does not parse.
     expect(err).toBe(notFound);
     expect(svc.getEvaluationRun).toHaveBeenCalledWith(ORG, "abc", {}, CALLER);
+  });
+});
+
+// ----- The auditor -----
+
+describe("the routes of the auditor", () => {
+  it("POST /audit/runs asks for a report and answers 202 with it, with or without a body", async () => {
+    svc.requestAuditRun.mockResolvedValue(auditRunRow());
+    for (const body of [undefined, {}]) {
+      const res = await route("POST", "/audit/runs").handle(ctx({ body }));
+      expect(res).toEqual({ status: 202, body: toFaqAuditRun(auditRunRow()) });
+    }
+    expect(svc.requestAuditRun).toHaveBeenCalledTimes(2);
+    expect(svc.requestAuditRun).toHaveBeenLastCalledWith(ORG, CALLER);
+    // The report as an answer shows it: what was sent, and nothing back yet.
+    expect(toFaqAuditRun(auditRunRow())).toEqual({
+      id: RUN,
+      state: "queued",
+      error_code: null,
+      requested_at: ISO,
+      finished_at: null,
+      requested_by: { type: "user", id: USER_ID },
+      published_count: 4,
+      in_review_count: 1,
+      in_review_left_out: 0,
+      audited: null,
+      skipped: null,
+      groups: null,
+      groups_left_out: null,
+      findings_left_out: null,
+      findings_new: null,
+      findings_known: null,
+      findings_stale: null,
+    });
+  });
+
+  it("a report takes no field: not its items, not a reason", async () => {
+    for (const body of [{ items: [ITEM] }, { reason: "Example reason" }, [], "x"]) {
+      const err = await thrown(route("POST", "/audit/runs").handle(ctx({ body })));
+      expect(err, JSON.stringify(body)).toBeInstanceOf(ZodError);
+    }
+    expect(svc.requestAuditRun).not.toHaveBeenCalled();
+  });
+
+  it("GET /audit/runs passes the page, and answers the page", async () => {
+    const rows = [auditRunRow({ state: "done", finished_at: new Date(ISO) }), auditRunRow()];
+    svc.listAuditRuns.mockResolvedValue({ rows, total: 5 });
+
+    const res = await route("GET", "/audit/runs").handle(
+      ctx({ query: { page: "2", per_page: "2" } }),
+    );
+
+    expect(svc.listAuditRuns).toHaveBeenCalledWith(ORG, 2, 2, CALLER);
+    expect(res).toEqual({
+      status: 200,
+      body: {
+        data: rows.map(toFaqAuditRun),
+        pagination: { page: 2, per_page: 2, total: 5, total_pages: 3 },
+      },
+    });
+
+    await route("GET", "/audit/runs").handle(ctx({ query: undefined }));
+    expect(svc.listAuditRuns).toHaveBeenLastCalledWith(ORG, 1, 20, CALLER);
+  });
+
+  it("GET /audit/findings passes the filters and the page, and answers the page", async () => {
+    const rows = [findingView()];
+    svc.listAuditFindings.mockResolvedValue({ rows, total: 1 });
+
+    const res = await route("GET", "/audit/findings").handle(
+      ctx({
+        query: {
+          state: "open",
+          type: "contradiction",
+          severity: "high",
+          origin: "report",
+          item_id: ITEM,
+          page: "1",
+          per_page: "50",
+        },
+      }),
+    );
+
+    expect(svc.listAuditFindings).toHaveBeenCalledWith(
+      ORG,
+      { state: "open", type: "contradiction", severity: "high", origin: "report", item_id: ITEM },
+      1,
+      50,
+      CALLER,
+    );
+    expect(res).toEqual({
+      status: 200,
+      body: {
+        data: rows.map(toFaqAuditFinding),
+        pagination: { page: 1, per_page: 50, total: 1, total_pages: 1 },
+      },
+    });
+
+    await route("GET", "/audit/findings").handle(ctx({ query: undefined }));
+    expect(svc.listAuditFindings).toHaveBeenLastCalledWith(ORG, {}, 1, 20, CALLER);
+  });
+
+  it("GET /audit/findings refuses a filter that does not parse, before the service", async () => {
+    for (const query of [
+      { state: "closed" },
+      { type: "duplicate" },
+      { severity: "critical" },
+      { origin: "import" },
+      { item_id: "abc" },
+    ]) {
+      const err = await thrown(route("GET", "/audit/findings").handle(ctx({ query })));
+      expect(err, JSON.stringify(query)).toBeInstanceOf(ZodError);
+    }
+    expect(svc.listAuditFindings).not.toHaveBeenCalled();
+  });
+
+  it("POST /audit/findings/:finding_id/ignore sets the finding aside and answers it", async () => {
+    const ignored = findingView({
+      state: "ignored",
+      state_changed_at: new Date(ISO),
+      state_changed_by_type: "user",
+      state_changed_by_id: USER_ID,
+    });
+    svc.ignoreAuditFinding.mockResolvedValue(ignored);
+
+    for (const body of [undefined, {}]) {
+      const res = await route("POST", "/audit/findings/:finding_id/ignore").handle(
+        ctx({ params: { finding_id: FINDING }, body }),
+      );
+      expect(res).toEqual({ status: 200, body: toFaqAuditFinding(ignored) });
+    }
+    expect(svc.ignoreAuditFinding).toHaveBeenCalledTimes(2);
+    expect(svc.ignoreAuditFinding).toHaveBeenLastCalledWith(ORG, FINDING, CALLER);
+    expect(toFaqAuditFinding(ignored)).toMatchObject({
+      id: FINDING,
+      state: "ignored",
+      state_changed_at: ISO,
+      state_changed_by: { type: "user", id: USER_ID },
+    });
+  });
+
+  it("ignoring takes no field, and a finding id that is no UUID is refused before the service", async () => {
+    const ignore = route("POST", "/audit/findings/:finding_id/ignore");
+    for (const body of [{ base_revision: 1 }, { reason: "Example reason" }, [], "x"]) {
+      const err = await thrown(ignore.handle(ctx({ params: { finding_id: FINDING }, body })));
+      expect(err, JSON.stringify(body)).toBeInstanceOf(ZodError);
+    }
+    const err = await thrown(ignore.handle(ctx({ params: { finding_id: "abc" }, body: {} })));
+    expect(err).toBeInstanceOf(ZodError);
+    expect(svc.ignoreAuditFinding).not.toHaveBeenCalled();
   });
 });

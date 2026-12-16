@@ -401,12 +401,16 @@ function sample(
       .replace(":item_id", newId())
       .replace(":request_id", newId())
       .replace(":question_id", newId())
-      .replace(":run_id", newId()),
+      .replace(":run_id", newId())
+      .replace(":finding_id", newId()),
   );
   if (!route.write) return { url, body: undefined };
   if (route.path === "/items") return { url, body: { question: QUESTION } };
   // A round of the evaluation takes no field.
   if (route.path === "/evaluation/runs") return { url, body: {} };
+  // Neither does a report of the auditor, nor setting one of its findings aside.
+  if (route.path === "/audit/runs") return { url, body: {} };
+  if (route.path === "/audit/findings/:finding_id/ignore") return { url, body: {} };
   // The test questions of the evaluation; a generation takes no field.
   if (route.path === "/evaluation/questions") {
     return { url, body: { text: QUESTION, expectation: "handoff" } };
@@ -501,9 +505,9 @@ describe("a Bevox login", () => {
   it("a professional_viewer gets 403 on every route", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "professional_viewer");
-    // Twenty-six routes: nine reads and seventeen writes.
-    expect(routes).toHaveLength(26);
-    expect(routes.filter((route) => route.write)).toHaveLength(17);
+    // Thirty routes: eleven reads and nineteen writes.
+    expect(routes).toHaveLength(30);
+    expect(routes.filter((route) => route.write)).toHaveLength(19);
     for (const route of routes) {
       const { url, body } = sample(route, org);
       const res = await call(
@@ -849,6 +853,13 @@ describe("reads", () => {
         last_full_run: null,
         queued_full_run_id: null,
         queued_generation_id: null,
+      },
+      // No report of the auditor was ever asked for: nothing found, nothing on its way.
+      audit: {
+        open_findings: 0,
+        open_contradictions: 0,
+        last_run: null,
+        queued_run_id: null,
       },
     });
 

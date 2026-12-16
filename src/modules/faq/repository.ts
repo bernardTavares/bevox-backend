@@ -18,6 +18,12 @@
  * round's request says of it), or why none was made. The two reads an answer
  * is built from (`readFaqItem`, `listFaqVersions`) bring it in the statement
  * that reads the versions.
+ *
+ * An item is shown with how many open findings of the auditor name it
+ * (`faq_audit_findings`, read through the index of `item_ids`): the read of
+ * one item counts them in the statement that reads the item, and the list in
+ * the statement that reads the page. The findings themselves are read and
+ * written by `audit.repository.ts`.
  */
 
 import { sql, type SQL } from "drizzle-orm";
@@ -181,6 +187,8 @@ export interface FaqItemView {
   latest: FaqVersionView;
   /** The last results of the test questions in use that refer to the item. */
   evaluation: FaqItemEvaluationCounts;
+  /** How many open findings of the auditor name the item. */
+  open_findings: number;
 }
 
 /** One line of the list: the item, its displayed status and its head version's fields. */
@@ -205,6 +213,8 @@ export interface FaqItemSummaryRow {
    * zero of both for an item that is archived or has nothing published.
    */
   evaluation: FaqItemEvaluationCounts;
+  /** How many open findings of the auditor name the item. */
+  open_findings: number;
 }
 
 export interface FaqSummaryCounts {
@@ -222,7 +232,11 @@ export interface FaqSummaryCounts {
   unanswered_waiting: number;
   /** Candidate questions that came from use: source `usage`, never published, not archived. */
   usage_candidates: number;
-  /** Items not archived whose published version was validated with nothing to point out. */
+  /**
+   * Items not archived whose published version was validated with nothing to
+   * point out, and that no open finding of the auditor says contradict
+   * another item.
+   */
   validated: number;
 }
 
@@ -434,6 +448,7 @@ function toSummaryRow(row: unknown): FaqItemSummaryRow {
     asked_count: Number(r["asked_count"]),
     last_asked_at: asDateOrNull(r["last_asked_at"]),
     evaluation: evaluationCountsOf(r),
+    open_findings: Number(r["open_findings"] ?? 0),
   };
 }
 
@@ -519,6 +534,17 @@ const ITEM_EVALUATION_SELECT = sql`(SELECT count(*) FROM faq_evaluation_question
                                        AND q.last_passed)::int
                                      AS evaluation_passed`;
 
+/**
+ * How many open findings of the auditor name the item of a statement over
+ * `faq_items`. A scalar subquery, so the item's own row is still the only
+ * one the statement locks.
+ */
+const ITEM_AUDIT_SELECT = sql`(SELECT count(*) FROM faq_audit_findings f
+                                WHERE f.organization_id = faq_items.organization_id
+                                  AND f.state = 'open'
+                                  AND f.item_ids @> ARRAY[faq_items.id])::int
+                                AS open_findings`;
+
 function textArray(values: readonly string[]): SQL {
   if (values.length === 0) return sql`'{}'::text[]`;
   return sql`ARRAY[${sql.join(
@@ -573,8 +599,9 @@ export function isFaqId(value: unknown): value is string {
 
 /**
  * The item with its published version, its pending version and its latest
- * version (by number), and what the evaluation measured of it, or null when
- * the organization has no such item. With `forUpdate`, the item row is
+ * version (by number), what the evaluation measured of it and how many open
+ * findings of the auditor name it, or null when the organization has no such
+ * item. With `forUpdate`, the item row is
  * locked until the caller's transaction ends; the versions are read after
  * the lock is held. Each version comes with the evaluation of the change it
  * is, in the statement that reads the versions.
@@ -588,12 +615,13 @@ export async function readFaqItem(
   if (!isFaqId(organizationId) || !isFaqId(itemId)) return null;
   const lock = opts.forUpdate ? sql` FOR UPDATE` : sql``;
   const itemRes = await db.execute(
-    sql`SELECT ${ITEM_SELECT}, ${ITEM_EVALUATION_SELECT} FROM faq_items
+    sql`SELECT ${ITEM_SELECT}, ${ITEM_EVALUATION_SELECT}, ${ITEM_AUDIT_SELECT} FROM faq_items
          WHERE organization_id = ${organizationId} AND id = ${itemId}${lock}`,
   );
   const item = toItemRow(itemRes.rows[0]);
   if (!item) return null;
   const evaluation = evaluationCountsOf(itemRes.rows[0] as Raw);
+  const openFindings = Number((itemRes.rows[0] as Raw)["open_findings"] ?? 0);
 
   const versionsRes = await db.execute(
     sql`SELECT ${VERSION_VIEW_SELECT}
@@ -617,6 +645,7 @@ export async function readFaqItem(
     pending: versions.find((v) => v.state === "draft" || v.state === "in_review") ?? null,
     latest,
     evaluation,
+    open_findings: openFindings,
   };
 }
 
@@ -1067,6 +1096,32 @@ function itemEvaluations(organizationId: string): SQL {
 }
 
 /**
+ * Per item of the organization that open findings of the auditor name: how
+ * many of them. One row per item, so joining it never multiplies the items.
+ */
+function itemOpenFindings(organizationId: string): SQL {
+  return sql`SELECT u.item_id, count(*)::int AS open_findings
+               FROM faq_audit_findings f
+              CROSS JOIN LATERAL unnest(f.item_ids) AS u(item_id)
+              WHERE f.organization_id = ${organizationId}
+                AND f.state = 'open'
+              GROUP BY u.item_id`;
+}
+
+/**
+ * The items of the organization that an open finding of the auditor says
+ * contradict another item, each once: joining it never multiplies the items.
+ */
+function itemsInOpenContradiction(organizationId: string): SQL {
+  return sql`SELECT DISTINCT u.item_id
+               FROM faq_audit_findings f
+              CROSS JOIN LATERAL unnest(f.item_ids) AS u(item_id)
+              WHERE f.organization_id = ${organizationId}
+                AND f.state = 'open'
+                AND f.type = 'contradiction'`;
+}
+
+/**
  * A page of the organization's items and how many there are in all with the
  * same filters. Without a `status` filter, archived items are left out. `q`
  * matches the head version's question or answer, case-insensitively, with
@@ -1077,6 +1132,9 @@ function itemEvaluations(organizationId: string): SQL {
  * nothing published carries zero of both, as it has no confidence to show.
  * `confidence_below` keeps only the items that have a confidence, and one
  * below that percentage: `passed * 100 < confidence_below * measured`.
+ *
+ * Each line also carries how many open findings of the auditor name its
+ * item, joined in that same statement.
  *
  * The order is `filters.sort`: `updated` (the default) puts the most
  * recently changed first; `asked` the most asked first, then the most
@@ -1116,6 +1174,9 @@ export async function listFaqItemsPage(
       : sql`s.updated_at DESC, s.id DESC`;
   const from = sql`(${itemStates(organizationId)}) s
           LEFT JOIN (${itemEvaluations(organizationId)}) ev ON ev.item_id = s.id`;
+  // Joined to the page only: no filter looks at the findings, so the count
+  // of the lines does not need them.
+  const findings = sql`LEFT JOIN (${itemOpenFindings(organizationId)}) af ON af.item_id = s.id`;
 
   const res = await db.execute(
     sql`SELECT s.id, s.organization_id, s.source, s.status, s.has_pending_change,
@@ -1124,8 +1185,10 @@ export async function listFaqItemsPage(
                CASE WHEN s.status = 'published' THEN coalesce(ev.measured, 0) ELSE 0 END
                  AS evaluation_measured,
                CASE WHEN s.status = 'published' THEN coalesce(ev.passed, 0) ELSE 0 END
-                 AS evaluation_passed
+                 AS evaluation_passed,
+               coalesce(af.open_findings, 0) AS open_findings
           FROM ${from}
+          ${findings}
          WHERE ${where}
          ORDER BY ${order}
          LIMIT ${page.limit} OFFSET ${page.offset}`,
@@ -1178,7 +1241,9 @@ export async function listFaqCategories(db: FaqDbOrTx, organizationId: string): 
  * came from use and what was checked: how many candidate questions there are
  * (source `usage`, never published, not archived), and how many items not
  * archived have a published version whose last validation found nothing to
- * point out.
+ * point out and are in no open finding of the auditor of type
+ * `contradiction`: what a validation found consistent is not counted as
+ * validated while the auditor says it contradicts another item.
  */
 export async function summarizeFaq(
   db: FaqDbOrTx,
@@ -1194,7 +1259,8 @@ export async function summarizeFaq(
                count(*) FILTER (WHERE s.index_state = 'pending')::int AS index_pending,
                count(*) FILTER (WHERE s.index_state = 'failed')::int AS index_failed,
                count(*) FILTER (WHERE s.status = 'published'
-                                  AND s.published_validation_state = 'consistent')::int
+                                  AND s.published_validation_state = 'consistent'
+                                  AND oc.item_id IS NULL)::int
                  AS validated,
                (SELECT count(*) FROM faq_unanswered u
                  WHERE u.organization_id = ${organizationId}
@@ -1204,7 +1270,8 @@ export async function summarizeFaq(
                    AND c.source = 'usage'
                    AND c.archived_at IS NULL
                    AND ${neverPublished("c")})::int AS usage_candidates
-          FROM (${itemStates(organizationId)}) s`,
+          FROM (${itemStates(organizationId)}) s
+          LEFT JOIN (${itemsInOpenContradiction(organizationId)}) oc ON oc.item_id = s.id`,
   );
   const r = (res.rows[0] ?? {}) as Raw;
   return {

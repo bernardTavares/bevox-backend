@@ -1078,6 +1078,13 @@ describe("the list, categories, summary and versions", () => {
         queued_full_run_id: null,
         queued_generation_id: null,
       },
+      // No report of the auditor was ever asked for: nothing found, nothing on its way.
+      audit: {
+        open_findings: 0,
+        open_contradictions: 0,
+        last_run: null,
+        queued_run_id: null,
+      },
     });
     expect(await svc.summarize(await seedOrganization(), OPERATOR)).toEqual({
       draft: 0,
@@ -1103,6 +1110,13 @@ describe("the list, categories, summary and versions", () => {
         last_full_run: null,
         queued_full_run_id: null,
         queued_generation_id: null,
+      },
+      // No report of the auditor was ever asked for: nothing found, nothing on its way.
+      audit: {
+        open_findings: 0,
+        open_contradictions: 0,
+        last_run: null,
+        queued_run_id: null,
       },
     });
   });
