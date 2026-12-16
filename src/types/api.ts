@@ -10002,6 +10002,216 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/organizations/{organization_id}/faq/audit/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the conversation with the FAQ auditor (paginated)
+         * @description The organization's conversation with the auditor, the newest message first; of two
+         *     messages of the same instant, the answer before its question. An organization has one
+         *     conversation, shared by whoever manages its auditor. Each message says who wrote it,
+         *     where it stands (`state`), the items it named or cites, each with the question of its
+         *     head version and its status now, and, for an answer that proposes a finding, that
+         *     finding with its state now. The conversation holds what the people who manage the
+         *     auditor wrote, so reading it asks for the same role as writing to it, not for the role
+         *     that reads the FAQ.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of messages */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditMessagePage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        /**
+         * Write a message to the FAQ auditor
+         * @description Sends one message of a person to the auditor, in free text: what the base says about a
+         *     subject, whether two items say the same thing. `item_ids` are the items the person is
+         *     asking about, when they chose some; the AI is shown the ones that are published now,
+         *     the published items closest to the message, and the last turns of the conversation that
+         *     have an answer (at most ten). The answer is 202 with the message, `queued`. The answer
+         *     of the auditor arrives later, as the next message of the conversation, with the same
+         *     `request_id`: read the conversation (`audit/messages`) until the message is `done` or
+         *     `failed` (it is not read at `ai/requests/{request_id}`). A message that failed gets no
+         *     answer: send it again, as a new one. Several messages may be on their way at once, each
+         *     with its own answer.
+         *     An answer may propose a finding. It is kept by the rules the findings of a report
+         *     follow: when the organization already has it open, with the same type about the same
+         *     versions of the same items, nothing is written and the answer points at that one;
+         *     otherwise it is written, `open`, with `origin` `chat`, even when the organization has
+         *     ignored the same finding before. A proposal about a version that is no longer the
+         *     current one, or that names an item that is not the organization's, is dropped, and the
+         *     answer stays. The person then applies, merges or sets the finding aside through the
+         *     routes of the findings. Sending writes none of the items and is recorded in no audit
+         *     event: the message is the record, with who wrote it.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqAuditMessageRequest"];
+                };
+            };
+            responses: {
+                /** @description The message, `queued`; read the conversation until it ends */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditMessage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description One of `item_ids` is not an item of the organization, or (partner key) the
+                 *     organization is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description RATE_LIMITED: the organization already sent as many messages as it may in 24 hours
+                 *     (`FAQ_AI_AUDIT_CHAT_PER_DAY`, 60 by default; `details.scope` is
+                 *     `faq-ai-audit-chat`), whatever became of them. `Retry-After` and
+                 *     `details.retry_after_seconds` say in how many seconds the oldest of them leaves
+                 *     those 24 hours. A refused message is not counted. With a partner key, also the
+                 *     per-key limit.
+                 */
+                429: {
+                    headers: {
+                        /** @description Seconds to wait before writing again, at least 1. */
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the message could not be put on the queue of the AI. Its
+                 *     request is kept as `failed` with `not_queued` (`details.request_id`), and the
+                 *     message stays in the conversation with that state; send it again.
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+                 *     server
+                 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/staff/organizations/{organization_id}/faq/items": {
         parameters: {
             query?: never;
@@ -12921,6 +13131,204 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/staff/organizations/{organization_id}/faq/audit/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the conversation with the FAQ auditor (paginated; bevox_admin, bevox_support)
+         * @description The organization's conversation with the auditor, the newest message first; of two
+         *     messages of the same instant, the answer before its question. An organization has one
+         *     conversation, shared by whoever manages its auditor. Each message says who wrote it,
+         *     where it stands (`state`), the items it named or cites, each with the question of its
+         *     head version and its status now, and, for an answer that proposes a finding, that
+         *     finding with its state now. The conversation holds what the people who manage the
+         *     auditor wrote, so reading it asks for the same role as writing to it, not for the role
+         *     that reads the FAQ.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. It
+         *     is the one read of the FAQ that is not open to the three staff roles: what an
+         *     organization keeps from whoever only reads its FAQ, the staff role that only reads does
+         *     not read either. An organization that does not exist or is deleted answers 404; a
+         *     disabled organization is read as any other.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of messages */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditMessagePage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /** @description bevox_observer (`FORBIDDEN`) */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /**
+         * Write a message to the FAQ auditor (bevox_admin, bevox_support)
+         * @description Sends one message of a person to the auditor, in free text: what the base says about a
+         *     subject, whether two items say the same thing. `item_ids` are the items the person is
+         *     asking about, when they chose some; the AI is shown the ones that are published now,
+         *     the published items closest to the message, and the last turns of the conversation that
+         *     have an answer (at most ten). The answer is 202 with the message, `queued`. The answer
+         *     of the auditor arrives later, as the next message of the conversation, with the same
+         *     `request_id`: read the conversation (`audit/messages`) until the message is `done` or
+         *     `failed` (it is not read at `ai/requests/{request_id}`). A message that failed gets no
+         *     answer: send it again, as a new one. Several messages may be on their way at once, each
+         *     with its own answer.
+         *     An answer may propose a finding. It is kept by the rules the findings of a report
+         *     follow: when the organization already has it open, with the same type about the same
+         *     versions of the same items, nothing is written and the answer points at that one;
+         *     otherwise it is written, `open`, with `origin` `chat`, even when the organization has
+         *     ignored the same finding before. A proposal about a version that is no longer the
+         *     current one, or that names an item that is not the organization's, is dropped, and the
+         *     answer stays. The person then applies, merges or sets the finding aside through the
+         *     routes of the findings. Sending writes none of the items and is recorded in no audit
+         *     event: the message is the record, with who wrote it.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. Unlike
+         *     the other staff writes, the body carries no `reason`: a message writes none of the
+         *     items, and it records the staff account that wrote it. A `reason` is refused as any
+         *     unknown field (400). An organization that does not exist or is deleted answers 404; a
+         *     disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqAuditMessageRequest"];
+                };
+            };
+            responses: {
+                /** @description The message, `queued`; read the conversation until it ends */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditMessage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or one of `item_ids` is not an item
+                 *     of the organization (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description RATE_LIMITED: the organization already sent as many messages as it may in 24 hours
+                 *     (`FAQ_AI_AUDIT_CHAT_PER_DAY`, 60 by default; `details.scope` is
+                 *     `faq-ai-audit-chat`), whatever became of them. `Retry-After` and
+                 *     `details.retry_after_seconds` say in how many seconds the oldest of them leaves
+                 *     those 24 hours. A refused message is not counted.
+                 */
+                429: {
+                    headers: {
+                        /** @description Seconds to wait before writing again, at least 1. */
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the message could not be put on the queue of the AI. Its
+                 *     request is kept as `failed` with `not_queued` (`details.request_id`), and the
+                 *     message stays in the conversation with that state; send it again.
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+                 *     server
+                 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/staff/organizations/{organization_id}/faq/resync-all": {
         parameters: {
             query?: never;
@@ -15563,6 +15971,101 @@ export interface components {
         FaqAuditFindingAction: {
             finding: components["schemas"]["FaqAuditFinding"];
             item: components["schemas"]["FaqItem"];
+        };
+        /**
+         * @description A message of a person to the auditor of the FAQ. `text` is what the
+         *     person wrote, trimmed before it is measured. `item_ids` are the
+         *     items the person is asking about, when they chose some: at most 10,
+         *     none twice (the ids are compared whatever their letters), each an
+         *     item of the organization. Every one of them is kept on the message;
+         *     the AI is shown the ones that are published now (not archived, and
+         *     with a published version). The same body on the organization routes
+         *     and on the staff routes: a staff member gives no `reason` here, and
+         *     one is refused as any unknown field.
+         */
+        FaqAuditMessageRequest: {
+            text: string;
+            item_ids?: string[];
+        };
+        /**
+         * @description A message of the conversation with the auditor of the FAQ. An
+         *     organization has one conversation, shared by whoever manages its
+         *     auditor. `role`: `user`, written by a person, or `assistant`, an
+         *     answer of the auditor. `request_id` is the request of the turn: the
+         *     message of a person and the answer to it share it.
+         *     `state`: for a message of a person, where that request stands:
+         *     `queued` (on its way; nothing says when the work starts), `done`
+         *     (the answer is the message of the auditor with the same
+         *     `request_id`) or `failed` (see `error_code`; there is no answer:
+         *     send the message again, as a new one). An answer is always `done`.
+         *     `error_code`: `invalid_payload`, `embedding_failed`, `store_failed`,
+         *     `internal`, `llm_failed` and `llm_invalid_output` are the reasons of
+         *     the AI; `timeout`: no result came by the deadline; `not_queued`: the
+         *     message never reached the queue.
+         *     `author`: who wrote a message of a person; null for an answer.
+         *     `items`: on a message of a person, the items it named; on an answer,
+         *     the items it cites; in the order they came.
+         *     `finding`: on an answer that proposes a finding, that finding, as
+         *     the list of findings shows one, with its state now: the one written
+         *     for the proposal (`origin` `chat`) or, when the organization already
+         *     had it open, that one. Null when the answer proposes nothing, when
+         *     what it proposed was dropped, and on a message of a person.
+         *     `text` is written by a person of the organization, or by the AI
+         *     about its items.
+         */
+        FaqAuditMessage: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            role: "user" | "assistant";
+            text: string;
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description The request of the turn, shared by the message of a person and the answer to it.
+             */
+            request_id: string;
+            /** @enum {string} */
+            state: "queued" | "done" | "failed";
+            /**
+             * @description Why the request of the turn failed; null unless `state` is `failed`.
+             * @enum {string|null}
+             */
+            error_code: "invalid_payload" | "embedding_failed" | "store_failed" | "internal" | "llm_failed" | "llm_invalid_output" | "timeout" | "not_queued" | null;
+            /** @description Who wrote a message of a person; null for an answer. */
+            author: {
+                /** @enum {string} */
+                type: "user" | "partner" | "partner_person" | "staff" | "system";
+                /** Format: uuid */
+                id: string | null;
+            } | null;
+            /** @description The items the person named, or the ones the answer cites, in the order they came. */
+            items: components["schemas"]["FaqAuditMessageItem"][];
+            /** @description The finding an answer points at, with its state now; null when it points at none. */
+            finding: components["schemas"]["FaqAuditFinding"] | null;
+        };
+        /**
+         * @description One item of a message of the conversation with the auditor: the
+         *     question of its head version (the pending version; without one, the
+         *     published one) and the `status` of the item now, as the list of
+         *     items shows it.
+         */
+        FaqAuditMessageItem: {
+            /** Format: uuid */
+            item_id: string;
+            question: string;
+            /** @enum {string} */
+            status: "draft" | "in_review" | "published" | "archived";
+        };
+        FaqAuditMessagePage: {
+            data: components["schemas"]["FaqAuditMessage"][];
+            pagination: {
+                page: number;
+                per_page: number;
+                total: number;
+                total_pages: number;
+            };
         };
         /** @description `FaqEvaluationQuestionCreate`, with the staff member's reason, in each format. */
         FaqStaffEvaluationQuestionCreate: {

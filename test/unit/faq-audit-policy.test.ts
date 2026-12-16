@@ -17,6 +17,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   aiAuditPayloadSchema,
+  KNOWLEDGE_AUDIT_CHAT_ROLES,
   KNOWLEDGE_AUDIT_FINDING_TYPES,
   KNOWLEDGE_AUDIT_FIX_KINDS,
   KNOWLEDGE_AUDIT_IN_REVIEW_MAX_ITEMS,
@@ -37,6 +38,8 @@ import {
   FAQ_AUDIT_FINDING_STATES,
   FAQ_AUDIT_FINDING_TYPES,
   FAQ_AUDIT_FIX_KINDS,
+  FAQ_AUDIT_MESSAGE_ROLES,
+  FAQ_AUDIT_PROPOSAL_OUTCOMES,
   FAQ_AUDIT_SEVERITIES,
   planAuditReport,
   sortAuditFindings,
@@ -81,6 +84,14 @@ describe("the names of the auditor", () => {
   it("and the four states and two origins the table accepts", () => {
     expect(FAQ_AUDIT_FINDING_STATES).toEqual(["open", "ignored", "applied", "outdated"]);
     expect(FAQ_AUDIT_FINDING_ORIGINS).toEqual(["report", "chat"]);
+  });
+
+  it("and, of the conversation, the two roles of the contract and what becomes of a proposal", () => {
+    expect(FAQ_AUDIT_MESSAGE_ROLES).toEqual([...KNOWLEDGE_AUDIT_CHAT_ROLES]);
+    expect(FAQ_AUDIT_MESSAGE_ROLES).toEqual(["user", "assistant"]);
+    // Written or already open: a finding stands for it. Stale or with an id
+    // that is not the organization's: dropped.
+    expect(FAQ_AUDIT_PROPOSAL_OUTCOMES).toEqual(["written", "known", "stale", "unknown_item"]);
   });
 });
 

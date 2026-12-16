@@ -24,13 +24,17 @@
  *    stale, it is already known, or it is written;
  *  - what the two actions that turn the fix of a finding into a change in
  *    review take and refuse (`auditFixTaken`, `planAuditFix`), and which
- *    items the publication of a merge archives (`auditMergeArchiveIds`).
+ *    items the publication of a merge archives (`auditMergeArchiveIds`);
+ *  - who writes a message of the conversation with the auditor
+ *    (`FaqAuditMessageRole`), and what becomes of the finding an answer
+ *    proposes (`FaqAuditProposalOutcome`).
  *
  * The explanation of a finding and the text of its fix are the
  * organization's content: nothing here hands one to a log line or an error.
  */
 
 import {
+  KNOWLEDGE_AUDIT_CHAT_ROLES,
   KNOWLEDGE_AUDIT_FINDING_TYPES,
   KNOWLEDGE_AUDIT_FIX_KINDS,
   KNOWLEDGE_AUDIT_IN_REVIEW_MAX_ITEMS,
@@ -77,6 +81,28 @@ export const FAQ_AUDIT_FINDING_STATES: readonly FaqAuditFindingState[] = [
 /** Where a finding came from: a report, or the conversation with the auditor. */
 export type FaqAuditFindingOrigin = "report" | "chat";
 export const FAQ_AUDIT_FINDING_ORIGINS: readonly FaqAuditFindingOrigin[] = ["report", "chat"];
+
+/** Who wrote a message of the conversation with the auditor: a person, or the auditor. */
+export type FaqAuditMessageRole = (typeof KNOWLEDGE_AUDIT_CHAT_ROLES)[number];
+export const FAQ_AUDIT_MESSAGE_ROLES: readonly FaqAuditMessageRole[] = [
+  ...KNOWLEDGE_AUDIT_CHAT_ROLES,
+];
+
+/**
+ * What became of the finding an answer of the auditor proposed: it was
+ * written (`written`); the organization already has it open, and the answer
+ * points at that one (`known`); one of its items is not at the version it
+ * names any more (`stale`); or it names an id that is not an item of the
+ * organization (`unknown_item`). The last two are dropped, and the answer
+ * stays.
+ */
+export type FaqAuditProposalOutcome = "written" | "known" | "stale" | "unknown_item";
+export const FAQ_AUDIT_PROPOSAL_OUTCOMES: readonly FaqAuditProposalOutcome[] = [
+  "written",
+  "known",
+  "stale",
+  "unknown_item",
+];
 
 /** Why a report is not asked for: there is nothing to compare, or more than one request carries. */
 export type FaqAuditReportRefusal = "nothing_to_compare" | "too_many_items";

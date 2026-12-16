@@ -1,8 +1,9 @@
 /**
  * Repository — the auditor of an organization's FAQ: its reports
- * (`faq_audit_runs`) and its findings (`faq_audit_findings`). Parameterized
- * SQL through the handle it is given (no static @db import — flat-dist alias
- * gate). Every query filters by `organization_id`.
+ * (`faq_audit_runs`), its findings (`faq_audit_findings`) and the
+ * conversation with it (`faq_audit_messages`). Parameterized SQL through the
+ * handle it is given (no static @db import — flat-dist alias gate). Every
+ * query filters by `organization_id`.
  *
  * A report is the AI request of the same id (`faq_ai_requests`, kind
  * `audit`): its state, who asked, its error and when it ended are the
@@ -17,6 +18,15 @@
  * `faq_audit_findings` and read from there, and travel as query parameters:
  * a caller that logs a failure of one of these writes logs its SQLSTATE,
  * never the error itself.
+ *
+ * The conversation with the auditor is one per organization. A message is
+ * of a person or of the auditor, and both of one turn share the AI request
+ * of the turn (`faq_ai_requests`, kind `audit_chat`): where a message of a
+ * person stands is the state of that request, read with it. The text of a
+ * message is content too, and travels as a query parameter. A message is
+ * read with the items it names and the finding it points at through joins:
+ * one statement for the messages of a page, one for all their items, one for
+ * all their findings and one for the items of those.
  *
  * The functions take a database or transaction handle first. What the
  * result of a report writes runs under the organization's FAQ lock
@@ -40,6 +50,8 @@ import type {
   FaqAuditFindingType,
   FaqAuditFindingWrite,
   FaqAuditFixKind,
+  FaqAuditMessageRole,
+  FaqAuditProposalOutcome,
   FaqAuditSeverity,
 } from "./audit-policy.js";
 import type { FaqAiState, FaqAuthorType } from "./policy.js";
@@ -180,6 +192,69 @@ export interface FaqAuditSummaryRow {
   queued_run_id: string | null;
 }
 
+/** A message of the conversation with the auditor, as `faq_audit_messages` stores it. `text` is content. */
+export interface FaqAuditMessageRow {
+  id: string;
+  organization_id: string;
+  role: FaqAuditMessageRole;
+  text: string;
+  /** The AI request of the turn: the message of the person and the answer to it share it. */
+  request_id: string;
+  /** Who wrote a message of a person; both null on an answer. */
+  author_type: FaqAuthorType | null;
+  author_id: string | null;
+  /** The items the person named, or the items the answer cites, in the order they came. */
+  item_ids: string[];
+  /** The finding an answer points at; null on any other message. */
+  finding_id: string | null;
+  created_at: Date;
+}
+
+/** One item of a message: the question of its head version, and the item as it stands now. */
+export interface FaqAuditMessageItemRow {
+  item_id: string;
+  /** The question of the item's head version: the pending one; without one, the published; without one, the latest. */
+  question: string;
+  archived: boolean;
+  /** The item's published version now, and the state of its pending one; null without one. */
+  published_version_id: string | null;
+  pending_state: "draft" | "in_review" | null;
+}
+
+/**
+ * A message as an answer shows it: the message, where the request of its
+ * turn stands, its items in the order the message names them, and the
+ * finding it points at, with its items, as it stands now.
+ */
+export interface FaqAuditMessageView extends FaqAuditMessageRow {
+  request_state: FaqAiState;
+  /** Why the request of the turn failed: a short code, never a message. */
+  request_error_code: string | null;
+  /** An id that names no item of the organization is not among them. */
+  items: FaqAuditMessageItemRow[];
+  finding: FaqAuditFindingView | null;
+}
+
+/** One answered turn of the conversation: what the person wrote, and what the auditor answered. Both are content. */
+export interface FaqAuditChatTurnRow {
+  question: string;
+  answer: string;
+}
+
+/**
+ * What became of the answer to a message, as counts and codes: what its
+ * request keeps, and what a log line may say. Never a text.
+ */
+export interface FaqAuditChatCounts {
+  /** The items the answer cites that are the organization's, and the ids it cited that are not. */
+  cited_items: number;
+  cited_dropped: number;
+  /** Whether the answer brought a proposal, whether a finding stands for it, and what became of it. */
+  proposal: boolean;
+  proposal_kept: boolean;
+  proposal_outcome: FaqAuditProposalOutcome | null;
+}
+
 // ----- Row conversion -----
 
 function asDate(value: unknown): Date {
@@ -276,6 +351,22 @@ function toFindingRow(row: unknown): FaqAuditFindingRow {
   };
 }
 
+function toMessageRow(row: unknown): FaqAuditMessageRow {
+  const r = row as Raw;
+  return {
+    id: String(r["id"]),
+    organization_id: String(r["organization_id"]),
+    role: String(r["role"]) as FaqAuditMessageRole,
+    text: String(r["text"]),
+    request_id: String(r["request_id"]),
+    author_type: textOrNull(r["author_type"]) as FaqAuthorType | null,
+    author_id: textOrNull(r["author_id"]),
+    item_ids: idList(r["item_ids"]),
+    finding_id: textOrNull(r["finding_id"]),
+    created_at: asDate(r["created_at"]),
+  };
+}
+
 function uuidArray(values: readonly string[]): SQL {
   if (values.length === 0) return sql`'{}'::uuid[]`;
   return sql`ARRAY[${sql.join(
@@ -301,6 +392,9 @@ const FINDING_SELECT = sql`f.id, f.organization_id, f.origin, f.run_id, f.type, 
                            f.fix_archive_item_ids, f.fix_question, f.fix_answer,
                            f.state_changed_at, f.state_changed_by_type, f.state_changed_by_id,
                            f.applied_version_id, f.created_at`;
+
+const MESSAGE_SELECT = sql`m.id, m.organization_id, m.role, m.text, m.request_id, m.author_type,
+                           m.author_id, m.item_ids, m.finding_id, m.created_at`;
 
 // ----- What a report is asked with -----
 
@@ -422,30 +516,19 @@ export async function faqAuditRunExists(
 }
 
 /**
- * Locks these items of the organization until the caller's transaction
- * ends, in the order of their ids (the order every statement that locks
- * several items uses), and then reads what says which text of each a report
- * is about: whether it is archived, its published version and its pending
- * one. Two statements: what a transition committed while a lock was awaited
- * is what is read, and no item changes afterwards. An item that is not the
- * organization's is not among the rows. A list with no id sends nothing to
- * the database.
+ * What says which text of each of these items of the organization a report
+ * is about, as the tables hold it now: whether it is archived, its published
+ * version and its pending one. In the order of the items' ids, and with no
+ * lock. An item that is not the organization's is not among the rows. A list
+ * with no id sends nothing to the database.
  */
-export async function lockFaqAuditItems(
+export async function readFaqAuditItems(
   db: FaqDbOrTx,
   organizationId: string,
   itemIds: readonly string[],
 ): Promise<FaqAuditItemRow[]> {
   const ids = itemIds.filter(isFaqId);
   if (!isFaqId(organizationId) || ids.length === 0) return [];
-  await db.execute(
-    sql`SELECT i.id
-          FROM faq_items i
-         WHERE i.organization_id = ${organizationId}
-           AND i.id = ANY(${uuidArray(ids)})
-         ORDER BY i.id
-           FOR UPDATE OF i`,
-  );
   const res = await db.execute(
     sql`SELECT i.id AS item_id, (i.archived_at IS NOT NULL) AS archived,
                pub.id AS published_version_id,
@@ -478,6 +561,34 @@ export async function lockFaqAuditItems(
 }
 
 /**
+ * Locks these items of the organization until the caller's transaction
+ * ends, in the order of their ids (the order every statement that locks
+ * several items uses), and then reads what says which text of each a report
+ * is about (`readFaqAuditItems`): whether it is archived, its published
+ * version and its pending one. Two statements: what a transition committed
+ * while a lock was awaited is what is read, and no item changes afterwards.
+ * An item that is not the organization's is not among the rows. A list with
+ * no id sends nothing to the database.
+ */
+export async function lockFaqAuditItems(
+  db: FaqDbOrTx,
+  organizationId: string,
+  itemIds: readonly string[],
+): Promise<FaqAuditItemRow[]> {
+  const ids = itemIds.filter(isFaqId);
+  if (!isFaqId(organizationId) || ids.length === 0) return [];
+  await db.execute(
+    sql`SELECT i.id
+          FROM faq_items i
+         WHERE i.organization_id = ${organizationId}
+           AND i.id = ANY(${uuidArray(ids)})
+         ORDER BY i.id
+           FOR UPDATE OF i`,
+  );
+  return readFaqAuditItems(db, organizationId, ids);
+}
+
+/**
  * The type and the key of the organization's findings that are `open` or
  * `ignored` and have one of these keys: what a new finding is held against,
  * so that it is not written twice and what a person ignored does not come
@@ -506,6 +617,27 @@ export async function listFaqAuditKnownFindings(
 }
 
 /**
+ * The row of one finding, for the two statements that insert findings: its
+ * id, its organization, where it came from (`origin`, written into the
+ * statement, and the id of the report or of the message), then what the
+ * finding says. A finding with no fix has nothing of one, and only a merge
+ * has items to archive.
+ */
+function findingValues(
+  organizationId: string,
+  origin: SQL,
+  sourceId: string,
+  f: FaqAuditFindingWrite & { id: string },
+): SQL {
+  const archive = f.fix?.archiveItemIds ?? null;
+  return sql`(${f.id}, ${organizationId}, ${origin}, ${sourceId}, ${f.type}, ${f.severity},
+              ${f.explanation}, ${uuidArray(f.itemIds)}, ${uuidArray(f.versionIds)},
+              ${f.itemsKey}, ${f.fix?.kind ?? null}, ${f.fix?.itemId ?? null},
+              ${archive === null ? sql`NULL` : uuidArray(archive)},
+              ${f.fix?.question ?? null}, ${f.fix?.answer ?? null})`;
+}
+
+/**
  * Inserts the findings of a report, `open`, of origin `report`, in one
  * statement. A finding the organization already has open (the unique index
  * of the open ones) is left as it is. Returns how many were inserted. An
@@ -520,14 +652,7 @@ export async function insertFaqAuditFindings(
   },
 ): Promise<number> {
   if (v.findings.length === 0) return 0;
-  const values = v.findings.map((f) => {
-    const archive = f.fix?.archiveItemIds ?? null;
-    return sql`(${f.id}, ${v.organizationId}, 'report', ${v.runId}, ${f.type}, ${f.severity},
-                ${f.explanation}, ${uuidArray(f.itemIds)}, ${uuidArray(f.versionIds)},
-                ${f.itemsKey}, ${f.fix?.kind ?? null}, ${f.fix?.itemId ?? null},
-                ${archive === null ? sql`NULL` : uuidArray(archive)},
-                ${f.fix?.question ?? null}, ${f.fix?.answer ?? null})`;
-  });
+  const values = v.findings.map((f) => findingValues(v.organizationId, sql`'report'`, v.runId, f));
   const res = await db.execute(
     sql`INSERT INTO faq_audit_findings
           (id, organization_id, origin, run_id, type, severity, explanation, item_ids,
@@ -538,6 +663,57 @@ export async function insertFaqAuditFindings(
      RETURNING id`,
   );
   return res.rows.length;
+}
+
+/**
+ * The organization's `open` finding of this type about this set of pairs of
+ * item and version, or null: what the finding an answer proposes is held
+ * against. An ignored finding is not looked at: it does not stop a proposal.
+ * The unique index of the open ones says there is at most one.
+ */
+export async function findFaqAuditOpenFinding(
+  db: FaqDbOrTx,
+  organizationId: string,
+  v: { type: FaqAuditFindingType; itemsKey: string },
+): Promise<string | null> {
+  if (!isFaqId(organizationId)) return null;
+  const res = await db.execute(
+    sql`SELECT f.id
+          FROM faq_audit_findings f
+         WHERE f.organization_id = ${organizationId}
+           AND f.state = 'open'
+           AND f.type = ${v.type}
+           AND f.items_key = ${v.itemsKey}
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as Raw | undefined;
+  return row ? String(row["id"]) : null;
+}
+
+/**
+ * Inserts the finding an answer of the auditor proposes, `open`, of origin
+ * `chat`, with the message that proposed it. A finding the organization
+ * already has open (the unique index of the open ones) is left as it is.
+ * Returns whether it was inserted.
+ */
+export async function insertFaqAuditChatFinding(
+  db: FaqDbOrTx,
+  v: {
+    organizationId: string;
+    messageId: string;
+    finding: FaqAuditFindingWrite & { id: string };
+  },
+): Promise<boolean> {
+  const res = await db.execute(
+    sql`INSERT INTO faq_audit_findings
+          (id, organization_id, origin, message_id, type, severity, explanation, item_ids,
+           version_ids, items_key, fix_kind, fix_item_id, fix_archive_item_ids, fix_question,
+           fix_answer)
+        VALUES ${findingValues(v.organizationId, sql`'chat'`, v.messageId, v.finding)}
+        ON CONFLICT DO NOTHING
+     RETURNING id`,
+  );
+  return res.rows.length > 0;
 }
 
 /**
@@ -962,5 +1138,265 @@ export async function summarizeFaqAudit(
     open_contradictions: Number(r["open_contradictions"] ?? 0),
     last_run: toRunRow(last.rows[0]),
     queued_run_id: textOrNull(r["queued_run_id"]),
+  };
+}
+
+// ----- The conversation with the auditor -----
+
+/**
+ * The last `limit` turns of the organization's conversation that have an
+ * answer, the oldest of them first: for each, the message of the person and
+ * the answer to it. A message whose request is still on its way, or failed,
+ * has no answer and is in no turn. The last ones are the ones whose question
+ * is the newest.
+ */
+export async function listFaqAuditChatTurns(
+  db: FaqDbOrTx,
+  organizationId: string,
+  limit: number,
+): Promise<FaqAuditChatTurnRow[]> {
+  if (!isFaqId(organizationId) || limit < 1) return [];
+  const res = await db.execute(
+    sql`SELECT u.text AS question, a.text AS answer
+          FROM faq_audit_messages u
+          JOIN faq_audit_messages a
+            ON a.request_id = u.request_id AND a.organization_id = u.organization_id
+           AND a.role = 'assistant'
+         WHERE u.organization_id = ${organizationId}
+           AND u.role = 'user'
+         ORDER BY u.created_at DESC, u.id DESC
+         LIMIT ${limit}`,
+  );
+  return res.rows
+    .map((row) => {
+      const r = row as Raw;
+      return { question: String(r["question"]), answer: String(r["answer"]) };
+    })
+    .reverse();
+}
+
+/**
+ * Inserts a message of the conversation: of a person, with who wrote it and
+ * the items named, or of the auditor, with no author, the items it cites and
+ * the finding it points at. `requestId` is the AI request of the turn, which
+ * exists before its messages do.
+ */
+export async function insertFaqAuditMessage(
+  db: FaqDbOrTx,
+  v: {
+    id: string;
+    organizationId: string;
+    role: FaqAuditMessageRole;
+    text: string;
+    requestId: string;
+    author: FaqAuthorRef | null;
+    itemIds: readonly string[];
+    findingId: string | null;
+  },
+): Promise<FaqAuditMessageRow> {
+  const res = await db.execute(
+    sql`INSERT INTO faq_audit_messages
+          (id, organization_id, role, text, request_id, author_type, author_id, item_ids,
+           finding_id)
+        VALUES (${v.id}, ${v.organizationId}, ${v.role}, ${v.text}, ${v.requestId},
+                ${v.author?.type ?? null}, ${v.author?.id ?? null}, ${uuidArray(v.itemIds)},
+                ${v.findingId})
+     RETURNING id, organization_id, role, text, request_id, author_type, author_id, item_ids,
+               finding_id, created_at`,
+  );
+  const row = res.rows[0];
+  if (!row) throw errors.internal("faq audit: the message that was inserted did not come back");
+  return toMessageRow(row);
+}
+
+/**
+ * Writes on the request of a message that was done what its answer added up
+ * to: counts and codes, never a text. Only a done request of that
+ * organization and kind is written. Returns whether one was.
+ */
+export async function keepFaqAuditChatCounts(
+  db: FaqDbOrTx,
+  v: { organizationId: string; requestId: string; counts: FaqAuditChatCounts },
+): Promise<boolean> {
+  const res = await db.execute(
+    sql`UPDATE faq_ai_requests
+           SET result_json = ${JSON.stringify(v.counts)}::jsonb
+         WHERE organization_id = ${v.organizationId}
+           AND id = ${v.requestId}
+           AND kind = 'audit_chat'
+           AND state = 'done'
+     RETURNING id`,
+  );
+  return res.rows.length > 0;
+}
+
+/** The organization's messages, each with where the request of its turn stands. */
+function messagesOf(organizationId: string): SQL {
+  return sql`SELECT ${MESSAGE_SELECT}, a.state AS request_state,
+                    a.error_code AS request_error_code
+               FROM faq_audit_messages m
+               JOIN faq_ai_requests a
+                 ON a.id = m.request_id AND a.organization_id = m.organization_id
+              WHERE m.organization_id = ${organizationId}`;
+}
+
+/**
+ * The items of these messages of the organization, by message and in the
+ * order each message names them: the question of the item's head version
+ * (the pending one; without one, the published; without one, the latest),
+ * and the item as it stands now (whether it is archived, its published
+ * version, the state of its pending one). One statement for all the messages
+ * given. An id that names no item of the organization brings no row. A list
+ * with no id sends nothing to the database.
+ */
+async function itemsOfMessages(
+  db: FaqDbOrTx,
+  organizationId: string,
+  messageIds: readonly string[],
+): Promise<Map<string, FaqAuditMessageItemRow[]>> {
+  const found = new Map<string, FaqAuditMessageItemRow[]>();
+  if (messageIds.length === 0) return found;
+  const res = await db.execute(
+    sql`SELECT m.id AS message_id, u.item_id, h.question,
+               (i.archived_at IS NOT NULL) AS archived,
+               pub.id AS published_version_id,
+               pen.state AS pending_state
+          FROM faq_audit_messages m
+         CROSS JOIN LATERAL unnest(m.item_ids) WITH ORDINALITY AS u(item_id, ord)
+          JOIN faq_items i
+            ON i.id = u.item_id AND i.organization_id = m.organization_id
+          LEFT JOIN faq_item_versions pub
+            ON pub.item_id = i.id AND pub.organization_id = i.organization_id
+           AND pub.state = 'published'
+          LEFT JOIN faq_item_versions pen
+            ON pen.item_id = i.id AND pen.organization_id = i.organization_id
+           AND pen.state IN ('draft', 'in_review')
+          JOIN LATERAL (
+                 SELECT hv.question
+                   FROM faq_item_versions hv
+                  WHERE hv.item_id = i.id AND hv.organization_id = i.organization_id
+                  ORDER BY CASE WHEN hv.state IN ('draft', 'in_review') THEN 0
+                                WHEN hv.state = 'published' THEN 1
+                                ELSE 2 END,
+                           hv.number DESC
+                  LIMIT 1
+               ) h ON true
+         WHERE m.organization_id = ${organizationId}
+           AND m.id = ANY(${uuidArray(messageIds)})
+         ORDER BY m.id, u.ord`,
+  );
+  for (const row of res.rows) {
+    const r = row as Raw;
+    const messageId = String(r["message_id"]);
+    const items = found.get(messageId) ?? [];
+    items.push({
+      item_id: String(r["item_id"]),
+      question: String(r["question"]),
+      archived: r["archived"] === true,
+      published_version_id: textOrNull(r["published_version_id"]),
+      pending_state: textOrNull(r["pending_state"]) as "draft" | "in_review" | null,
+    });
+    found.set(messageId, items);
+  }
+  return found;
+}
+
+/**
+ * These findings of the organization with their items, by the finding's id:
+ * one statement for the findings and one for the items of them all. A list
+ * with no id sends nothing to the database.
+ */
+async function findingsById(
+  db: FaqDbOrTx,
+  organizationId: string,
+  findingIds: readonly string[],
+): Promise<Map<string, FaqAuditFindingView>> {
+  const found = new Map<string, FaqAuditFindingView>();
+  if (findingIds.length === 0) return found;
+  const res = await db.execute(
+    sql`SELECT ${FINDING_SELECT}
+          FROM faq_audit_findings f
+         WHERE f.organization_id = ${organizationId}
+           AND f.id = ANY(${uuidArray(findingIds)})`,
+  );
+  for (const view of await withItems(db, organizationId, res.rows.map(toFindingRow))) {
+    found.set(view.id.toLowerCase(), view);
+  }
+  return found;
+}
+
+/**
+ * The messages as an answer shows them, in the order given: each with where
+ * its request stands, its items and the finding it points at. Three more
+ * statements at most, whatever the number of messages.
+ */
+async function withItemsAndFindings(
+  db: FaqDbOrTx,
+  organizationId: string,
+  rows: readonly unknown[],
+): Promise<FaqAuditMessageView[]> {
+  const messages = rows.map((row) => {
+    const r = row as Raw;
+    return {
+      ...toMessageRow(row),
+      request_state: String(r["request_state"]) as FaqAiState,
+      request_error_code: textOrNull(r["request_error_code"]),
+    };
+  });
+  const items = await itemsOfMessages(
+    db,
+    organizationId,
+    messages.filter((message) => message.item_ids.length > 0).map((message) => message.id),
+  );
+  const findings = await findingsById(db, organizationId, [
+    ...new Set(
+      messages
+        .map((message) => message.finding_id)
+        .filter((findingId): findingId is string => findingId !== null),
+    ),
+  ]);
+  return messages.map((message) => ({
+    ...message,
+    items: items.get(message.id) ?? [],
+    finding:
+      message.finding_id === null ? null : (findings.get(message.finding_id.toLowerCase()) ?? null),
+  }));
+}
+
+/** The organization's message as an answer shows it, or null when it has no such message. */
+export async function readFaqAuditMessage(
+  db: FaqDbOrTx,
+  organizationId: string,
+  messageId: string,
+): Promise<FaqAuditMessageView | null> {
+  if (!isFaqId(organizationId) || !isFaqId(messageId)) return null;
+  const res = await db.execute(sql`${messagesOf(organizationId)} AND m.id = ${messageId}`);
+  const [view] = await withItemsAndFindings(db, organizationId, res.rows.slice(0, 1));
+  return view ?? null;
+}
+
+/**
+ * A page of the organization's conversation and how many messages it has in
+ * all: the newest first. Of two messages of the same instant the answer
+ * comes after the question, so it is shown first. Each message comes with
+ * its items and its finding, read in one statement each for the whole page.
+ */
+export async function listFaqAuditMessagesPage(
+  db: FaqDbOrTx,
+  organizationId: string,
+  page: { limit: number; offset: number },
+): Promise<{ rows: FaqAuditMessageView[]; total: number }> {
+  const res = await db.execute(
+    sql`${messagesOf(organizationId)}
+         ORDER BY m.created_at DESC, (m.role = 'assistant') DESC, m.id DESC
+         LIMIT ${page.limit} OFFSET ${page.offset}`,
+  );
+  const counted = await db.execute(
+    sql`SELECT count(*)::int AS n FROM faq_audit_messages m
+         WHERE m.organization_id = ${organizationId}`,
+  );
+  return {
+    rows: await withItemsAndFindings(db, organizationId, res.rows),
+    total: Number((counted.rows[0] as { n: number } | undefined)?.n ?? 0),
   };
 }

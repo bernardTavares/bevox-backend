@@ -107,14 +107,17 @@ export const FAQ_INDEX_ERRORS: readonly FaqIndexError[] = [
  * published items, triaging a search that found nothing (`triage.ts`),
  * writing test questions for the evaluation of the FAQ
  * (`evaluation-questions.ts`), running an evaluation round
- * (`evaluation-runs.ts`), or writing a report of the auditor
- * (`audit-runs.ts`). On the queue the kind is `ai.` and this name, but for a
- * round, which the contract calls `ai.evaluate`.
+ * (`evaluation-runs.ts`), writing a report of the auditor (`audit-runs.ts`),
+ * or answering one message of a person to the auditor (`audit-chat.ts`). On
+ * the queue the kind is `ai.` and this name, but for a round, which the
+ * contract calls `ai.evaluate`. In the order of the contract: the short
+ * ones, then the ones of the batch queue.
  */
 export type FaqAiKind =
   | "suggest_answer"
   | "validate"
   | "triage"
+  | "audit_chat"
   | "generate_questions"
   | "evaluation"
   | "audit";
@@ -122,6 +125,7 @@ export const FAQ_AI_KINDS: readonly FaqAiKind[] = [
   "suggest_answer",
   "validate",
   "triage",
+  "audit_chat",
   "generate_questions",
   "evaluation",
   "audit",
@@ -132,9 +136,9 @@ export const FAQ_AI_KINDS: readonly FaqAiKind[] = [
  * is opened by the system and nobody waits for it: it has no minimum role
  * and no answer shows it. An evaluation round is read as a round, through
  * its own routes, never as a request, and so is a report of the auditor,
- * read as a report.
+ * read as a report, and a message to the auditor, read in the conversation.
  */
-export type FaqAiAskedKind = Exclude<FaqAiKind, "triage" | "evaluation" | "audit">;
+export type FaqAiAskedKind = Exclude<FaqAiKind, "triage" | "audit_chat" | "evaluation" | "audit">;
 export const FAQ_AI_ASKED_KINDS: readonly FaqAiAskedKind[] = [
   "suggest_answer",
   "validate",
@@ -323,6 +327,8 @@ export const FAQ_MINIMUM: Readonly<
   // Managing what the auditor found: asking for a report, setting a finding
   // aside, and turning the fix of one into a change in review (applying a
   // rewrite, taking a merge). Reading the reports and the findings is `read`.
+  // The conversation with the auditor is here too, to write a message and to
+  // read it: it holds what whoever manages the auditor wrote.
   manage_audit: "admin",
 });
 

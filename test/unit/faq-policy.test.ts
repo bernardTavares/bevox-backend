@@ -457,31 +457,31 @@ describe("the states of an item in the search copy", () => {
 });
 
 describe("the requests that call a model", () => {
-  it("are of the six kinds of the contract that call a model, the conversation with the auditor aside", () => {
+  it("are of the seven kinds of the contract that call a model, none left aside", () => {
     expect(FAQ_AI_KINDS).toEqual([
       "suggest_answer",
       "validate",
       "triage",
+      "audit_chat",
       "generate_questions",
       "evaluation",
       "audit",
     ]);
-    // By the same names as on the queue, but for a round: the contract calls
-    // it `ai.evaluate`. A message to the auditor (`ai.audit_chat`, contract
-    // 1.6.0) is not a kind of a request here yet.
+    // By the same names as on the queue, and in the same order, but for a
+    // round: the contract calls it `ai.evaluate`.
     expect(
       FAQ_AI_KINDS.map((kind) => (kind === "evaluation" ? "ai.evaluate" : `ai.${kind}`)),
-    ).toEqual(KNOWLEDGE_AI_REQUEST_KINDS.filter((kind) => kind !== "ai.audit_chat"));
+    ).toEqual([...KNOWLEDGE_AI_REQUEST_KINDS]);
   });
 
-  it("a person asks for three of them and reads them as requests; a triage, a round and a report are not read that way", () => {
+  it("a person asks for three of them and reads them as requests; a triage, a message to the auditor, a round and a report are not read that way", () => {
     expect(FAQ_AI_ASKED_KINDS).toEqual(["suggest_answer", "validate", "generate_questions"]);
     for (const kind of FAQ_AI_ASKED_KINDS) expect(FAQ_AI_KINDS).toContain(kind);
-    // A triage is opened by the system; a round and a report of the auditor
-    // are read through their own routes.
+    // A triage is opened by the system; a message to the auditor, a round
+    // and a report of the auditor are read through their own routes.
     expect(
       FAQ_AI_KINDS.filter((kind) => !FAQ_AI_ASKED_KINDS.some((asked) => asked === kind)),
-    ).toEqual(["triage", "evaluation", "audit"]);
+    ).toEqual(["triage", "audit_chat", "evaluation", "audit"]);
   });
 
   it("carry a text the contract takes only up to a length cut to it, never in the middle of a character", () => {

@@ -51,6 +51,8 @@
  *  - `faqAuditFindingApplySchema`, `faqAuditFindingMergeSchema`: the bodies
  *    of the two requests that turn the fix of a finding into a change in
  *    review: no field.
+ *  - `faqAuditMessageSchema`: a message to the auditor, its text and the
+ *    items it is about, at most ten and none twice.
  *
  * Every text is trimmed before it is measured and stored, and a text that is
  * empty after trimming is refused.
@@ -67,6 +69,7 @@ import { errors } from "@/shared/errors.js";
 
 import type {
   FaqAuditFindingView,
+  FaqAuditMessageView,
   FaqAuditRunRow,
   FaqAuditSummaryRow,
 } from "./audit.repository.js";
@@ -102,6 +105,9 @@ export const FAQ_KEYWORD_MAX = 60;
 export const FAQ_QUERY_MAX = 200;
 /** The text a test question is held against: it has the limit of an answer. */
 export const FAQ_EXPECTED_TEXT_MAX = FAQ_ANSWER_MAX;
+/** One message of a person to the auditor, and how many items it can be about. */
+export const FAQ_AUDIT_MESSAGE_MAX = 1000;
+export const FAQ_AUDIT_MESSAGE_ITEMS_MAX = 10;
 
 const ITEM_STATUSES = ["draft", "in_review", "published", "archived"] as const;
 const PENDING_STATES = ["draft", "in_review"] as const;
@@ -147,6 +153,7 @@ const AUDIT_SEVERITIES = ["high", "medium", "low"] as const;
 const AUDIT_FINDING_STATES = ["open", "ignored", "applied", "outdated"] as const;
 const AUDIT_FINDING_ORIGINS = ["report", "chat"] as const;
 const AUDIT_FIX_KINDS = ["rewrite", "merge"] as const;
+const AUDIT_MESSAGE_ROLES = ["user", "assistant"] as const;
 
 /** The lowest and the highest percentage `confidence_below` takes. */
 export const FAQ_CONFIDENCE_BELOW_MIN = 1;
@@ -473,6 +480,24 @@ export type FaqAuditFindingApplyRequest = z.infer<typeof faqAuditFindingApplySch
  */
 export const faqAuditFindingMergeSchema = z.strictObject({});
 export type FaqAuditFindingMergeRequest = z.infer<typeof faqAuditFindingMergeSchema>;
+
+/**
+ * A message of a person to the auditor: what they wrote, and the items they
+ * are asking about when they chose some, at most ten and none twice (ids are
+ * compared whatever their letters). The same on both mounts: a staff member
+ * gives no `reason` here, and one is refused as any unknown key.
+ */
+export const faqAuditMessageSchema = z.strictObject({
+  text: text(FAQ_AUDIT_MESSAGE_MAX),
+  item_ids: z
+    .array(z.string().uuid())
+    .max(FAQ_AUDIT_MESSAGE_ITEMS_MAX)
+    .refine((ids) => new Set(ids.map((id) => id.toLowerCase())).size === ids.length, {
+      message: "must not repeat an item_id",
+    })
+    .optional(),
+});
+export type FaqAuditMessageRequest = z.infer<typeof faqAuditMessageSchema>;
 
 /**
  * Parses `value`, or throws `INVALID_INPUT` naming the first field at fault
@@ -809,6 +834,59 @@ export const FaqAuditFindingPageSchema = z.strictObject({
   }),
 });
 export type FaqAuditFindingPage = z.infer<typeof FaqAuditFindingPageSchema>;
+
+/**
+ * One item of a message of the conversation with the auditor, named by the
+ * person or cited by the answer: the question of its head version (the
+ * pending one; without one, the published), and the status of the item now,
+ * as the list of items says it.
+ */
+export const FaqAuditMessageItemSchema = z.strictObject({
+  item_id: z.string().uuid(),
+  question: z.string(),
+  status: z.enum(ITEM_STATUSES),
+});
+export type FaqAuditMessageItem = z.infer<typeof FaqAuditMessageItemSchema>;
+
+/**
+ * A message of the conversation with the auditor, as an answer shows it: of
+ * a person (`user`) or of the auditor (`assistant`). `request_id` is the
+ * request of the turn, which the message of the person and the answer to it
+ * share. `state` is where that request stands for a message of a person,
+ * and always `done` for an answer; `error_code` says why it failed. `author`
+ * is who wrote a message of a person, null for an answer. `items` are the
+ * items the person named, or the ones the answer cites. `finding` is the
+ * finding an answer points at, as the list of findings shows one, with its
+ * state now. `text` is the organization's content.
+ */
+export const FaqAuditMessageSchema = z.strictObject({
+  id: z.string().uuid(),
+  role: z.enum(AUDIT_MESSAGE_ROLES),
+  text: z.string(),
+  created_at: isoDate,
+  request_id: z.string().uuid(),
+  state: z.enum(AI_STATES),
+  /** Why the request of the turn failed; null unless `state` is `failed`. */
+  error_code: z.enum(AI_ERRORS).nullable(),
+  author: z
+    .strictObject({ type: FaqAuthorTypeSchema, id: z.string().uuid().nullable() })
+    .nullable(),
+  items: z.array(FaqAuditMessageItemSchema),
+  /** Null for a message of a person, and for an answer that points at no finding. */
+  finding: FaqAuditFindingSchema.nullable(),
+});
+export type FaqAuditMessage = z.infer<typeof FaqAuditMessageSchema>;
+
+export const FaqAuditMessagePageSchema = z.strictObject({
+  data: z.array(FaqAuditMessageSchema),
+  pagination: z.strictObject({
+    page: z.number().int(),
+    per_page: z.number().int(),
+    total: z.number().int(),
+    total_pages: z.number().int(),
+  }),
+});
+export type FaqAuditMessagePage = z.infer<typeof FaqAuditMessagePageSchema>;
 
 /**
  * The auditor, in the summary: how many findings are open and how many of
@@ -1262,8 +1340,9 @@ function aiResultOf(row: FaqAiRequestRow): unknown {
       );
     default:
       // A kind no answer shows as a request: a triage, which the system
-      // opens, an evaluation round, which is read as a round, and a report
-      // of the auditor, which is read as a report.
+      // opens, an evaluation round, which is read as a round, a report of
+      // the auditor, which is read as a report, and a message to the
+      // auditor, which is read in the conversation.
       throw errors.internal("faq: unexpected ai request shape");
   }
 }
@@ -1587,6 +1666,57 @@ export function toFaqAuditFindingPage(
     FaqAuditFindingPageSchema,
     paginated(rows.map(auditFindingOf), page, perPage, total),
     "audit finding page",
+  );
+}
+
+/**
+ * A message of the conversation as an answer shows it. An answer exists only
+ * once its request was done, so its state is `done` whatever is read. The
+ * status of each of its items is the one the list of items shows for it now
+ * (`itemStatus`).
+ */
+function auditMessageOf(view: FaqAuditMessageView): unknown {
+  const ofPerson = view.role === "user";
+  return {
+    id: view.id,
+    role: view.role,
+    text: view.text,
+    created_at: iso(view.created_at),
+    request_id: view.request_id,
+    state: ofPerson ? view.request_state : "done",
+    error_code: ofPerson && view.request_state === "failed" ? view.request_error_code : null,
+    // Who and what come together: only a message of a person has an author.
+    author:
+      !ofPerson || view.author_type === null
+        ? null
+        : { type: view.author_type, id: view.author_id },
+    items: view.items.map((item) => ({
+      item_id: item.item_id,
+      question: item.question,
+      status: itemStatus({
+        archived: item.archived,
+        published: item.published_version_id === null ? null : { id: item.published_version_id },
+        pending: item.pending_state === null ? null : { state: item.pending_state },
+      }).status,
+    })),
+    finding: ofPerson || view.finding === null ? null : auditFindingOf(view.finding),
+  };
+}
+
+export function toFaqAuditMessage(view: FaqAuditMessageView): FaqAuditMessage {
+  return parseOrFault(FaqAuditMessageSchema, auditMessageOf(view), "audit message");
+}
+
+export function toFaqAuditMessagePage(
+  rows: readonly FaqAuditMessageView[],
+  page: number,
+  perPage: number,
+  total: number,
+): FaqAuditMessagePage {
+  return parseOrFault(
+    FaqAuditMessagePageSchema,
+    paginated(rows.map(auditMessageOf), page, perPage, total),
+    "audit message page",
   );
 }
 

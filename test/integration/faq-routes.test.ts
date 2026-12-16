@@ -414,6 +414,8 @@ function sample(
   // Nor applying the rewrite a finding proposes, nor taking its merge.
   if (route.path === "/audit/findings/:finding_id/apply") return { url, body: {} };
   if (route.path === "/audit/findings/:finding_id/merge") return { url, body: {} };
+  // A message to the auditor is its text.
+  if (route.path === "/audit/messages") return { url, body: { text: QUESTION } };
   // The test questions of the evaluation; a generation takes no field.
   if (route.path === "/evaluation/questions") {
     return { url, body: { text: QUESTION, expectation: "handoff" } };
@@ -508,9 +510,9 @@ describe("a Bevox login", () => {
   it("a professional_viewer gets 403 on every route", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "professional_viewer");
-    // Thirty-two routes: eleven reads and twenty-one writes.
-    expect(routes).toHaveLength(32);
-    expect(routes.filter((route) => route.write)).toHaveLength(21);
+    // Thirty-four routes: twelve reads and twenty-two writes.
+    expect(routes).toHaveLength(34);
+    expect(routes.filter((route) => route.write)).toHaveLength(22);
     for (const route of routes) {
       const { url, body } = sample(route, org);
       const res = await call(

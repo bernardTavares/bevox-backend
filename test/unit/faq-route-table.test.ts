@@ -1,11 +1,11 @@
 /**
- * Unit — the FAQ route table (src/modules/faq/route-table.ts): the thirty-two
+ * Unit — the FAQ route table (src/modules/faq/route-table.ts): the thirty-four
  * routes, each once, and the one route only the staff has; each route's
  * minimum taken from `FAQ_MINIMUM` for what it does; writes are POST or
  * PATCH, reads GET; only the import has its own body limit; only the two
  * requests of a person who edits an item, the request for an evaluation
- * round and the request for a report of the auditor ask a staff member for
- * no reason.
+ * round, the request for a report of the auditor and a message to the
+ * auditor ask a staff member for no reason.
  * Then what each `handle` does with its params, query and body:
  * parsed with the module's schemas (a bad one throws the Zod error the error
  * handler turns into a 400, before the service runs), the service called
@@ -13,8 +13,8 @@
  *
  * The service, the import, the bulk action, the two resyncs, the requests
  * that call a model, the test questions of the evaluation, its rounds, the
- * auditor and the two actions on the fix of a finding are replaced here; the
- * real ones run in the integration tests.
+ * auditor, the two actions on the fix of a finding and the conversation with
+ * the auditor are replaced here; the real ones run in the integration tests.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ZodError } from "zod";
@@ -48,6 +48,8 @@ const svc = vi.hoisted(() => ({
   ignoreAuditFinding: vi.fn(),
   applyAuditFinding: vi.fn(),
   mergeAuditFinding: vi.fn(),
+  requestAuditMessage: vi.fn(),
+  listAuditMessages: vi.fn(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
   listItems: svc.listItems,
@@ -71,7 +73,11 @@ vi.mock("@/modules/faq/ai-requests.js", () => ({
   requestQuestionGeneration: svc.requestQuestionGeneration,
   requestEvaluationRun: svc.requestEvaluationRun,
   requestAuditRun: svc.requestAuditRun,
+  requestAuditMessage: svc.requestAuditMessage,
   getAiRequest: svc.getAiRequest,
+}));
+vi.mock("@/modules/faq/audit-chat.js", () => ({
+  listAuditMessages: svc.listAuditMessages,
 }));
 vi.mock("@/modules/faq/audit-runs.js", () => ({
   listAuditRuns: svc.listAuditRuns,
@@ -92,7 +98,11 @@ vi.mock("@/modules/faq/evaluation-questions.js", () => ({
   updateEvaluationQuestion: svc.updateEvaluationQuestion,
 }));
 
-import type { FaqAuditFindingView, FaqAuditRunRow } from "@/modules/faq/audit.repository.js";
+import type {
+  FaqAuditFindingView,
+  FaqAuditMessageView,
+  FaqAuditRunRow,
+} from "@/modules/faq/audit.repository.js";
 import type {
   FaqEvaluationQuestionRow,
   FaqEvaluationResultRow,
@@ -113,6 +123,7 @@ import {
   toFaqAiRequest,
   toFaqAuditFinding,
   toFaqAuditFindingAction,
+  toFaqAuditMessage,
   toFaqAuditRun,
   toFaqEvaluationQuestion,
   toFaqEvaluationRun,
@@ -130,6 +141,8 @@ const RUN = "01890a5d-ac96-774b-bcce-b302099ae006";
 const V2 = "01890a5d-ac96-774b-bcce-b302099ae007";
 const FINDING = "01890a5d-ac96-774b-bcce-b302099ae008";
 const OTHER_ITEM = "01890a5d-ac96-774b-bcce-b302099ae009";
+const MESSAGE = "01890a5d-ac96-774b-bcce-b302099ae00a";
+const ANSWER = "01890a5d-ac96-774b-bcce-b302099ae00b";
 const ISO = "2026-01-02T03:04:05.000Z";
 
 const CALLER: FaqCaller = {
@@ -174,6 +187,8 @@ const EXPECTED: ReadonlyArray<
   ["POST", "/audit/findings/:finding_id/ignore", "manage_audit"],
   ["POST", "/audit/findings/:finding_id/apply", "manage_audit"],
   ["POST", "/audit/findings/:finding_id/merge", "manage_audit"],
+  ["GET", "/audit/messages", "manage_audit"],
+  ["POST", "/audit/messages", "manage_audit"],
 ];
 
 const key = (r: { method: string; path: string }) => `${r.method} ${r.path}`;
@@ -416,6 +431,35 @@ function findingView(over: Partial<FaqAuditFindingView> = {}): FaqAuditFindingVi
   };
 }
 
+/** A message of a person to the auditor on its way, as the repository hands it. */
+function messageView(over: Partial<FaqAuditMessageView> = {}): FaqAuditMessageView {
+  return {
+    id: MESSAGE,
+    organization_id: ORG,
+    role: "user",
+    text: "What do we have about cancelling?",
+    request_id: REQUEST,
+    author_type: "user",
+    author_id: USER_ID,
+    item_ids: [ITEM],
+    finding_id: null,
+    created_at: new Date(ISO),
+    request_state: "queued",
+    request_error_code: null,
+    items: [
+      {
+        item_id: ITEM,
+        question: "What are your opening hours?",
+        archived: false,
+        published_version_id: V1,
+        pending_state: "draft",
+      },
+    ],
+    finding: null,
+    ...over,
+  };
+}
+
 /** What a round measured of a question, as the repository hands it. */
 function resultRow(): FaqEvaluationResultRow {
   return {
@@ -457,9 +501,9 @@ beforeEach(() => {
 // ----- The table -----
 
 describe("FAQ_ROUTES", () => {
-  it("has exactly the thirty-two routes, twenty-one of them writes", () => {
-    expect(FAQ_ROUTES).toHaveLength(32);
-    expect(FAQ_ROUTES.filter((r) => r.write)).toHaveLength(21);
+  it("has exactly the thirty-four routes, twenty-two of them writes", () => {
+    expect(FAQ_ROUTES).toHaveLength(34);
+    expect(FAQ_ROUTES.filter((r) => r.write)).toHaveLength(22);
     expect(FAQ_ROUTES.map(key).sort()).toEqual(EXPECTED.map(([m, p]) => `${m} ${p}`).sort());
   });
 
@@ -509,11 +553,12 @@ describe("FAQ_ROUTES", () => {
     }
   });
 
-  it("asks a staff member for no reason on the two requests of a person who edits an item, on a round and on a report, and only there", () => {
+  it("asks a staff member for no reason on the two requests of a person who edits an item, on a round, on a report and on a message to the auditor, and only there", () => {
     const noReason = [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES].filter((r) => r.staffReason === false);
-    // None of the four writes any of the organization's content.
+    // None of the five writes any of the organization's items.
     expect(noReason.map(key).sort()).toEqual([
       "POST /ai/suggest-answer",
+      "POST /audit/messages",
       "POST /audit/runs",
       "POST /evaluation/runs",
       "POST /items/:item_id/validate",
@@ -585,6 +630,25 @@ describe("the routes of the auditor, in the table", () => {
       expect(r.staffReason, action).toBeUndefined();
       expect(r.bodyLimit, action).toBeUndefined();
     }
+  });
+});
+
+describe("the routes of the conversation with the auditor, in the table", () => {
+  it("writing a message is a write of whoever manages the auditor, with no reason from the staff", () => {
+    const r = route("POST", "/audit/messages");
+    expect(r).toMatchObject({ write: true, minimum: "admin", staffReason: false });
+    expect(r.minimum).toBe(FAQ_MINIMUM.manage_audit);
+    expect(r.bodyLimit).toBeUndefined();
+  });
+
+  it("reading the conversation is a read of whoever manages the auditor too: the one read above the role that reads the FAQ", () => {
+    const r = route("GET", "/audit/messages");
+    expect(r).toMatchObject({ write: false, minimum: "admin" });
+    expect(r.minimum).toBe(FAQ_MINIMUM.manage_audit);
+    expect(r.staffReason).toBeUndefined();
+    expect(FAQ_ROUTES.filter((x) => !x.write && x.minimum !== FAQ_MINIMUM.read).map(key)).toEqual([
+      "GET /audit/messages",
+    ]);
   });
 });
 
@@ -1680,6 +1744,128 @@ describe("the routes of the auditor", () => {
     const err = await thrown(ignore.handle(ctx({ params: { finding_id: "abc" }, body: {} })));
     expect(err).toBeInstanceOf(ZodError);
     expect(svc.ignoreAuditFinding).not.toHaveBeenCalled();
+  });
+
+  describe("the conversation", () => {
+    it("POST /audit/messages hands the text and the items to the service and answers 202 with the message", async () => {
+      svc.requestAuditMessage.mockResolvedValue(messageView());
+
+      const res = await route("POST", "/audit/messages").handle(
+        ctx({ body: { text: "  What do we have about cancelling?  ", item_ids: [ITEM] } }),
+      );
+
+      // The text is trimmed before the service sees it.
+      expect(svc.requestAuditMessage).toHaveBeenCalledWith(
+        ORG,
+        { text: "What do we have about cancelling?", item_ids: [ITEM] },
+        CALLER,
+      );
+      expect(res).toEqual({ status: 202, body: toFaqAuditMessage(messageView()) });
+      // The message as an answer shows it: on its way, with who wrote it and its items.
+      expect(res.body).toEqual({
+        id: MESSAGE,
+        role: "user",
+        text: "What do we have about cancelling?",
+        created_at: ISO,
+        request_id: REQUEST,
+        state: "queued",
+        error_code: null,
+        author: { type: "user", id: USER_ID },
+        items: [{ item_id: ITEM, question: "What are your opening hours?", status: "published" }],
+        finding: null,
+      });
+
+      // The items are optional.
+      await route("POST", "/audit/messages").handle(ctx({ body: { text: "Anything else?" } }));
+      expect(svc.requestAuditMessage).toHaveBeenLastCalledWith(
+        ORG,
+        { text: "Anything else?" },
+        CALLER,
+      );
+    });
+
+    it("refuses a body that does not fit, before the service: no text, too long, too many items, an item twice, a reason", async () => {
+      for (const body of [
+        undefined,
+        {},
+        { text: "   " },
+        { text: "t".repeat(1001) },
+        { text: "Hello?", item_ids: Array.from({ length: 11 }, () => ITEM) },
+        { text: "Hello?", item_ids: [ITEM, ITEM.toUpperCase()] },
+        { text: "Hello?", item_ids: ["abc"] },
+        { text: "Hello?", reason: "Example reason" },
+        { text: "Hello?", history: [] },
+      ]) {
+        const err = await thrown(route("POST", "/audit/messages").handle(ctx({ body })));
+        expect(err, JSON.stringify(body)).toBeInstanceOf(ZodError);
+      }
+      expect(svc.requestAuditMessage).not.toHaveBeenCalled();
+    });
+
+    it("GET /audit/messages passes the page, and answers the page", async () => {
+      const answer = messageView({
+        id: ANSWER,
+        role: "assistant",
+        text: "Two items talk about cancelling.",
+        author_type: null,
+        author_id: null,
+        item_ids: [],
+        items: [],
+        finding_id: FINDING,
+        finding: findingView(),
+        request_state: "done",
+      });
+      const rows = [answer, messageView({ request_state: "done" })];
+      svc.listAuditMessages.mockResolvedValue({ rows, total: 5 });
+
+      const res = await route("GET", "/audit/messages").handle(
+        ctx({ query: { page: "2", per_page: "2" } }),
+      );
+
+      expect(svc.listAuditMessages).toHaveBeenCalledWith(ORG, 2, 2, CALLER);
+      expect(res).toEqual({
+        status: 200,
+        body: {
+          data: rows.map(toFaqAuditMessage),
+          pagination: { page: 2, per_page: 2, total: 5, total_pages: 3 },
+        },
+      });
+      // An answer has no author, and shows the finding it points at as the list of findings does.
+      expect(toFaqAuditMessage(answer)).toMatchObject({
+        role: "assistant",
+        state: "done",
+        error_code: null,
+        author: null,
+        items: [],
+        finding: toFaqAuditFinding(findingView()),
+      });
+
+      await route("GET", "/audit/messages").handle(ctx({ query: undefined }));
+      expect(svc.listAuditMessages).toHaveBeenLastCalledWith(ORG, 1, 20, CALLER);
+    });
+
+    it("a message of a person shows the state of its request, and why it failed; an answer is always done", () => {
+      expect(
+        toFaqAuditMessage(messageView({ request_state: "failed", request_error_code: "timeout" })),
+      ).toMatchObject({ state: "failed", error_code: "timeout" });
+      // A code is shown only with the state it explains.
+      expect(
+        toFaqAuditMessage(messageView({ request_state: "done", request_error_code: "timeout" })),
+      ).toMatchObject({ state: "done", error_code: null });
+      expect(
+        toFaqAuditMessage(messageView({ role: "assistant", author_type: null, author_id: null })),
+      ).toMatchObject({ state: "done", error_code: null, author: null });
+      // A value outside what an answer can show is a server fault, not a silent pass.
+      const bad: Array<Partial<FaqAuditMessageView>> = [
+        { role: "system" as FaqAuditMessageView["role"] },
+        { request_state: "running" as FaqAuditMessageView["request_state"] },
+        { request_state: "failed", request_error_code: "some_new_code" },
+        { request_id: "abc" },
+      ];
+      for (const over of bad) {
+        expect(() => toFaqAuditMessage(messageView(over)), JSON.stringify(over)).toThrow();
+      }
+    });
   });
 
   describe("the fix of a finding", () => {

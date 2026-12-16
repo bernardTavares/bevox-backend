@@ -39,6 +39,8 @@
  * | POST  /audit/findings/:finding_id/ignore | manage_audit      | 200 the finding         |
  * | POST  /audit/findings/:finding_id/apply  | manage_audit      | 200 the finding, item   |
  * | POST  /audit/findings/:finding_id/merge  | manage_audit      | 200 the finding, item   |
+ * | GET   /audit/messages                    | manage_audit      | 200 page of messages    |
+ * | POST  /audit/messages                    | manage_audit      | 202 the message         |
  *
  * `GET /items` takes the filters and the order of the page (`sort`: `updated`
  * or `asked`) from the query. The candidate questions that came from use are
@@ -103,6 +105,17 @@
  * answer the finding, as the list shows one, and the item the change is of,
  * as the item route shows it.
  *
+ * The conversation with the auditor (`audit-chat.ts`): `POST /audit/messages`
+ * sends one message of a person and answers 202 with it, `queued`; the answer
+ * of the auditor comes later, as the next message of the conversation, which
+ * `GET /audit/messages` lists, the newest first (never at `/ai/requests`: a
+ * message is not read as a request). Sending writes none of the items, and
+ * the message row records who wrote it, so a staff member gives no reason
+ * for it (`staffReason: false`). Both routes ask for the minimum of whoever
+ * manages the auditor, the read included: the conversation holds what those
+ * people wrote. It is the one read of the table that asks for more than the
+ * role that reads the FAQ, and each mount honours that in its own guard.
+ *
  * `FAQ_STAFF_ROUTES` holds what only the staff mount has, in the same form:
  *
  * | Method and path                       | Answer                              |
@@ -120,6 +133,7 @@ import { paginationSchema } from "@/modules/staff-ops/schemas.js";
 
 import {
   getAiRequest,
+  requestAuditMessage,
   requestAuditRun,
   requestEvaluationRun,
   requestQuestionGeneration,
@@ -127,6 +141,7 @@ import {
   requestValidation,
 } from "./ai-requests.js";
 import { applyAuditFinding, mergeAuditFinding } from "./audit-actions.js";
+import { listAuditMessages } from "./audit-chat.js";
 import { ignoreAuditFinding, listAuditFindings, listAuditRuns } from "./audit-runs.js";
 import { bulkTransition } from "./bulk.js";
 import {
@@ -146,6 +161,7 @@ import {
   faqAuditFindingIgnoreSchema,
   faqAuditFindingListQuerySchema,
   faqAuditFindingMergeSchema,
+  faqAuditMessageSchema,
   faqAuditRunRequestSchema,
   faqBaseRevisionSchema,
   faqBulkSchema,
@@ -166,6 +182,8 @@ import {
   toFaqAuditFinding,
   toFaqAuditFindingAction,
   toFaqAuditFindingPage,
+  toFaqAuditMessage,
+  toFaqAuditMessagePage,
   toFaqAuditRun,
   toFaqAuditRunPage,
   toFaqBulkResult,
@@ -641,6 +659,33 @@ export const FAQ_ROUTES: readonly FaqRoute[] = Object.freeze([
       faqAuditFindingMergeSchema.parse(body ?? {});
       const done = await mergeAuditFinding(organizationId, findingId, caller);
       return ok(toFaqAuditFindingAction(done));
+    },
+  },
+  {
+    // The conversation with the auditor, the newest message first. A read of
+    // whoever manages the auditor, not of whoever reads the FAQ.
+    method: "GET",
+    path: "/audit/messages",
+    minimum: FAQ_MINIMUM.manage_audit,
+    write: false,
+    async handle({ organizationId, query, caller }) {
+      const { page, perPage } = paginationSchema.parse(query ?? {});
+      const { rows, total } = await listAuditMessages(organizationId, page, perPage, caller);
+      return ok(toFaqAuditMessagePage(rows, page, perPage, total));
+    },
+  },
+  {
+    // Sends one message to the auditor. The answer comes later, as the next
+    // message of the conversation. A staff member gives no reason: the
+    // message records who wrote it, and writes none of the items.
+    method: "POST",
+    path: "/audit/messages",
+    minimum: FAQ_MINIMUM.manage_audit,
+    write: true,
+    staffReason: false,
+    async handle({ organizationId, body, caller }) {
+      const input = faqAuditMessageSchema.parse(body);
+      return accepted(toFaqAuditMessage(await requestAuditMessage(organizationId, input, caller)));
     },
   },
 ] satisfies FaqRoute[]);

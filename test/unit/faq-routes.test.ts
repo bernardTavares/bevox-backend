@@ -7,7 +7,8 @@
  * table under its prefix; on the organization side the actor, scope and role
  * guards in that order, the role guard built with the route's minimum and the
  * `faq` module, and the idempotency guard on writes only; on the staff side
- * the roles of reads and writes, the organization that must exist (and not be
+ * the roles of reads and writes (and of the one read that asks an
+ * organization for its admin), the organization that must exist (and not be
  * disabled, on a write), the reason taken out of the body; the caller each
  * side builds; the import's own body limit.
  *
@@ -19,12 +20,16 @@
  * round, and asks a staff member for no reason either. So does the request
  * for a report of the auditor, with the report; setting a finding aside takes
  * the staff's reason as any other write, and so do the two actions that turn
- * the fix of a finding into a change in review.
+ * the fix of a finding into a change in review. A message to the auditor
+ * answers 202 with the message and asks a staff member for no reason; the
+ * conversation is read by whoever manages the auditor, which on the staff
+ * side is the two roles that write.
  *
  * The service, the import, the bulk action, the two resyncs, the requests
  * that call a model, the test questions of the evaluation, its rounds, the
- * auditor, the two actions on the fix of a finding and the organization's
- * status read are replaced; the real ones run in the integration tests.
+ * auditor, the two actions on the fix of a finding, the conversation with
+ * the auditor and the organization's status read are replaced; the real ones
+ * run in the integration tests.
  */
 import Fastify, { type FastifyInstance, type preHandlerHookHandler } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -58,6 +63,8 @@ const svc = vi.hoisted(() => ({
   ignoreAuditFinding: vi.fn(),
   applyAuditFinding: vi.fn(),
   mergeAuditFinding: vi.fn(),
+  requestAuditMessage: vi.fn(),
+  listAuditMessages: vi.fn(),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
@@ -82,7 +89,11 @@ vi.mock("@/modules/faq/ai-requests.js", () => ({
   requestQuestionGeneration: svc.requestQuestionGeneration,
   requestEvaluationRun: svc.requestEvaluationRun,
   requestAuditRun: svc.requestAuditRun,
+  requestAuditMessage: svc.requestAuditMessage,
   getAiRequest: svc.getAiRequest,
+}));
+vi.mock("@/modules/faq/audit-chat.js", () => ({
+  listAuditMessages: svc.listAuditMessages,
 }));
 vi.mock("@/modules/faq/audit-runs.js", () => ({
   listAuditRuns: svc.listAuditRuns,
@@ -109,7 +120,7 @@ vi.mock("@/modules/organizations/repository.js", async (importOriginal) => ({
 
 import { FAQ_ROUTES, FAQ_STAFF_ROUTES, type FaqRoute } from "@/modules/faq/route-table.js";
 import { faqRoutes, organizationFaqCaller } from "@/modules/faq/routes.js";
-import { staffFaqCaller, staffFaqRoutes } from "@/modules/faq/staff.routes.js";
+import { staffFaqCaller, staffFaqRoutes, staffRolesOf } from "@/modules/faq/staff.routes.js";
 import errorHandlerPlugin from "@/plugins/error-handler.js";
 import type { OrgActor } from "@/plugins/organization-actor.js";
 import type { OrganizationRoleRequirement } from "@/plugins/organization-role.js";
@@ -129,6 +140,7 @@ const FINDING = "01890a5d-ac96-774b-bcce-b302099af009";
 const AUDIT_RUN = "01890a5d-ac96-774b-bcce-b302099af00a";
 const VERSION = "01890a5d-ac96-774b-bcce-b302099af00b";
 const CHANGE = "01890a5d-ac96-774b-bcce-b302099af00c";
+const MESSAGE = "01890a5d-ac96-774b-bcce-b302099af00d";
 const ISO = "2026-01-02T03:04:05.000Z";
 
 /** A request that calls a model, as the service hands it to a route. */
@@ -215,6 +227,24 @@ const FINDING_VIEW = {
       pending_state: null,
     },
   ],
+} as const;
+
+/** A message of a person to the auditor on its way, as the service hands it to a route. */
+const MESSAGE_VIEW = {
+  id: MESSAGE,
+  organization_id: ORG,
+  role: "user",
+  text: "What do we have about cancelling?",
+  request_id: REQUEST,
+  author_type: "staff",
+  author_id: STAFF_ID,
+  item_ids: [],
+  finding_id: null,
+  created_at: new Date(ISO),
+  request_state: "queued",
+  request_error_code: null,
+  items: [],
+  finding: null,
 } as const;
 
 /** A version of an item, as the service hands it to a route inside an item. */
@@ -379,6 +409,8 @@ function bodyOf(route: FaqRoute): Record<string, unknown> | undefined {
   // Nor applying the rewrite a finding proposes, nor taking its merge.
   if (route.path === "/audit/findings/:finding_id/apply") return {};
   if (route.path === "/audit/findings/:finding_id/merge") return {};
+  // A message to the auditor is its text.
+  if (route.path === "/audit/messages") return { text: "What do we have about cancelling?" };
   if (route.path === "/items/:item_id" && route.method === "PATCH") {
     return { base_revision: 1, answer: "We open at nine." };
   }
@@ -430,6 +462,8 @@ beforeEach(() => {
     svc.ignoreAuditFinding,
     svc.applyAuditFinding,
     svc.mergeAuditFinding,
+    svc.requestAuditMessage,
+    svc.listAuditMessages,
   ]) {
     fn.mockRejectedValue(errors.notFound("FAQ item", ITEM));
   }
@@ -1098,14 +1132,30 @@ describe("the staff mount", () => {
   it("opens reads to the three staff roles and writes to admin and support", async () => {
     app = await buildStaffApp();
     expect(staffRolesByRoute).toHaveLength(STAFF_ROUTES.length);
-    const reads = STAFF_ROUTES.filter((r) => !r.write).length;
     const sorted = (roles: StaffRole[]) => [...roles].sort().join(",");
     const seen = staffRolesByRoute.map(sorted);
+    // But the one read that asks an organization for its admin: the two roles that write.
+    const guarded = STAFF_ROUTES.filter((r) => !r.write && r.minimum === "admin");
+    expect(guarded.map((r) => `${r.method} ${r.path}`)).toEqual(["GET /audit/messages"]);
+    const reads = STAFF_ROUTES.filter((r) => !r.write).length - guarded.length;
     expect(seen.filter((s) => s === "bevox_admin,bevox_observer,bevox_support")).toHaveLength(
       reads,
     );
     expect(seen.filter((s) => s === "bevox_admin,bevox_support")).toHaveLength(
       STAFF_ROUTES.length - reads,
+    );
+    // Route by route: what each was mounted with is what the rule says of it.
+    STAFF_ROUTES.forEach((r, at) => {
+      expect(seen[at], `${r.method} ${r.path}`).toBe(sorted(staffRolesOf(r)));
+    });
+    expect(sorted(staffRolesOf({ write: false, minimum: "operator" }))).toBe(
+      "bevox_admin,bevox_observer,bevox_support",
+    );
+    expect(sorted(staffRolesOf({ write: false, minimum: "admin" }))).toBe(
+      "bevox_admin,bevox_support",
+    );
+    expect(sorted(staffRolesOf({ write: true, minimum: "operator" }))).toBe(
+      "bevox_admin,bevox_support",
     );
   });
 
@@ -1703,6 +1753,172 @@ describe("the auditor, on both mounts", () => {
     expect(errorCode(disabled.body)).toBe("ORGANIZATION_DISABLED");
     expect(svc.requestAuditRun).not.toHaveBeenCalled();
     expect(svc.ignoreAuditFinding).not.toHaveBeenCalled();
+  });
+});
+
+describe("the conversation with the auditor, on both mounts", () => {
+  const sendRoute = () => routeOf("POST", "/audit/messages");
+  const readRoute = () => routeOf("GET", "/audit/messages");
+  const BODY = { text: "What do we have about cancelling?", item_ids: [ITEM] };
+
+  beforeEach(() => {
+    actor = { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: USER_ID };
+    role = "admin";
+  });
+
+  it("the organization: sending is a write of an admin, behind the idempotency guard, and answers 202 with the message", async () => {
+    svc.requestAuditMessage.mockResolvedValue(MESSAGE_VIEW);
+    app = await buildOrganizationApp();
+
+    const sent = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/audit/messages`,
+      payload: BODY,
+    });
+
+    expect(sent.statusCode, sent.body).toBe(202);
+    expect(sent.json()).toEqual({
+      id: MESSAGE,
+      role: "user",
+      text: "What do we have about cancelling?",
+      created_at: ISO,
+      request_id: REQUEST,
+      state: "queued",
+      error_code: null,
+      author: { type: "staff", id: STAFF_ID },
+      items: [],
+      finding: null,
+    });
+    expect(calls).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+    const [org, input, caller] = svc.requestAuditMessage.mock.calls[0]!;
+    expect(org).toBe(ORG);
+    expect(input).toEqual(BODY);
+    expect(caller.author).toEqual({ kind: "user", userId: USER_ID });
+    expect(caller.reason).toBeNull();
+  });
+
+  it("the organization: reading the conversation is a read of an admin too, with no idempotency guard", async () => {
+    svc.listAuditMessages.mockResolvedValue({ rows: [MESSAGE_VIEW], total: 1 });
+    app = await buildOrganizationApp();
+
+    const read = await app.inject({
+      method: "GET",
+      url: `${ORG_PREFIX}/audit/messages?per_page=5`,
+    });
+
+    expect(read.statusCode, read.body).toBe(200);
+    expect(read.json()).toMatchObject({
+      data: [{ id: MESSAGE, state: "queued" }],
+      pagination: { page: 1, per_page: 5, total: 1, total_pages: 1 },
+    });
+    // The role guard is built with `admin`: an operator is stopped there.
+    expect(calls).toEqual(["actor", "scope", "role:admin"]);
+    expect(svc.listAuditMessages.mock.calls[0]!.slice(0, 3)).toEqual([ORG, 1, 5]);
+  });
+
+  it("the organization: a refusal of a message passes on as it is", async () => {
+    app = await buildOrganizationApp();
+    const send = () =>
+      app!.inject({ method: "POST", url: `${ORG_PREFIX}/audit/messages`, payload: BODY });
+
+    svc.requestAuditMessage.mockRejectedValueOnce(errors.rateLimited(3600, "faq-ai-audit-chat"));
+    const limited = await send();
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers["retry-after"]).toBe("3600");
+    expect(
+      (limited.json() as { error: { details: Record<string, unknown> } }).error.details,
+    ).toMatchObject({ scope: "faq-ai-audit-chat", retry_after_seconds: 3600 });
+
+    svc.requestAuditMessage.mockRejectedValueOnce(errors.faqAiDisabled());
+    expect((await send()).statusCode).toBe(503);
+
+    svc.requestAuditMessage.mockRejectedValueOnce(
+      errors.upstreamUnavailable(undefined, {
+        dependency: "knowledge_requests_queue",
+        request_id: REQUEST,
+      }),
+    );
+    const down = await send();
+    expect(down.statusCode).toBe(502);
+    expect(errorCode(down.body)).toBe("UPSTREAM_UNAVAILABLE");
+
+    svc.requestAuditMessage.mockRejectedValueOnce(errors.notFound("FAQ item", ITEM));
+    const missing = await send();
+    expect(missing.statusCode).toBe(404);
+
+    // A body that does not fit is refused before the service.
+    svc.requestAuditMessage.mockClear();
+    const bad = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/audit/messages`,
+      payload: { text: "   " },
+    });
+    expect(bad.statusCode).toBe(400);
+    expect(errorCode(bad.body)).toBe("INVALID_INPUT");
+    expect(svc.requestAuditMessage).not.toHaveBeenCalled();
+  });
+
+  it("the staff: admin and support send with no reason, and a reason is refused as any unknown field", async () => {
+    svc.requestAuditMessage.mockResolvedValue(MESSAGE_VIEW);
+    app = await buildStaffApp();
+
+    for (const staffRole of ["bevox_admin", "bevox_support"] as const) {
+      const sent = await staffCall(sendRoute(), { staffRole, body: BODY });
+      expect(sent.statusCode, sent.body).toBe(202);
+      expect(sent.json()).toMatchObject({
+        id: MESSAGE,
+        state: "queued",
+        author: { type: "staff", id: STAFF_ID },
+      });
+    }
+    const [org, input, caller] = svc.requestAuditMessage.mock.calls[1]!;
+    expect(org).toBe(ORG);
+    // The body is the route's own: nothing was taken out of it.
+    expect(input).toEqual(BODY);
+    expect(caller.author).toEqual({ kind: "staff", staffId: STAFF_ID, role: "bevox_support" });
+    expect(caller.reason).toBeNull();
+
+    svc.requestAuditMessage.mockClear();
+    for (const body of [{ ...BODY, reason: "Example reason" }, { reason: "Example reason" }, {}]) {
+      const refused = await staffCall(sendRoute(), { body });
+      expect(refused.statusCode, JSON.stringify(body)).toBe(400);
+      expect(errorCode(refused.body)).toBe("INVALID_INPUT");
+    }
+    expect(svc.requestAuditMessage).not.toHaveBeenCalled();
+  });
+
+  it("the staff: admin and support read the conversation, of a disabled organization too; the observer is refused both routes", async () => {
+    svc.listAuditMessages.mockResolvedValue({ rows: [MESSAGE_VIEW], total: 1 });
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    app = await buildStaffApp();
+    for (const staffRole of ["bevox_admin", "bevox_support"] as const) {
+      const read = await staffCall(readRoute(), { staffRole });
+      expect(read.statusCode, `${staffRole}: ${read.body}`).toBe(200);
+      expect(read.json()).toMatchObject({ data: [{ id: MESSAGE }] });
+    }
+    expect(svc.listAuditMessages).toHaveBeenCalledTimes(2);
+
+    // What an organization keeps from whoever only reads its FAQ, the staff
+    // role that only reads does not read either.
+    svc.getOrganizationStatus.mockResolvedValue("active");
+    svc.getOrganizationStatus.mockClear();
+    for (const [route, body] of [
+      [readRoute(), undefined],
+      [sendRoute(), BODY],
+    ] as const) {
+      const observer = await staffCall(route, { staffRole: "bevox_observer", body });
+      expect(observer.statusCode, `${route.method} ${route.path}`).toBe(403);
+      expect(errorCode(observer.body)).toBe("FORBIDDEN");
+    }
+    // Refused by its role, before the organization is even looked at.
+    expect(svc.getOrganizationStatus).not.toHaveBeenCalled();
+    expect(svc.listAuditMessages).toHaveBeenCalledTimes(2);
+
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    const disabled = await staffCall(sendRoute(), { body: BODY });
+    expect(disabled.statusCode).toBe(403);
+    expect(errorCode(disabled.body)).toBe("ORGANIZATION_DISABLED");
+    expect(svc.requestAuditMessage).not.toHaveBeenCalled();
   });
 });
 
