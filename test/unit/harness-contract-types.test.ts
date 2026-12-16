@@ -34,6 +34,15 @@ import {
 import type { DispatchPayload } from "@/integration/harness-dispatch.schema.js";
 import { HarnessHeartbeatSchema } from "@/integration/harness-heartbeat.js";
 import {
+  type AiAuditChatMessage,
+  type AiAuditChatPayload,
+  type AiAuditChatResult,
+  type AiAuditFinding,
+  type AiAuditFix,
+  type AiAuditInReviewItem,
+  type AiAuditItemRef,
+  type AiAuditPayload,
+  type AiAuditResult,
   type AiEvaluateChange,
   type AiEvaluatePayload,
   type AiEvaluateQuestion,
@@ -43,6 +52,10 @@ import {
   type AiGenerateQuestionsPayload,
   type AiGenerateQuestionsResult,
   type KNOWLEDGE_AI_REQUEST_KINDS,
+  type KNOWLEDGE_AUDIT_CHAT_ROLES,
+  type KNOWLEDGE_AUDIT_FINDING_TYPES,
+  type KNOWLEDGE_AUDIT_FIX_KINDS,
+  type KNOWLEDGE_AUDIT_SEVERITIES,
   type KNOWLEDGE_BATCH_REQUEST_KINDS,
   type KNOWLEDGE_EVALUATE_EXPECTATIONS,
   type KNOWLEDGE_EVALUATE_HANDOFF_CAUSES,
@@ -56,6 +69,10 @@ import {
   type KNOWLEDGE_TRIAGE_OUTCOMES,
   type KNOWLEDGE_VALIDATE_VERDICTS,
   type KnowledgeAiRequestKind,
+  type KnowledgeAuditChatRole,
+  type KnowledgeAuditFindingType,
+  type KnowledgeAuditFixKind,
+  type KnowledgeAuditSeverity,
   type KnowledgeBatchRequestKind,
   type KnowledgeEvaluateExpectation,
   type KnowledgeEvaluateHandoffCause,
@@ -67,6 +84,12 @@ import {
   type KnowledgeResultErrorCode,
   type KnowledgeResultStatus,
   type KnowledgeUsage,
+  aiAuditChatPayloadSchema,
+  aiAuditChatResultSchema,
+  aiAuditFindingSchema,
+  aiAuditFixSchema,
+  aiAuditPayloadSchema,
+  aiAuditResultSchema,
   aiEvaluateChangeSchema,
   aiEvaluatePayloadSchema,
   aiEvaluateQuestionSchema,
@@ -279,7 +302,8 @@ describe("harness contract: /complete", () => {
 });
 
 // --- Knowledge queues (harness contract 1.3.0, model tasks since 1.4.0, ------
-// --- test questions and evaluation rounds since 1.5.0) -----------------------
+// --- test questions and evaluation rounds since 1.5.0, the auditor of the ----
+// --- knowledge base since 1.6.0) ---------------------------------------------
 
 type ContractRequest = components["schemas"]["KnowledgeRequest"];
 type ContractUpsert = components["schemas"]["KnowledgeIndexUpsertPayload"];
@@ -307,6 +331,20 @@ type ContractEvaluateQuestion = components["schemas"]["KnowledgeAiEvaluateQuesti
 type ContractGenerateResult = components["schemas"]["KnowledgeAiGenerateQuestionsResult"];
 type ContractEvaluateResult = components["schemas"]["KnowledgeAiEvaluateResult"];
 type ContractAgentConfig = components["schemas"]["AgentConfig"];
+// The contract says in an `anyOf` that an audit carries at least two items,
+// the two lists added up. As for a generation, the generator writes that as
+// more members of the type, which are not payloads of their own: the payload
+// is the member that has the three fields. What the `anyOf` says is checked
+// at run time, below.
+type ContractAuditPayload = Extract<
+  components["schemas"]["KnowledgeAiAuditPayload"],
+  { locale: string }
+>;
+type ContractAuditChatPayload = components["schemas"]["KnowledgeAiAuditChatPayload"];
+type ContractAuditFinding = components["schemas"]["KnowledgeAiAuditFinding"];
+type ContractAuditFix = NonNullable<ContractAuditFinding["fix"]>;
+type ContractAuditResult = components["schemas"]["KnowledgeAiAuditResult"];
+type ContractAuditChatResult = components["schemas"]["KnowledgeAiAuditChatResult"];
 type BackendSuggestResult = z.infer<typeof aiSuggestAnswerResultSchema>;
 type BackendValidateResult = z.infer<typeof aiValidateResultSchema>;
 type BackendTriageResult = z.infer<typeof aiTriageResultSchema>;
@@ -332,10 +370,12 @@ export type KnowledgeQueueAssertions = [
   Expect<Equal<ContractRequest["organization_id"], BackendRequest["organization_id"]>>,
   Expect<Equal<ContractRequest["kind"], BackendRequest["kind"]>>,
   Expect<Equal<ContractRequest["kind"], KnowledgeRequestKind>>,
-  // The payload of a request is one of eight, and each of the eight is
-  // compared with its mirror: the three here, the three of a model below
-  // (`KnowledgeAiAssertions`) and the two long ones after them
-  // (`KnowledgeBatchAssertions`). A ninth payload in the contract fails here.
+  // The payload of a request is one of ten, and each of the ten is compared
+  // with its mirror: the three here, the three of a model below
+  // (`KnowledgeAiAssertions`), the two long ones after them
+  // (`KnowledgeBatchAssertions`) and the two of the auditor
+  // (`KnowledgeAuditAssertions`). An eleventh payload in the contract fails
+  // here.
   Expect<
     Equal<
       ContractRequest["payload"],
@@ -345,8 +385,10 @@ export type KnowledgeQueueAssertions = [
       | ContractSuggestPayload
       | ContractValidatePayload
       | ContractTriagePayload
+      | ContractAuditChatPayload
       | components["schemas"]["KnowledgeAiGenerateQuestionsPayload"]
       | ContractEvaluatePayload
+      | components["schemas"]["KnowledgeAiAuditPayload"]
     >
   >,
   // Each kind carries its own payload.
@@ -395,14 +437,19 @@ type ContractFinding = ContractValidateResult["findings"][number];
 // two more reasons to fail.
 export type KnowledgeAiAssertions = [
   // The kinds are the three of the search copy and the ones of a model: the
-  // three short ones and, since 1.5.0, the two long ones of the batch queue.
+  // three short ones, since 1.5.0 the long ones of the batch queue and,
+  // since 1.6.0, the conversation with the auditor, a short one.
   Expect<Equal<KnowledgeIndexRequestKind, (typeof KNOWLEDGE_INDEX_REQUEST_KINDS)[number]>>,
   Expect<Equal<KnowledgeAiRequestKind, (typeof KNOWLEDGE_AI_REQUEST_KINDS)[number]>>,
   Expect<Equal<ContractRequest["kind"], KnowledgeIndexRequestKind | KnowledgeAiRequestKind>>,
   Expect<
     Equal<
       KnowledgeAiRequestKind,
-      "ai.suggest_answer" | "ai.validate" | "ai.triage" | KnowledgeBatchRequestKind
+      | "ai.suggest_answer"
+      | "ai.validate"
+      | "ai.triage"
+      | "ai.audit_chat"
+      | KnowledgeBatchRequestKind
     >
   >,
   // The three payloads: same fields, same types, all required.
@@ -472,9 +519,9 @@ type WithoutAgentConfig<T> = T extends unknown ? Omit<T, "agent_config"> : never
 // Test questions and evaluation rounds (contract 1.5.0): two long kinds that
 // travel on a third queue, what each one carries and answers.
 export type KnowledgeBatchAssertions = [
-  // The two kinds, and no other.
+  // The two kinds and, since 1.6.0, the report of the auditor: no other.
   Expect<Equal<KnowledgeBatchRequestKind, (typeof KNOWLEDGE_BATCH_REQUEST_KINDS)[number]>>,
-  Expect<Equal<KnowledgeBatchRequestKind, "ai.generate_questions" | "ai.evaluate">>,
+  Expect<Equal<KnowledgeBatchRequestKind, "ai.generate_questions" | "ai.evaluate" | "ai.audit">>,
   Expect<KnowledgeBatchRequestKind extends ContractRequest["kind"] ? true : false>,
 
   // A generation: same fields, same types, all required.
@@ -571,6 +618,97 @@ export type KnowledgeBatchAssertions = [
     >
   >,
   Expect<Equal<NonNullable<ContractResultEntry["handoff_cause"]>, KnowledgeEvaluateHandoffCause>>,
+];
+
+// The contract leaves a finding of the auditor and its fix open, as it leaves
+// a result. These are the same types without their index signatures: the
+// fields the harness sends today, the fix one object per format.
+type DeclaredAuditFix = Declared<ContractAuditFix>;
+type DeclaredAuditFinding = Flat<
+  Omit<Declared<ContractAuditFinding>, "fix"> & { fix: DeclaredAuditFix | null }
+>;
+type BackendAuditFinding = z.infer<typeof aiAuditFindingSchema>;
+type BackendAuditFix = z.infer<typeof aiAuditFixSchema>;
+type BackendAuditResult = z.infer<typeof aiAuditResultSchema>;
+type BackendAuditChatResult = z.infer<typeof aiAuditChatResultSchema>;
+
+// The auditor of the knowledge base (contract 1.6.0): its report, a long kind
+// of the batch queue, and the conversation with it, a short kind; what each
+// one carries and answers, and the finding the two results share.
+export type KnowledgeAuditAssertions = [
+  // The two kinds call a model, and only the report is a long one.
+  Expect<"ai.audit" | "ai.audit_chat" extends KnowledgeAiRequestKind ? true : false>,
+  Expect<"ai.audit" extends KnowledgeBatchRequestKind ? true : false>,
+  Expect<"ai.audit_chat" extends KnowledgeBatchRequestKind ? false : true>,
+
+  // A report: same fields, same types, all required.
+  Expect<Equal<ContractAuditPayload, z.infer<typeof aiAuditPayloadSchema>>>,
+  Expect<Equal<ContractAuditPayload, AiAuditPayload>>,
+  Expect<Equal<BackendRequestOf<"ai.audit">["payload"], ContractAuditPayload>>,
+  // A published item is named by its id and its version. An item in review
+  // is the content of a pending change of a review round, with an answer
+  // that may be missing.
+  Expect<Equal<ContractAuditPayload["published"][number], AiAuditItemRef>>,
+  Expect<Equal<ContractAuditPayload["in_review"][number], AiAuditInReviewItem>>,
+  Expect<
+    Equal<Omit<ContractAuditPayload["in_review"][number], "answer">, Omit<ContractChange, "answer">>
+  >,
+  Expect<Equal<ContractAuditPayload["in_review"][number]["answer"], string | null>>,
+
+  // A message to the auditor: same fields, same types, all required.
+  Expect<Equal<ContractAuditChatPayload, z.infer<typeof aiAuditChatPayloadSchema>>>,
+  Expect<Equal<ContractAuditChatPayload, AiAuditChatPayload>>,
+  Expect<Equal<BackendRequestOf<"ai.audit_chat">["payload"], ContractAuditChatPayload>>,
+  Expect<Equal<ContractAuditChatPayload["history"][number], AiAuditChatMessage>>,
+  Expect<
+    Equal<
+      ContractAuditChatPayload["history"][number]["role"],
+      (typeof KNOWLEDGE_AUDIT_CHAT_ROLES)[number]
+    >
+  >,
+  Expect<Equal<ContractAuditChatPayload["history"][number]["role"], KnowledgeAuditChatRole>>,
+
+  // A finding: the fields the contract declares, of the finding and of its
+  // fix, and no other.
+  Expect<Equal<DeclaredAuditFinding, BackendAuditFinding>>,
+  Expect<Equal<DeclaredAuditFinding, AiAuditFinding>>,
+  Expect<Equal<DeclaredAuditFix, BackendAuditFix>>,
+  Expect<Equal<DeclaredAuditFix, AiAuditFix>>,
+  Expect<Equal<ContractAuditFinding["items"][number], AiAuditItemRef>>,
+  // Its types are the three a finding of a validation has.
+  Expect<Equal<ContractAuditFinding["type"], (typeof KNOWLEDGE_AUDIT_FINDING_TYPES)[number]>>,
+  Expect<Equal<ContractAuditFinding["type"], KnowledgeAuditFindingType>>,
+  Expect<Equal<ContractAuditFinding["type"], ContractFinding["type"]>>,
+  Expect<Equal<ContractAuditFinding["severity"], (typeof KNOWLEDGE_AUDIT_SEVERITIES)[number]>>,
+  Expect<Equal<ContractAuditFinding["severity"], KnowledgeAuditSeverity>>,
+  Expect<Equal<ContractAuditFix["kind"], (typeof KNOWLEDGE_AUDIT_FIX_KINDS)[number]>>,
+  Expect<Equal<ContractAuditFix["kind"], KnowledgeAuditFixKind>>,
+  Expect<Equal<BackendAuditFix["kind"], KnowledgeAuditFixKind>>,
+  // Every finding the backend accepts is one the contract describes.
+  Expect<BackendAuditFinding extends ContractAuditFinding ? true : false>,
+
+  // The two results: the fields the contract declares, and no other. Each
+  // carries the finding compared above.
+  Expect<Equal<keyof Declared<ContractAuditResult>, keyof BackendAuditResult>>,
+  Expect<
+    Equal<Omit<Declared<ContractAuditResult>, "findings">, Omit<BackendAuditResult, "findings">>
+  >,
+  Expect<Equal<ContractAuditResult["findings"][number], ContractAuditFinding>>,
+  Expect<Equal<BackendAuditResult["findings"][number], BackendAuditFinding>>,
+  Expect<Equal<BackendAuditResult, AiAuditResult>>,
+  Expect<Equal<keyof Declared<ContractAuditChatResult>, keyof BackendAuditChatResult>>,
+  Expect<
+    Equal<
+      Omit<Declared<ContractAuditChatResult>, "proposal">,
+      Omit<BackendAuditChatResult, "proposal">
+    >
+  >,
+  Expect<Equal<ContractAuditChatResult["proposal"], ContractAuditFinding | null>>,
+  Expect<Equal<BackendAuditChatResult["proposal"], BackendAuditFinding | null>>,
+  Expect<Equal<BackendAuditChatResult, AiAuditChatResult>>,
+  // Every result the backend accepts is one the contract describes.
+  Expect<BackendAuditResult extends ContractAuditResult ? true : false>,
+  Expect<BackendAuditChatResult extends ContractAuditChatResult ? true : false>,
 ];
 
 describe("harness contract: knowledge queue messages", () => {
@@ -725,6 +863,82 @@ describe("harness contract: knowledge queue messages", () => {
     ],
   };
 
+  const otherItem = "3a7b9d2f-8c4e-4f6a-9b1c-2d3e4f5a6b7c";
+  const otherVersion = "8f5c3e0d-2b4a-4d7f-9c6e-1a0f9e8d7c6b";
+  const auditPayload: ContractAuditPayload = {
+    locale: "en-US",
+    published: [{ item_id: item, version_id: version }],
+    in_review: [
+      {
+        item_id: otherItem,
+        version_id: otherVersion,
+        question: "Do you open on Saturdays?",
+        answer: null,
+        keywords: ["saturday"],
+        category: "Service",
+        sensitive: false,
+      },
+    ],
+  };
+  const auditChatPayload: ContractAuditChatPayload = {
+    locale: "en-US",
+    message: "Do these two items say the same thing?",
+    history: [
+      { role: "user", text: "Which items talk about Saturdays?" },
+      { role: "assistant", text: "Two items do: the opening hours and the Saturday service." },
+    ],
+    item_ids: [item, otherItem],
+  };
+  const findingItems: ContractAuditFinding["items"] = [
+    { item_id: item, version_id: version },
+    { item_id: otherItem, version_id: otherVersion },
+  ];
+  const rewritten: ContractAuditFinding = {
+    type: "contradiction",
+    severity: "high",
+    items: findingItems,
+    explanation: "One item says there is service on Saturdays and the other says there is none.",
+    fix: {
+      kind: "rewrite",
+      item_id: otherItem,
+      question: "Do you open on Saturdays?",
+      answer: "No. We open from Monday to Friday, from nine to six.",
+    },
+  };
+  const merged: ContractAuditFinding = {
+    type: "overlap",
+    severity: "medium",
+    items: findingItems,
+    explanation: "The two items answer the same question about the opening hours.",
+    fix: {
+      kind: "merge",
+      keep_item_id: item,
+      archive_item_ids: [otherItem],
+      question: "What are your opening hours?",
+      answer: "Monday to Friday, from nine to six. We are closed on weekends.",
+    },
+  };
+  const unfixed: ContractAuditFinding = {
+    type: "ambiguity",
+    severity: "low",
+    items: findingItems,
+    explanation: "The two items talk about hours and it is not clear which holds on holidays.",
+    fix: null,
+  };
+  const audited: ContractAuditResult = {
+    audited: 42,
+    skipped: 1,
+    groups: 9,
+    groups_left_out: 0,
+    findings: [rewritten, merged, unfixed],
+    findings_left_out: 0,
+  };
+  const chatted: ContractAuditChatResult = {
+    answer: "No: one says there is service on Saturdays and the other says there is none.",
+    cited_item_ids: [item, otherItem],
+    proposal: rewritten,
+  };
+
   const requests: Array<[string, ContractRequest]> = [
     [
       "index.upsert",
@@ -758,6 +972,8 @@ describe("harness contract: knowledge queue messages", () => {
       "ai.evaluate of a review round (1.5.0)",
       { ...ids, kind: "ai.evaluate", payload: reviewRound },
     ],
+    ["ai.audit (1.6.0)", { ...ids, kind: "ai.audit", payload: auditPayload }],
+    ["ai.audit_chat (1.6.0)", { ...ids, kind: "ai.audit_chat", payload: auditChatPayload }],
   ];
 
   it.each(requests)("accepts a contract-shaped request: %s", (_label, request) => {
@@ -861,6 +1077,24 @@ describe("harness contract: knowledge queue messages", () => {
         kind: "ai.evaluate",
         status: "failed",
         error: { code: "store_failed", message: "The search copy could not be read or written." },
+      },
+    ],
+    [
+      "done ai.audit (1.6.0)",
+      { ...ids, kind: "ai.audit", status: "done", result: audited, usage: modelUsage },
+    ],
+    [
+      "done ai.audit_chat (1.6.0)",
+      { ...ids, kind: "ai.audit_chat", status: "done", result: chatted, usage: modelUsage },
+    ],
+    [
+      "failed ai.audit (1.6.0)",
+      {
+        ...ids,
+        kind: "ai.audit",
+        status: "failed",
+        error: { code: "llm_invalid_output", message: "The model answered outside the format." },
+        usage: modelUsage,
       },
     ],
   ];
@@ -1030,6 +1264,173 @@ describe("harness contract: knowledge queue messages", () => {
       agent_config: { ...roundAgent, routing: { default: "nobody" } },
     };
     expect(aiEvaluatePayloadSchema.safeParse(lost).success).toBe(false);
+  });
+
+  it("accepts the payloads of the auditor written with the contract's types (1.6.0)", () => {
+    expect(aiAuditPayloadSchema.parse(auditPayload)).toEqual(auditPayload);
+    expect(aiAuditChatPayloadSchema.parse(auditChatPayload)).toEqual(auditChatPayload);
+    // The first message of a conversation, about no item in particular.
+    const first: ContractAuditChatPayload = {
+      locale: "en-US",
+      message: "Is there anything wrong with my questions and answers?",
+      history: [],
+      item_ids: [],
+    };
+    expect(aiAuditChatPayloadSchema.parse(first)).toEqual(first);
+  });
+
+  it("accepts the results of the auditor written with the contract's types (1.6.0)", () => {
+    expect(aiAuditResultSchema.parse(audited)).toEqual(audited);
+    expect(aiAuditChatResultSchema.parse(chatted)).toEqual(chatted);
+    for (const finding of [rewritten, merged, unfixed]) {
+      expect(aiAuditFindingSchema.parse(finding)).toEqual(finding);
+    }
+    for (const finding of [rewritten, merged]) {
+      expect(aiAuditFixSchema.parse(finding.fix)).toEqual(finding.fix);
+    }
+    // A report that found nothing, and an answer that proposes nothing.
+    const clean: ContractAuditResult = { ...audited, findings: [] };
+    const plain: ContractAuditChatResult = { ...chatted, cited_item_ids: [], proposal: null };
+    expect(aiAuditResultSchema.parse(clean)).toEqual(clean);
+    expect(aiAuditChatResultSchema.parse(plain)).toEqual(plain);
+  });
+
+  it("refuses what the contract's type alone would let through: an audit of fewer than two items, or of an item twice", () => {
+    // The generated type cannot say that the two lists carry two items
+    // between them, nor that no item comes twice; the contract's prose and
+    // its `anyOf` do.
+    const reviewed = auditPayload.in_review[0]!;
+    const impossible: Array<[string, ContractAuditPayload]> = [
+      ["no item", { ...auditPayload, published: [], in_review: [] }],
+      ["one published item alone", { ...auditPayload, in_review: [] }],
+      ["one item in review alone", { ...auditPayload, published: [] }],
+      [
+        "a published item twice",
+        {
+          ...auditPayload,
+          published: [
+            { item_id: item, version_id: version },
+            { item_id: item, version_id: otherVersion },
+          ],
+        },
+      ],
+      ["an item in review twice", { ...auditPayload, in_review: [reviewed, reviewed] }],
+      ["an item in both lists", { ...auditPayload, in_review: [{ ...reviewed, item_id: item }] }],
+    ];
+    for (const [label, payload] of impossible) {
+      expect(aiAuditPayloadSchema.safeParse(payload).success, label).toBe(false);
+      const request: ContractRequest = { ...ids, kind: "ai.audit", payload };
+      expect(knowledgeRequestSchema.safeParse(request).success, label).toBe(false);
+    }
+    const twice: ContractAuditChatPayload = { ...auditChatPayload, item_ids: [item, item] };
+    expect(aiAuditChatPayloadSchema.safeParse(twice).success).toBe(false);
+  });
+
+  it("refuses what the contract's type alone would let through: a finding against its own rules", () => {
+    // The generated type of a finding does not tie its fix to its items; the
+    // contract's prose does.
+    const outside = "4b8c0e3a-9d5f-4a7b-8c2d-3e4f5a6b7c8d";
+    const impossible: Array<[string, ContractAuditFinding]> = [
+      ["about one item", { ...unfixed, items: [findingItems[0]!] }],
+      ["about the same item twice", { ...unfixed, items: [findingItems[0]!, findingItems[0]!] }],
+      [
+        "a rewrite of an item it is not about",
+        {
+          ...rewritten,
+          fix: { kind: "rewrite", item_id: outside, question: "A question?", answer: "An answer." },
+        },
+      ],
+      [
+        "a merge that keeps an item it is not about",
+        {
+          ...merged,
+          fix: {
+            kind: "merge",
+            keep_item_id: outside,
+            archive_item_ids: [otherItem],
+            question: "A question?",
+            answer: "An answer.",
+          },
+        },
+      ],
+      [
+        "a merge that archives an item it is not about",
+        {
+          ...merged,
+          fix: {
+            kind: "merge",
+            keep_item_id: item,
+            archive_item_ids: [outside],
+            question: "A question?",
+            answer: "An answer.",
+          },
+        },
+      ],
+      [
+        "a merge that archives the item it keeps",
+        {
+          ...merged,
+          fix: {
+            kind: "merge",
+            keep_item_id: item,
+            archive_item_ids: [item],
+            question: "A question?",
+            answer: "An answer.",
+          },
+        },
+      ],
+      [
+        "a merge that archives an item twice",
+        {
+          ...merged,
+          fix: {
+            kind: "merge",
+            keep_item_id: item,
+            archive_item_ids: [otherItem, otherItem],
+            question: "A question?",
+            answer: "An answer.",
+          },
+        },
+      ],
+    ];
+    for (const [label, finding] of impossible) {
+      expect(aiAuditFindingSchema.safeParse(finding).success, label).toBe(false);
+      expect(
+        aiAuditResultSchema.safeParse({ ...audited, findings: [finding] }).success,
+        label,
+      ).toBe(false);
+      expect(
+        aiAuditChatResultSchema.safeParse({ ...chatted, proposal: finding }).success,
+        label,
+      ).toBe(false);
+    }
+    const citedTwice: ContractAuditChatResult = { ...chatted, cited_item_ids: [item, item] };
+    expect(aiAuditChatResultSchema.safeParse(citedTwice).success).toBe(false);
+  });
+
+  it("refuses a key the contract leaves room for in a finding and in its fix, until the mirror knows it", () => {
+    // The contract leaves a finding and its fix open; the mirror is strict.
+    const laterFinding: ContractAuditFinding = { ...unfixed, confidence: 0.9 };
+    const laterFix: ContractAuditFinding = {
+      ...rewritten,
+      fix: {
+        kind: "rewrite",
+        item_id: otherItem,
+        question: "A question?",
+        answer: "An answer.",
+        keywords: ["saturday"],
+      },
+    };
+    expect(aiAuditFindingSchema.safeParse(laterFinding).success).toBe(false);
+    expect(aiAuditFindingSchema.safeParse(laterFix).success).toBe(false);
+    // The envelope takes such a result all the same: its `result` is open.
+    const result: ContractResult = {
+      ...ids,
+      kind: "ai.audit",
+      status: "done",
+      result: { ...audited, findings: [laterFinding] },
+    };
+    expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
   });
 });
 

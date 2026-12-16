@@ -6,9 +6,10 @@
  * (an index request is left to the sweep; a request a person waits for fails).
  *
  * The kind chooses the queue, never the caller: a request of a batch kind
- * (`ai.generate_questions`, `ai.evaluate`, harness contract 1.5.0) goes to the
- * batch queue, every other to the requests queue. Each queue has its own
- * pause after a failure.
+ * (`ai.generate_questions`, `ai.evaluate`, harness contract 1.5.0, and the
+ * report of the auditor, `ai.audit`, 1.6.0) goes to the batch queue, every
+ * other to the requests queue: a message to the auditor (`ai.audit_chat`) is
+ * one of them. Each queue has its own pause after a failure.
  *
  * The queues are stand-ins. All texts are invented; `MARKER` stands for
  * content, and no failure may carry it.
@@ -53,6 +54,9 @@ const ORG = "01890a5d-ac96-774b-bcce-b302099f1000";
 const ITEM = "01890a5d-ac96-774b-bcce-b302099f1001";
 const REQUEST = "01890a5d-ac96-774b-bcce-b302099f1002";
 const QUESTION = "01890a5d-ac96-774b-bcce-b302099f1003";
+const VERSION = "01890a5d-ac96-774b-bcce-b302099f1004";
+const OTHER_ITEM = "01890a5d-ac96-774b-bcce-b302099f1005";
+const OTHER_VERSION = "01890a5d-ac96-774b-bcce-b302099f1006";
 const MARKER = "MARKER-delivery-area-5d1f";
 
 const suggest: KnowledgeRequest = {
@@ -110,6 +114,40 @@ const evaluate: KnowledgeRequest = {
         item_id: ITEM,
       },
     ],
+  },
+};
+
+/** The report of the auditor: one published item, by its version, and one in review. */
+const audit: KnowledgeRequest = {
+  request_id: REQUEST,
+  organization_id: ORG,
+  kind: "ai.audit",
+  payload: {
+    locale: "pt-BR",
+    published: [{ item_id: ITEM, version_id: VERSION }],
+    in_review: [
+      {
+        item_id: OTHER_ITEM,
+        version_id: OTHER_VERSION,
+        question: `Do you deliver on Sundays? ${MARKER}`,
+        answer: `No, from Monday to Saturday. ${MARKER}`,
+        keywords: [],
+        category: null,
+        sensitive: false,
+      },
+    ],
+  },
+};
+/** One message of a person to the auditor. */
+const auditChat: KnowledgeRequest = {
+  request_id: REQUEST,
+  organization_id: ORG,
+  kind: "ai.audit_chat",
+  payload: {
+    locale: "pt-BR",
+    message: `Do these two items say the same? ${MARKER}`,
+    history: [],
+    item_ids: [ITEM, OTHER_ITEM],
   },
 };
 
@@ -244,6 +282,13 @@ describe("enqueueKnowledgeRequest: the queue of each kind", () => {
     expect(h.add).not.toHaveBeenCalled();
   });
 
+  it("the report of the auditor goes to the batch queue, named by its kind, with its options", async () => {
+    expect(await enqueueKnowledgeRequest(audit, batchOptions)).toEqual({ queued: true });
+
+    expect(h.batchAdd.mock.calls).toEqual([["ai.audit", audit, batchOptions]]);
+    expect(h.add).not.toHaveBeenCalled();
+  });
+
   it("every other request goes to the requests queue", async () => {
     expect(await enqueueKnowledgeRequest(suggest, aiOptions)).toEqual({ queued: true });
     expect(await enqueueKnowledgeRequest(remove, indexOptions)).toEqual({ queued: true });
@@ -252,8 +297,28 @@ describe("enqueueKnowledgeRequest: the queue of each kind", () => {
     expect(h.batchAdd).not.toHaveBeenCalled();
   });
 
+  it("a message to the auditor is a short request: it goes to the requests queue", async () => {
+    expect(await enqueueKnowledgeRequest(auditChat, aiOptions)).toEqual({ queued: true });
+
+    expect(h.add.mock.calls).toEqual([["ai.audit_chat", auditChat, aiOptions]]);
+    expect(h.batchAdd).not.toHaveBeenCalled();
+  });
+
+  it("a report of the auditor that is not queued says the class of the error and never its text", async () => {
+    h.batchAdd.mockRejectedValueOnce(new Error(`ERR job data too large: ${MARKER}`));
+
+    const outcome = await enqueueKnowledgeRequest(audit, batchOptions);
+
+    expect(outcome).toEqual({ queued: false, failure: { error: "Error" } });
+    expect(JSON.stringify(outcome)).not.toContain(MARKER);
+  });
+
   it("the kind alone decides, for every kind of the contract", async () => {
-    expect(KNOWLEDGE_BATCH_REQUEST_KINDS).toEqual(["ai.generate_questions", "ai.evaluate"]);
+    expect(KNOWLEDGE_BATCH_REQUEST_KINDS).toEqual([
+      "ai.generate_questions",
+      "ai.evaluate",
+      "ai.audit",
+    ]);
     for (const kind of KNOWLEDGE_REQUEST_KINDS) {
       h.add.mockClear();
       h.batchAdd.mockClear();

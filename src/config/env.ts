@@ -191,9 +191,10 @@ const baseSchema = z.object({
   KNOWLEDGE_REQUESTS_QUEUE_NAME: queueName("bevox.knowledge.requests"),
   KNOWLEDGE_RESULTS_QUEUE_NAME: queueName("bevox.knowledge.results"),
   // The third knowledge queue, of the long requests (harness contract 1.5.0:
-  // generating test questions and running an evaluation round). The backend
-  // produces it, the harness consumes it, and the results come back on the
-  // results queue. The three names must differ.
+  // generating test questions and running an evaluation round; since 1.6.0,
+  // the report of the auditor too). The backend produces it, the harness
+  // consumes it, and the results come back on the results queue. The three
+  // names must differ.
   KNOWLEDGE_BATCH_QUEUE_NAME: queueName("bevox.knowledge.batch"),
   // The FAQ requests that call a language model on the harness, over the same
   // two queues (harness contract 1.4.0): suggesting an answer, validating a
@@ -230,6 +231,16 @@ const baseSchema = z.object({
   // the least.
   FAQ_EVALUATION_MIN_QUESTIONS: boundedInt(1, 200, 50),
   FAQ_EVALUATION_MAX_QUESTIONS: boundedInt(1, 200, 200),
+  // The auditor of an organization's FAQ (harness contract 1.6.0), which
+  // looks for problems between items: its report, which travels on the batch
+  // queue, and the conversation with it. How many reports an organization
+  // may ask for in one day, and how many messages it may send the auditor.
+  FAQ_AI_AUDIT_PER_DAY: boundedInt(1, 1000, 5),
+  FAQ_AI_AUDIT_CHAT_PER_DAY: boundedInt(1, 10_000, 60),
+  // How long a report waits for its result before it is given up; it takes
+  // minutes. A message to the auditor is a short request: it waits
+  // FAQ_AI_REQUEST_TIMEOUT_SECONDS.
+  FAQ_AI_AUDIT_TIMEOUT_SECONDS: boundedInt(60, 7200, 900),
 
   // Google Calendar (C2 — integração calendar provider).
   GOOGLE_CLIENT_ID: optionalString,

@@ -239,6 +239,13 @@
       "when": 1797352521779,
       "tag": "0033_faq_evaluation",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1797446409609,
+      "tag": "0034_faq_auditor",
+      "breakpoints": true
     }
   ]
 }

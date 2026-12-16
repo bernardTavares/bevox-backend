@@ -451,7 +451,7 @@ describe("the states of an item in the search copy", () => {
 });
 
 describe("the requests that call a model", () => {
-  it("are of the five kinds of the contract that call a model", () => {
+  it("are of the five kinds of the contract that call a model, the auditor aside", () => {
     expect(FAQ_AI_KINDS).toEqual([
       "suggest_answer",
       "validate",
@@ -460,10 +460,13 @@ describe("the requests that call a model", () => {
       "evaluation",
     ]);
     // By the same names as on the queue, but for a round: the contract calls
-    // it `ai.evaluate`.
+    // it `ai.evaluate`. The two kinds of the auditor (contract 1.6.0) are not
+    // kinds of a request here yet.
     expect(
       FAQ_AI_KINDS.map((kind) => (kind === "evaluation" ? "ai.evaluate" : `ai.${kind}`)),
-    ).toEqual([...KNOWLEDGE_AI_REQUEST_KINDS]);
+    ).toEqual(
+      KNOWLEDGE_AI_REQUEST_KINDS.filter((kind) => kind !== "ai.audit" && kind !== "ai.audit_chat"),
+    );
   });
 
   it("a person asks for three of them and reads them as requests; a triage and a round are not read that way", () => {

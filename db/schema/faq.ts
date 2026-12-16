@@ -58,6 +58,15 @@
  *    `ai_disabled`. A version has one of the two or neither, never both.
  *    `evaluation_run_id` has no foreign key: it records which round it was,
  *    whatever happens to that row.
+ *  - `faq_item_versions.audit_finding_id` and `merge_archive_item_ids`: the
+ *    finding of the auditor the version was created from
+ *    (`faq_audit_findings.id`), and, for the version of a merge (one text
+ *    for the item that stays, in the place of several items), the items
+ *    that are archived when the version is published. A version that is not
+ *    a merge has `merge_archive_item_ids` null; the list is never empty.
+ *    `audit_finding_id` has no foreign key: it records which finding it was,
+ *    whatever happens to that row. The items to archive are ids only
+ *    recorded, with no foreign key.
  *  - `faq_unanswered`: the waiting line of searches of the knowledge base
  *    that found nothing during an execution (`knowledge_gaps` of the
  *    `/complete` callback, harness contract 1.3.0). One row per search:
@@ -78,19 +87,21 @@
  *    items (`validate`) and triaging an unanswered search (`triage`); and,
  *    since contract 1.5.0, the two long requests of the batch queue: writing
  *    test questions for the organization's FAQ (`generate_questions`) and
- *    running an evaluation round (`evaluation`). The row's `id` is the
- *    `request_id` on the knowledge queue the request travels on. It says
- *    who asked, what the request is about (`item_id`, `version_id` with the
- *    time the version was last changed when the request was made, or
- *    `unanswered_id`), where it stands (`queued`, `done` with `result_json`,
- *    or `failed` with `error_code`), until when a result is awaited
- *    (`deadline_at`), and what the model consumed (tokens, the estimated
- *    cost in millionths of a dollar, the model). `error_code` is one of the
- *    harness's codes or one of the backend's own, `timeout` (no result by
- *    the deadline) and `not_queued` (the request never reached the queue).
- *    The text a request is about is not stored here: no question, no
- *    instructions, no text of a customer search. A request goes with the
- *    item, the version or the search it is about.
+ *    running an evaluation round (`evaluation`); and, since contract 1.6.0,
+ *    the two of the auditor: its report (`audit`), a long request of the
+ *    batch queue too, and one message of a person to it (`audit_chat`). The
+ *    row's `id` is the `request_id` on the knowledge queue the request
+ *    travels on. It says who asked, what the request is about (`item_id`,
+ *    `version_id` with the time the version was last changed when the
+ *    request was made, or `unanswered_id`), where it stands (`queued`,
+ *    `done` with `result_json`, or `failed` with `error_code`), until when a
+ *    result is awaited (`deadline_at`), and what the model consumed (tokens,
+ *    the estimated cost in millionths of a dollar, the model). `error_code`
+ *    is one of the harness's codes or one of the backend's own, `timeout`
+ *    (no result by the deadline) and `not_queued` (the request never reached
+ *    the queue). The text a request is about is not stored here: no
+ *    question, no instructions, no text of a customer search. A request goes
+ *    with the item, the version or the search it is about.
  *  - `faq_evaluation_questions`: the test questions of an organization, which
  *    its evaluation rounds ask. Each has its text and the normalized key of
  *    it (`text_key`: trimmed, inner whitespace collapsed, lower-cased, as
@@ -139,6 +150,61 @@
  *    is the content version the questions' last results correspond to, and
  *    `results_run_id` the round they are of (no foreign key: it records
  *    which round it was); both are null while there are none.
+ *  - `faq_audit_runs`: one row per report of the auditor (harness contract
+ *    1.6.0), which looks for problems between the items of an organization:
+ *    two items that contradict each other, that repeat each other, or that
+ *    can be mistaken for each other. A report is the AI request of the same
+ *    id (`faq_ai_requests`, kind `audit`): its state, its deadline, its
+ *    error and what the model consumed are the request's, never repeated
+ *    here, and the report goes with its request. The row says what was
+ *    sent: how many published items, how many items in review, and how many
+ *    items in review did not fit in the request (`in_review_left_out`). What
+ *    the result brought is null until that result is applied: how many
+ *    items the harness read (`audited`), how many published items it left
+ *    out (`skipped`), how many groups of similar items it showed the model
+ *    and how many it did not (`groups`, `groups_left_out`), how many
+ *    findings it cut (`findings_left_out`), and what was done with the
+ *    findings it sent: written (`findings_new`), already there, open or
+ *    ignored (`findings_known`), or about a version that was no longer the
+ *    current one (`findings_stale`).
+ *  - `faq_audit_findings`: one row per finding of the auditor, a problem
+ *    between items. `origin` says where it came from: a report (`report`) or
+ *    the conversation with the auditor (`chat`). `run_id` is the report
+ *    (`faq_audit_runs.id`), null unless it came from one, and `message_id`
+ *    the message that proposed it (`faq_audit_messages.id`), null unless it
+ *    came from the conversation; neither has a foreign key: they record
+ *    where it came from. `type` is `contradiction`, `overlap` or
+ *    `ambiguity`, and `severity` `high`, `medium` or `low`. `item_ids` are
+ *    the items the finding is about, 2 to 6, and `version_ids` the version
+ *    of each that was read, at the same position; `items_key` is the
+ *    identity of that set of pairs of item and version, computed by the
+ *    application. The fix the auditor proposes is optional: `fix_kind` is
+ *    `rewrite` (the new text of one item, `fix_item_id`) or `merge` (one
+ *    text for the item that stays, `fix_item_id`, while the items of
+ *    `fix_archive_item_ids` are archived), and the text is `fix_question`
+ *    and `fix_answer`. A finding with no fix has the five null, one with a
+ *    fix has its item and its text, and only a merge has items to archive,
+ *    at least one. `state` is `open`, `ignored`, `applied` or `outdated`;
+ *    `state_changed_*` say who took the finding out of `open` and when, and
+ *    are null while it is open; `applied_version_id` is the version an
+ *    applied finding created (no foreign key: it records which version it
+ *    was). An organization never has two open findings of one type about
+ *    the same versions of the same items
+ *    (`faq_audit_findings_one_open_uniq`).
+ *  - `faq_audit_messages`: the conversation with the auditor, one per
+ *    organization. Each row is one message: of a person (`user`, with who
+ *    wrote it) or of the auditor (`assistant`, with no author). `request_id`
+ *    is the AI request of the turn (`faq_ai_requests`, kind `audit_chat`):
+ *    the message of the person and the answer to it share it, one of each
+ *    role at most, and go with it. `item_ids` are the items the person
+ *    named, on a `user` message, and the items the answer cites, on an
+ *    `assistant` one. `finding_id` is the finding an `assistant` message
+ *    proposed (no foreign key: it records which finding it was).
+ *
+ * `faq_audit_findings` and `faq_audit_messages` hold an organization's own
+ * content too: the explanation and the fix of a finding and the text of a
+ * message are written by its people, or by the model about its items, never
+ * a customer's message.
  */
 
 import { sql } from "drizzle-orm";
@@ -276,6 +342,14 @@ export const faqItemVersions = pgTable(
     evaluationRunId: uuidFk("evaluation_run_id"),
     // Why no round was made for the version, a short code: limit | ai_disabled
     evaluationSkip: text("evaluation_skip"),
+    // The finding of the auditor the version was created from
+    // (`faq_audit_findings.id`). No foreign key: it records which finding it
+    // was.
+    auditFindingId: uuidFk("audit_finding_id"),
+    // The items that are archived when the version is published: the version
+    // of a merge. Null for a version that is not a merge. No foreign key:
+    // they are only recorded.
+    mergeArchiveItemIds: uuid("merge_archive_item_ids").array(),
   },
   (t) => ({
     stateCk: check(
@@ -323,6 +397,11 @@ export const faqItemVersions = pgTable(
     evaluationRunOrSkipCk: check(
       "faq_item_versions_evaluation_run_or_skip_check",
       sql`${t.evaluationRunId} IS NULL OR ${t.evaluationSkip} IS NULL`,
+    ),
+    // A merge archives at least one item: null, never an empty list.
+    mergeArchiveItemIdsCk: check(
+      "faq_item_versions_merge_archive_item_ids_check",
+      sql`${t.mergeArchiveItemIds} IS NULL OR cardinality(${t.mergeArchiveItemIds}) >= 1`,
     ),
     // Also serves as the index of the item FK.
     numberUniq: uniqueIndex("faq_item_versions_item_number_uniq").on(t.itemId, t.number),
@@ -416,7 +495,8 @@ export const faqAiRequests = pgTable(
     organizationId: organizationIdFk()
       .notNull()
       .references(() => organizations.id, { onDelete: "restrict" }),
-    // suggest_answer | validate | triage | generate_questions | evaluation
+    // suggest_answer | validate | triage | generate_questions | evaluation |
+    // audit | audit_chat
     kind: text("kind").notNull(),
     // queued | done | failed
     state: text("state").notNull().default("queued"),
@@ -449,7 +529,7 @@ export const faqAiRequests = pgTable(
   (t) => ({
     kindCk: check(
       "faq_ai_requests_kind_check",
-      sql`${t.kind} IN ('suggest_answer','validate','triage','generate_questions','evaluation')`,
+      sql`${t.kind} IN ('suggest_answer','validate','triage','generate_questions','evaluation','audit','audit_chat')`,
     ),
     stateCk: check("faq_ai_requests_state_check", sql`${t.state} IN ('queued','done','failed')`),
     requestedByCk: check(
@@ -752,6 +832,267 @@ export const faqEvaluationState = pgTable("faq_evaluation_state", {
   updatedAt: updatedAt(),
 });
 
+export const faqAuditRuns = pgTable(
+  "faq_audit_runs",
+  {
+    // The report is the AI request of the same id, and goes with it. Never
+    // generated here: it is the id the request already has.
+    id: uuidFk("id")
+      .primaryKey()
+      .references(() => faqAiRequests.id, { onDelete: "cascade" }),
+    organizationId: organizationIdFk()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    // What was sent: the published items, the items in review, and the items
+    // in review that did not fit in the request.
+    publishedCount: integer("published_count").notNull(),
+    inReviewCount: integer("in_review_count").notNull(),
+    inReviewLeftOut: integer("in_review_left_out").notNull(),
+    // What the result brought; all null until it is applied. The items the
+    // harness read, the published items it left out, the groups of similar
+    // items it showed the model and the ones it did not, and the findings
+    // it cut.
+    audited: integer("audited"),
+    skipped: integer("skipped"),
+    groups: integer("groups"),
+    groupsLeftOut: integer("groups_left_out"),
+    findingsLeftOut: integer("findings_left_out"),
+    // What was done with the findings the result sent: written, already
+    // there (open or ignored), or about a version that was no longer the
+    // current one.
+    findingsNew: integer("findings_new"),
+    findingsKnown: integer("findings_known"),
+    findingsStale: integer("findings_stale"),
+    createdAt: createdAt(),
+  },
+  (t) => ({
+    publishedCountCk: check("faq_audit_runs_published_count_check", sql`${t.publishedCount} >= 0`),
+    inReviewCountCk: check("faq_audit_runs_in_review_count_check", sql`${t.inReviewCount} >= 0`),
+    inReviewLeftOutCk: check(
+      "faq_audit_runs_in_review_left_out_check",
+      sql`${t.inReviewLeftOut} >= 0`,
+    ),
+    auditedCk: check(
+      "faq_audit_runs_audited_check",
+      sql`${t.audited} IS NULL OR ${t.audited} >= 0`,
+    ),
+    skippedCk: check(
+      "faq_audit_runs_skipped_check",
+      sql`${t.skipped} IS NULL OR ${t.skipped} >= 0`,
+    ),
+    groupsCk: check("faq_audit_runs_groups_check", sql`${t.groups} IS NULL OR ${t.groups} >= 0`),
+    groupsLeftOutCk: check(
+      "faq_audit_runs_groups_left_out_check",
+      sql`${t.groupsLeftOut} IS NULL OR ${t.groupsLeftOut} >= 0`,
+    ),
+    findingsLeftOutCk: check(
+      "faq_audit_runs_findings_left_out_check",
+      sql`${t.findingsLeftOut} IS NULL OR ${t.findingsLeftOut} >= 0`,
+    ),
+    findingsNewCk: check(
+      "faq_audit_runs_findings_new_check",
+      sql`${t.findingsNew} IS NULL OR ${t.findingsNew} >= 0`,
+    ),
+    findingsKnownCk: check(
+      "faq_audit_runs_findings_known_check",
+      sql`${t.findingsKnown} IS NULL OR ${t.findingsKnown} >= 0`,
+    ),
+    findingsStaleCk: check(
+      "faq_audit_runs_findings_stale_check",
+      sql`${t.findingsStale} IS NULL OR ${t.findingsStale} >= 0`,
+    ),
+    // The reports of an organization, by the time they were asked for.
+    orgCreatedIdx: index("faq_audit_runs_org_created_idx").on(t.organizationId, t.createdAt),
+  }),
+);
+
+export const faqAuditFindings = pgTable(
+  "faq_audit_findings",
+  {
+    id: uuidv7PrimaryKey(),
+    organizationId: organizationIdFk()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    // Where the finding came from: report | chat
+    origin: text("origin").notNull(),
+    // The report it came from (`faq_audit_runs.id`); null unless it came from
+    // one. No foreign key: it records where the finding came from.
+    runId: uuidFk("run_id"),
+    // The message that proposed it (`faq_audit_messages.id`); null unless it
+    // came from the conversation. No foreign key either.
+    messageId: uuidFk("message_id"),
+    // contradiction | overlap | ambiguity
+    type: text("type").notNull(),
+    // high | medium | low
+    severity: text("severity").notNull(),
+    // Written by the model about the organization's items.
+    explanation: text("explanation").notNull(),
+    // The items the finding is about and, at the same position, the version
+    // of each that was read. No foreign key: they are only recorded.
+    itemIds: uuid("item_ids").array().notNull(),
+    versionIds: uuid("version_ids").array().notNull(),
+    // The identity of the set of pairs of item and version, computed by the
+    // application.
+    itemsKey: text("items_key").notNull(),
+    // The fix the auditor proposes, when it proposes one: rewrite | merge
+    fixKind: text("fix_kind"),
+    // The item that takes the text: the one rewritten, or the one that stays.
+    fixItemId: uuidFk("fix_item_id"),
+    // The items a merge archives.
+    fixArchiveItemIds: uuid("fix_archive_item_ids").array(),
+    fixQuestion: text("fix_question"),
+    fixAnswer: text("fix_answer"),
+    // open | ignored | applied | outdated
+    state: text("state").notNull().default("open"),
+    // Who took the finding out of `open`, and when; null while it is open.
+    stateChangedAt: timestamp("state_changed_at", { withTimezone: true, mode: "date" }),
+    // user | partner | partner_person | staff | system
+    stateChangedByType: text("state_changed_by_type"),
+    stateChangedById: uuidFk("state_changed_by_id"),
+    // The version an applied finding created (`faq_item_versions.id`). No
+    // foreign key: it records which version it was.
+    appliedVersionId: uuidFk("applied_version_id"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => ({
+    originCk: check("faq_audit_findings_origin_check", sql`${t.origin} IN ('report','chat')`),
+    typeCk: check(
+      "faq_audit_findings_type_check",
+      sql`${t.type} IN ('contradiction','overlap','ambiguity')`,
+    ),
+    severityCk: check(
+      "faq_audit_findings_severity_check",
+      sql`${t.severity} IN ('high','medium','low')`,
+    ),
+    explanationCk: check(
+      "faq_audit_findings_explanation_check",
+      sql`char_length(${t.explanation}) BETWEEN 1 AND 500`,
+    ),
+    // A finding is between items: 2 to 6 of them.
+    itemIdsCk: check(
+      "faq_audit_findings_item_ids_check",
+      sql`cardinality(${t.itemIds}) BETWEEN 2 AND 6`,
+    ),
+    // One version for each item.
+    versionIdsCk: check(
+      "faq_audit_findings_version_ids_check",
+      sql`cardinality(${t.versionIds}) = cardinality(${t.itemIds})`,
+    ),
+    fixKindCk: check(
+      "faq_audit_findings_fix_kind_check",
+      sql`${t.fixKind} IS NULL OR ${t.fixKind} IN ('rewrite','merge')`,
+    ),
+    // A finding with no fix has nothing of one.
+    noFixCk: check(
+      "faq_audit_findings_no_fix_check",
+      sql`${t.fixKind} IS NOT NULL OR (${t.fixItemId} IS NULL AND ${t.fixArchiveItemIds} IS NULL AND ${t.fixQuestion} IS NULL AND ${t.fixAnswer} IS NULL)`,
+    ),
+    // A fix has the item that takes the text, and the text.
+    fixTextCk: check(
+      "faq_audit_findings_fix_text_check",
+      sql`${t.fixKind} IS NULL OR (${t.fixItemId} IS NOT NULL AND ${t.fixQuestion} IS NOT NULL AND ${t.fixAnswer} IS NOT NULL)`,
+    ),
+    fixQuestionCk: check(
+      "faq_audit_findings_fix_question_check",
+      sql`${t.fixQuestion} IS NULL OR char_length(${t.fixQuestion}) BETWEEN 1 AND 500`,
+    ),
+    fixAnswerCk: check(
+      "faq_audit_findings_fix_answer_check",
+      sql`${t.fixAnswer} IS NULL OR char_length(${t.fixAnswer}) BETWEEN 1 AND 4000`,
+    ),
+    // The items to archive are there exactly when the fix is a merge.
+    fixMergeArchiveCk: check(
+      "faq_audit_findings_fix_merge_archive_check",
+      sql`(${t.fixArchiveItemIds} IS NOT NULL) = (${t.fixKind} IS NOT NULL AND ${t.fixKind} = 'merge')`,
+    ),
+    // And a merge archives at least one item.
+    fixArchiveItemIdsCk: check(
+      "faq_audit_findings_fix_archive_item_ids_check",
+      sql`${t.fixArchiveItemIds} IS NULL OR cardinality(${t.fixArchiveItemIds}) >= 1`,
+    ),
+    stateCk: check(
+      "faq_audit_findings_state_check",
+      sql`${t.state} IN ('open','ignored','applied','outdated')`,
+    ),
+    stateChangedByCk: check(
+      "faq_audit_findings_state_changed_by_type_check",
+      sql`${t.stateChangedByType} IS NULL OR ${t.stateChangedByType} IN ('user','partner','partner_person','staff','system')`,
+    ),
+    // The findings of an organization in a state, by the time they were
+    // written.
+    orgStateCreatedIdx: index("faq_audit_findings_org_state_created_idx").on(
+      t.organizationId,
+      t.state,
+      t.createdAt,
+    ),
+    // The findings an item is in.
+    itemIdsIdx: index("faq_audit_findings_item_ids_idx").using("gin", t.itemIds),
+    // At most one open finding of a type about the same versions of the same
+    // items, in an organization.
+    oneOpen: uniqueIndex("faq_audit_findings_one_open_uniq")
+      .on(t.organizationId, t.type, t.itemsKey)
+      .where(sql`state = 'open'`),
+  }),
+);
+
+export const faqAuditMessages = pgTable(
+  "faq_audit_messages",
+  {
+    id: uuidv7PrimaryKey(),
+    organizationId: organizationIdFk()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    // user | assistant
+    role: text("role").notNull(),
+    // Written by a person of the organization, or by the model about its
+    // items.
+    text: text("text").notNull(),
+    // The request of the turn: the message of the person and the answer to
+    // it share it. The message goes with it.
+    requestId: uuidFk("request_id")
+      .notNull()
+      .references(() => faqAiRequests.id, { onDelete: "cascade" }),
+    // Who wrote a `user` message; both null on an `assistant` one.
+    // user | partner | partner_person | staff | system
+    authorType: text("author_type"),
+    authorId: uuidFk("author_id"),
+    // On a `user` message the items the person named, on an `assistant` one
+    // the items the answer cites. No foreign key: they are only recorded.
+    itemIds: uuid("item_ids")
+      .array()
+      .notNull()
+      .default(sql`'{}'::uuid[]`),
+    // The finding an `assistant` message proposed (`faq_audit_findings.id`).
+    // No foreign key: it records which finding it was.
+    findingId: uuidFk("finding_id"),
+    createdAt: createdAt(),
+  },
+  (t) => ({
+    roleCk: check("faq_audit_messages_role_check", sql`${t.role} IN ('user','assistant')`),
+    textCk: check("faq_audit_messages_text_check", sql`char_length(${t.text}) BETWEEN 1 AND 2000`),
+    authorTypeCk: check(
+      "faq_audit_messages_author_type_check",
+      sql`${t.authorType} IS NULL OR ${t.authorType} IN ('user','partner','partner_person','staff','system')`,
+    ),
+    // The message of a person says who wrote it; the one of the auditor has
+    // no author.
+    authorRoleCk: check(
+      "faq_audit_messages_author_role_check",
+      sql`(${t.role} <> 'user' OR ${t.authorType} IS NOT NULL) AND (${t.role} <> 'assistant' OR (${t.authorType} IS NULL AND ${t.authorId} IS NULL))`,
+    ),
+    // The messages of an organization in order: by time, then by id.
+    orgCreatedIdx: index("faq_audit_messages_org_created_idx").on(
+      t.organizationId,
+      t.createdAt,
+      t.id,
+    ),
+    // One message of each role per request. Also serves as the index of the
+    // request FK.
+    requestRoleUniq: uniqueIndex("faq_audit_messages_request_role_uniq").on(t.requestId, t.role),
+  }),
+);
+
 export type FaqItem = typeof faqItems.$inferSelect;
 export type NewFaqItem = typeof faqItems.$inferInsert;
 export type FaqItemVersion = typeof faqItemVersions.$inferSelect;
@@ -768,3 +1109,9 @@ export type FaqEvaluationResult = typeof faqEvaluationResults.$inferSelect;
 export type NewFaqEvaluationResult = typeof faqEvaluationResults.$inferInsert;
 export type FaqEvaluationState = typeof faqEvaluationState.$inferSelect;
 export type NewFaqEvaluationState = typeof faqEvaluationState.$inferInsert;
+export type FaqAuditRun = typeof faqAuditRuns.$inferSelect;
+export type NewFaqAuditRun = typeof faqAuditRuns.$inferInsert;
+export type FaqAuditFinding = typeof faqAuditFindings.$inferSelect;
+export type NewFaqAuditFinding = typeof faqAuditFindings.$inferInsert;
+export type FaqAuditMessage = typeof faqAuditMessages.$inferSelect;
+export type NewFaqAuditMessage = typeof faqAuditMessages.$inferInsert;

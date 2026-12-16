@@ -1,11 +1,12 @@
 /**
- * Unit test: the messages of the knowledge queues (harness contract 1.5.0),
+ * Unit test: the messages of the knowledge queues (harness contract 1.6.0),
  * src/integration/knowledge-messages.schema.ts.
  *
  *  - a request of each kind is accepted, and its payload is the one of its
  *    kind: the three that keep the search copy (`index.*`), the three short
- *    ones that call a model (`ai.*`) and the two long ones of the batch
- *    queue (`ai.generate_questions`, `ai.evaluate`);
+ *    ones that call a model (`ai.*`), the two long ones of the batch queue
+ *    (`ai.generate_questions`, `ai.evaluate`) and the two of the auditor
+ *    (`ai.audit`, a long one, and `ai.audit_chat`, a short one);
  *  - the limits of each field, at the limit and one past it;
  *  - every object is closed: an unknown key refuses the message;
  *  - a result is `done` with `result` or `failed` with `error`, never both,
@@ -15,7 +16,9 @@
  *    something and for at most 300 questions, a round names no question and
  *    no changed item twice, a reference goes with an expected answer, only
  *    a review round carries changes, and what an entry of a round's result
- *    may hold.
+ *    may hold; an audit carries at least two items and none twice, a message
+ *    to the auditor names no item twice, and a finding is about items that
+ *    differ, with a fix that names only items of the finding.
  *
  * All texts are invented.
  */
@@ -23,6 +26,15 @@ import { describe, expect, it } from "vitest";
 
 import { DispatchPayloadSchema } from "@/integration/harness-dispatch.schema.js";
 import {
+  type AiAuditChatMessage,
+  type AiAuditChatPayload,
+  type AiAuditChatResult,
+  type AiAuditFinding,
+  type AiAuditFix,
+  type AiAuditInReviewItem,
+  type AiAuditItemRef,
+  type AiAuditPayload,
+  type AiAuditResult,
   type AiEvaluateChange,
   type AiEvaluatePayload,
   type AiEvaluateQuestion,
@@ -44,6 +56,24 @@ import {
   type KnowledgeUsage,
   KNOWLEDGE_AI_REQUEST_KINDS,
   KNOWLEDGE_ANSWER_MAX_LENGTH,
+  KNOWLEDGE_AUDIT_CHAT_ANSWER_MAX_LENGTH,
+  KNOWLEDGE_AUDIT_CHAT_CITED_ITEM_IDS_MAX_ITEMS,
+  KNOWLEDGE_AUDIT_CHAT_HISTORY_MAX_ITEMS,
+  KNOWLEDGE_AUDIT_CHAT_HISTORY_TEXT_MAX_LENGTH,
+  KNOWLEDGE_AUDIT_CHAT_ITEM_IDS_MAX_ITEMS,
+  KNOWLEDGE_AUDIT_CHAT_MESSAGE_MAX_LENGTH,
+  KNOWLEDGE_AUDIT_CHAT_ROLES,
+  KNOWLEDGE_AUDIT_EXPLANATION_MAX_LENGTH,
+  KNOWLEDGE_AUDIT_FINDING_ITEMS_MAX_ITEMS,
+  KNOWLEDGE_AUDIT_FINDING_ITEMS_MIN_ITEMS,
+  KNOWLEDGE_AUDIT_FINDING_TYPES,
+  KNOWLEDGE_AUDIT_FINDINGS_MAX_ITEMS,
+  KNOWLEDGE_AUDIT_FIX_KINDS,
+  KNOWLEDGE_AUDIT_IN_REVIEW_MAX_ITEMS,
+  KNOWLEDGE_AUDIT_ITEMS_TOTAL_MIN,
+  KNOWLEDGE_AUDIT_MERGE_ARCHIVE_MAX_ITEMS,
+  KNOWLEDGE_AUDIT_PUBLISHED_MAX_ITEMS,
+  KNOWLEDGE_AUDIT_SEVERITIES,
   KNOWLEDGE_BATCH_QUEUE_DEFAULT,
   KNOWLEDGE_BATCH_REQUEST_KINDS,
   KNOWLEDGE_CATEGORY_MAX_LENGTH,
@@ -103,6 +133,15 @@ import {
   KNOWLEDGE_USED_ITEMS_MAX_ITEMS,
   KNOWLEDGE_VALIDATE_COMPARED_MAX,
   KNOWLEDGE_VALIDATE_VERDICTS,
+  aiAuditChatMessageSchema,
+  aiAuditChatPayloadSchema,
+  aiAuditChatResultSchema,
+  aiAuditFindingSchema,
+  aiAuditFixSchema,
+  aiAuditInReviewItemSchema,
+  aiAuditItemRefSchema,
+  aiAuditPayloadSchema,
+  aiAuditResultSchema,
   aiEvaluateChangeSchema,
   aiEvaluatePayloadSchema,
   aiEvaluateQuestionSchema,
@@ -230,6 +269,40 @@ const reviewPayload: AiEvaluatePayload = {
   changes: [change],
 };
 
+const OTHER_ITEM = "00000000-0000-7000-8000-0000000000a7";
+const OTHER_VERSION = "00000000-0000-7000-8000-0000000000b8";
+const THIRD_ITEM = "00000000-0000-7000-8000-0000000000c9";
+/** An id that is of no item of a finding. */
+const OUTSIDE_ITEM = "00000000-0000-7000-8000-0000000000da";
+
+/** A published item an audit names: its text is read from the search copy. */
+const publishedRef: AiAuditItemRef = { item_id: ITEM, version_id: VERSION };
+/** An item in review of an audit: it travels with its text. */
+const inReviewItem: AiAuditInReviewItem = {
+  item_id: OTHER_ITEM,
+  version_id: OTHER_VERSION,
+  question: "Do you open on Saturdays?",
+  answer: "Yes, on Saturdays from nine to one.",
+  keywords: ["saturday"],
+  category: "Service",
+  sensitive: false,
+};
+const auditPayload: AiAuditPayload = {
+  locale: "en-US",
+  published: [publishedRef],
+  in_review: [inReviewItem],
+};
+const chatEntry: AiAuditChatMessage = { role: "user", text: "Which items talk about Saturdays?" };
+const auditChatPayload: AiAuditChatPayload = {
+  locale: "en-US",
+  message: "Do these two items say the same thing?",
+  history: [
+    chatEntry,
+    { role: "assistant", text: "Two items do: the opening hours and the Saturday service." },
+  ],
+  item_ids: [ITEM, OTHER_ITEM],
+};
+
 const envelope = { request_id: REQUEST, organization_id: ORGANIZATION };
 
 const upsertRequest: KnowledgeRequest = {
@@ -271,6 +344,16 @@ const evaluateRequest: KnowledgeRequest = {
   ...envelope,
   kind: "ai.evaluate",
   payload: reviewPayload,
+};
+const auditRequest: KnowledgeRequest = {
+  ...envelope,
+  kind: "ai.audit",
+  payload: auditPayload,
+};
+const auditChatRequest: KnowledgeRequest = {
+  ...envelope,
+  kind: "ai.audit_chat",
+  payload: auditChatPayload,
 };
 
 const doneResult: KnowledgeResult = {
@@ -367,6 +450,49 @@ const evaluateResult: AiEvaluateResult = {
   judge_model: "example/model-large",
   results: [judgedEntry, handoffEntry, skippedEntry],
 };
+/** The two items a finding is about, each at the version that was read. */
+const findingItems: AiAuditItemRef[] = [
+  { item_id: ITEM, version_id: VERSION },
+  { item_id: OTHER_ITEM, version_id: OTHER_VERSION },
+];
+/** `count` items of distinct ids, as a finding names them. */
+const findingRefs = (count: number): AiAuditItemRef[] =>
+  Array.from({ length: count }, (_unused, i) => ({ item_id: idOf(i), version_id: VERSION }));
+/** The new text of one of the two items. */
+const rewriteFix: AiAuditFix = {
+  kind: "rewrite",
+  item_id: OTHER_ITEM,
+  question: "Do you open on Saturdays?",
+  answer: "No. We open from Monday to Friday, from nine to six.",
+};
+/** One text for the item that stays; the other would be archived. */
+const mergeFix: AiAuditFix = {
+  kind: "merge",
+  keep_item_id: ITEM,
+  archive_item_ids: [OTHER_ITEM],
+  question: "What are your opening hours?",
+  answer: "Monday to Friday, from nine to six. We are closed on weekends.",
+};
+const auditFinding: AiAuditFinding = {
+  type: "contradiction",
+  severity: "high",
+  items: findingItems,
+  explanation: "One item says there is service on Saturdays and the other says there is none.",
+  fix: rewriteFix,
+};
+const auditResult: AiAuditResult = {
+  audited: 42,
+  skipped: 1,
+  groups: 9,
+  groups_left_out: 0,
+  findings: [auditFinding, { ...auditFinding, type: "overlap", severity: "low", fix: mergeFix }],
+  findings_left_out: 0,
+};
+const auditChatResult: AiAuditChatResult = {
+  answer: "No: one says there is service on Saturdays and the other says there is none.",
+  cited_item_ids: [ITEM, OTHER_ITEM],
+  proposal: auditFinding,
+};
 
 describe("knowledge queues: names, kinds and limits", () => {
   it("has the default queue names of the contract", () => {
@@ -383,8 +509,10 @@ describe("knowledge queues: names, kinds and limits", () => {
       "ai.suggest_answer",
       "ai.validate",
       "ai.triage",
+      "ai.audit_chat",
       "ai.generate_questions",
       "ai.evaluate",
+      "ai.audit",
     ]);
     expect(KNOWLEDGE_RESULT_STATUSES).toEqual(["done", "failed"]);
     expect(KNOWLEDGE_RESULT_ERROR_CODES).toEqual([
@@ -407,8 +535,10 @@ describe("knowledge queues: names, kinds and limits", () => {
       "ai.suggest_answer",
       "ai.validate",
       "ai.triage",
+      "ai.audit_chat",
       "ai.generate_questions",
       "ai.evaluate",
+      "ai.audit",
     ]);
     expect(KNOWLEDGE_REQUEST_KINDS).toEqual([
       ...KNOWLEDGE_INDEX_REQUEST_KINDS,
@@ -418,10 +548,15 @@ describe("knowledge queues: names, kinds and limits", () => {
     for (const kind of KNOWLEDGE_AI_REQUEST_KINDS) expect(isKnowledgeAiKind(kind)).toBe(true);
   });
 
-  it("tells the two long kinds of the batch queue from every other", () => {
-    expect(KNOWLEDGE_BATCH_REQUEST_KINDS).toEqual(["ai.generate_questions", "ai.evaluate"]);
-    // They call a model: they are the last two of the kinds that do.
-    expect(KNOWLEDGE_AI_REQUEST_KINDS.slice(-2)).toEqual([...KNOWLEDGE_BATCH_REQUEST_KINDS]);
+  it("tells the long kinds of the batch queue from every other", () => {
+    // The two of 1.5.0, then the report of the auditor (1.6.0).
+    expect(KNOWLEDGE_BATCH_REQUEST_KINDS).toEqual([
+      "ai.generate_questions",
+      "ai.evaluate",
+      "ai.audit",
+    ]);
+    // They call a model: they are the last three of the kinds that do.
+    expect(KNOWLEDGE_AI_REQUEST_KINDS.slice(-3)).toEqual([...KNOWLEDGE_BATCH_REQUEST_KINDS]);
     for (const kind of KNOWLEDGE_BATCH_REQUEST_KINDS) {
       expect(isKnowledgeBatchKind(kind), kind).toBe(true);
       expect(isKnowledgeAiKind(kind), kind).toBe(true);
@@ -433,7 +568,18 @@ describe("knowledge queues: names, kinds and limits", () => {
       "ai.suggest_answer",
       "ai.validate",
       "ai.triage",
+      "ai.audit_chat",
     ]);
+  });
+
+  it("the report of the auditor is a long kind, and the conversation with it a short one", () => {
+    expect(isKnowledgeBatchKind("ai.audit")).toBe(true);
+    expect(isKnowledgeBatchKind("ai.audit_chat")).toBe(false);
+    for (const kind of ["ai.audit", "ai.audit_chat"] as const) {
+      expect(KNOWLEDGE_REQUEST_KINDS, kind).toContain(kind);
+      expect(isKnowledgeAiKind(kind), kind).toBe(true);
+      expect(KNOWLEDGE_INDEX_REQUEST_KINDS as readonly string[], kind).not.toContain(kind);
+    }
   });
 
   it("tells the codes any request can fail with from the two of a model call", () => {
@@ -466,6 +612,63 @@ describe("knowledge queues: names, kinds and limits", () => {
     expect(KNOWLEDGE_EVALUATE_EXPECTATIONS).toEqual(["answer", "handoff"]);
     expect(KNOWLEDGE_EVALUATE_OUTCOMES).toEqual(["answered", "handoff"]);
     expect(KNOWLEDGE_EVALUATE_HANDOFF_CAUSES).toEqual(["no_match", "sensitive"]);
+  });
+
+  it("has the vocabularies of a finding of the auditor and of a conversation with it", () => {
+    expect(KNOWLEDGE_AUDIT_FINDING_TYPES).toEqual(["contradiction", "overlap", "ambiguity"]);
+    // The three a finding of a validation has.
+    expect(KNOWLEDGE_AUDIT_FINDING_TYPES).toEqual(KNOWLEDGE_FINDING_TYPES);
+    expect(KNOWLEDGE_AUDIT_SEVERITIES).toEqual(["high", "medium", "low"]);
+    expect(KNOWLEDGE_AUDIT_FIX_KINDS).toEqual(["rewrite", "merge"]);
+    expect(KNOWLEDGE_AUDIT_CHAT_ROLES).toEqual(["user", "assistant"]);
+  });
+
+  it("has the limits of the two kinds of the auditor", () => {
+    expect({
+      published: KNOWLEDGE_AUDIT_PUBLISHED_MAX_ITEMS,
+      inReview: KNOWLEDGE_AUDIT_IN_REVIEW_MAX_ITEMS,
+      itemsTotalMin: KNOWLEDGE_AUDIT_ITEMS_TOTAL_MIN,
+      findings: KNOWLEDGE_AUDIT_FINDINGS_MAX_ITEMS,
+      findingItemsMin: KNOWLEDGE_AUDIT_FINDING_ITEMS_MIN_ITEMS,
+      findingItemsMax: KNOWLEDGE_AUDIT_FINDING_ITEMS_MAX_ITEMS,
+      explanation: KNOWLEDGE_AUDIT_EXPLANATION_MAX_LENGTH,
+      mergeArchive: KNOWLEDGE_AUDIT_MERGE_ARCHIVE_MAX_ITEMS,
+      chatMessage: KNOWLEDGE_AUDIT_CHAT_MESSAGE_MAX_LENGTH,
+      chatHistory: KNOWLEDGE_AUDIT_CHAT_HISTORY_MAX_ITEMS,
+      chatHistoryText: KNOWLEDGE_AUDIT_CHAT_HISTORY_TEXT_MAX_LENGTH,
+      chatItemIds: KNOWLEDGE_AUDIT_CHAT_ITEM_IDS_MAX_ITEMS,
+      chatAnswer: KNOWLEDGE_AUDIT_CHAT_ANSWER_MAX_LENGTH,
+      chatCitedItemIds: KNOWLEDGE_AUDIT_CHAT_CITED_ITEM_IDS_MAX_ITEMS,
+    }).toEqual({
+      published: 2000,
+      inReview: 200,
+      itemsTotalMin: 2,
+      findings: 200,
+      findingItemsMin: 2,
+      findingItemsMax: 6,
+      explanation: 500,
+      mergeArchive: 5,
+      chatMessage: 1000,
+      chatHistory: 20,
+      chatHistoryText: 2000,
+      chatItemIds: 10,
+      chatAnswer: 2000,
+      chatCitedItemIds: 20,
+    });
+  });
+
+  it("the limits of the auditor fit each other", () => {
+    // A merge keeps one item of the finding: it can archive every other one.
+    expect(KNOWLEDGE_AUDIT_MERGE_ARCHIVE_MAX_ITEMS).toBe(
+      KNOWLEDGE_AUDIT_FINDING_ITEMS_MAX_ITEMS - 1,
+    );
+    // An earlier message and an earlier answer both fit an entry of the history.
+    expect(KNOWLEDGE_AUDIT_CHAT_HISTORY_TEXT_MAX_LENGTH).toBeGreaterThanOrEqual(
+      KNOWLEDGE_AUDIT_CHAT_MESSAGE_MAX_LENGTH,
+    );
+    expect(KNOWLEDGE_AUDIT_CHAT_HISTORY_TEXT_MAX_LENGTH).toBeGreaterThanOrEqual(
+      KNOWLEDGE_AUDIT_CHAT_ANSWER_MAX_LENGTH,
+    );
   });
 
   it("has the limits of the two long kinds", () => {
@@ -579,8 +782,10 @@ describe("knowledge request", () => {
     ["ai.suggest_answer", suggestRequest],
     ["ai.validate", validateRequest],
     ["ai.triage", triageRequest],
+    ["ai.audit_chat", auditChatRequest],
     ["ai.generate_questions", generateRequest],
     ["ai.evaluate", evaluateRequest],
+    ["ai.audit", auditRequest],
   ])("accepts a request of kind %s and keeps it as it is", (_kind, request) => {
     const parsed = knowledgeRequestSchema.safeParse(request);
     expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
@@ -604,8 +809,10 @@ describe("knowledge request", () => {
       ["ai.suggest_answer", suggestPayload],
       ["ai.validate", validatePayload],
       ["ai.triage", triagePayload],
+      ["ai.audit_chat", auditChatPayload],
       ["ai.generate_questions", generatePayload],
       ["ai.evaluate", reviewPayload],
+      ["ai.audit", auditPayload],
     ];
     expect(payloads.map(([kind]) => kind)).toEqual([...KNOWLEDGE_REQUEST_KINDS]);
     for (const [kind] of payloads) {
@@ -677,8 +884,10 @@ describe("knowledge request", () => {
       suggestRequest,
       validateRequest,
       triageRequest,
+      auditChatRequest,
       generateRequest,
       evaluateRequest,
+      auditRequest,
     ]) {
       expect(knowledgeRequestSchema.safeParse({ ...request, extra: 1 }).success).toBe(false);
       expect(
@@ -1056,8 +1265,10 @@ describe("knowledge result", () => {
       ["ai.suggest_answer", suggestResult],
       ["ai.validate", findingsResult],
       ["ai.triage", newResult],
+      ["ai.audit_chat", auditChatResult],
       ["ai.generate_questions", generateResult],
       ["ai.evaluate", evaluateResult],
+      ["ai.audit", auditResult],
     ];
     for (const [kind, result] of results) {
       const done: KnowledgeResult = { ...envelope, kind, status: "done", result, usage };
@@ -2096,4 +2307,807 @@ describe("result of a done ai.evaluate", () => {
       expect(aiEvaluateResultSchema.safeParse(rest).success, `without ${key}`).toBe(false);
     }
   });
+});
+
+describe("ai.audit payload", () => {
+  /** `count` published items of distinct ids. */
+  const published = (count: number): AiAuditItemRef[] =>
+    Array.from({ length: count }, (_unused, i) => ({ item_id: idOf(i), version_id: VERSION }));
+  /** `count` items in review of distinct ids, none of them the id of a published one. */
+  const inReview = (count: number): AiAuditInReviewItem[] =>
+    Array.from({ length: count }, (_unused, i) => ({
+      ...inReviewItem,
+      item_id: idOf(0x10000 + i),
+    }));
+  // Each list carries two items, so only what is under test can refuse the payload.
+  const roomy: AiAuditPayload = {
+    locale: "en-US",
+    published: published(2),
+    in_review: inReview(2),
+  };
+  const accepted = (payload: unknown): boolean => aiAuditPayloadSchema.safeParse(payload).success;
+
+  it("accepts published items by their version and items in review with their text, and keeps them", () => {
+    for (const payload of [auditPayload, roomy]) {
+      const parsed = aiAuditPayloadSchema.safeParse(payload);
+      expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+      expect(parsed.data).toEqual(payload);
+    }
+  });
+
+  it("accepts every field at its limit: 2000 published items and 200 in review", () => {
+    const atLimits: AiAuditPayload = {
+      locale: "l".repeat(35),
+      published: published(2000),
+      in_review: inReview(200).map((item) => ({
+        ...item,
+        question: "q".repeat(500),
+        answer: "a".repeat(4000),
+        keywords: Array.from({ length: 20 }, () => "k".repeat(60)),
+        category: "c".repeat(80),
+        sensitive: true,
+      })),
+    };
+    expect(accepted(atLimits)).toBe(true);
+  });
+
+  it("accepts one list alone, and an item in review nobody answered yet", () => {
+    // Nothing is in review. Two items may be at the same version id: only the
+    // item id is one of a kind.
+    expect(accepted({ ...roomy, locale: "pt", in_review: [] })).toBe(true);
+    // Nothing was published yet.
+    expect(accepted({ ...roomy, published: [] })).toBe(true);
+    // A question customers asked that nobody answered yet.
+    expect(
+      accepted({
+        ...roomy,
+        in_review: [{ ...inReviewItem, answer: null, keywords: [], category: null }],
+      }),
+    ).toBe(true);
+  });
+
+  it("carries at least two items, the two lists added up: with fewer there is nothing to compare", () => {
+    const few: Array<[string, Pick<AiAuditPayload, "published" | "in_review">]> = [
+      ["no item", { published: [], in_review: [] }],
+      ["one published item", { published: [publishedRef], in_review: [] }],
+      ["one item in review", { published: [], in_review: [inReviewItem] }],
+    ];
+    for (const [label, lists] of few) {
+      const parsed = aiAuditPayloadSchema.safeParse({ locale: "en-US", ...lists });
+      expect(parsed.success, label).toBe(false);
+      expect(
+        parsed.error?.issues.map((issue) => issue.path),
+        label,
+      ).toEqual([["published"]]);
+    }
+    // One of each list are two items.
+    expect(
+      accepted({ locale: "en-US", published: [publishedRef], in_review: [inReviewItem] }),
+    ).toBe(true);
+  });
+
+  it("no item_id comes twice in one list, whatever the case of its letters", () => {
+    const twicePublished = aiAuditPayloadSchema.safeParse({
+      ...roomy,
+      published: [publishedRef, { ...publishedRef, version_id: OTHER_VERSION }],
+    });
+    expect(twicePublished.success).toBe(false);
+    expect(twicePublished.error?.issues.map((issue) => issue.path)).toEqual([["published"]]);
+    const twiceInReview = aiAuditPayloadSchema.safeParse({
+      ...roomy,
+      in_review: [inReviewItem, { ...inReviewItem, question: "Are you open on weekends?" }],
+    });
+    expect(twiceInReview.success).toBe(false);
+    expect(twiceInReview.error?.issues.map((issue) => issue.path)).toEqual([["in_review"]]);
+    // Among many, too.
+    expect(accepted({ ...roomy, published: [...published(50), published(50)[49]] })).toBe(false);
+    expect(accepted({ ...roomy, in_review: [...inReview(50), inReview(50)[49]] })).toBe(false);
+
+    // Two ids that differ only in the case of their letters are the same item.
+    const lower = idOf(0xabc);
+    const upper = lower.toUpperCase();
+    // Each on its own is an id like any other.
+    expect(accepted({ ...roomy, published: [{ ...publishedRef, item_id: upper }] })).toBe(true);
+    expect(
+      accepted({
+        ...roomy,
+        published: [
+          { ...publishedRef, item_id: lower },
+          { ...publishedRef, item_id: upper },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      accepted({
+        ...roomy,
+        in_review: [
+          { ...inReviewItem, item_id: lower },
+          { ...inReviewItem, item_id: upper },
+        ],
+      }),
+    ).toBe(false);
+  });
+
+  it("no item_id is in both lists", () => {
+    const both = aiAuditPayloadSchema.safeParse({
+      ...roomy,
+      in_review: [{ ...inReviewItem, item_id: roomy.published[0]!.item_id }],
+    });
+    expect(both.success).toBe(false);
+    expect(both.error?.issues.map((issue) => issue.path)).toEqual([["in_review"]]);
+    // Among many, too.
+    expect(
+      accepted({
+        ...roomy,
+        published: published(50),
+        in_review: [...inReview(50), { ...inReviewItem, item_id: published(50)[49]!.item_id }],
+      }),
+    ).toBe(false);
+    // In other letters it is still the same item.
+    const lower = idOf(0xabc);
+    expect(
+      accepted({
+        ...roomy,
+        published: [{ ...publishedRef, item_id: lower }],
+        in_review: [{ ...inReviewItem, item_id: lower.toUpperCase() }],
+      }),
+    ).toBe(false);
+  });
+
+  it.each([
+    ["a locale of 1 character", { locale: "p" }],
+    ["a locale of 36 characters", { locale: "l".repeat(36) }],
+    ["2001 published items", { published: published(2001) }],
+    ["201 items in review", { in_review: inReview(201) }],
+    ["published items that are not a list", { published: publishedRef }],
+    ["published items that are null", { published: null }],
+    ["items in review that are not a list", { in_review: inReviewItem }],
+    ["items in review that are null", { in_review: null }],
+    [
+      "a published item whose id is not a uuid",
+      { published: [{ ...publishedRef, item_id: "abc" }] },
+    ],
+    [
+      "a published item whose version is not a uuid",
+      { published: [{ ...publishedRef, version_id: "abc" }] },
+    ],
+    // The text of a published item is not sent: the harness reads it from its
+    // search copy.
+    [
+      "a published item with its question",
+      { published: [{ ...publishedRef, question: "What are your opening hours?" }] },
+    ],
+    // An audit does not touch the search copy: it carries no revision.
+    ["a published item with a revision", { published: [{ ...publishedRef, revision: 3 }] }],
+    ["a published item that is a text", { published: [ITEM] }],
+    [
+      "an item in review whose id is not a uuid",
+      { in_review: [{ ...inReviewItem, item_id: "abc" }] },
+    ],
+    [
+      "an item in review whose version is not a uuid",
+      { in_review: [{ ...inReviewItem, version_id: "abc" }] },
+    ],
+    ["an item in review without a question", { in_review: [{ ...inReviewItem, question: "" }] }],
+    [
+      "an item in review with a question of 501 characters",
+      { in_review: [{ ...inReviewItem, question: "q".repeat(501) }] },
+    ],
+    ["an item in review with an empty answer", { in_review: [{ ...inReviewItem, answer: "" }] }],
+    [
+      "an item in review with an answer of 4001 characters",
+      { in_review: [{ ...inReviewItem, answer: "a".repeat(4001) }] },
+    ],
+    [
+      "an item in review with 21 keywords",
+      { in_review: [{ ...inReviewItem, keywords: Array.from({ length: 21 }, () => "k") }] },
+    ],
+    [
+      "an item in review with an empty keyword",
+      { in_review: [{ ...inReviewItem, keywords: [""] }] },
+    ],
+    [
+      "an item in review with a keyword of 61 characters",
+      { in_review: [{ ...inReviewItem, keywords: ["k".repeat(61)] }] },
+    ],
+    [
+      "an item in review whose keywords are null",
+      { in_review: [{ ...inReviewItem, keywords: null }] },
+    ],
+    [
+      "an item in review with an empty category",
+      { in_review: [{ ...inReviewItem, category: "" }] },
+    ],
+    [
+      "an item in review with a category of 81 characters",
+      { in_review: [{ ...inReviewItem, category: "c".repeat(81) }] },
+    ],
+    [
+      "an item in review whose sensitive is not a boolean",
+      { in_review: [{ ...inReviewItem, sensitive: "no" }] },
+    ],
+    ["an item in review with a revision", { in_review: [{ ...inReviewItem, revision: 3 }] }],
+    ["an unknown key in an item in review", { in_review: [{ ...inReviewItem, locale: "en-US" }] }],
+    ["an unknown key", { instructions: "Be brief." }],
+  ])("refuses %s", (_label, changed) => {
+    expect(accepted({ ...roomy, ...changed })).toBe(false);
+  });
+
+  it("refuses a payload that lacks a field: all three, the two of a published item, the seven of an item in review", () => {
+    for (const key of Object.keys(roomy)) {
+      const { [key as keyof AiAuditPayload]: _dropped, ...rest } = roomy;
+      expect(accepted(rest), `without ${key}`).toBe(false);
+    }
+    for (const key of Object.keys(publishedRef)) {
+      const { [key as keyof AiAuditItemRef]: _dropped, ...rest } = publishedRef;
+      expect(accepted({ ...roomy, published: [rest] }), `a published item without ${key}`).toBe(
+        false,
+      );
+      expect(aiAuditItemRefSchema.safeParse(rest).success, `an item without ${key}`).toBe(false);
+    }
+    expect(Object.keys(inReviewItem)).toHaveLength(7);
+    for (const key of Object.keys(inReviewItem)) {
+      const { [key as keyof AiAuditInReviewItem]: _dropped, ...rest } = inReviewItem;
+      expect(accepted({ ...roomy, in_review: [rest] }), `an item in review without ${key}`).toBe(
+        false,
+      );
+      expect(aiAuditInReviewItemSchema.safeParse(rest).success, `without ${key}`).toBe(false);
+    }
+  });
+
+  it("a published item is its id and its version, and nothing else", () => {
+    expect(Object.keys(aiAuditItemRefSchema.shape)).toEqual(["item_id", "version_id"]);
+    expect(aiAuditItemRefSchema.safeParse(publishedRef).success).toBe(true);
+    expect(aiAuditItemRefSchema.safeParse({ ...publishedRef, extra: 1 }).success).toBe(false);
+  });
+
+  it("an item in review is the content of a pending change of a review round, with an answer that may be missing", () => {
+    expect(Object.keys(aiAuditInReviewItemSchema.shape)).toEqual(
+      Object.keys(aiEvaluateChangeSchema.shape),
+    );
+    expect(aiAuditInReviewItemSchema.safeParse(change).success).toBe(true);
+    const unanswered = { ...change, answer: null };
+    expect(aiAuditInReviewItemSchema.safeParse(unanswered).success).toBe(true);
+    expect(aiEvaluateChangeSchema.safeParse(unanswered).success).toBe(false);
+    expect(aiAuditInReviewItemSchema.safeParse({ ...inReviewItem, extra: 1 }).success).toBe(false);
+  });
+});
+
+describe("ai.audit_chat payload", () => {
+  const accepted = (payload: unknown): boolean =>
+    aiAuditChatPayloadSchema.safeParse(payload).success;
+
+  it("accepts a message, the earlier messages and the items the person chose, and keeps them", () => {
+    const parsed = aiAuditChatPayloadSchema.safeParse(auditChatPayload);
+    expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+    expect(parsed.data).toEqual(auditChatPayload);
+  });
+
+  it("accepts every field at its limit: 20 earlier messages and 10 items", () => {
+    const atLimits: AiAuditChatPayload = {
+      locale: "l".repeat(35),
+      message: "m".repeat(1000),
+      history: Array.from({ length: 20 }, (_unused, i) => ({
+        role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
+        text: "t".repeat(2000),
+      })),
+      item_ids: Array.from({ length: 10 }, (_unused, i) => idOf(i)),
+    };
+    expect(accepted(atLimits)).toBe(true);
+  });
+
+  it("accepts the first message of a conversation, about no item in particular", () => {
+    expect(
+      accepted({ ...auditChatPayload, locale: "pt", message: "m", history: [], item_ids: [] }),
+    ).toBe(true);
+  });
+
+  it.each(KNOWLEDGE_AUDIT_CHAT_ROLES)("accepts an earlier message of the role %s", (role) => {
+    expect(aiAuditChatMessageSchema.safeParse({ role, text: "t" }).success).toBe(true);
+    expect(accepted({ ...auditChatPayload, history: [{ role, text: "t" }] })).toBe(true);
+  });
+
+  it("no item id comes twice, whatever the case of its letters", () => {
+    const twice = aiAuditChatPayloadSchema.safeParse({
+      ...auditChatPayload,
+      item_ids: [ITEM, ITEM],
+    });
+    expect(twice.success).toBe(false);
+    expect(twice.error?.issues.map((issue) => issue.path)).toEqual([["item_ids"]]);
+    // Among more, too.
+    const nine = Array.from({ length: 9 }, (_unused, i) => idOf(i));
+    expect(accepted({ ...auditChatPayload, item_ids: [...nine, nine[8]] })).toBe(false);
+    // Two ids that differ only in the case of their letters are the same id.
+    const lower = idOf(0xabc);
+    const upper = lower.toUpperCase();
+    expect(accepted({ ...auditChatPayload, item_ids: [lower] })).toBe(true);
+    expect(accepted({ ...auditChatPayload, item_ids: [upper] })).toBe(true);
+    expect(accepted({ ...auditChatPayload, item_ids: [lower, upper] })).toBe(false);
+  });
+
+  it.each([
+    ["a locale of 1 character", { locale: "p" }],
+    ["a locale of 36 characters", { locale: "l".repeat(36) }],
+    ["an empty message", { message: "" }],
+    ["a message of 1001 characters", { message: "m".repeat(1001) }],
+    ["a message that is null", { message: null }],
+    ["a message that is a list", { message: ["Do these two items say the same thing?"] }],
+    ["21 earlier messages", { history: Array.from({ length: 21 }, () => chatEntry) }],
+    ["earlier messages that are not a list", { history: chatEntry }],
+    ["earlier messages that are null", { history: null }],
+    // The conversation has two voices: the person and the auditor.
+    [
+      "an earlier message of a role the contract does not declare",
+      { history: [{ ...chatEntry, role: "system" }] },
+    ],
+    ["an earlier message without a text", { history: [{ ...chatEntry, text: "" }] }],
+    [
+      "an earlier message of 2001 characters",
+      { history: [{ ...chatEntry, text: "t".repeat(2001) }] },
+    ],
+    ["an earlier message that is a text", { history: ["Which items talk about Saturdays?"] }],
+    ["an unknown key in an earlier message", { history: [{ ...chatEntry, item_ids: [ITEM] }] }],
+    ["11 items", { item_ids: Array.from({ length: 11 }, (_unused, i) => idOf(i)) }],
+    ["an item that is not a uuid", { item_ids: ["abc"] }],
+    ["items that are not a list", { item_ids: ITEM }],
+    ["items that are null", { item_ids: null }],
+    ["an unknown key", { instructions: "Be brief." }],
+  ])("refuses %s", (_label, changed) => {
+    expect(accepted({ ...auditChatPayload, ...changed })).toBe(false);
+  });
+
+  it("refuses a payload that lacks a field: all four, and the two of an earlier message", () => {
+    for (const key of Object.keys(auditChatPayload)) {
+      const { [key as keyof AiAuditChatPayload]: _dropped, ...rest } = auditChatPayload;
+      expect(accepted(rest), `without ${key}`).toBe(false);
+    }
+    for (const key of Object.keys(chatEntry)) {
+      const { [key as keyof AiAuditChatMessage]: _dropped, ...rest } = chatEntry;
+      expect(
+        accepted({ ...auditChatPayload, history: [rest] }),
+        `an earlier message without ${key}`,
+      ).toBe(false);
+      expect(aiAuditChatMessageSchema.safeParse(rest).success, `without ${key}`).toBe(false);
+    }
+    expect(aiAuditChatMessageSchema.safeParse({ ...chatEntry, extra: 1 }).success).toBe(false);
+  });
+});
+
+describe("a finding of the auditor", () => {
+  const accepted = (finding: unknown): boolean => aiAuditFindingSchema.safeParse(finding).success;
+
+  it("accepts a finding with a rewrite, with a merge and with no fix, and keeps each as it is", () => {
+    for (const fix of [rewriteFix, mergeFix, null]) {
+      const finding = { ...auditFinding, fix };
+      const parsed = aiAuditFindingSchema.safeParse(finding);
+      expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+      expect(parsed.data).toEqual(finding);
+    }
+    expect(Object.keys(aiAuditFindingSchema.shape)).toEqual([
+      "type",
+      "severity",
+      "items",
+      "explanation",
+      "fix",
+    ]);
+  });
+
+  it.each(KNOWLEDGE_AUDIT_FINDING_TYPES)("accepts a finding of type %s", (type) => {
+    expect(accepted({ ...auditFinding, type })).toBe(true);
+  });
+
+  it.each(KNOWLEDGE_AUDIT_SEVERITIES)("accepts a finding of severity %s", (severity) => {
+    expect(accepted({ ...auditFinding, severity })).toBe(true);
+  });
+
+  it("accepts the limits: 2 to 6 items, and an explanation of 1 to 500 characters", () => {
+    // The items of `findingRefs` were all read at the same version id: only
+    // the item id is one of a kind.
+    for (const count of [2, 6]) {
+      expect(
+        accepted({ ...auditFinding, items: findingRefs(count), fix: null }),
+        `${count} items`,
+      ).toBe(true);
+    }
+    for (const explanation of ["e", "e".repeat(500)]) {
+      expect(accepted({ ...auditFinding, explanation }), String(explanation.length)).toBe(true);
+    }
+  });
+
+  it("no item comes twice, whatever its version and the case of its letters", () => {
+    const twice = aiAuditFindingSchema.safeParse({
+      ...auditFinding,
+      items: [findingItems[0], { ...findingItems[0], version_id: OTHER_VERSION }],
+      fix: null,
+    });
+    expect(twice.success).toBe(false);
+    expect(twice.error?.issues.map((issue) => issue.path)).toEqual([["items"]]);
+    // Among more, too.
+    expect(
+      accepted({ ...auditFinding, items: [...findingRefs(5), findingRefs(5)[4]], fix: null }),
+    ).toBe(false);
+    // Two ids that differ only in the case of their letters are the same item.
+    const lower = idOf(0xabc);
+    expect(
+      accepted({
+        ...auditFinding,
+        items: [
+          { item_id: lower, version_id: VERSION },
+          { item_id: lower.toUpperCase(), version_id: VERSION },
+        ],
+        fix: null,
+      }),
+    ).toBe(false);
+  });
+
+  it.each([
+    ["a type the contract does not declare", { type: "typo" }],
+    ["a type that is null", { type: null }],
+    ["a severity the contract does not declare", { severity: "critical" }],
+    ["a severity that is null", { severity: null }],
+    ["no item", { items: [], fix: null }],
+    // A finding is between items: one item alone disagrees with nothing.
+    ["one item", { items: findingRefs(1), fix: null }],
+    ["7 items", { items: findingRefs(7), fix: null }],
+    ["items that are not a list", { items: findingItems[0], fix: null }],
+    [
+      "an item whose id is not a uuid",
+      { items: [findingItems[0], { item_id: "abc", version_id: VERSION }], fix: null },
+    ],
+    [
+      "an item whose version is not a uuid",
+      { items: [findingItems[0], { item_id: OTHER_ITEM, version_id: "abc" }], fix: null },
+    ],
+    ["an item without its version", { items: [findingItems[0], { item_id: OTHER_ITEM }] }],
+    [
+      "an unknown key in an item",
+      { items: [findingItems[0], { ...findingItems[1], question: "Do you open on Saturdays?" }] },
+    ],
+    ["an empty explanation", { explanation: "" }],
+    ["an explanation of 501 characters", { explanation: "e".repeat(501) }],
+    ["an explanation that is null", { explanation: null }],
+    ["a fix that is a text", { fix: "rewrite" }],
+    ["a fix that is a list", { fix: [rewriteFix] }],
+    ["an unknown key", { item_id: ITEM }],
+  ])("refuses %s", (_label, changed) => {
+    expect(accepted({ ...auditFinding, ...changed })).toBe(false);
+  });
+
+  it("refuses a finding that lacks a field: all five are required", () => {
+    expect(Object.keys(auditFinding)).toHaveLength(5);
+    for (const key of Object.keys(auditFinding)) {
+      const { [key as keyof AiAuditFinding]: _dropped, ...rest } = auditFinding;
+      expect(accepted(rest), `without ${key}`).toBe(false);
+    }
+  });
+});
+
+describe("the fix a finding of the auditor proposes", () => {
+  const fixAccepted = (fix: unknown): boolean => aiAuditFixSchema.safeParse(fix).success;
+  const withFix = (fix: unknown) => ({ ...auditFinding, fix });
+  const accepted = (finding: unknown): boolean => aiAuditFindingSchema.safeParse(finding).success;
+  const without = (fix: AiAuditFix, key: string): Record<string, unknown> =>
+    Object.fromEntries(Object.entries(fix).filter(([name]) => name !== key));
+  const threeItems: AiAuditItemRef[] = [
+    ...findingItems,
+    { item_id: THIRD_ITEM, version_id: VERSION },
+  ];
+
+  it("has one format for each kind", () => {
+    expect([rewriteFix, mergeFix].map((fix) => fix.kind)).toEqual([...KNOWLEDGE_AUDIT_FIX_KINDS]);
+    for (const fix of [rewriteFix, mergeFix]) {
+      const parsed = aiAuditFixSchema.safeParse(fix);
+      expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+      expect(parsed.data).toEqual(fix);
+    }
+    expect(aiAuditFixSchema.options.map((option) => Object.keys(option.shape))).toEqual([
+      ["kind", "item_id", "question", "answer"],
+      ["kind", "keep_item_id", "archive_item_ids", "question", "answer"],
+    ]);
+  });
+
+  it("the text it proposes is whole: a question and an answer, at the limits of an item's", () => {
+    for (const fix of [rewriteFix, mergeFix]) {
+      for (const text of [
+        { question: "q", answer: "a" },
+        { question: "q".repeat(500), answer: "a".repeat(4000) },
+      ]) {
+        expect(fixAccepted({ ...fix, ...text }), fix.kind).toBe(true);
+        expect(accepted(withFix({ ...fix, ...text })), fix.kind).toBe(true);
+      }
+    }
+  });
+
+  it("a merge archives 1 to 5 items: every item of the largest finding but the one that stays", () => {
+    const items = findingRefs(6);
+    const [keep, ...others] = items.map((entry) => entry.item_id);
+    const archiving = (count: number) => ({
+      ...mergeFix,
+      keep_item_id: keep,
+      archive_item_ids: others.slice(0, count),
+    });
+    expect(accepted({ ...auditFinding, items, fix: archiving(1) })).toBe(true);
+    expect(accepted({ ...auditFinding, items, fix: archiving(5) })).toBe(true);
+    // One more than a finding can have beside the item that stays.
+    const six = Array.from({ length: 6 }, (_unused, i) => idOf(100 + i));
+    expect(fixAccepted({ ...mergeFix, archive_item_ids: six.slice(0, 5) })).toBe(true);
+    expect(fixAccepted({ ...mergeFix, archive_item_ids: six })).toBe(false);
+  });
+
+  it.each([
+    ["a kind the contract does not declare", { ...rewriteFix, kind: "delete" }],
+    ["no kind", without(rewriteFix, "kind")],
+    // The new text of an item is whole: a question and an answer.
+    ["a rewrite with an answer that is null", { ...rewriteFix, answer: null }],
+    ["a rewrite with an empty question", { ...rewriteFix, question: "" }],
+    ["a rewrite with a question of 501 characters", { ...rewriteFix, question: "q".repeat(501) }],
+    ["a rewrite with an empty answer", { ...rewriteFix, answer: "" }],
+    ["a rewrite with an answer of 4001 characters", { ...rewriteFix, answer: "a".repeat(4001) }],
+    ["a rewrite whose item is not a uuid", { ...rewriteFix, item_id: "abc" }],
+    ["a rewrite without its item", without(rewriteFix, "item_id")],
+    ["a rewrite without its question", without(rewriteFix, "question")],
+    ["a rewrite without its answer", without(rewriteFix, "answer")],
+    ["a rewrite that also names an item to keep", { ...rewriteFix, keep_item_id: ITEM }],
+    ["a rewrite with an unknown key", { ...rewriteFix, keywords: ["hours"] }],
+    ["a merge with an answer that is null", { ...mergeFix, answer: null }],
+    ["a merge with an empty question", { ...mergeFix, question: "" }],
+    ["a merge with a question of 501 characters", { ...mergeFix, question: "q".repeat(501) }],
+    ["a merge with an empty answer", { ...mergeFix, answer: "" }],
+    ["a merge with an answer of 4001 characters", { ...mergeFix, answer: "a".repeat(4001) }],
+    ["a merge whose kept item is not a uuid", { ...mergeFix, keep_item_id: "abc" }],
+    ["a merge that archives nothing", { ...mergeFix, archive_item_ids: [] }],
+    [
+      "a merge with an archived item that is not a uuid",
+      { ...mergeFix, archive_item_ids: ["abc"] },
+    ],
+    ["a merge whose archived items are not a list", { ...mergeFix, archive_item_ids: OTHER_ITEM }],
+    ["a merge without the item that stays", without(mergeFix, "keep_item_id")],
+    ["a merge without the items it archives", without(mergeFix, "archive_item_ids")],
+    ["a merge without its question", without(mergeFix, "question")],
+    ["a merge without its answer", without(mergeFix, "answer")],
+    ["a merge that also names an item to rewrite", { ...mergeFix, item_id: OTHER_ITEM }],
+    ["a merge with an unknown key", { ...mergeFix, category: "Service" }],
+  ])("refuses %s, alone and inside a finding", (_label, fix) => {
+    expect(fixAccepted(fix)).toBe(false);
+    expect(accepted(withFix(fix))).toBe(false);
+  });
+
+  it("a rewrite is of one of the items of the finding", () => {
+    expect(accepted(withFix({ ...rewriteFix, item_id: ITEM }))).toBe(true);
+    expect(accepted(withFix({ ...rewriteFix, item_id: OTHER_ITEM }))).toBe(true);
+    const outside = aiAuditFindingSchema.safeParse(
+      withFix({ ...rewriteFix, item_id: OUTSIDE_ITEM }),
+    );
+    expect(outside.success).toBe(false);
+    expect(outside.error?.issues.map((issue) => issue.path)).toEqual([["fix", "item_id"]]);
+    // On its own the fix is valid: the rule is of the finding that carries it.
+    expect(fixAccepted({ ...rewriteFix, item_id: OUTSIDE_ITEM })).toBe(true);
+  });
+
+  it("a merge keeps one of the items of the finding and archives others of it", () => {
+    const keptOutside = aiAuditFindingSchema.safeParse(
+      withFix({ ...mergeFix, keep_item_id: OUTSIDE_ITEM }),
+    );
+    expect(keptOutside.success).toBe(false);
+    expect(keptOutside.error?.issues.map((issue) => issue.path)).toEqual([["fix", "keep_item_id"]]);
+    const archivedOutside = aiAuditFindingSchema.safeParse(
+      withFix({ ...mergeFix, archive_item_ids: [OUTSIDE_ITEM] }),
+    );
+    expect(archivedOutside.success).toBe(false);
+    expect(archivedOutside.error?.issues.map((issue) => issue.path)).toEqual([
+      ["fix", "archive_item_ids"],
+    ]);
+    // One archived item of the finding and one that is not of it.
+    const archiving = (archive_item_ids: string[]) => ({
+      ...auditFinding,
+      items: threeItems,
+      fix: { ...mergeFix, archive_item_ids },
+    });
+    expect(accepted(archiving([OTHER_ITEM, THIRD_ITEM]))).toBe(true);
+    expect(accepted(archiving([OTHER_ITEM, OUTSIDE_ITEM]))).toBe(false);
+    // A merge need not touch every item of the finding.
+    expect(accepted(archiving([THIRD_ITEM]))).toBe(true);
+    // On its own the fix is valid: the rule is of the finding that carries it.
+    expect(fixAccepted({ ...mergeFix, keep_item_id: OUTSIDE_ITEM })).toBe(true);
+  });
+
+  it("the item a merge keeps is not one it archives", () => {
+    for (const archive_item_ids of [[ITEM], [OTHER_ITEM, ITEM]]) {
+      const fix = { ...mergeFix, archive_item_ids };
+      const parsed = aiAuditFixSchema.safeParse(fix);
+      expect(parsed.success, String(archive_item_ids.length)).toBe(false);
+      expect(parsed.error?.issues.map((issue) => issue.path)).toEqual([["keep_item_id"]]);
+      expect(accepted({ ...auditFinding, items: threeItems, fix })).toBe(false);
+    }
+  });
+
+  it("a merge does not archive the same item twice", () => {
+    const twice = { ...mergeFix, archive_item_ids: [OTHER_ITEM, OTHER_ITEM] };
+    const parsed = aiAuditFixSchema.safeParse(twice);
+    expect(parsed.success).toBe(false);
+    expect(parsed.error?.issues.map((issue) => issue.path)).toEqual([["archive_item_ids"]]);
+    expect(accepted(withFix(twice))).toBe(false);
+  });
+
+  it("two ids that differ only in the case of their letters are the same item", () => {
+    const lower = idOf(0xabc);
+    const upper = lower.toUpperCase();
+    const items = [{ item_id: lower, version_id: VERSION }, findingItems[1]];
+    // The fix names an item of the finding in other letters: it is that item.
+    expect(accepted({ ...auditFinding, items, fix: { ...rewriteFix, item_id: upper } })).toBe(true);
+    expect(accepted({ ...auditFinding, items, fix: { ...mergeFix, keep_item_id: upper } })).toBe(
+      true,
+    );
+    // Kept and archived at once.
+    expect(fixAccepted({ ...mergeFix, keep_item_id: lower, archive_item_ids: [upper] })).toBe(
+      false,
+    );
+    // Archived twice.
+    expect(fixAccepted({ ...mergeFix, archive_item_ids: [lower, upper] })).toBe(false);
+  });
+});
+
+describe("result of a done ai.audit", () => {
+  const accepted = (result: unknown): boolean => aiAuditResultSchema.safeParse(result).success;
+
+  it("accepts what the report read, what it left out and its findings", () => {
+    const parsed = aiAuditResultSchema.safeParse(auditResult);
+    expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+    expect(parsed.data).toEqual(auditResult);
+    expect(Object.keys(aiAuditResultSchema.shape)).toEqual([
+      "audited",
+      "skipped",
+      "groups",
+      "groups_left_out",
+      "findings",
+      "findings_left_out",
+    ]);
+  });
+
+  it.each(["audited", "skipped", "groups", "groups_left_out", "findings_left_out"] as const)(
+    "%s is a count: a whole number, zero or more",
+    (key) => {
+      expect(accepted({ ...auditResult, [key]: 0 })).toBe(true);
+      expect(accepted({ ...auditResult, [key]: 1_000_000 })).toBe(true);
+      for (const value of [-1, 1.5, "3", null]) {
+        expect(accepted({ ...auditResult, [key]: value }), String(value)).toBe(false);
+      }
+    },
+  );
+
+  it("accepts no finding at all, 200 of them, and a report that read nothing", () => {
+    // The base has no problem between its items.
+    expect(accepted({ ...auditResult, findings: [] })).toBe(true);
+    expect(
+      accepted({ ...auditResult, findings: Array.from({ length: 200 }, () => auditFinding) }),
+    ).toBe(true);
+    expect(
+      accepted({ ...auditResult, groups: 40, groups_left_out: 12, findings_left_out: 35 }),
+    ).toBe(true);
+    // No published item was in the search copy at its version.
+    expect(
+      accepted({
+        audited: 0,
+        skipped: 2,
+        groups: 0,
+        groups_left_out: 0,
+        findings: [],
+        findings_left_out: 0,
+      }),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["201 findings", { findings: Array.from({ length: 201 }, () => auditFinding) }],
+    ["findings that are not a list", { findings: auditFinding }],
+    ["findings that are null", { findings: null }],
+    [
+      "a finding against the rules of one",
+      { findings: [{ ...auditFinding, items: findingRefs(1) }] },
+    ],
+    [
+      "a finding whose fix names an item it is not about",
+      { findings: [{ ...auditFinding, fix: { ...rewriteFix, item_id: OUTSIDE_ITEM } }] },
+    ],
+    ["an unknown key in a finding", { findings: [{ ...auditFinding, item_id: ITEM }] }],
+    ["an unknown key", { locale: "en-US" }],
+  ])("refuses %s", (_label, changed) => {
+    expect(accepted({ ...auditResult, ...changed })).toBe(false);
+  });
+
+  it("refuses a result that lacks a field: all six are required", () => {
+    expect(Object.keys(auditResult)).toHaveLength(6);
+    for (const key of Object.keys(auditResult)) {
+      const { [key as keyof AiAuditResult]: _dropped, ...rest } = auditResult;
+      expect(accepted(rest), `without ${key}`).toBe(false);
+    }
+  });
+});
+
+describe("result of a done ai.audit_chat", () => {
+  const accepted = (result: unknown): boolean => aiAuditChatResultSchema.safeParse(result).success;
+
+  it("accepts the answer, the items it is about and the finding it proposes", () => {
+    const parsed = aiAuditChatResultSchema.safeParse(auditChatResult);
+    expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+    expect(parsed.data).toEqual(auditChatResult);
+    expect(Object.keys(aiAuditChatResultSchema.shape)).toEqual([
+      "answer",
+      "cited_item_ids",
+      "proposal",
+    ]);
+  });
+
+  it("accepts every field at its limit, and an answer about no item that proposes nothing", () => {
+    const atLimits: AiAuditChatResult = {
+      answer: "a".repeat(2000),
+      cited_item_ids: Array.from({ length: 20 }, (_unused, i) => idOf(i)),
+      proposal: { ...auditFinding, fix: mergeFix },
+    };
+    expect(accepted(atLimits)).toBe(true);
+    expect(accepted({ answer: "a", cited_item_ids: [], proposal: null })).toBe(true);
+    // A problem with nothing to propose for it.
+    expect(accepted({ ...auditChatResult, proposal: { ...auditFinding, fix: null } })).toBe(true);
+  });
+
+  it.each([
+    ["an empty answer", { answer: "" }],
+    ["an answer of 2001 characters", { answer: "a".repeat(2001) }],
+    ["an answer that is null", { answer: null }],
+    ["21 cited items", { cited_item_ids: Array.from({ length: 21 }, (_unused, i) => idOf(i)) }],
+    ["a cited item that is not a uuid", { cited_item_ids: ["abc"] }],
+    ["cited items that are not a list", { cited_item_ids: ITEM }],
+    ["cited items that are null", { cited_item_ids: null }],
+    ["the same cited item twice", { cited_item_ids: [ITEM, ITEM] }],
+    // Two ids that differ only in the case of their letters are the same item.
+    [
+      "a cited item twice, in other letters",
+      { cited_item_ids: [idOf(0xabc), idOf(0xabc).toUpperCase()] },
+    ],
+    // A proposal is a finding, with every rule of one.
+    ["a proposal about one item", { proposal: { ...auditFinding, items: findingRefs(1) } }],
+    [
+      "a proposal whose fix names an item it is not about",
+      { proposal: { ...auditFinding, fix: { ...rewriteFix, item_id: OUTSIDE_ITEM } } },
+    ],
+    ["an unknown key in the proposal", { proposal: { ...auditFinding, item_id: ITEM } }],
+    ["a proposal that is a list", { proposal: [auditFinding] }],
+    ["an unknown key", { message: "Do these two items say the same thing?" }],
+  ])("refuses %s", (_label, changed) => {
+    expect(accepted({ ...auditChatResult, ...changed })).toBe(false);
+  });
+
+  it("refuses a result that lacks a field: all three are required", () => {
+    for (const key of Object.keys(auditChatResult)) {
+      const { [key as keyof AiAuditChatResult]: _dropped, ...rest } = auditChatResult;
+      expect(accepted(rest), `without ${key}`).toBe(false);
+    }
+  });
+});
+
+describe("the results of the auditor on the results queue", () => {
+  it.each(["ai.audit", "ai.audit_chat"] as const)(
+    "a result of %s carries usage on both statuses, and fails with the codes there were",
+    (kind) => {
+      const done: KnowledgeResult = {
+        ...envelope,
+        kind,
+        status: "done",
+        result: kind === "ai.audit" ? auditResult : auditChatResult,
+        usage,
+      };
+      expect(knowledgeResultSchema.parse(done)).toEqual(done);
+      // No new error code came with the two kinds.
+      for (const code of KNOWLEDGE_RESULT_ERROR_CODES) {
+        const failed: KnowledgeResult = {
+          ...envelope,
+          kind,
+          status: "failed",
+          error: { code, message: "The request failed inside the harness." },
+          usage,
+        };
+        expect(knowledgeResultSchema.safeParse(failed).success, code).toBe(true);
+      }
+    },
+  );
 });

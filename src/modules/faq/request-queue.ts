@@ -4,10 +4,11 @@
  * (`index-sync.ts`) and the ones that call a language model
  * (`ai-requests.ts`).
  *
- * The kind chooses the queue, never the caller: a request of one of the two
- * long kinds (`KNOWLEDGE_BATCH_REQUEST_KINDS`, harness contract 1.5.0) goes
- * to the batch queue, so that a task of minutes never holds the short
- * requests; every other goes to the requests queue.
+ * The kind chooses the queue, never the caller: a request of one of the long
+ * kinds (`KNOWLEDGE_BATCH_REQUEST_KINDS`: the two of harness contract 1.5.0
+ * and, since 1.6.0, the report of the auditor) goes to the batch queue, so
+ * that a task of minutes never holds the short requests; every other goes to
+ * the requests queue.
  *
  * `enqueueKnowledgeRequest` never throws and never logs. It says whether the
  * request reached the queue, and whoever asked decides what a failure means:
@@ -102,7 +103,7 @@ const batchLane: EnqueueLane = {
   pausedUntil: 0,
 };
 
-/** The queue of a request: the batch queue for the two long kinds, the requests queue otherwise. */
+/** The queue of a request: the batch queue for the long kinds, the requests queue otherwise. */
 function laneOf(request: KnowledgeRequest): EnqueueLane {
   return isKnowledgeBatchKind(request.kind) ? batchLane : requestsLane;
 }

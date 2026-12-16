@@ -192,12 +192,12 @@ export const KNOWLEDGE_AI_TRIAGE_JOB_OPTIONS: JobsOptions = {
 
 /**
  * A long request, which travels on the knowledge batch queue
- * (`ai.generate_questions`, `ai.evaluate`, harness contract 1.5.0): tried
- * once. Each attempt repeats the whole task, minutes of model calls, and pays
- * for all of it again, so a failure is reported and never retried by the
- * queue. The job carries what the organization wrote (answers, references,
- * the instructions of its agent): done or failed, it is kept one hour, like
- * the other requests that call a model.
+ * (`ai.generate_questions`, `ai.evaluate`, harness contract 1.5.0; `ai.audit`,
+ * 1.6.0): tried once. Each attempt repeats the whole task, minutes of model
+ * calls, and pays for all of it again, so a failure is reported and never
+ * retried by the queue. The job carries what the organization wrote (answers,
+ * references, the instructions of its agent, items in review): done or
+ * failed, it is kept one hour, like the other requests that call a model.
  */
 export const KNOWLEDGE_BATCH_REQUEST_JOB_OPTIONS: JobsOptions = {
   attempts: 1,
@@ -237,11 +237,12 @@ let knowledgeBatch: { queue: Queue; connection: Redis } | null = null;
 
 /**
  * The queue of the long requests (harness contract 1.5.0): generating test
- * questions for an organization's FAQ and running an evaluation round. A
- * third queue, so that a round of minutes never holds the short requests of
- * the requests queue. Its name is `KNOWLEDGE_BATCH_QUEUE_NAME`. The backend
- * produces it and the harness is the only consumer: no worker of the backend
- * reads it. The results come back on the results queue.
+ * questions for an organization's FAQ and running an evaluation round; since
+ * 1.6.0, the report of the auditor too. A third queue, so that a task of
+ * minutes never holds the short requests of the requests queue. Its name is
+ * `KNOWLEDGE_BATCH_QUEUE_NAME`. The backend produces it and the harness is
+ * the only consumer: no worker of the backend reads it. The results come back
+ * on the results queue.
  */
 export function getKnowledgeBatchQueue(): Queue {
   if (!knowledgeBatch) {
