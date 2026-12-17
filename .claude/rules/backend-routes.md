@@ -63,6 +63,15 @@ fastify.post('/customers', {
 - O limite de cada campo depende do tipo da regra (`checkAlertRuleUpdate`): campo que o tipo não usa é recusado com 400.
 - Nenhuma resposta e nenhuma linha gravada leva token, segredo ou URL de envio. Erro de envio é um código curto (`HTTP 500`, `timeout`, `network`).
 
+## Conjuntos iniciais da FAQ (`/api/v1/staff/faq-starter-sets`)
+
+- As quatro rotas ficam em `src/modules/faq/starter-sets.staff.routes.ts`; o formato de saída, as funções `to*` e os corpos ficam em `src/modules/faq/starter-sets.schemas.ts` (`StaffFaqStarterSet*` no OpenAPI). O teste de contrato das leituras de staff cobre esse arquivo de rotas. O conjunto é da plataforma: estas rotas não passam pelos montadores da FAQ de uma organização (`CLAUDE.md` §15).
+- Leituras (`GET /faq-starter-sets`, com os filtros `active` e `niche`, por nome, uma página de cada vez; `GET /faq-starter-sets/{set_id}`, com os itens por posição): os três papéis.
+- Escritas (`POST /faq-starter-sets`, 201; `PATCH /faq-starter-sets/{set_id}`): só `bevox_admin`, com `reason` obrigatório num corpo estrito (campo desconhecido é 400). As duas aceitam corpo de até 4 MiB, o limite da importação da FAQ, para caber `FAQ_IMPORT_MAX_ITEMS` itens nos limites deles. Sem guarda de idempotência, como as outras rotas de staff.
+- Recusas: 400 para item que não passa pelas regras de uma linha da importação (`details.rejected`, com a posição e o erro de cada um), para itens demais (`details.limit`) e para pergunta repetida no conjunto (`details.repeated_positions`); 400 para `set_id` fora do formato; 404 para conjunto desconhecido; 409 `FAQ_VERSION_CONFLICT` quando `base_revision` não é a revisão do conjunto (`details.current_revision`); 413 acima de 4 MiB. Nada é gravado em nenhuma delas, e nenhuma leva texto de item.
+- Não há exclusão: `PATCH` com `active: false` desliga o conjunto. A mudança que não muda nada não grava nada; `items` troca a lista inteira.
+- Criação e mudança são registradas em `faq_starter_set_changes` (quem, quando, motivo, o conjunto e os itens antes e depois), não em `audit_events`: a trilha de auditoria é por organização e o conjunto é da plataforma.
+
 ## Acesso embutido (`/api/v1/partner/*`, `/api/v1/embed/*`)
 
 - Rotas em `src/modules/embed/partner.routes.ts` e `src/modules/embed/service.routes.ts`; corpos e respostas em `src/modules/embed/schemas.ts` (corpo estrito: chave desconhecida é 400), declarados no OpenAPI (`PartnerEmbedGrant*`, `EmbedGrantRedeemRequest`, `EmbedAccess`, `EmbedPartnerOrigins`).
@@ -155,9 +164,11 @@ fastify.post('/customers', {
 | `GET /audit/runs`, `GET /audit/findings` | `operator` |
 | `POST /audit/runs` (202 com o relatório), `POST /audit/findings/:finding_id/ignore`, `…/apply`, `…/merge` | `admin` |
 | `GET /audit/messages`, `POST /audit/messages` (202 com a mensagem) | `admin` |
+| `GET /starter-sets`, `POST /starter-sets/:set_id/apply` | `admin` |
+| `GET /readiness` | `operator` |
 
 - **Montador da organização** (`routes.ts`), nesta ordem: `requireOrganizationActor()`, `requireOrganizationScope()`, `requireOrganizationRole({ minimum, module: "faq" })` e, nas escritas, `requireIdempotency()`. Entram o login, a pessoa de um parceiro e a chave do parceiro.
-- **Montador de staff** (`staff.routes.ts`): os três papéis leem; `bevox_admin` e `bevox_support` escrevem, com `reason` no corpo ao lado dos campos da rota. Uma leitura cujo mínimo é `admin` (hoje, só a conversa com o auditor) é aberta só a `bevox_admin` e `bevox_support` (`staffRolesOf`): o que o operador da organização não lê, o observador também não lê. O motivo é tirado do corpo antes de a rota conferi-lo. Organização inexistente, `deleted` ou fora do formato: 404. Escrita em organização desligada: 403 `ORGANIZATION_DISABLED`; a leitura funciona. Sem guarda de idempotência, como as outras rotas de staff.
+- **Montador de staff** (`staff.routes.ts`): os três papéis leem; `bevox_admin` e `bevox_support` escrevem, com `reason` no corpo ao lado dos campos da rota. Uma leitura cujo mínimo é `admin` (hoje, só a conversa com o auditor) é aberta só a `bevox_admin` e `bevox_support` (`staffRolesOf`): o que o operador da organização não lê, o observador também não lê. A exceção é `GET /starter-sets`, que pede `admin` e não tem nada da organização: os três papéis leem (`staffObserverReads` na tabela). O motivo é tirado do corpo antes de a rota conferi-lo. Organização inexistente, `deleted` ou fora do formato: 404. Escrita em organização desligada: 403 `ORGANIZATION_DISABLED`; a leitura funciona. Sem guarda de idempotência, como as outras rotas de staff.
 - Toda escrita num item existente leva `base_revision`. Revisão que não é a atual: 409 `FAQ_VERSION_CONFLICT`, com `current_revision`.
 - Outras recusas: 409 `FAQ_INVALID_STATE` (o estado do item não permite a ação), 409 `FAQ_ANSWER_REQUIRED` (publicar sem resposta), 409 `FAQ_ITEM_LIMIT` (teto de itens). Item de outra organização ou inexistente: o mesmo 404.
 - **Só de staff** (`FAQ_STAFF_ROUTES`, fora de `FAQ_ROUTES`): `POST /resync-all`, para `bevox_admin` e `bevox_support`, com `reason`. Responde `{ requested, reconciled }`; 409 `FAQ_INVALID_STATE` com a sincronização desligada; 502 `UPSTREAM_UNAVAILABLE` quando o pedido de reconciliação não entra na fila (nada é marcado).
@@ -185,6 +196,11 @@ fastify.post('/customers', {
   - O relatório e a mensagem não são lidos em `GET /ai/requests/:request_id` (o mesmo 404 de um pedido desconhecido): cada um tem as rotas dele. Os dois mostram `deadline_at`, o prazo do pedido, como a rodada; na resposta do auditor é nulo.
   - O resumo traz `audit`; o item e a linha da lista trazem `open_findings`; `validated` deixa de fora o item que está num achado aberto de contradição.
   - Nenhuma recusa leva texto de pergunta, de resposta, de explicação, de correção ou de mensagem.
+- **Conjuntos iniciais e "FAQ pronta"** (`CLAUDE.md` §15):
+  - `GET /starter-sets` responde `{ sets }`, os conjuntos ativos sem os itens, os sugeridos primeiro, sem página.
+  - `POST /starter-sets/:set_id/apply` responde 200 com `created`, `skipped` e `lines` (`position`, `outcome` `created` ou `skipped_duplicate`, `item_id`). O corpo não tem campo (`{}` ou ausente); no montador de staff leva só `reason`. Leva a guarda de idempotência no montador da organização.
+  - Recusas de aplicar: 400 para `set_id` fora do formato ou corpo com campo; 404 para conjunto desconhecido ou desligado (a mesma resposta); 409 `FAQ_ITEM_LIMIT` quando os itens não arquivados mais os novos passariam do teto (nada é criado). Pergunta que a organização já tem não é recusa: é pulada, e aplicar duas vezes não cria nada na segunda.
+  - `GET /readiness` responde `ready` e os seis `criteria`, sempre na mesma ordem, cada um com `key`, `passed`, `value` e `required`. Não escreve nada.
 - Corpos e respostas são componentes `Faq*` no OpenAPI, fechados. Os corpos de staff são componentes próprios (`FaqStaff*`), com `reason`. `test/unit/openapi-faq-contract.test.ts` lê `FAQ_ROUTES` e `FAQ_STAFF_ROUTES`: rota nova que não está nos dois prefixos do contrato, ou formato que diverge, falha o teste ou o `pnpm typecheck`.
 
 ## Pedido recusado antes do handler
