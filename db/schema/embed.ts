@@ -8,6 +8,8 @@
  *    by the partner's own identifier for them (`external_id`), with a name, an
  *    optional email, the role they act with and when they were first and last
  *    seen. One row per partner, organization and external identifier.
+ *    `membership_id` is the person's membership in the organization
+ *    (`memberships`, `team.ts`); null until it is filled.
  *  - `embed_grants`: the one-time access codes a partner requests for a person:
  *    the modules the access opens, how the code is delivered (`frame`, inside
  *    a page of the partner, or `direct`, with no host page), when it expires,
@@ -21,6 +23,7 @@ import { sql } from "drizzle-orm";
 import { check, index, pgTable, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
 
 import { partners } from "./partners.js";
+import { memberships } from "./team.js";
 import { organizations } from "./tenancy.js";
 import { createdAt, organizationIdFk, userRoleEnum, uuidFk, uuidv7PrimaryKey } from "./_shared.js";
 
@@ -45,6 +48,11 @@ export const partnerPeople = pgTable(
     lastSeenAt: timestamp("last_seen_at", { withTimezone: true, mode: "date" })
       .notNull()
       .default(sql`now()`),
+    // The membership of the person in the organization. A membership with a
+    // partner's person cannot be deleted.
+    membershipId: uuidFk("membership_id").references(() => memberships.id, {
+      onDelete: "restrict",
+    }),
   },
   (t) => ({
     // Also serves as the index of the partner FK.
@@ -54,6 +62,8 @@ export const partnerPeople = pgTable(
       t.externalId,
     ),
     orgIdx: index("partner_people_organization_idx").on(t.organizationId),
+    // The index of the membership FK.
+    membershipIdx: index("partner_people_membership_idx").on(t.membershipId),
   }),
 );
 

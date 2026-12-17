@@ -15,6 +15,7 @@ export * from "./_shared.js";
 export * from "./partners.js";
 export * from "./tenancy.js";
 export * from "./identity.js";
+export * from "./team.js";
 export * from "./catalog.js";
 export * from "./customers.js";
 export * from "./channels.js";

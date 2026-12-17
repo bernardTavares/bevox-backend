@@ -253,6 +253,13 @@
       "when": 1797517042532,
       "tag": "0035_faq_starter_sets",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1797549162795,
+      "tag": "0036_team_people_memberships",
+      "breakpoints": true
     }
   ]
 }

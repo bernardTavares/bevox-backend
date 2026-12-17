@@ -1,0 +1,517 @@
+/**
+ * Unit — the effective access of a person in an organization
+ * (src/modules/team/access.ts): the profile, the membership's adjustments
+ * (role, modules added and removed, parts hidden and shown), the minimum role
+ * of each module, a partner's request (the lower role, the intersection of
+ * the modules), the order of the output, and the schema of the adjustments.
+ * No database here.
+ */
+import { describe, expect, it } from "vitest";
+
+import {
+  ROLE_ORDER,
+  effectiveAccess,
+  validateAdjustments,
+  type AccessAdjustments,
+  type AccessProfile,
+} from "@/modules/team/access.js";
+import { ORGANIZATION_ROLES } from "@/plugins/organization-role.js";
+
+const OPERATOR: AccessProfile = {
+  role: "operator",
+  modules: [
+    { module: "faq", hidden: ["faq.audit"] },
+    { module: "diagnostic", hidden: [] },
+  ],
+};
+
+const VIEWER: AccessProfile = {
+  role: "professional_viewer",
+  modules: [
+    { module: "diagnostic", hidden: ["diagnostic.notify"] },
+    { module: "faq", hidden: [] },
+  ],
+};
+
+function access(profile: AccessProfile, adjustments: AccessAdjustments = {}) {
+  return effectiveAccess({ profile, adjustments });
+}
+
+describe("effectiveAccess: the profile", () => {
+  it("without adjustments is the profile, sorted by module", () => {
+    expect(access(OPERATOR)).toEqual({
+      role: "operator",
+      modules: [
+        { module: "diagnostic", hidden: [] },
+        { module: "faq", hidden: ["faq.audit"] },
+      ],
+    });
+  });
+
+  it("a profile with no module gives no module", () => {
+    expect(access({ role: "owner", modules: [] })).toEqual({ role: "owner", modules: [] });
+  });
+
+  it("drops a module the catalog does not know, and a part that is not of its module", () => {
+    const profile = {
+      role: "admin",
+      modules: [
+        { module: "agenda", hidden: [] },
+        { module: "faq", hidden: ["diagnostic.notify", "faq.unknown", "faq.import"] },
+      ],
+    } as unknown as AccessProfile;
+    expect(access(profile)).toEqual({
+      role: "admin",
+      modules: [{ module: "faq", hidden: ["faq.import"] }],
+    });
+  });
+
+  it("does not change its input", () => {
+    const profile: AccessProfile = {
+      role: "operator",
+      modules: [{ module: "faq", hidden: ["faq.audit"] }],
+    };
+    const adjustments: AccessAdjustments = {
+      role: "admin",
+      add_modules: ["diagnostic"],
+      hide: ["faq.import"],
+      show: ["faq.audit"],
+    };
+    const copy = structuredClone({ profile, adjustments });
+    effectiveAccess({
+      profile,
+      adjustments,
+      partnerRequest: { role: "operator", modules: ["faq"] },
+    });
+    expect({ profile, adjustments }).toEqual(copy);
+  });
+});
+
+describe("effectiveAccess: the adjustments, one at a time", () => {
+  it("role replaces the profile's role", () => {
+    expect(access(OPERATOR, { role: "admin" }).role).toBe("admin");
+    expect(access(OPERATOR, { role: "owner" }).role).toBe("owner");
+  });
+
+  it("remove_modules takes modules out", () => {
+    expect(access(OPERATOR, { remove_modules: ["faq"] }).modules).toEqual([
+      { module: "diagnostic", hidden: [] },
+    ]);
+    expect(access(OPERATOR, { remove_modules: ["faq", "diagnostic"] }).modules).toEqual([]);
+  });
+
+  it("removing a module the profile does not have changes nothing", () => {
+    const profile: AccessProfile = { role: "operator", modules: [{ module: "faq", hidden: [] }] };
+    expect(access(profile, { remove_modules: ["diagnostic"] })).toEqual(access(profile));
+  });
+
+  it("add_modules puts a module in, with nothing hidden", () => {
+    const profile: AccessProfile = { role: "operator", modules: [] };
+    expect(access(profile, { add_modules: ["faq"] }).modules).toEqual([
+      { module: "faq", hidden: [] },
+    ]);
+  });
+
+  it("adding a module the profile already has keeps its hidden parts", () => {
+    expect(access(OPERATOR, { add_modules: ["faq"] }).modules).toEqual([
+      { module: "diagnostic", hidden: [] },
+      { module: "faq", hidden: ["faq.audit"] },
+    ]);
+  });
+
+  it("hide adds hidden parts to a present module", () => {
+    expect(access(OPERATOR, { hide: ["faq.import", "diagnostic.details"] }).modules).toEqual([
+      { module: "diagnostic", hidden: ["diagnostic.details"] },
+      { module: "faq", hidden: ["faq.import", "faq.audit"] },
+    ]);
+  });
+
+  it("hiding a part already hidden keeps it once", () => {
+    expect(access(OPERATOR, { hide: ["faq.audit"] }).modules).toEqual([
+      { module: "diagnostic", hidden: [] },
+      { module: "faq", hidden: ["faq.audit"] },
+    ]);
+  });
+
+  it("show takes hidden parts out", () => {
+    expect(access(OPERATOR, { show: ["faq.audit"] }).modules).toEqual([
+      { module: "diagnostic", hidden: [] },
+      { module: "faq", hidden: [] },
+    ]);
+  });
+
+  it("showing a part that is not hidden changes nothing", () => {
+    expect(access(OPERATOR, { show: ["faq.import"] })).toEqual(access(OPERATOR));
+  });
+
+  it("a part of a module that is not present is ignored, by hide and by show", () => {
+    const profile: AccessProfile = { role: "operator", modules: [{ module: "faq", hidden: [] }] };
+    expect(access(profile, { hide: ["diagnostic.notify"] })).toEqual(access(profile));
+    expect(access(profile, { show: ["diagnostic.notify"] })).toEqual(access(profile));
+  });
+
+  it("an unknown part is ignored", () => {
+    expect(access(OPERATOR, { hide: ["faq.unknown"], show: ["faq.other"] })).toEqual(
+      access(OPERATOR),
+    );
+  });
+});
+
+describe("effectiveAccess: the adjustments together", () => {
+  it("removes, then adds, then hides, then shows", () => {
+    expect(
+      access(OPERATOR, {
+        role: "admin",
+        remove_modules: ["faq"],
+        add_modules: ["faq"],
+        hide: ["faq.import", "faq.starter"],
+        show: ["faq.starter"],
+      }),
+    ).toEqual({
+      role: "admin",
+      modules: [
+        { module: "diagnostic", hidden: [] },
+        // Removed with its hidden part, then added back with nothing hidden.
+        { module: "faq", hidden: ["faq.import"] },
+      ],
+    });
+  });
+
+  it("hides a part of a module the adjustments add", () => {
+    const profile: AccessProfile = { role: "operator", modules: [] };
+    expect(access(profile, { add_modules: ["faq"], hide: ["faq.audit.chat"] }).modules).toEqual([
+      { module: "faq", hidden: ["faq.audit.chat"] },
+    ]);
+  });
+
+  it("does not hide a part of a module the adjustments remove", () => {
+    expect(
+      access(OPERATOR, { remove_modules: ["diagnostic"], hide: ["diagnostic.notify"] }).modules,
+    ).toEqual([{ module: "faq", hidden: ["faq.audit"] }]);
+  });
+});
+
+describe("effectiveAccess: the minimum role of each module", () => {
+  it("drops a module whose minimum the role does not reach", () => {
+    expect(access(VIEWER)).toEqual({
+      role: "professional_viewer",
+      modules: [{ module: "diagnostic", hidden: ["diagnostic.notify"] }],
+    });
+  });
+
+  it("a module the adjustments add is dropped too when the role does not reach it", () => {
+    const profile: AccessProfile = { role: "professional_viewer", modules: [] };
+    expect(access(profile, { add_modules: ["faq", "diagnostic"] }).modules).toEqual([
+      { module: "diagnostic", hidden: [] },
+    ]);
+  });
+
+  it("counts the role after the adjustments: raised, the module stays", () => {
+    expect(access(VIEWER, { role: "operator" }).modules).toEqual([
+      { module: "diagnostic", hidden: ["diagnostic.notify"] },
+      { module: "faq", hidden: [] },
+    ]);
+  });
+
+  it("counts the role after the adjustments: lowered, the module goes", () => {
+    expect(access(OPERATOR, { role: "professional_viewer" })).toEqual({
+      role: "professional_viewer",
+      modules: [{ module: "diagnostic", hidden: [] }],
+    });
+  });
+
+  it("every role from operator up keeps the FAQ", () => {
+    for (const role of ["operator", "admin", "owner"] as const) {
+      expect(access({ role, modules: [{ module: "faq", hidden: [] }] }).modules).toEqual([
+        { module: "faq", hidden: [] },
+      ]);
+    }
+  });
+});
+
+describe("effectiveAccess: a partner's request", () => {
+  it("takes the partner's role when it is the lower one", () => {
+    const result = effectiveAccess({
+      profile: { role: "admin", modules: [{ module: "faq", hidden: [] }] },
+      adjustments: {},
+      partnerRequest: { role: "operator", modules: ["faq"] },
+    });
+    expect(result).toEqual({ role: "operator", modules: [{ module: "faq", hidden: [] }] });
+  });
+
+  it("keeps the person's role when it is the lower one", () => {
+    const result = effectiveAccess({
+      profile: OPERATOR,
+      adjustments: {},
+      partnerRequest: { role: "owner", modules: ["faq", "diagnostic"] },
+    });
+    expect(result.role).toBe("operator");
+  });
+
+  it("the same role on both sides stays", () => {
+    const result = effectiveAccess({
+      profile: OPERATOR,
+      adjustments: {},
+      partnerRequest: { role: "operator", modules: ["faq"] },
+    });
+    expect(result.role).toBe("operator");
+  });
+
+  it("keeps only the modules both have", () => {
+    const result = effectiveAccess({
+      profile: OPERATOR,
+      adjustments: {},
+      partnerRequest: { role: "owner", modules: ["faq"] },
+    });
+    expect(result.modules).toEqual([{ module: "faq", hidden: ["faq.audit"] }]);
+  });
+
+  it("drops a requested module the person does not have", () => {
+    const result = effectiveAccess({
+      profile: { role: "owner", modules: [{ module: "diagnostic", hidden: [] }] },
+      adjustments: {},
+      partnerRequest: { role: "owner", modules: ["faq", "diagnostic"] },
+    });
+    expect(result.modules).toEqual([{ module: "diagnostic", hidden: [] }]);
+  });
+
+  it("drops a requested module the catalog does not know", () => {
+    const result = effectiveAccess({
+      profile: OPERATOR,
+      adjustments: {},
+      partnerRequest: { role: "owner", modules: ["agenda", "faq", "FAQ"] },
+    });
+    expect(result.modules).toEqual([{ module: "faq", hidden: ["faq.audit"] }]);
+  });
+
+  it("a request with no module gives no module", () => {
+    const result = effectiveAccess({
+      profile: OPERATOR,
+      adjustments: {},
+      partnerRequest: { role: "owner", modules: [] },
+    });
+    expect(result).toEqual({ role: "operator", modules: [] });
+  });
+
+  it("applies the minimum role again with the lower role", () => {
+    const result = effectiveAccess({
+      profile: OPERATOR,
+      adjustments: {},
+      partnerRequest: { role: "professional_viewer", modules: ["faq", "diagnostic"] },
+    });
+    expect(result).toEqual({
+      role: "professional_viewer",
+      modules: [{ module: "diagnostic", hidden: [] }],
+    });
+  });
+
+  it("keeps the hidden parts as they are", () => {
+    const result = effectiveAccess({
+      profile: {
+        role: "owner",
+        modules: [
+          { module: "faq", hidden: ["faq.starter", "faq.keywords"] },
+          { module: "diagnostic", hidden: ["diagnostic.notify"] },
+        ],
+      },
+      adjustments: {},
+      partnerRequest: { role: "admin", modules: ["diagnostic", "faq"] },
+    });
+    expect(result).toEqual({
+      role: "admin",
+      modules: [
+        { module: "diagnostic", hidden: ["diagnostic.notify"] },
+        { module: "faq", hidden: ["faq.keywords", "faq.starter"] },
+      ],
+    });
+  });
+
+  it("works on the access after the adjustments: an added module can be requested", () => {
+    const result = effectiveAccess({
+      profile: { role: "professional_viewer", modules: [{ module: "diagnostic", hidden: [] }] },
+      adjustments: { role: "admin", add_modules: ["faq"], hide: ["faq.audit"] },
+      partnerRequest: { role: "operator", modules: ["faq"] },
+    });
+    expect(result).toEqual({
+      role: "operator",
+      modules: [{ module: "faq", hidden: ["faq.audit"] }],
+    });
+  });
+
+  it("works on the access after the adjustments: a removed module cannot be requested", () => {
+    const result = effectiveAccess({
+      profile: OPERATOR,
+      adjustments: { remove_modules: ["faq"] },
+      partnerRequest: { role: "owner", modules: ["faq"] },
+    });
+    expect(result).toEqual({ role: "operator", modules: [] });
+  });
+
+  it("the adjusted role is the one compared with the partner's", () => {
+    const lowered = effectiveAccess({
+      profile: OPERATOR,
+      adjustments: { role: "professional_viewer" },
+      partnerRequest: { role: "admin", modules: ["faq", "diagnostic"] },
+    });
+    expect(lowered).toEqual({
+      role: "professional_viewer",
+      modules: [{ module: "diagnostic", hidden: [] }],
+    });
+    const raised = effectiveAccess({
+      profile: VIEWER,
+      adjustments: { role: "owner" },
+      partnerRequest: { role: "admin", modules: ["faq", "diagnostic"] },
+    });
+    expect(raised).toEqual({
+      role: "admin",
+      modules: [
+        { module: "diagnostic", hidden: ["diagnostic.notify"] },
+        { module: "faq", hidden: [] },
+      ],
+    });
+  });
+});
+
+describe("effectiveAccess: the same input always gives the same output", () => {
+  it("sorts the modules by name and the hidden parts in the catalog's order", () => {
+    const result = access({
+      role: "owner",
+      modules: [
+        { module: "faq", hidden: ["faq.starter", "faq.audit.chat", "faq.keywords", "faq.audit"] },
+        { module: "diagnostic", hidden: ["diagnostic.notify", "diagnostic.details"] },
+      ],
+    });
+    expect(result.modules).toEqual([
+      { module: "diagnostic", hidden: ["diagnostic.details", "diagnostic.notify"] },
+      { module: "faq", hidden: ["faq.keywords", "faq.audit", "faq.audit.chat", "faq.starter"] },
+    ]);
+  });
+
+  it("gives the same output whatever the order of the input", () => {
+    const one = effectiveAccess({
+      profile: {
+        role: "admin",
+        modules: [
+          { module: "faq", hidden: ["faq.import", "faq.audit"] },
+          { module: "diagnostic", hidden: [] },
+        ],
+      },
+      adjustments: { hide: ["faq.starter", "diagnostic.notify"], show: ["faq.import"] },
+      partnerRequest: { role: "owner", modules: ["faq", "diagnostic"] },
+    });
+    const two = effectiveAccess({
+      profile: {
+        role: "admin",
+        modules: [
+          { module: "diagnostic", hidden: [] },
+          { module: "faq", hidden: ["faq.audit", "faq.import"] },
+        ],
+      },
+      adjustments: { show: ["faq.import"], hide: ["diagnostic.notify", "faq.starter"] },
+      partnerRequest: { role: "owner", modules: ["diagnostic", "faq"] },
+    });
+    expect(one).toEqual(two);
+    expect(JSON.stringify(one)).toBe(JSON.stringify(two));
+    expect(one.modules).toEqual([
+      { module: "diagnostic", hidden: ["diagnostic.notify"] },
+      { module: "faq", hidden: ["faq.audit", "faq.starter"] },
+    ]);
+  });
+});
+
+describe("ROLE_ORDER", () => {
+  it("is the role order of the role guard, not a copy", () => {
+    expect(ROLE_ORDER).toBe(ORGANIZATION_ROLES);
+    expect(ROLE_ORDER).toEqual(["professional_viewer", "operator", "admin", "owner"]);
+  });
+});
+
+describe("validateAdjustments", () => {
+  function refusal(value: unknown) {
+    const result = validateAdjustments.safeParse(value);
+    expect(result.success, JSON.stringify(value)).toBe(false);
+    if (result.success) return [];
+    return result.error.issues.map((i) => ({ path: i.path, message: i.message }));
+  }
+
+  it("accepts no adjustment at all", () => {
+    expect(validateAdjustments.parse({})).toEqual({});
+  });
+
+  it("accepts every kind of adjustment", () => {
+    const value = {
+      role: "admin",
+      add_modules: ["faq"],
+      remove_modules: ["diagnostic"],
+      hide: ["faq.audit", "faq.import"],
+      show: ["faq.keywords", "diagnostic.notify"],
+    };
+    expect(validateAdjustments.parse(value)).toEqual(value);
+  });
+
+  it("accepts every role", () => {
+    for (const role of ORGANIZATION_ROLES) {
+      expect(validateAdjustments.parse({ role })).toEqual({ role });
+    }
+  });
+
+  it("refuses a role that is not one", () => {
+    for (const role of ["member", "partner", "OWNER", "", null]) {
+      expect(validateAdjustments.safeParse({ role }).success, String(role)).toBe(false);
+    }
+  });
+
+  it("refuses a module the catalog does not know", () => {
+    expect(refusal({ add_modules: ["agenda"] })[0]!.path).toEqual(["add_modules", 0]);
+    expect(refusal({ remove_modules: ["faq", "agenda"] })[0]!.path).toEqual(["remove_modules", 1]);
+  });
+
+  it("refuses a part the catalog does not know", () => {
+    expect(refusal({ hide: ["faq.unknown"] })).toEqual([
+      { path: ["hide", 0], message: "Unknown part: faq.unknown" },
+    ]);
+    expect(refusal({ show: ["faq.audit", "faq"] })).toEqual([
+      { path: ["show", 1], message: "Unknown part: faq" },
+    ]);
+  });
+
+  it("refuses an item twice in a list", () => {
+    expect(refusal({ add_modules: ["faq", "faq"] })).toEqual([
+      { path: ["add_modules", 1], message: "faq appears twice" },
+    ]);
+    expect(refusal({ remove_modules: ["diagnostic", "diagnostic"] })).toEqual([
+      { path: ["remove_modules", 1], message: "diagnostic appears twice" },
+    ]);
+    expect(refusal({ hide: ["faq.audit", "faq.import", "faq.audit"] })).toEqual([
+      { path: ["hide", 2], message: "faq.audit appears twice" },
+    ]);
+    expect(refusal({ show: ["diagnostic.notify", "diagnostic.notify"] })).toEqual([
+      { path: ["show", 1], message: "diagnostic.notify appears twice" },
+    ]);
+  });
+
+  it("refuses a part both hidden and shown", () => {
+    expect(refusal({ hide: ["faq.audit", "faq.import"], show: ["faq.import"] })).toEqual([
+      { path: ["show", 0], message: "faq.import is both hidden and shown" },
+    ]);
+  });
+
+  it("refuses a module both added and removed", () => {
+    expect(refusal({ add_modules: ["faq"], remove_modules: ["faq"] })).toEqual([
+      { path: ["remove_modules", 0], message: "faq is both added and removed" },
+    ]);
+  });
+
+  it("refuses an unknown key and what is not a list", () => {
+    for (const value of [
+      null,
+      [],
+      { modules: ["faq"] },
+      { add_modules: "faq" },
+      { hide: [1] },
+      { show: null },
+    ]) {
+      expect(validateAdjustments.safeParse(value).success, JSON.stringify(value)).toBe(false);
+    }
+  });
+});

@@ -8,6 +8,7 @@
 
 import {
   boolean,
+  index,
   integer,
   jsonb,
   numeric,
@@ -18,6 +19,7 @@ import {
 } from "drizzle-orm/pg-core";
 
 import { users } from "./identity.js";
+import { memberships } from "./team.js";
 import { organizations } from "./tenancy.js";
 import {
   createdAt,
@@ -28,24 +30,36 @@ import {
   uuidv7PrimaryKey,
 } from "./_shared.js";
 
-export const professionals = pgTable("professionals", {
-  id: uuidv7PrimaryKey(),
-  organizationId: organizationIdFk()
-    .notNull()
-    .references(() => organizations.id, { onDelete: "cascade" }),
-  name: text("name").notNull(),
-  email: text("email"),
-  phone: text("phone"),
-  roleType: professionalRoleTypeEnum("role_type").notNull(),
-  // ADR SEV-H-07: vínculo opcional a um user.
-  userId: uuidFk("user_id").references(() => users.id, { onDelete: "set null" }),
-  bio: text("bio"),
-  isBookable: boolean("is_bookable").notNull().default(true),
-  canTakeHandoffs: boolean("can_take_handoffs").notNull().default(false),
-  isActive: boolean("is_active").notNull().default(true),
-  createdAt: createdAt(),
-  updatedAt: updatedAt(),
-});
+export const professionals = pgTable(
+  "professionals",
+  {
+    id: uuidv7PrimaryKey(),
+    organizationId: organizationIdFk()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    email: text("email"),
+    phone: text("phone"),
+    roleType: professionalRoleTypeEnum("role_type").notNull(),
+    // ADR SEV-H-07: vínculo opcional a um user.
+    userId: uuidFk("user_id").references(() => users.id, { onDelete: "set null" }),
+    // The professional's membership in the organization (`team.ts`), next to
+    // `user_id` until that column goes. Back to null when the membership goes.
+    membershipId: uuidFk("membership_id").references(() => memberships.id, {
+      onDelete: "set null",
+    }),
+    bio: text("bio"),
+    isBookable: boolean("is_bookable").notNull().default(true),
+    canTakeHandoffs: boolean("can_take_handoffs").notNull().default(false),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => ({
+    // The index of the membership FK.
+    membershipIdx: index("professionals_membership_idx").on(t.membershipId),
+  }),
+);
 
 export const services = pgTable("services", {
   id: uuidv7PrimaryKey(),
