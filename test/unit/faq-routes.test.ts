@@ -65,6 +65,9 @@ const svc = vi.hoisted(() => ({
   mergeAuditFinding: vi.fn(),
   requestAuditMessage: vi.fn(),
   listAuditMessages: vi.fn(),
+  readiness: vi.fn(),
+  listStarterSetsForOrganization: vi.fn(),
+  applyStarterSet: vi.fn(),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
@@ -76,6 +79,11 @@ vi.mock("@/modules/faq/service.js", () => ({
   transitionItem: svc.transitionItem,
   listCategories: svc.listCategories,
   summarize: svc.summarize,
+  readiness: svc.readiness,
+}));
+vi.mock("@/modules/faq/starter-sets-organization.js", () => ({
+  listStarterSetsForOrganization: svc.listStarterSetsForOrganization,
+  applyStarterSet: svc.applyStarterSet,
 }));
 vi.mock("@/modules/faq/import.js", () => ({ importItems: svc.importItems }));
 vi.mock("@/modules/faq/bulk.js", () => ({ bulkTransition: svc.bulkTransition }));
@@ -141,6 +149,7 @@ const AUDIT_RUN = "01890a5d-ac96-774b-bcce-b302099af00a";
 const VERSION = "01890a5d-ac96-774b-bcce-b302099af00b";
 const CHANGE = "01890a5d-ac96-774b-bcce-b302099af00c";
 const MESSAGE = "01890a5d-ac96-774b-bcce-b302099af00d";
+const STARTER_SET = "01890a5d-ac96-774b-bcce-b302099af00e";
 const ISO = "2026-01-02T03:04:05.000Z";
 /** Until when the result of a request of the auditor is awaited. */
 const DEADLINE_ISO = "2026-01-02T03:19:05.000Z";
@@ -176,7 +185,8 @@ const concrete = (path: string) =>
     .replace(":request_id", REQUEST)
     .replace(":question_id", QUESTION)
     .replace(":run_id", RUN)
-    .replace(":finding_id", FINDING);
+    .replace(":finding_id", FINDING)
+    .replace(":set_id", STARTER_SET);
 
 /** A report of the auditor on its way, as the service hands it to a route. */
 const AUDIT_RUN_ROW = {
@@ -426,6 +436,8 @@ function bodyOf(route: FaqRoute): Record<string, unknown> | undefined {
   }
   // A resync, of one item or of all, takes no field.
   if (route.path.endsWith("/resync") || route.path === "/resync-all") return {};
+  // Applying a starter set takes no field: the set is the one of the path.
+  if (route.path === "/starter-sets/:set_id/apply") return {};
   return { base_revision: 1 };
 }
 
@@ -468,6 +480,9 @@ beforeEach(() => {
     svc.mergeAuditFinding,
     svc.requestAuditMessage,
     svc.listAuditMessages,
+    svc.readiness,
+    svc.listStarterSetsForOrganization,
+    svc.applyStarterSet,
   ]) {
     fn.mockRejectedValue(errors.notFound("FAQ item", ITEM));
   }
@@ -1138,8 +1153,12 @@ describe("the staff mount", () => {
     expect(staffRolesByRoute).toHaveLength(STAFF_ROUTES.length);
     const sorted = (roles: StaffRole[]) => [...roles].sort().join(",");
     const seen = staffRolesByRoute.map(sorted);
-    // But the one read that asks an organization for its admin: the two roles that write.
-    const guarded = STAFF_ROUTES.filter((r) => !r.write && r.minimum === "admin");
+    // But the one read that asks an organization for its admin: the two roles
+    // that write. The list of starter sets asks for admin too, and holds
+    // nothing of the organization: every role reads it.
+    const guarded = STAFF_ROUTES.filter(
+      (r) => !r.write && r.minimum === "admin" && r.staffObserverReads !== true,
+    );
     expect(guarded.map((r) => `${r.method} ${r.path}`)).toEqual(["GET /audit/messages"]);
     const reads = STAFF_ROUTES.filter((r) => !r.write).length - guarded.length;
     expect(seen.filter((s) => s === "bevox_admin,bevox_observer,bevox_support")).toHaveLength(
@@ -1159,6 +1178,13 @@ describe("the staff mount", () => {
       "bevox_admin,bevox_support",
     );
     expect(sorted(staffRolesOf({ write: true, minimum: "operator" }))).toBe(
+      "bevox_admin,bevox_support",
+    );
+    expect(sorted(staffRolesOf({ write: false, minimum: "admin", staffObserverReads: true }))).toBe(
+      "bevox_admin,bevox_observer,bevox_support",
+    );
+    // The mark opens a read only: a write stays with the two roles that write.
+    expect(sorted(staffRolesOf({ write: true, minimum: "admin", staffObserverReads: true }))).toBe(
       "bevox_admin,bevox_support",
     );
   });
@@ -2266,5 +2292,157 @@ describe("staffFaqCaller", () => {
 
   it("refuses without the staff token", () => {
     expect(() => staffFaqCaller(undefined, null)).toThrow();
+  });
+});
+
+describe("the starter sets and the readiness reading, on both mounts", () => {
+  const ENTRY = {
+    id: STARTER_SET,
+    name: "Bakery basics",
+    niche: "bakery",
+    language: "pt-BR",
+    description: "",
+    item_count: 2,
+    suggested: true,
+  };
+  const APPLIED = {
+    created: 1,
+    skipped: 1,
+    lines: [
+      { position: 1, outcome: "created", item_id: ITEM },
+      { position: 2, outcome: "skipped_duplicate", item_id: null },
+    ],
+  };
+  const READING = {
+    ready: true,
+    criteria: [
+      { key: "has_content", passed: true, value: 3, required: 1 },
+      { key: "synchronized", passed: true, value: 0, required: 0 },
+      { key: "no_high_contradiction", passed: true, value: 0, required: 0 },
+      { key: "question_set_complete", passed: true, value: 50, required: 50 },
+      { key: "evaluation_current", passed: true, value: 0, required: 0 },
+      { key: "pass_rate", passed: true, value: 90, required: 80 },
+    ],
+  };
+  const listRoute = () => routeOf("GET", "/starter-sets");
+  const applyRoute = () => routeOf("POST", "/starter-sets/:set_id/apply");
+  const readinessRoute = () => routeOf("GET", "/readiness");
+
+  beforeEach(() => {
+    actor = { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: USER_ID };
+    role = "admin";
+    svc.listStarterSetsForOrganization.mockResolvedValue([ENTRY]);
+    svc.applyStarterSet.mockResolvedValue(APPLIED);
+    svc.readiness.mockResolvedValue(READING);
+  });
+
+  it("the organization: the list is a read of an admin, applying a write of an admin behind the idempotency guard, the reading a read of an operator", async () => {
+    app = await buildOrganizationApp();
+    calls = [];
+    const list = await app.inject({ method: "GET", url: `${ORG_PREFIX}/starter-sets` });
+    expect(list.statusCode, list.body).toBe(200);
+    expect(list.json()).toEqual({ sets: [ENTRY] });
+    expect(calls).toEqual(["actor", "scope", "role:admin"]);
+
+    for (const payload of [undefined, {}]) {
+      calls = [];
+      const res = await app.inject({
+        method: "POST",
+        url: `${ORG_PREFIX}/starter-sets/${STARTER_SET}/apply`,
+        ...(payload === undefined ? {} : { payload }),
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      expect(res.json()).toEqual(APPLIED);
+      expect(calls).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+    }
+    const [org, setId, caller] = svc.applyStarterSet.mock.calls[0]!;
+    expect([org, setId]).toEqual([ORG, STARTER_SET]);
+    expect(caller.author).toEqual({ kind: "user", userId: USER_ID });
+    expect(caller.reason).toBeNull();
+
+    calls = [];
+    const reading = await app.inject({ method: "GET", url: `${ORG_PREFIX}/readiness` });
+    expect(reading.statusCode, reading.body).toBe(200);
+    expect(reading.json()).toEqual(READING);
+    expect(calls).toEqual(["actor", "scope", "role:operator"]);
+  });
+
+  it("the organization: applying with a field, or to a set id that is no UUID, is 400 before the service; a refusal passes on", async () => {
+    app = await buildOrganizationApp();
+    const field = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/starter-sets/${STARTER_SET}/apply`,
+      payload: { reason: "Example reason" },
+    });
+    expect(field.statusCode).toBe(400);
+    const notAnId = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/starter-sets/abc/apply`,
+    });
+    expect(notAnId.statusCode).toBe(400);
+    expect(svc.applyStarterSet).not.toHaveBeenCalled();
+
+    svc.applyStarterSet.mockRejectedValueOnce(errors.notFound("Starter set", STARTER_SET));
+    const missing = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/starter-sets/${STARTER_SET}/apply`,
+    });
+    expect(missing.statusCode).toBe(404);
+    svc.applyStarterSet.mockRejectedValueOnce(errors.faqItemLimit(10));
+    const limit = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/starter-sets/${STARTER_SET}/apply`,
+    });
+    expect(limit.statusCode).toBe(409);
+    expect(errorCode(limit.body)).toBe("FAQ_ITEM_LIMIT");
+  });
+
+  it("the staff: the three roles read the list and the reading, of a disabled organization too", async () => {
+    app = await buildStaffApp();
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    for (const staffRole of ["bevox_admin", "bevox_support", "bevox_observer"] as const) {
+      const list = await staffCall(listRoute(), { staffRole });
+      expect(list.statusCode, `${staffRole}: ${list.body}`).toBe(200);
+      expect(list.json()).toEqual({ sets: [ENTRY] });
+      const reading = await staffCall(readinessRoute(), { staffRole });
+      expect(reading.statusCode, `${staffRole}: ${reading.body}`).toBe(200);
+    }
+    const caller = svc.listStarterSetsForOrganization.mock.calls[2]![1];
+    expect(caller.author).toEqual({ kind: "staff", staffId: STAFF_ID, role: "bevox_observer" });
+  });
+
+  it("the staff: admin and support apply with the reason, which goes to the caller and not to the route", async () => {
+    app = await buildStaffApp();
+    for (const staffRole of ["bevox_admin", "bevox_support"] as const) {
+      const res = await staffCall(applyRoute(), {
+        staffRole,
+        body: { reason: "  Example reason  " },
+      });
+      expect(res.statusCode, `${staffRole}: ${res.body}`).toBe(200);
+      expect(res.json()).toEqual(APPLIED);
+    }
+    const [org, setId, caller] = svc.applyStarterSet.mock.calls[1]!;
+    expect([org, setId]).toEqual([ORG, STARTER_SET]);
+    expect(caller.author).toEqual({ kind: "staff", staffId: STAFF_ID, role: "bevox_support" });
+    expect(caller.reason).toBe("Example reason");
+  });
+
+  it("the staff: applying is refused without a reason, with a blank one, with a field of its own, for the observer and in a disabled organization", async () => {
+    app = await buildStaffApp();
+    for (const body of [undefined, {}, { reason: "   " }, { reason: "Example reason", x: 1 }]) {
+      const res = await staffCall(applyRoute(), { body });
+      expect(res.statusCode, JSON.stringify(body)).toBe(400);
+    }
+    const observer = await staffCall(applyRoute(), {
+      staffRole: "bevox_observer",
+      body: { reason: "Example reason" },
+    });
+    expect(observer.statusCode).toBe(403);
+    expect(errorCode(observer.body)).toBe("FORBIDDEN");
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    const disabled = await staffCall(applyRoute(), { body: { reason: "Example reason" } });
+    expect(disabled.statusCode).toBe(403);
+    expect(errorCode(disabled.body)).toBe("ORGANIZATION_DISABLED");
+    expect(svc.applyStarterSet).not.toHaveBeenCalled();
   });
 });

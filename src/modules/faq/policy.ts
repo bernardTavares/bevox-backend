@@ -299,6 +299,7 @@ export const FAQ_MINIMUM: Readonly<
     | "resync"
     | "manage_evaluation"
     | "manage_audit"
+    | "manage_starter"
     | FaqAiEditingKind
     | FaqAction,
     "operator" | "admin"
@@ -330,6 +331,10 @@ export const FAQ_MINIMUM: Readonly<
   // The conversation with the auditor is here too, to write a message and to
   // read it: it holds what whoever manages the auditor wrote.
   manage_audit: "admin",
+  // The starter sets of the platform: seeing the ones there are, and copying
+  // one into the FAQ as drafts. Both are of whoever decides what the FAQ
+  // starts from.
+  manage_starter: "admin",
 });
 
 /**

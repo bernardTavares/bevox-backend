@@ -108,17 +108,54 @@ export async function listStarterSetsPage(
   return { rows: dataRes.rows as unknown as FaqStarterSetSummaryRow[], total };
 }
 
-/** One set, or null. `forUpdate` locks its row until the transaction ends. */
+/**
+ * One set, or null. `forUpdate` locks its row until the transaction ends;
+ * `forShare` keeps it from being changed until then, while others may read
+ * it the same way (an organization applying it while another does).
+ */
 export async function getStarterSet(
   db: StarterSetDbOrTx,
   id: string,
-  options: { forUpdate?: boolean } = {},
+  options: { forUpdate?: boolean; forShare?: boolean } = {},
 ): Promise<FaqStarterSetRow | null> {
-  const lock = options.forUpdate ? sql`FOR UPDATE` : sql``;
+  const lock = options.forUpdate ? sql`FOR UPDATE` : options.forShare ? sql`FOR SHARE` : sql``;
   const res = await db.execute(
     sql`SELECT ${SET_COLUMNS} FROM faq_starter_sets WHERE id = ${id} ${lock}`,
   );
   return (res.rows[0] as unknown as FaqStarterSetRow | undefined) ?? null;
+}
+
+/** One active set as an organization sees it in the list, with the organization's niche. */
+export interface FaqActiveStarterSetRow {
+  id: string;
+  name: string;
+  niche: string;
+  language: string;
+  description: string;
+  item_count: number;
+  /** The niche of the organization that asks; null when it does not exist. */
+  organization_niche: string | null;
+}
+
+/**
+ * Every active set, by name, with how many items it has, and the niche of
+ * the organization that asks, in one statement. No page: the sets are few.
+ */
+export async function listActiveStarterSets(
+  db: StarterSetDbOrTx,
+  organizationId: string,
+): Promise<FaqActiveStarterSetRow[]> {
+  const res = await db.execute(
+    sql`SELECT s.id, s.name, s.niche, s.language, s.description,
+               (SELECT COUNT(*)::int FROM faq_starter_set_items i WHERE i.set_id = s.id)
+                 AS item_count,
+               (SELECT o.niche FROM organizations o WHERE o.id = ${organizationId})
+                 AS organization_niche
+          FROM faq_starter_sets s
+         WHERE s.active
+         ORDER BY s.name, s.id`,
+  );
+  return res.rows as unknown as FaqActiveStarterSetRow[];
 }
 
 /** The items of a set, by position. */

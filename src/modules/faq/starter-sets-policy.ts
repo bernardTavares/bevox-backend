@@ -18,6 +18,8 @@
  *    and its items.
  *  - `starterSetChanges`: which fields a patch changes, compared with the
  *    set as it is: nothing changed means nothing is written.
+ *  - `suggestStarterSets`: the active sets as an organization sees them,
+ *    the ones of its niche first.
  */
 import type { z } from "zod";
 
@@ -182,4 +184,27 @@ export function starterSetChanges(
   );
   const items = patch.items !== undefined && !sameStarterSetItems(current.items, patch.items);
   return { fields, items };
+}
+
+/** A niche as two niches are compared: trimmed, ignoring case. */
+export function nicheKey(niche: string | null): string {
+  return (niche ?? "").trim().toLowerCase();
+}
+
+/**
+ * Pure: the sets as an organization sees them. Each is `suggested` when its
+ * niche is the organization's (trimmed, ignoring case; an organization with
+ * no niche has no suggestion); the suggested come first, and each group
+ * keeps the order it came in (by name).
+ */
+export function suggestStarterSets<T extends { niche: string }>(
+  organizationNiche: string | null,
+  sets: readonly T[],
+): Array<T & { suggested: boolean }> {
+  const own = nicheKey(organizationNiche);
+  const marked = sets.map((set) => ({
+    ...set,
+    suggested: own !== "" && nicheKey(set.niche) === own,
+  }));
+  return [...marked.filter((s) => s.suggested), ...marked.filter((s) => !s.suggested)];
 }

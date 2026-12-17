@@ -231,6 +231,9 @@ const baseSchema = z.object({
   // the least.
   FAQ_EVALUATION_MIN_QUESTIONS: boundedInt(1, 200, 50),
   FAQ_EVALUATION_MAX_QUESTIONS: boundedInt(1, 200, 200),
+  // The least share of the measured test questions, in percent, that must
+  // pass for the FAQ to read as ready (`GET /faq/readiness`).
+  FAQ_READINESS_MIN_PASS_RATE: boundedInt(1, 100, 80),
   // The auditor of an organization's FAQ (harness contract 1.6.0), which
   // looks for problems between items: its report, which travels on the batch
   // queue, and the conversation with it. How many reports an organization

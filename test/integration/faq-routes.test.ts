@@ -402,7 +402,8 @@ function sample(
       .replace(":request_id", newId())
       .replace(":question_id", newId())
       .replace(":run_id", newId())
-      .replace(":finding_id", newId()),
+      .replace(":finding_id", newId())
+      .replace(":set_id", newId()),
   );
   if (!route.write) return { url, body: undefined };
   if (route.path === "/items") return { url, body: { question: QUESTION } };
@@ -414,6 +415,8 @@ function sample(
   // Nor applying the rewrite a finding proposes, nor taking its merge.
   if (route.path === "/audit/findings/:finding_id/apply") return { url, body: {} };
   if (route.path === "/audit/findings/:finding_id/merge") return { url, body: {} };
+  // Nor applying a starter set: the set is the one of the path.
+  if (route.path === "/starter-sets/:set_id/apply") return { url, body: {} };
   // A message to the auditor is its text.
   if (route.path === "/audit/messages") return { url, body: { text: QUESTION } };
   // The test questions of the evaluation; a generation takes no field.
@@ -510,9 +513,9 @@ describe("a Bevox login", () => {
   it("a professional_viewer gets 403 on every route", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "professional_viewer");
-    // Thirty-four routes: twelve reads and twenty-two writes.
-    expect(routes).toHaveLength(34);
-    expect(routes.filter((route) => route.write)).toHaveLength(22);
+    // Thirty-seven routes: fourteen reads and twenty-three writes.
+    expect(routes).toHaveLength(37);
+    expect(routes.filter((route) => route.write)).toHaveLength(23);
     for (const route of routes) {
       const { url, body } = sample(route, org);
       const res = await call(

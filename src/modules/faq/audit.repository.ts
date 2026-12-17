@@ -1147,6 +1147,25 @@ export async function summarizeFaqAudit(
   };
 }
 
+/**
+ * How many findings of the organization are open contradictions of severity
+ * `high`: what keeps its FAQ from being ready (`readiness-policy.ts`). One
+ * statement.
+ */
+export async function countFaqOpenHighContradictions(
+  db: FaqDbOrTx,
+  organizationId: string,
+): Promise<number> {
+  const res = await db.execute(
+    sql`SELECT count(*)::int AS n FROM faq_audit_findings f
+         WHERE f.organization_id = ${organizationId}
+           AND f.state = 'open'
+           AND f.type = 'contradiction'
+           AND f.severity = 'high'`,
+  );
+  return Number((res.rows[0] as { n: number } | undefined)?.n ?? 0);
+}
+
 // ----- The conversation with the auditor -----
 
 /**

@@ -10,7 +10,9 @@
  *    organization's `admin` for (the conversation with the auditor) is open
  *    to the two roles that write, and to them only: what an organization
  *    keeps from whoever only reads its FAQ, the staff role that only reads
- *    does not read either.
+ *    does not read either. But the list of starter sets, which asks for
+ *    `admin` and holds nothing of the organization: every staff role reads
+ *    it (`staffObserverReads`).
  *  - The organization of the path must exist and not be `deleted`: 404
  *    otherwise, the same for a value that is not a UUID. A write to a
  *    `disabled` organization is 403 `ORGANIZATION_DISABLED`; reads work on
@@ -51,10 +53,15 @@ const WRITE_ROLES: StaffRole[] = ["bevox_admin", "bevox_support"];
 /**
  * The staff roles a route is open to: the two that write, for a write and
  * for a read that asks an organization for its `admin`; every role, for any
- * other read.
+ * other read, and for a read the table marks `staffObserverReads` (it holds
+ * nothing of the organization: the list of starter sets).
  */
-export function staffRolesOf(route: Pick<FaqRoute, "write" | "minimum">): StaffRole[] {
-  return route.write || route.minimum === "admin" ? WRITE_ROLES : READ_ROLES;
+export function staffRolesOf(
+  route: Pick<FaqRoute, "write" | "minimum" | "staffObserverReads">,
+): StaffRole[] {
+  if (route.write) return WRITE_ROLES;
+  if (route.minimum === "admin" && route.staffObserverReads !== true) return WRITE_ROLES;
+  return READ_ROLES;
 }
 
 /** A staff write's body: an object with the reason, and the route's own fields. */

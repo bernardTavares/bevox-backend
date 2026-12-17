@@ -375,7 +375,7 @@ describe("planAction", () => {
 });
 
 describe("FAQ_MINIMUM", () => {
-  it("reading, importing and the editing actions need an operator; publishing, archiving, resyncing and managing the evaluation and the auditor an admin", () => {
+  it("reading, importing and the editing actions need an operator; publishing, archiving, resyncing and managing the evaluation, the auditor and the starter sets an admin", () => {
     expect(FAQ_MINIMUM).toEqual({
       read: "operator",
       create: "operator",
@@ -392,7 +392,12 @@ describe("FAQ_MINIMUM", () => {
       validate: "operator",
       manage_evaluation: "admin",
       manage_audit: "admin",
+      manage_starter: "admin",
     });
+  });
+
+  it("seeing and applying the starter sets need what publishing needs", () => {
+    expect(FAQ_MINIMUM.manage_starter).toBe(FAQ_MINIMUM.publish);
   });
 
   it("managing the evaluation needs what publishing needs; reading its questions, what reading needs", () => {

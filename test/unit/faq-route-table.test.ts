@@ -1,5 +1,5 @@
 /**
- * Unit — the FAQ route table (src/modules/faq/route-table.ts): the thirty-four
+ * Unit — the FAQ route table (src/modules/faq/route-table.ts): the thirty-seven
  * routes, each once, and the one route only the staff has; each route's
  * minimum taken from `FAQ_MINIMUM` for what it does; writes are POST or
  * PATCH, reads GET; only the import has its own body limit; only the two
@@ -13,8 +13,9 @@
  *
  * The service, the import, the bulk action, the two resyncs, the requests
  * that call a model, the test questions of the evaluation, its rounds, the
- * auditor, the two actions on the fix of a finding and the conversation with
- * the auditor are replaced here; the real ones run in the integration tests.
+ * auditor, the two actions on the fix of a finding, the conversation with
+ * the auditor, the starter sets and the readiness reading are replaced here;
+ * the real ones run in the integration tests.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ZodError } from "zod";
@@ -50,6 +51,9 @@ const svc = vi.hoisted(() => ({
   mergeAuditFinding: vi.fn(),
   requestAuditMessage: vi.fn(),
   listAuditMessages: vi.fn(),
+  readiness: vi.fn(),
+  listStarterSetsForOrganization: vi.fn(),
+  applyStarterSet: vi.fn(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
   listItems: svc.listItems,
@@ -60,6 +64,11 @@ vi.mock("@/modules/faq/service.js", () => ({
   transitionItem: svc.transitionItem,
   listCategories: svc.listCategories,
   summarize: svc.summarize,
+  readiness: svc.readiness,
+}));
+vi.mock("@/modules/faq/starter-sets-organization.js", () => ({
+  listStarterSetsForOrganization: svc.listStarterSetsForOrganization,
+  applyStarterSet: svc.applyStarterSet,
 }));
 vi.mock("@/modules/faq/import.js", () => ({ importItems: svc.importItems }));
 vi.mock("@/modules/faq/bulk.js", () => ({ bulkTransition: svc.bulkTransition }));
@@ -191,6 +200,9 @@ const EXPECTED: ReadonlyArray<
   ["POST", "/audit/findings/:finding_id/merge", "manage_audit"],
   ["GET", "/audit/messages", "manage_audit"],
   ["POST", "/audit/messages", "manage_audit"],
+  ["GET", "/starter-sets", "manage_starter"],
+  ["POST", "/starter-sets/:set_id/apply", "manage_starter"],
+  ["GET", "/readiness", "read"],
 ];
 
 const key = (r: { method: string; path: string }) => `${r.method} ${r.path}`;
@@ -505,9 +517,9 @@ beforeEach(() => {
 // ----- The table -----
 
 describe("FAQ_ROUTES", () => {
-  it("has exactly the thirty-four routes, twenty-two of them writes", () => {
-    expect(FAQ_ROUTES).toHaveLength(34);
-    expect(FAQ_ROUTES.filter((r) => r.write)).toHaveLength(22);
+  it("has exactly the thirty-seven routes, twenty-three of them writes", () => {
+    expect(FAQ_ROUTES).toHaveLength(37);
+    expect(FAQ_ROUTES.filter((r) => r.write)).toHaveLength(23);
     expect(FAQ_ROUTES.map(key).sort()).toEqual(EXPECTED.map(([m, p]) => `${m} ${p}`).sort());
   });
 
@@ -552,7 +564,7 @@ describe("FAQ_ROUTES", () => {
   it("writes paths after /faq, with Fastify params", () => {
     for (const r of [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES]) {
       expect(r.path, key(r)).toMatch(
-        /^\/[a-z-]+(\/(:item_id|:request_id|:question_id|:run_id|:finding_id|[a-z-]+))*$/,
+        /^\/[a-z-]+(\/(:item_id|:request_id|:question_id|:run_id|:finding_id|:set_id|[a-z-]+))*$/,
       );
     }
   });
@@ -650,9 +662,13 @@ describe("the routes of the conversation with the auditor, in the table", () => 
     expect(r).toMatchObject({ write: false, minimum: "admin" });
     expect(r.minimum).toBe(FAQ_MINIMUM.manage_audit);
     expect(r.staffReason).toBeUndefined();
+    // The other read above it, the list of starter sets, holds nothing of
+    // the organization: the staff role that only reads reads it.
     expect(FAQ_ROUTES.filter((x) => !x.write && x.minimum !== FAQ_MINIMUM.read).map(key)).toEqual([
       "GET /audit/messages",
+      "GET /starter-sets",
     ]);
+    expect(r.staffObserverReads).toBeUndefined();
   });
 });
 
@@ -2028,5 +2044,116 @@ describe("the routes of the auditor", () => {
         });
       }
     });
+  });
+});
+
+// ----- The starter sets and the readiness reading -----
+
+const STARTER_SET = "01890a5d-ac96-774b-bcce-b302099ae0a1";
+
+describe("the starter sets and the readiness reading, in the table", () => {
+  it("the list is a read of whoever decides what the FAQ starts from, which every staff role reads", () => {
+    const r = route("GET", "/starter-sets");
+    expect(r).toMatchObject({ write: false, minimum: "admin", staffObserverReads: true });
+    expect(r.minimum).toBe(FAQ_MINIMUM.manage_starter);
+    expect(r.staffReason).toBeUndefined();
+    // No other route of either table carries the mark.
+    expect(
+      [...FAQ_ROUTES, ...FAQ_STAFF_ROUTES].filter((x) => x.staffObserverReads === true).map(key),
+    ).toEqual(["GET /starter-sets"]);
+  });
+
+  it("applying is a write of the same minimum, and takes the staff's reason", () => {
+    const r = route("POST", "/starter-sets/:set_id/apply");
+    expect(r).toMatchObject({ write: true, minimum: FAQ_MINIMUM.manage_starter });
+    expect(r.staffReason).toBeUndefined();
+    expect(r.bodyLimit).toBeUndefined();
+  });
+
+  it("the readiness reading is a read of whoever reads the FAQ", () => {
+    const r = route("GET", "/readiness");
+    expect(r).toMatchObject({ write: false, minimum: FAQ_MINIMUM.read });
+    expect(r.staffObserverReads).toBeUndefined();
+  });
+});
+
+describe("the starter sets and the readiness reading, what each route does", () => {
+  const entry = {
+    id: STARTER_SET,
+    name: "Bakery basics",
+    niche: "bakery",
+    language: "pt-BR",
+    description: "",
+    item_count: 2,
+    suggested: true,
+  };
+
+  it("GET /starter-sets hands the organization and the caller over, and answers the list", async () => {
+    svc.listStarterSetsForOrganization.mockResolvedValue([{ ...entry, extra: 1 }]);
+    const res = await route("GET", "/starter-sets").handle(ctx());
+    expect(svc.listStarterSetsForOrganization).toHaveBeenCalledWith(ORG, CALLER);
+    expect(res).toEqual({ status: 200, body: { sets: [entry] } });
+  });
+
+  it("POST /starter-sets/:set_id/apply applies the set of the path, with or without a body", async () => {
+    const outcome = {
+      created: 1,
+      skipped: 1,
+      lines: [
+        { position: 1, outcome: "created" as const, item_id: ITEM },
+        { position: 2, outcome: "skipped_duplicate" as const, item_id: null },
+      ],
+    };
+    svc.applyStarterSet.mockResolvedValue(outcome);
+    for (const body of [undefined, {}]) {
+      const res = await route("POST", "/starter-sets/:set_id/apply").handle(
+        ctx({ params: { set_id: STARTER_SET }, body }),
+      );
+      expect(res).toEqual({ status: 200, body: outcome });
+    }
+    expect(svc.applyStarterSet).toHaveBeenCalledWith(ORG, STARTER_SET, CALLER);
+  });
+
+  it("a body with a field, and a set id that is no UUID, are refused before the service", async () => {
+    const apply = route("POST", "/starter-sets/:set_id/apply");
+    const field = await thrown(
+      apply.handle(ctx({ params: { set_id: STARTER_SET }, body: { x: 1 } })),
+    );
+    expect(field).toBeInstanceOf(ZodError);
+    const id = await thrown(apply.handle(ctx({ params: { set_id: "not-a-uuid" }, body: {} })));
+    expect(id).toBeInstanceOf(ZodError);
+    expect(svc.applyStarterSet).not.toHaveBeenCalled();
+  });
+
+  it("a refusal of the service passes on as it is", async () => {
+    svc.applyStarterSet.mockRejectedValue(errors.notFound("Starter set", STARTER_SET));
+    const err = await thrown(
+      route("POST", "/starter-sets/:set_id/apply").handle(ctx({ params: { set_id: STARTER_SET } })),
+    );
+    expect(err).toMatchObject({ code: "NOT_FOUND" });
+  });
+
+  it("GET /readiness answers the reading the service made", async () => {
+    const reading = {
+      ready: false,
+      criteria: [
+        { key: "has_content", passed: true, value: 3, required: 1 },
+        { key: "synchronized", passed: false, value: 1, required: 0 },
+        { key: "no_high_contradiction", passed: true, value: 0, required: 0 },
+        { key: "question_set_complete", passed: false, value: 2, required: 50 },
+        { key: "evaluation_current", passed: false, value: 2, required: 0 },
+        { key: "pass_rate", passed: false, value: null, required: 80 },
+      ],
+    };
+    svc.readiness.mockResolvedValue(reading);
+    const res = await route("GET", "/readiness").handle(ctx());
+    expect(svc.readiness).toHaveBeenCalledWith(ORG, CALLER);
+    expect(res).toEqual({ status: 200, body: reading });
+  });
+
+  it("a reading of the wrong shape is a server fault", async () => {
+    svc.readiness.mockResolvedValue({ ready: true, criteria: [{ key: "other" }] });
+    const err = await thrown(route("GET", "/readiness").handle(ctx()));
+    expect(err).toMatchObject({ code: "INTERNAL" });
   });
 });
