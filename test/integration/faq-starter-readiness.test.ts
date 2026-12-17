@@ -54,6 +54,8 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
 import type * as Service from "@/modules/partners/service.js";
 
+import { clearTeam, seedMember } from "./helpers/team.js";
+
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
 const PG_USER = "bevox";
@@ -214,10 +216,9 @@ afterEach(async () => {
   await pool.query(`DELETE FROM faq_starter_set_items`);
   await pool.query(`DELETE FROM faq_starter_sets`);
   await pool.query(`DELETE FROM audit_events`);
-  await pool.query(`DELETE FROM users`);
   await pool.query(`UPDATE organizations SET partner_id = NULL`);
   await pool.query(`DELETE FROM embed_grants`);
-  await pool.query(`DELETE FROM partner_people`);
+  await clearTeam(pool);
   await pool.query(`DELETE FROM partner_credentials`);
   await pool.query(`DELETE FROM partner_origins`);
   await pool.query(`DELETE FROM partner_changes`);
@@ -267,13 +268,9 @@ async function seedOrganization(niche = " Bakery "): Promise<string> {
   return id;
 }
 
-/** The `users` row of the test login, with the role under test. */
+/** The test login's membership in the organization, with the role under test. */
 async function seedLogin(organizationId: string, role: string): Promise<void> {
-  await pool.query(
-    `INSERT INTO users (id, organization_id, name, role, status, clerk_user_id)
-     VALUES ($1,$2,'Test User',$3,'active',$4)`,
-    [newId(), organizationId, role, LOGIN_CLERK_USER],
-  );
+  await seedMember(pool, { organizationId, role, clerkUserId: LOGIN_CLERK_USER });
 }
 
 interface PartnerSetup {

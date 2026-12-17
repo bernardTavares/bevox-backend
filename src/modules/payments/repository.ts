@@ -10,6 +10,7 @@ import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
 import { cacheAside, cacheInvalidate } from "@/lib/cache.js";
+import { findMembershipByClerkUser } from "@/modules/team/repository.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 const PAYMENT_ACCOUNT_CACHE_NAMESPACE = "payment-account-by-org";
@@ -220,7 +221,7 @@ export async function insertPaymentAudit(
     paymentAccountId: string;
     action: string;
     actorType: "system" | "user";
-    actorId?: string; // P3a: actor uuid (resolvido clerk→users.id); omit → NULL (byte-idêntico aos callers system pré-P3a)
+    actorId?: string; // P3a: actor uuid (resolvido clerk→membership id); omit → NULL (byte-idêntico aos callers system pré-P3a)
     afterJson: Record<string, unknown>;
   },
   dbOrTx?: DbOrTx,
@@ -966,19 +967,19 @@ export async function insertChargeAudit(input: {
 }
 
 /**
- * Resolve users.id (uuid) a partir do clerk_user_id, org-scoped. NULL se
- * ausente. Padrão canônico do "actor audit" das ações manuais: audit_events.
- * actor_id é coluna `uuid`, mas o ator na rota é req.auth.clerk_user_id (id
- * Clerk `user_...`, NÃO uuid). Esta fn faz a ponte clerk_user_id → users.id.
+ * The membership id (uuid) of the login `clerkUserId` in `orgId`: the
+ * login's author id there. NULL when the login has no membership in the
+ * organization. Padrão canônico do "actor audit" das ações manuais:
+ * audit_events.actor_id é coluna `uuid`, mas o ator na rota é
+ * req.auth.clerk_user_id (id Clerk `user_...`, NÃO uuid). Esta fn faz a ponte
+ * clerk_user_id → membership id (`findMembershipByClerkUser`, team).
  */
-export async function getUserIdByClerkId(
+export async function getMembershipIdByClerkId(
   orgId: string,
   clerkUserId: string,
 ): Promise<string | null> {
-  const r = await getDb().execute(sql`
-    SELECT id FROM users
-    WHERE organization_id = ${orgId} AND clerk_user_id = ${clerkUserId} LIMIT 1`);
-  return (r.rows[0] as { id: string } | undefined)?.id ?? null;
+  const membership = await findMembershipByClerkUser(orgId, clerkUserId);
+  return membership?.membership_id ?? null;
 }
 
 /**

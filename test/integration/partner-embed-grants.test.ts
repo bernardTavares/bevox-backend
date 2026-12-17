@@ -31,6 +31,8 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import type * as Keys from "@/modules/partners/keys.js";
 import type * as Service from "@/modules/partners/service.js";
 
+import { clearTeam } from "./helpers/team.js";
+
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 // The author of the partner changes these tests make (recorded in its history).
 const CLI = { kind: "cli" } as const;
@@ -127,7 +129,7 @@ beforeAll(async () => {
 afterEach(async () => {
   await pool.query(`UPDATE organizations SET partner_id = NULL`);
   await pool.query(`DELETE FROM embed_grants`);
-  await pool.query(`DELETE FROM partner_people`);
+  await clearTeam(pool);
   await pool.query(`DELETE FROM partner_credentials`);
   await pool.query(`DELETE FROM partner_origins`);
   await pool.query(`DELETE FROM partner_changes`);

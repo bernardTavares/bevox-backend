@@ -352,9 +352,9 @@ export async function createManualCharge(
 
   // Padrão "actor audit" (reusado pelas demais ações manuais): audit_events.
   // actor_id é coluna `uuid`; o ator na rota é o clerk_user_id (NÃO uuid).
-  // Resolve users.id uma vez; NULL se o user não existe no DB (auditável via
+  // Resolve membership id uma vez; NULL se o user não existe no DB (auditável via
   // actor_clerk_user_id no after_json, que sobrevive mesmo sem resolução).
-  const actorUserId = await repo.getUserIdByClerkId(orgId, actor.clerkUserId);
+  const actorUserId = await repo.getMembershipIdByClerkId(orgId, actor.clerkUserId);
 
   let chargeMetadata: Record<string, unknown> | null = null;
   if (input.charge_type === "package") {
@@ -392,7 +392,7 @@ export async function createManualCharge(
     afterJson: {
       amount_total: input.amount_total.toFixed(2),
       payment_method: input.payment_method ?? null,
-      // Trilha sobrevive mesmo se a resolução clerk_user_id → users.id voltar
+      // Trilha sobrevive mesmo se a resolução clerk_user_id → membership id voltar
       // NULL (user fora do DB / clerk-only): o clerk id fica no after_json.
       actor_clerk_user_id: actor.clerkUserId,
     },
@@ -416,7 +416,7 @@ export async function createManualCharge(
  * bloquearia re-marks idempotentes.
  *
  * Padrão "actor audit" (Task 6): o ator na rota é o clerk_user_id; resolve
- * users.id (uuid) p/ audit_events.actor_id (coluna uuid); o clerk id também
+ * membership id (uuid) p/ audit_events.actor_id (coluna uuid); o clerk id também
  * vai p/ rawPayloadJson.actor_id do payment (campo informacional jsonb).
  */
 export async function markChargePaidManually(
@@ -431,7 +431,7 @@ export async function markChargePaidManually(
   if (!acct || charge.payment_account_id !== acct.id) {
     throw errors.invalidInput("charge is not a manual charge");
   }
-  const actorUserId = await repo.getUserIdByClerkId(orgId, actor.clerkUserId);
+  const actorUserId = await repo.getMembershipIdByClerkId(orgId, actor.clerkUserId);
   const paidAt = new Date(input.paid_at);
   const { buildManualPaymentDescriptor } = await import("./manual.js");
   const descriptor = buildManualPaymentDescriptor(charge, paidAt, {
@@ -506,7 +506,7 @@ export async function refundChargeManually(
   }
   // C1: id determinístico da idempotency-key (replay → mesmo id → dedupe).
   const providerRefundId = `manual:refund:${chargeId}:${idemKey}`;
-  const actorUserId = await repo.getUserIdByClerkId(orgId, actor.clerkUserId);
+  const actorUserId = await repo.getMembershipIdByClerkId(orgId, actor.clerkUserId);
   const out = await withRedisLock(`payments:manual-refund:${chargeId}`, 30, async () => {
     const priorCents = await repo.sumSucceededRefundsCents(orgId, chargeId);
     const already = await repo.getRefundByProviderId(orgId, providerRefundId);
@@ -574,7 +574,7 @@ export async function readPaymentAccountPolicy(
 /**
  * M5-P3a: seta chaves de política per-org (PATCH). Uma transação (withPaymentTx):
  * MERGE (CTE before+after) → audit com actor resolvido. Sem conta org-level →
- * notFound (404). Padrão "actor audit" (clerk→users.id; clerk id sobrevive em
+ * notFound (404). Padrão "actor audit" (clerk→membership id; clerk id sobrevive em
  * after_json mesmo se a resolução voltar NULL). Retorna a política efetiva
  * (fresh read) p/ paridade de shape com o GET.
  */
@@ -583,7 +583,7 @@ export async function setPaymentAccountPolicy(
   patch: PaymentPolicyPatch,
   actor: { clerkUserId: string },
 ): Promise<{ no_show_consumes_session: boolean; platform_fee_percent: number }> {
-  const actorUserId = await repo.getUserIdByClerkId(orgId, actor.clerkUserId);
+  const actorUserId = await repo.getMembershipIdByClerkId(orgId, actor.clerkUserId);
   const merged = await repo.withPaymentTx(async (tx) => {
     const res = await repo.updatePaymentAccountPolicy(orgId, patch, tx);
     if (!res) return null;
@@ -618,7 +618,7 @@ export async function setPaymentAccountPolicy(
  * (só pending→expired). markChargeExpired é a transição guardada org-scoped.
  *
  * Padrão "actor audit" (Tasks 6-8): o ator na rota é o clerk_user_id; resolve
- * users.id (uuid) p/ audit_events.actor_id; o clerk id sobrevive no after_json.
+ * membership id (uuid) p/ audit_events.actor_id; o clerk id sobrevive no after_json.
  */
 export async function expireChargeManually(
   orgId: string,
@@ -635,7 +635,7 @@ export async function expireChargeManually(
   if (charge.status !== "pending") {
     throw errors.invalidInput("charge not expirable", { status: charge.status });
   }
-  const actorUserId = await repo.getUserIdByClerkId(orgId, actor.clerkUserId);
+  const actorUserId = await repo.getMembershipIdByClerkId(orgId, actor.clerkUserId);
   await repo.markChargeExpired(orgId, chargeId);
   await repo.insertChargeAudit({
     organizationId: orgId,
@@ -659,7 +659,7 @@ export async function expireChargeManually(
  * conta. Audit payment_account.manual_configured: o ator na rota é o
  * clerk_user_id; vai p/ after_json.actor_clerk_user_id (insertPaymentAudit
  * hardcoda actor_id NULL — o ator de onboarding é menos crítico que o audit
- * de estado-de-dinheiro, que resolve users.id).
+ * de estado-de-dinheiro, que resolve membership id).
  */
 export async function connectManualAccount(
   orgId: string,
@@ -738,7 +738,7 @@ export async function refundCharge(
 
   const totalCents = Math.round(Number(charge.amount_total) * 100);
   const actorUserId = actor?.clerkUserId
-    ? await repo.getUserIdByClerkId(orgId, actor.clerkUserId)
+    ? await repo.getMembershipIdByClerkId(orgId, actor.clerkUserId)
     : null;
 
   const result = await withRedisLock(

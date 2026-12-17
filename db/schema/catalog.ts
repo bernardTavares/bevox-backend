@@ -2,8 +2,8 @@
  * Schema de catálogo — PRD §11 (Modelo de Dados §6).
  *
  * Professional, Service, ProfessionalService, ServicePolicy. Toda tabela
- * é tenant-scoped por `organization_id` (ADR-021). Relação
- * professional ↔ user via `professionals.user_id` (ADR SEV-H-07).
+ * é tenant-scoped por `organization_id` (ADR-021). A professional may be a
+ * person of the team: `professionals.membership_id`.
  */
 
 import {
@@ -18,7 +18,6 @@ import {
   uuid,
 } from "drizzle-orm/pg-core";
 
-import { users } from "./identity.js";
 import { memberships } from "./team.js";
 import { organizations } from "./tenancy.js";
 import {
@@ -41,10 +40,9 @@ export const professionals = pgTable(
     email: text("email"),
     phone: text("phone"),
     roleType: professionalRoleTypeEnum("role_type").notNull(),
-    // ADR SEV-H-07: vínculo opcional a um user.
-    userId: uuidFk("user_id").references(() => users.id, { onDelete: "set null" }),
-    // The professional's membership in the organization (`team.ts`), next to
-    // `user_id` until that column goes. Back to null when the membership goes.
+    // The professional's membership in the organization (`team.ts`), when the
+    // professional is a person of the team. Back to null when the membership
+    // goes.
     membershipId: uuidFk("membership_id").references(() => memberships.id, {
       onDelete: "set null",
     }),

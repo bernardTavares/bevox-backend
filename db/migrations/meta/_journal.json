@@ -267,6 +267,20 @@
       "when": 1797549819321,
       "tag": "0037_team_move_people",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1797550542428,
+      "tag": "0038_team_drop_professional_user",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1797550552104,
+      "tag": "0039_team_drop_users",
+      "breakpoints": true
     }
   ]
 }

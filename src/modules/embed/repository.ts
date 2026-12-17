@@ -1,6 +1,8 @@
 /**
  * Repository — embedded access (tables `partner_people` and `embed_grants`,
- * and the organization check of a partner). Parameterized SQL with explicit
+ * and the organization check of a partner). The person and the membership a
+ * `partner_people` row is linked to are written by the team repository
+ * (`src/modules/team/repository.ts`). Parameterized SQL with explicit
  * columns; every function takes the database or a transaction handle first.
  * No static `@db` import (flat-dist alias gate, R3).
  *
@@ -42,9 +44,30 @@ export async function findActivePartnerOrganization(
   return row ? { id: String(row.id) } : null;
 }
 
+/**
+ * The membership already linked to the person of (partner, organization,
+ * external id), or null when the partner has not sent that person yet.
+ */
+export async function findPartnerPersonMembership(
+  db: EmbedDbOrTx,
+  input: { partnerId: string; organizationId: string; externalId: string },
+): Promise<string | null> {
+  const res = await db.execute(
+    sql`SELECT membership_id
+          FROM partner_people
+         WHERE partner_id = ${input.partnerId}
+           AND organization_id = ${input.organizationId}
+           AND external_id = ${input.externalId}`,
+  );
+  const row = res.rows[0] as { membership_id: unknown } | undefined;
+  return row && row.membership_id !== null ? String(row.membership_id) : null;
+}
+
 export interface PartnerPersonInput {
   /** Used only when the person is new. */
   id: string;
+  /** The person's membership in the organization; used only when the row is new. */
+  membershipId: string;
   partnerId: string;
   organizationId: string;
   externalId: string;
@@ -55,8 +78,11 @@ export interface PartnerPersonInput {
 }
 
 /**
- * Creates the person of (partner, organization, external id), or updates its
- * name, email, role and `last_seen_at`; `first_seen_at` is kept on update.
+ * Creates the person of (partner, organization, external id), linked to
+ * `membershipId`, or updates its name, email, role and `last_seen_at`;
+ * `first_seen_at` and the membership it is linked to are kept on update. The
+ * role written here is what the partner asked last, for information: the
+ * access is the membership's (the role guard crosses it with the token).
  * Returns the person's id.
  */
 export async function upsertPartnerPerson(
@@ -67,10 +93,10 @@ export async function upsertPartnerPerson(
   const res = await db.execute(
     sql`INSERT INTO partner_people
             (id, partner_id, organization_id, external_id, name, email, role,
-             first_seen_at, last_seen_at)
+             first_seen_at, last_seen_at, membership_id)
         VALUES (${input.id}, ${input.partnerId}, ${input.organizationId}, ${input.externalId},
                 ${input.name}, ${input.email}, ${input.role}::user_role,
-                ${seenAt}::timestamptz, ${seenAt}::timestamptz)
+                ${seenAt}::timestamptz, ${seenAt}::timestamptz, ${input.membershipId})
         ON CONFLICT (partner_id, organization_id, external_id) DO UPDATE
            SET name = EXCLUDED.name,
                email = EXCLUDED.email,

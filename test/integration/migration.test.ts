@@ -34,7 +34,10 @@ const PG_PASSWORD = "bevox_test_password";
 const EXPECTED_TABLES = [
   "organizations",
   "organization_settings",
-  "users",
+  // `users` was dropped by migration 0039: its people are in these three.
+  "people",
+  "access_profiles",
+  "memberships",
   "professionals",
   "services",
   "professional_services",
@@ -6298,8 +6301,8 @@ describe("0036 team: people, access profiles and memberships", () => {
 
   // ----- partner_people.membership_id and professionals.membership_id -----
 
-  it("partner_people.membership_id is nullable, points at a membership and has its index", async () => {
-    expect((await columnsOf("partner_people")).membership_id).toEqual(nullable("uuid"));
+  it("partner_people.membership_id (required since 0038) points at a membership and has its index", async () => {
+    expect((await columnsOf("partner_people")).membership_id).toEqual(required("uuid"));
     expect(await foreignKeysOf("partner_people")).toEqual([
       { column: "membership_id", target: "memberships", on_delete: "RESTRICT" },
       { column: "organization_id", target: "organizations", on_delete: "CASCADE" },
@@ -6320,7 +6323,9 @@ describe("0036 team: people, access profiles and memberships", () => {
          VALUES (uuid_generate_v7(), $1, $2, $3, 'Ana Example', 'operator', $4)`,
         [partner, membership.organizationId, externalId, membershipId],
       );
-    await insertPerson(null, unique("ext"));
+    await expect(insertPerson(null, unique("ext"))).rejects.toMatchObject({
+      code: NOT_NULL_VIOLATION,
+    });
     await expect(insertPerson(UNKNOWN, unique("ext"))).rejects.toMatchObject({
       code: FOREIGN_KEY_VIOLATION,
     });
@@ -6330,14 +6335,13 @@ describe("0036 team: people, access profiles and memberships", () => {
     ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
   });
 
-  it("professionals.membership_id is nullable, next to user_id, and goes back to null with the membership", async () => {
+  it("professionals.membership_id is nullable (user_id is gone since 0038), and goes back to null with the membership", async () => {
     const columns = await columnsOf("professionals");
     expect(columns.membership_id).toEqual(nullable("uuid"));
-    expect(columns.user_id).toEqual(nullable("uuid"));
+    expect(columns.user_id).toBeUndefined();
     expect(await foreignKeysOf("professionals")).toEqual([
       { column: "membership_id", target: "memberships", on_delete: "SET NULL" },
       { column: "organization_id", target: "organizations", on_delete: "CASCADE" },
-      { column: "user_id", target: "users", on_delete: "SET NULL" },
     ]);
     const idx = await indexDef("professionals_membership_idx");
     expect(idx.indisunique).toBe(false);
@@ -6467,6 +6471,7 @@ describe("0037 moves users and partner people into people and memberships", () =
     await pool.query(`CREATE DATABASE ${MOVE_DB}`);
     const movePool = new pg.Pool({ connectionString: databaseUrl(MOVE_DB), max: 2 });
     const before = migrationsBefore(MOVE_TAG);
+    const through = migrationsBefore("0038_team_drop_professional_user");
     try {
       await migrate(drizzle(movePool), { migrationsFolder: before });
       const ids = (
@@ -6627,7 +6632,9 @@ describe("0037 moves users and partner people into people and memberships", () =
         [ids.audit, ids.orgA, ids.item, ids.anaA],
       );
 
-      await migrate(drizzle(movePool), { migrationsFolder: "./db/migrations" });
+      // Through 0037 only: 0038 and 0039 drop what this block reads, and their
+      // own block covers that.
+      await migrate(drizzle(movePool), { migrationsFolder: through });
 
       // The four platform profiles, as the code names them.
       const { rows: profiles } = await movePool.query(
@@ -6784,7 +6791,126 @@ describe("0037 moves users and partner people into people and memberships", () =
       expect(await snapshot()).toEqual(first);
     } finally {
       rmSync(before, { recursive: true, force: true });
+      rmSync(through, { recursive: true, force: true });
       await movePool.end();
+    }
+  });
+});
+
+describe("0038 and 0039 drop users and professionals.user_id, and require a partner's person's membership", () => {
+  const DROP_DB = "bevox_team_drop_users_test";
+
+  it("keeps the people, the memberships, the links and the authorship already stored", async () => {
+    await pool.query(`CREATE DATABASE ${DROP_DB}`);
+    const dropPool = new pg.Pool({ connectionString: databaseUrl(DROP_DB), max: 2 });
+    const before = migrationsBefore("0038_team_drop_professional_user");
+    try {
+      await migrate(drizzle(dropPool), { migrationsFolder: before });
+      const ids = (
+        await dropPool.query<
+          Record<"org" | "owner" | "partner" | "pp" | "pro" | "item" | "audit", string>
+        >(
+          `SELECT uuid_generate_v7() AS org, uuid_generate_v7() AS owner,
+                  uuid_generate_v7() AS partner, uuid_generate_v7() AS pp,
+                  uuid_generate_v7() AS pro, uuid_generate_v7() AS item,
+                  uuid_generate_v7() AS audit`,
+        )
+      ).rows[0]!;
+      await dropPool.query(
+        `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+         VALUES ($1,'Org Drop','Org Drop','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+        [ids.org],
+      );
+      // A user, a professional linked to it, a partner's person and what the
+      // user authored, as 0037 found them; 0037's statements run again to
+      // bring them into the team.
+      await dropPool.query(
+        `INSERT INTO users (id, organization_id, name, email, role, clerk_user_id)
+         VALUES ($1, $2, 'Ana Example', 'ana@example.com', 'owner', 'user_test_owner')`,
+        [ids.owner, ids.org],
+      );
+      await dropPool.query(
+        `INSERT INTO professionals (id, organization_id, name, role_type, user_id)
+         VALUES ($1, $2, 'Ana Example', 'provider_operator', $3)`,
+        [ids.pro, ids.org, ids.owner],
+      );
+      await dropPool.query(
+        `INSERT INTO partners (id, public_id, name)
+         VALUES ($1, 'ptn_' || substr(md5(random()::text), 1, 20), 'Test Partner')`,
+        [ids.partner],
+      );
+      await dropPool.query(
+        `INSERT INTO partner_people (id, partner_id, organization_id, external_id, name, role)
+         VALUES ($1, $2, $3, 'ext-1', 'Bruno Example', 'operator')`,
+        [ids.pp, ids.partner, ids.org],
+      );
+      await dropPool.query(
+        `INSERT INTO faq_items (id, organization_id, source, created_by_type, created_by_id)
+         VALUES ($1, $2, 'form', 'user', $3)`,
+        [ids.item, ids.org, ids.owner],
+      );
+      await dropPool.query(
+        `INSERT INTO audit_events (id, organization_id, entity_type, entity_id, action,
+                                   actor_type, actor_id)
+         VALUES ($1, $2, 'faq_item', $3, 'faq.item_created', 'user', $4)`,
+        [ids.audit, ids.org, ids.item, ids.owner],
+      );
+      const moveStatements = readFileSync("./db/migrations/0037_team_move_people.sql", "utf8")
+        .split("--> statement-breakpoint")
+        .map((statement) => statement.trim())
+        .filter((statement) => statement.length > 0);
+      for (const statement of moveStatements) await dropPool.query(statement);
+
+      const teamBefore = {
+        people: (await dropPool.query(`SELECT * FROM people ORDER BY id`)).rows,
+        memberships: (await dropPool.query(`SELECT * FROM memberships ORDER BY id`)).rows,
+        links: (await dropPool.query(`SELECT id, membership_id FROM partner_people ORDER BY id`))
+          .rows,
+      };
+
+      await migrate(drizzle(dropPool), { migrationsFolder: "./db/migrations" });
+
+      const { rows: tables } = await dropPool.query(
+        `SELECT table_name FROM information_schema.tables
+          WHERE table_schema = 'public' AND table_name = 'users'`,
+      );
+      expect(tables).toEqual([]);
+      const { rows: proColumns } = await dropPool.query(
+        `SELECT column_name FROM information_schema.columns
+          WHERE table_name = 'professionals' AND column_name IN ('user_id', 'membership_id')`,
+      );
+      expect(proColumns).toEqual([{ column_name: "membership_id" }]);
+      const { rows: required } = await dropPool.query(
+        `SELECT is_nullable FROM information_schema.columns
+          WHERE table_name = 'partner_people' AND column_name = 'membership_id'`,
+      );
+      expect(required).toEqual([{ is_nullable: "NO" }]);
+
+      // Nothing of the team changed; the professional keeps its membership.
+      expect({
+        people: (await dropPool.query(`SELECT * FROM people ORDER BY id`)).rows,
+        memberships: (await dropPool.query(`SELECT * FROM memberships ORDER BY id`)).rows,
+        links: (await dropPool.query(`SELECT id, membership_id FROM partner_people ORDER BY id`))
+          .rows,
+      }).toEqual(teamBefore);
+      expect(teamBefore.links.every((l) => l.membership_id !== null)).toBe(true);
+      const { rows: pros } = await dropPool.query(
+        `SELECT membership_id FROM professionals WHERE id = $1`,
+        [ids.pro],
+      );
+      expect(pros).toEqual([{ membership_id: ids.owner }]);
+
+      // The authorship already stored points at the user's membership.
+      const { rows: authors } = await dropPool.query(
+        `SELECT (SELECT created_by_id FROM faq_items WHERE id = $1) AS item,
+                (SELECT actor_id FROM audit_events WHERE id = $2) AS audit,
+                (SELECT count(*)::int FROM memberships WHERE id = $3) AS memberships`,
+        [ids.item, ids.audit, ids.owner],
+      );
+      expect(authors).toEqual([{ item: ids.owner, audit: ids.owner, memberships: 1 }]);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await dropPool.end();
     }
   });
 });

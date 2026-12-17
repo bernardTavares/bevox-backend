@@ -13,7 +13,7 @@ import { generateKeyPair, SignJWT, UnsecuredJWT } from "jose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __resetEnvCacheForTests } from "@/config/env.js";
-import type { LocalUserRow } from "@/modules/auth/repository.js";
+import type { LocalUserRow } from "@/modules/team/repository.js";
 import {
   EMBED_ACCESS_REFUSAL,
   EMBED_AUDIENCE,
@@ -26,11 +26,13 @@ import organizationActor from "@/plugins/organization-actor.js";
 import organizationScope from "@/plugins/organization-scope.js";
 
 const { findUserMock } = vi.hoisted(() => ({
-  findUserMock: vi.fn<(clerkUserId: string) => Promise<LocalUserRow | null>>(),
+  findUserMock:
+    vi.fn<(organizationId: string, clerkUserId: string) => Promise<LocalUserRow | null>>(),
 }));
 
-vi.mock("@/modules/auth/repository.js", () => ({
-  findUserByClerkUserId: (clerkUserId: string) => findUserMock(clerkUserId),
+vi.mock("@/modules/team/repository.js", () => ({
+  findLocalUser: (organizationId: string, clerkUserId: string) =>
+    findUserMock(organizationId, clerkUserId),
 }));
 
 const JWT_SECRET = "test-embed-jwt-secret-not-a-real-one-000";
@@ -261,7 +263,7 @@ describe("requireOrganizationActor — a user with a Bevox login", () => {
       auth: { clerk_user_id: "test_clerk_user", organization_id: ORG, role: "member" },
       user: LOCAL_USER,
     });
-    expect(findUserMock).toHaveBeenCalledWith("test_clerk_user");
+    expect(findUserMock).toHaveBeenCalledWith(ORG, "test_clerk_user");
   });
 
   it("through the test seam sets actor_id to null when there is no local user", async () => {

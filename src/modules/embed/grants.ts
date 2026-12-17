@@ -17,14 +17,17 @@ import { getDb } from "@/db/client.js";
 import { errors } from "@/shared/errors.js";
 import { normalizeOrigin, PARTNER_PUBLIC_ID_FORMAT } from "@/modules/partners/keys.js";
 import { getPartnerByPublicId, listOrigins } from "@/modules/partners/repository.js";
+import { findOrCreateMembership, findOrCreatePersonByEmail } from "@/modules/team/repository.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 import { signEmbedAccessToken } from "./access-token.js";
 import {
   claimEmbedGrant,
   type ClaimedEmbedGrant,
+  type EmbedDbOrTx,
   findActivePartnerOrganization,
   findEmbedRedeemContext,
+  findPartnerPersonMembership,
   insertEmbedGrant,
   upsertPartnerPerson,
 } from "./repository.js";
@@ -60,15 +63,60 @@ export function hashGrantCode(code: string): string {
 }
 
 /**
+ * The membership a grant's person is linked to (step 2 of `createGrant`).
+ */
+async function ensurePartnerPersonMembership(
+  tx: EmbedDbOrTx,
+  partnerId: string,
+  organizationId: string,
+  body: EmbedGrantRequest,
+  now: Date,
+): Promise<string> {
+  const linked = await findPartnerPersonMembership(tx, {
+    partnerId,
+    organizationId,
+    externalId: body.person.external_id,
+  });
+  if (linked !== null) return linked;
+
+  const personId = await findOrCreatePersonByEmail(tx, {
+    id: uuidv7(),
+    name: body.person.name,
+    email: body.person.email ?? null,
+    createdAt: now,
+  });
+  const membership = await findOrCreateMembership(tx, {
+    id: uuidv7(),
+    personId,
+    organizationId,
+    role: body.person.role,
+    author: { type: "partner", id: partnerId },
+    createdAt: now,
+  });
+  return membership.id;
+}
+
+/**
  * Creates a grant for the person of the request, in the partner's
  * organization:
  *  1. the organization must be linked to the partner and open to embedded
  *     access (active or suspended); otherwise the same 404 whether it does
  *     not exist, is another partner's or is disabled or deleted;
- *  2. the person is created, or updated (name, email, role, last seen);
- *  3. the grant is stored with the code's hash, the delivery, the modules and
+ *  2. the person has a membership in the organization: a person the
+ *     partner sent before keeps the membership it is linked to; a new one is
+ *     linked to the membership of the person with its e-mail (ignoring case;
+ *     the person is created when there is none, and without an e-mail it is
+ *     always a person of its own), created when that person has none there:
+ *     the platform profile of the requested role, that role, `active`,
+ *     changed by the partner. A membership already there is left exactly as
+ *     it is (profile, adjustments, role, status): the token carries what the
+ *     partner asks, and the role guard crosses it with what is stored, so the
+ *     partner can only ask for less;
+ *  3. the partner's person is created, or updated (name, email, role, last
+ *     seen); the role written there is the one asked, for information;
+ *  4. the grant is stored with the code's hash, the delivery, the modules and
  *     an expiry `EMBED_CODE_TTL_SECONDS` after `now`.
- * Steps 1 to 3 run in one transaction. Returns the code (the only time it is
+ * Steps 1 to 4 run in one transaction. Returns the code (the only time it is
  * seen) and its expiry.
  */
 export async function createGrant(
@@ -84,8 +132,17 @@ export async function createGrant(
     const organization = await findActivePartnerOrganization(tx, partner.id, body.organization_id);
     if (!organization) throw errors.notFound("Organization", body.organization_id);
 
+    const membershipId = await ensurePartnerPersonMembership(
+      tx,
+      partner.id,
+      organization.id,
+      body,
+      now,
+    );
+
     const person = await upsertPartnerPerson(tx, {
       id: uuidv7(),
+      membershipId,
       partnerId: partner.id,
       organizationId: organization.id,
       externalId: body.person.external_id,

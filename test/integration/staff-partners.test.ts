@@ -37,6 +37,8 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
 import type * as Keys from "@/modules/partners/keys.js";
 
+import { clearTeam } from "./helpers/team.js";
+
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
 const PG_USER = "bevox";
@@ -217,7 +219,7 @@ beforeAll(async () => {
 afterEach(async () => {
   await pool.query(`DELETE FROM audit_events`);
   await pool.query(`DELETE FROM embed_grants`);
-  await pool.query(`DELETE FROM partner_people`);
+  await clearTeam(pool);
   await pool.query(`DELETE FROM organization_settings`);
   await pool.query(`DELETE FROM organizations`);
   await pool.query(`DELETE FROM partner_credentials`);

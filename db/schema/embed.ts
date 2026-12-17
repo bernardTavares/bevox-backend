@@ -9,7 +9,7 @@
  *    optional email, the role they act with and when they were first and last
  *    seen. One row per partner, organization and external identifier.
  *    `membership_id` is the person's membership in the organization
- *    (`memberships`, `team.ts`); null until it is filled.
+ *    (`memberships`, `team.ts`), always present: the grant makes sure of it.
  *  - `embed_grants`: the one-time access codes a partner requests for a person:
  *    the modules the access opens, how the code is delivered (`frame`, inside
  *    a page of the partner, or `direct`, with no host page), when it expires,
@@ -50,9 +50,11 @@ export const partnerPeople = pgTable(
       .default(sql`now()`),
     // The membership of the person in the organization. A membership with a
     // partner's person cannot be deleted.
-    membershipId: uuidFk("membership_id").references(() => memberships.id, {
-      onDelete: "restrict",
-    }),
+    membershipId: uuidFk("membership_id")
+      .notNull()
+      .references(() => memberships.id, {
+        onDelete: "restrict",
+      }),
   },
   (t) => ({
     // Also serves as the index of the partner FK.

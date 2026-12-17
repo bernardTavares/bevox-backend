@@ -15,7 +15,7 @@
 import "fastify";
 import type { preHandlerHookHandler } from "fastify";
 
-import type { LocalUserRow } from "@/modules/auth/repository.js";
+import type { LocalUserRow } from "@/modules/team/repository.js";
 import type { OrgActor } from "@/plugins/organization-actor.js";
 
 declare module "fastify" {
@@ -27,14 +27,12 @@ declare module "fastify" {
       role: string;
     };
     /**
-     * Local users-table row resolved from `auth.clerk_user_id`
-     * (clerk-auth plugin). `null` when no row has been provisioned yet
-     * (webhook lag), or when the resolution query failed (fail-open).
-     * `undefined` when the route did not run `requireClerkAuth`.
-     *
-     * POC: additive metadata only — no route enforces RBAC against this
-     * field yet. Follow-up will sanitize `role` to the `user_role` enum
-     * and add `requireRole(roles)` middleware.
+     * The login's membership in the organization of its token (clerk-auth
+     * plugin): `id` is the membership's id (the login's author id there),
+     * `role` its effective role, `name` and `email` the person's. `null`
+     * when the login has no membership there, or when the read failed
+     * (fail-open). `undefined` when the route did not run the login path.
+     * The organization role guard reads the membership itself.
      */
     user?: LocalUserRow | null;
     /**

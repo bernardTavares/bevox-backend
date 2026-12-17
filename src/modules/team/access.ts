@@ -34,7 +34,7 @@ import {
   ORGANIZATION_ROLES,
   roleAtLeast,
   type OrganizationRole,
-} from "@/plugins/organization-role.js";
+} from "@/shared/organization-roles.js";
 import {
   isModuleName,
   moduleDefinition,

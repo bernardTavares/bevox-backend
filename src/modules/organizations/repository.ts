@@ -12,6 +12,7 @@ import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
 import { cacheAside, cacheInvalidate } from "@/lib/cache.js";
+import { listMemberships } from "@/modules/team/repository.js";
 import { errors } from "@/shared/errors.js";
 import { containsPattern } from "@/shared/like.js";
 
@@ -580,13 +581,21 @@ export interface UserRow {
   status: string;
 }
 
+/**
+ * The organization's people, as `GET …/users` answers them: one per
+ * membership, the oldest first. `id` is the membership's id (the author id of
+ * the person's login there), `name` and `email` the person's, `role` and
+ * `status` the membership's.
+ */
 export async function listUsers(orgId: string): Promise<UserRow[]> {
-  const res = await getDb().execute(
-    sql`SELECT id, name, email, role, status
-          FROM users WHERE organization_id = ${orgId}
-         ORDER BY created_at ASC`,
-  );
-  return res.rows as unknown as UserRow[];
+  const memberships = await listMemberships(orgId);
+  return memberships.map((m) => ({
+    id: m.membership_id,
+    name: m.name,
+    email: m.email,
+    role: m.role,
+    status: m.status,
+  }));
 }
 
 export async function getOnboarding(orgId: string): Promise<{ stage: string } | null> {

@@ -5,7 +5,7 @@
  *   POST /executions/:id/approve
  *     → runApproval → executeProposals → handleCreateRefund
  *     → refundCharge (Stripe mocked) → refund row real no DB
- *     + audit charge.refund_initiated com actor_id = approver users.id
+ *     + audit charge.refund_initiated com actor_id = the approver's membership id
  *     + approved_by_clerk_user_id no after_json
  *     + execution → done
  *
@@ -49,6 +49,8 @@ import pg from "pg";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
+
+import { seedMember } from "./helpers/team.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
@@ -226,14 +228,11 @@ describe("POST /executions/:id/approve com create-refund proposal (E2E)", () => 
       [chargeId, orgId, customerId, paymentAccountId],
     );
 
-    // Seed: user (para getUserIdByClerkId resolver o approver → actor_id)
-    // test-seam fixa clerk_user_id='test_clerk_user'
-    const approverUserId = uuidv7();
-    await pool.query(
-      `INSERT INTO users (id, organization_id, name, role, clerk_user_id)
-       VALUES ($1,$2,'Approver','owner','test_clerk_user')`,
-      [approverUserId, orgId],
-    );
+    // Seed: the approver's membership (getMembershipIdByClerkId resolves the
+    // approver → actor_id); the test seam's login is 'test_clerk_user'.
+    const approverUserId = (
+      await seedMember(pool, { organizationId: orgId, role: "owner", name: "Approver" })
+    ).membershipId;
 
     // Seed: execution em waiting_approval com proposal create-refund
     const executionId = uuidv7();

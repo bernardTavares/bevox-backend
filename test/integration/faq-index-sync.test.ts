@@ -18,7 +18,7 @@
  *
  * Callers: a Bevox login through its test seam (`x-test-clerk-organization`,
  * honored only with TEST_AUTH_BYPASS_ENABLED=true, as `test_clerk_user`,
- * whose `users` row a case inserts with the role under test), and staff
+ * whose membership a case seeds with the role under test), and staff
  * accounts that log in through the staff session route. No key or token is
  * written in this file.
  *
@@ -49,6 +49,8 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import type { KnowledgeRequest } from "@/integration/knowledge-messages.schema.js";
 import type * as IndexSync from "@/modules/faq/index-sync.js";
 import type * as IndexWorker from "@/modules/faq/index-worker.js";
+
+import { clearTeam, seedMember, setMemberRole } from "./helpers/team.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
@@ -247,7 +249,7 @@ afterEach(async () => {
   await pool.query(`DELETE FROM faq_item_versions`);
   await pool.query(`DELETE FROM faq_items`);
   await pool.query(`DELETE FROM audit_events`);
-  await pool.query(`DELETE FROM users`);
+  await clearTeam(pool);
   // Also empties the knowledge queues.
   await flushRedis();
   for (const key of ENV_KEYS) delete process.env[key];
@@ -294,15 +296,13 @@ async function seedOrganization(name = "Example Organization"): Promise<string> 
   return id;
 }
 
-/** The `users` row of the test login, with the role under test; returns its id. */
+/**
+ * The test login's membership in the organization, with the role under test;
+ * returns its id, the login's author id there.
+ */
 async function seedLogin(organizationId: string, role: string): Promise<string> {
-  const id = newId();
-  await pool.query(
-    `INSERT INTO users (id, organization_id, name, role, status, clerk_user_id)
-     VALUES ($1,$2,'Test User',$3,'active',$4)`,
-    [id, organizationId, role, LOGIN_CLERK_USER],
-  );
-  return id;
+  const member = await seedMember(pool, { organizationId, role, clerkUserId: LOGIN_CLERK_USER });
+  return member.membershipId;
 }
 
 const login = (organizationId: string) => ({ "x-test-clerk-organization": organizationId });
@@ -820,7 +820,7 @@ describe("the result of the harness", () => {
     });
 
     // A resync: a new request for the same version, the item pending again.
-    const userId = (await pool.query<{ id: string }>(`SELECT id FROM users`)).rows[0]!.id;
+    const userId = (await pool.query<{ id: string }>(`SELECT id FROM memberships`)).rows[0]!.id;
     const resynced = itemOf(await write("POST", org, `/items/${published.id}/resync`));
     expect(resynced.index).toEqual(PENDING);
     expect(resynced.revision).toBe(published.revision);
@@ -1235,7 +1235,7 @@ describe("resync of one item", () => {
     const published = await publishNew(org);
     await takeRequest();
 
-    await pool.query(`UPDATE users SET role = 'operator' WHERE id = $1`, [userId]);
+    await setMemberRole(pool, userId, "operator");
     const refused = await write("POST", org, `/items/${published.id}/resync`);
     expect(refused.statusCode, refused.body).toBe(403);
     expect(errorOf(refused)).toMatchObject({
@@ -1244,7 +1244,7 @@ describe("resync of one item", () => {
     });
     expect(await takeRequests()).toEqual([]);
 
-    await pool.query(`UPDATE users SET role = 'admin' WHERE id = $1`, [userId]);
+    await setMemberRole(pool, userId, "admin");
     const allowed = itemOf(await write("POST", org, `/items/${published.id}/resync`, {}));
     expect(allowed.index.state).toBe("pending");
     expect(allowed.revision).toBe(published.revision);

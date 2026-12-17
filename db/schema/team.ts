@@ -39,12 +39,14 @@
  *    brought from `users` keeps that row's id.
  *
  * Elsewhere, two columns point at a membership: `partner_people.membership_id`
- * (the membership of the person a partner presents; a membership with one
- * cannot be deleted) and `professionals.membership_id` (the membership of a
- * professional, back to null when the membership goes).
+ * (the membership of the person a partner presents, always there; a
+ * membership with one cannot be deleted) and `professionals.membership_id`
+ * (the membership of a professional, back to null when the membership goes).
  *
- * Nothing reads these tables yet: the people of an organization still come
- * from `users`, and the role guard still reads `users.role`.
+ * These tables replaced `users` (dropped by migration 0039): a login is the
+ * person with its `clerk_user_id`, its place in an organization is its
+ * membership there, and the id of that membership is the login's author id
+ * (`src/modules/team/repository.ts`).
  *
  * Deleting: an organization takes its memberships with it, but not its own
  * profiles; a person or a profile with a membership cannot be deleted.
