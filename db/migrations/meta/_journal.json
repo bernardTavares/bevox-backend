@@ -260,6 +260,13 @@
       "when": 1797549162795,
       "tag": "0036_team_people_memberships",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1797549819321,
+      "tag": "0037_team_move_people",
+      "breakpoints": true
     }
   ]
 }

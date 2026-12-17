@@ -22,6 +22,8 @@ import pg from "pg";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
+
 // PG16 + pg_uuidv7 empacotado (gen_uuid_v7()). uuid-ossp e pg_trgm vêm do
 // contrib padrão do Postgres, presentes nesta imagem.
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
@@ -6366,6 +6368,8 @@ describe("0036 team: people, access profiles and memberships", () => {
     await pool.query(`CREATE DATABASE ${TEAM_DB}`);
     const teamPool = new pg.Pool({ connectionString: databaseUrl(TEAM_DB), max: 2 });
     const before = migrationsBefore(TEAM_TAG);
+    // Up to 0036 only: 0037 moves the data, and its own block covers that.
+    const through = migrationsBefore("0037_team_move_people");
     try {
       await migrate(drizzle(teamPool), { migrationsFolder: before });
       const ids = (
@@ -6401,7 +6405,7 @@ describe("0036 team: people, access profiles and memberships", () => {
         [ids.person, ids.partner, ids.org],
       );
 
-      await migrate(drizzle(teamPool), { migrationsFolder: "./db/migrations" });
+      await migrate(drizzle(teamPool), { migrationsFolder: through });
 
       const { rows: pros } = await teamPool.query(
         `SELECT user_id, membership_id FROM professionals WHERE id = $1`,
@@ -6441,7 +6445,346 @@ describe("0036 team: people, access profiles and memberships", () => {
       ]);
     } finally {
       rmSync(before, { recursive: true, force: true });
+      rmSync(through, { recursive: true, force: true });
       await teamPool.end();
+    }
+  });
+});
+
+describe("0037 moves users and partner people into people and memberships", () => {
+  const MOVE_TAG = "0037_team_move_people";
+  const MOVE_DB = "bevox_team_move_people_test";
+  const MOVE_SQL = "./db/migrations/0037_team_move_people.sql";
+
+  const PROFILE_OF_ROLE: Record<string, string> = {
+    owner: PLATFORM_PROFILES.find((p) => p.key === "owner")!.id,
+    admin: PLATFORM_PROFILES.find((p) => p.key === "admin")!.id,
+    operator: PLATFORM_PROFILES.find((p) => p.key === "reception")!.id,
+    professional_viewer: PLATFORM_PROFILES.find((p) => p.key === "professional")!.id,
+  };
+
+  it("brings every user, partner's person and professional into the team, keeping the users' ids, and runs twice without a change", async () => {
+    await pool.query(`CREATE DATABASE ${MOVE_DB}`);
+    const movePool = new pg.Pool({ connectionString: databaseUrl(MOVE_DB), max: 2 });
+    const before = migrationsBefore(MOVE_TAG);
+    try {
+      await migrate(drizzle(movePool), { migrationsFolder: before });
+      const ids = (
+        await movePool.query<
+          Record<
+            | "orgA"
+            | "orgB"
+            | "anaA"
+            | "brunoA"
+            | "carlaA"
+            | "davi"
+            | "anaB"
+            | "partner"
+            | "ppSame"
+            | "ppOther"
+            | "ppNone"
+            | "ppNew"
+            | "pro"
+            | "proAlone"
+            | "item"
+            | "version"
+            | "audit",
+            string
+          >
+        >(
+          `SELECT uuid_generate_v7() AS "orgA", uuid_generate_v7() AS "orgB",
+                  uuid_generate_v7() AS "anaA", uuid_generate_v7() AS "brunoA",
+                  uuid_generate_v7() AS "carlaA", uuid_generate_v7() AS "davi",
+                  uuid_generate_v7() AS "anaB", uuid_generate_v7() AS "partner",
+                  uuid_generate_v7() AS "ppSame", uuid_generate_v7() AS "ppOther",
+                  uuid_generate_v7() AS "ppNone", uuid_generate_v7() AS "ppNew",
+                  uuid_generate_v7() AS "pro", uuid_generate_v7() AS "proAlone",
+                  uuid_generate_v7() AS "item", uuid_generate_v7() AS "version",
+                  uuid_generate_v7() AS "audit"`,
+        )
+      ).rows[0]!;
+
+      for (const org of [ids.orgA, ids.orgB]) {
+        await movePool.query(
+          `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+           VALUES ($1,'Org Move','Org Move','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+          [org],
+        );
+      }
+      // One user of each role; with and without an e-mail (a blank one counts
+      // as none); one disabled; the same e-mail, in another case, in the
+      // second organization, created later.
+      const users: Array<[string, string, string, string | null, string, string, string, string]> =
+        [
+          [
+            ids.anaA,
+            ids.orgA,
+            "Ana Example",
+            "ana@example.com",
+            "owner",
+            "active",
+            "user_test_ana_a",
+            "2026-01-01T10:00:00Z",
+          ],
+          [
+            ids.brunoA,
+            ids.orgA,
+            "Bruno Example",
+            null,
+            "admin",
+            "active",
+            "user_test_bruno",
+            "2026-01-02T10:00:00Z",
+          ],
+          [
+            ids.carlaA,
+            ids.orgA,
+            "Carla Example",
+            "carla@example.com",
+            "operator",
+            "disabled",
+            "user_test_carla",
+            "2026-01-03T10:00:00Z",
+          ],
+          [
+            ids.davi,
+            ids.orgA,
+            "Davi Example",
+            "   ",
+            "professional_viewer",
+            "invited",
+            "user_test_davi",
+            "2026-01-04T10:00:00Z",
+          ],
+          [
+            ids.anaB,
+            ids.orgB,
+            "Ana B. Example",
+            "ANA@example.com",
+            "professional_viewer",
+            "active",
+            "user_test_ana_b",
+            "2026-02-01T10:00:00Z",
+          ],
+        ];
+      for (const [id, org, name, email, role, status, clerk, createdAt] of users) {
+        await movePool.query(
+          `INSERT INTO users (id, organization_id, name, email, role, status, clerk_user_id,
+                              created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [id, org, name, email, role, status, clerk, createdAt],
+        );
+      }
+
+      await movePool.query(
+        `INSERT INTO partners (id, public_id, name)
+         VALUES ($1, 'ptn_' || substr(md5(random()::text), 1, 20), 'Test Partner')`,
+        [ids.partner],
+      );
+      // The same e-mail as a user of the same organization; the e-mail of a
+      // user of another organization; no e-mail; an e-mail no user has.
+      const partnerPeople: Array<[string, string, string, string, string | null, string]> = [
+        [ids.ppSame, ids.orgA, "ext-same", "Carla P. Example", " Carla@Example.com", "admin"],
+        [ids.ppOther, ids.orgB, "ext-other", "Carla Example", "carla@example.com", "operator"],
+        [ids.ppNone, ids.orgA, "ext-none", "Eva Example", null, "professional_viewer"],
+        [ids.ppNew, ids.orgB, "ext-new", "Fabio Example", "fabio@example.com", "admin"],
+      ];
+      for (const [id, org, externalId, name, email, role] of partnerPeople) {
+        await movePool.query(
+          `INSERT INTO partner_people (id, partner_id, organization_id, external_id, name, email,
+                                       role, first_seen_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, '2026-03-01T10:00:00Z')`,
+          [id, ids.partner, org, externalId, name, email, role],
+        );
+      }
+
+      await movePool.query(
+        `INSERT INTO professionals (id, organization_id, name, role_type, user_id)
+         VALUES ($1, $2, 'Ana Example', 'provider_operator', $3),
+                ($4, $2, 'Gil Example', 'provider', NULL)`,
+        [ids.pro, ids.orgA, ids.anaA, ids.proAlone],
+      );
+
+      // Authorship already stored: a FAQ item and version by Bruno, an audit
+      // event by Ana.
+      await movePool.query(
+        `INSERT INTO faq_items (id, organization_id, source, created_by_type, created_by_id)
+         VALUES ($1, $2, 'form', 'user', $3)`,
+        [ids.item, ids.orgA, ids.brunoA],
+      );
+      await movePool.query(
+        `INSERT INTO faq_item_versions
+           (id, item_id, organization_id, number, state, question, question_key, answer,
+            created_by_type, created_by_id)
+         VALUES ($1, $2, $3, 1, 'draft', 'What are your opening hours?',
+                 'what are your opening hours?', 'From 9 to 18.', 'user', $4)`,
+        [ids.version, ids.item, ids.orgA, ids.brunoA],
+      );
+      await movePool.query(
+        `INSERT INTO audit_events (id, organization_id, entity_type, entity_id, action,
+                                   actor_type, actor_id)
+         VALUES ($1, $2, 'faq_item', $3, 'faq.item_created', 'user', $4)`,
+        [ids.audit, ids.orgA, ids.item, ids.anaA],
+      );
+
+      await migrate(drizzle(movePool), { migrationsFolder: "./db/migrations" });
+
+      // The four platform profiles, as the code names them.
+      const { rows: profiles } = await movePool.query(
+        `SELECT id, key, name, role, modules, organization_id FROM access_profiles ORDER BY key`,
+      );
+      expect(profiles).toEqual(
+        [...PLATFORM_PROFILES]
+          .sort((a, b) => a.key.localeCompare(b.key))
+          .map((p) => ({
+            id: p.id,
+            key: p.key,
+            name: p.name,
+            role: p.role,
+            modules: p.modules,
+            organization_id: null,
+          })),
+      );
+
+      // One person per e-mail (Ana's two users are one person, named after
+      // the earliest; Carla is one person for a user and two partner rows;
+      // Fabio comes from a partner row) and one per user or partner row
+      // without one.
+      const { rows: people } = await movePool.query<{
+        id: string;
+        name: string;
+        email: string | null;
+        clerk_user_id: string | null;
+      }>(`SELECT id, name, email, clerk_user_id FROM people ORDER BY name`);
+      expect(
+        people.map(({ name, email, clerk_user_id }) => ({ name, email, clerk_user_id })),
+      ).toEqual([
+        { name: "Ana Example", email: "ana@example.com", clerk_user_id: "user_test_ana_a" },
+        { name: "Bruno Example", email: null, clerk_user_id: "user_test_bruno" },
+        { name: "Carla Example", email: "carla@example.com", clerk_user_id: "user_test_carla" },
+        { name: "Davi Example", email: null, clerk_user_id: "user_test_davi" },
+        { name: "Eva Example", email: null, clerk_user_id: null },
+        { name: "Fabio Example", email: "fabio@example.com", clerk_user_id: null },
+      ]);
+      const personNamed = (name: string) => people.find((p) => p.name === name)!.id;
+
+      // Each user is a membership with the user's id.
+      const { rows: memberships } = await movePool.query<{
+        id: string;
+        person_id: string;
+        organization_id: string;
+        profile_id: string;
+        role: string;
+        status: string;
+        adjustments: unknown;
+      }>(
+        `SELECT id, person_id, organization_id, profile_id, role, status, adjustments
+           FROM memberships`,
+      );
+      const membership = (id: string) => memberships.find((m) => m.id === id);
+      for (const [id, org, name, , role, status] of users) {
+        const person = name === "Ana B. Example" ? personNamed("Ana Example") : personNamed(name);
+        expect(membership(id), name).toEqual({
+          id,
+          person_id: person,
+          organization_id: org,
+          profile_id: PROFILE_OF_ROLE[role],
+          role,
+          status,
+          adjustments: {},
+        });
+      }
+
+      // The partner's people.
+      const { rows: links } = await movePool.query<{ id: string; membership_id: string | null }>(
+        `SELECT id, membership_id FROM partner_people`,
+      );
+      const linkOf = (id: string) => links.find((l) => l.id === id)!.membership_id;
+      // Same e-mail and organization as Carla's user: Carla's membership,
+      // which keeps its role and status.
+      expect(linkOf(ids.ppSame)).toBe(ids.carlaA);
+      // Carla's e-mail in another organization: a new membership of Carla's
+      // person there, with the row's role.
+      const other = membership(linkOf(ids.ppOther)!);
+      expect(other).toMatchObject({
+        person_id: personNamed("Carla Example"),
+        organization_id: ids.orgB,
+        profile_id: PROFILE_OF_ROLE.operator,
+        role: "operator",
+        status: "active",
+        adjustments: {},
+      });
+      expect(users.map((u) => u[0])).not.toContain(other!.id);
+      // No e-mail: a person and a membership of its own.
+      expect(membership(linkOf(ids.ppNone)!)).toMatchObject({
+        person_id: personNamed("Eva Example"),
+        organization_id: ids.orgA,
+        profile_id: PROFILE_OF_ROLE.professional_viewer,
+        role: "professional_viewer",
+        status: "active",
+      });
+      expect(membership(linkOf(ids.ppNew)!)).toMatchObject({
+        person_id: personNamed("Fabio Example"),
+        organization_id: ids.orgB,
+        profile_id: PROFILE_OF_ROLE.admin,
+        role: "admin",
+        status: "active",
+      });
+      // Five from users and three from partner rows.
+      expect(memberships).toHaveLength(8);
+
+      // The professional linked to Ana's user is linked to her membership.
+      const { rows: pros } = await movePool.query(
+        `SELECT id, user_id, membership_id FROM professionals ORDER BY name`,
+      );
+      expect(pros).toEqual([
+        { id: ids.pro, user_id: ids.anaA, membership_id: ids.anaA },
+        { id: ids.proAlone, user_id: null, membership_id: null },
+      ]);
+
+      // The authorship already stored points at a membership, unchanged.
+      const { rows: authors } = await movePool.query(
+        `SELECT (SELECT created_by_id FROM faq_items WHERE id = $1) AS item,
+                (SELECT created_by_id FROM faq_item_versions WHERE id = $2) AS version,
+                (SELECT actor_id FROM audit_events WHERE id = $3) AS audit`,
+        [ids.item, ids.version, ids.audit],
+      );
+      expect(authors).toEqual([{ item: ids.brunoA, version: ids.brunoA, audit: ids.anaA }]);
+      for (const author of [ids.brunoA, ids.anaA]) {
+        expect(membership(author), author).toBeDefined();
+      }
+
+      // users is still there, as it was.
+      const { rows: userCount } = await movePool.query(`SELECT count(*)::int AS n FROM users`);
+      expect(userCount).toEqual([{ n: 5 }]);
+
+      // Running the migration's statements a second time changes nothing.
+      const snapshot = async () => ({
+        people: (await movePool.query(`SELECT * FROM people ORDER BY id`)).rows,
+        profiles: (await movePool.query(`SELECT * FROM access_profiles ORDER BY id`)).rows,
+        memberships: (await movePool.query(`SELECT * FROM memberships ORDER BY id`)).rows,
+        partnerPeople: (
+          await movePool.query(`SELECT id, membership_id FROM partner_people ORDER BY id`)
+        ).rows,
+        professionals: (
+          await movePool.query(
+            `SELECT id, membership_id, updated_at FROM professionals ORDER BY id`,
+          )
+        ).rows,
+      });
+      const first = await snapshot();
+      const statements = readFileSync(MOVE_SQL, "utf8")
+        .split("--> statement-breakpoint")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      expect(statements.length).toBeGreaterThan(1);
+      for (const statement of statements) {
+        await movePool.query(statement);
+      }
+      expect(await snapshot()).toEqual(first);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await movePool.end();
     }
   });
 });
