@@ -205,6 +205,30 @@
  * content too: the explanation and the fix of a finding and the text of a
  * message are written by its people, or by the model about its items, never
  * a customer's message.
+ *
+ *  - `faq_starter_sets`: the starter sets, lists of ready questions and
+ *    answers for a kind of business (`niche`, free text, as an
+ *    organization's) in one language (`language`, a language tag the
+ *    application checks), which an organization can copy into its FAQ.
+ *    They belong to the platform, not to an organization: no
+ *    `organization_id`. Each has a name, a description (empty by default),
+ *    whether it is offered (`active`, true by default; a set is never
+ *    deleted, it is turned off), its revision (starts at 1 and goes up by
+ *    one on every write, the concurrency token, as `faq_items.revision`),
+ *    and which staff account created it and last changed it
+ *    (`*_by_staff_id`, as `alert_rule_changes.actor_staff_id`).
+ *  - `faq_starter_set_items`: the questions of a set, in order (`position`,
+ *    from 1, unique in the set). Each holds what a version holds, with the
+ *    same limits: the question and its normalized key (`question_key`,
+ *    unique in the set), the answer, an optional category, keywords and
+ *    whether the content is sensitive. An item goes with its set.
+ *  - `faq_starter_set_changes`: the log of the sets, as `alert_rule_changes`
+ *    is for the alert rules: who created (`created`) or changed (`updated`)
+ *    a set, when, why, and the set's fields with its items before (null on
+ *    a creation) and after.
+ *
+ * The three hold platform content written by Bevox's staff, never an
+ * organization's or a customer's data.
  */
 
 import { sql } from "drizzle-orm";
@@ -1093,6 +1117,115 @@ export const faqAuditMessages = pgTable(
   }),
 );
 
+export const faqStarterSets = pgTable(
+  "faq_starter_sets",
+  {
+    id: uuidv7PrimaryKey(),
+    name: text("name").notNull(),
+    // Free text, as an organization's niche.
+    niche: text("niche").notNull(),
+    // A language tag, checked by the application.
+    language: text("language").notNull(),
+    description: text("description").notNull().default(""),
+    // Whether the set is offered; a set is turned off, never deleted.
+    active: boolean("active").notNull().default(true),
+    // Goes up by one on every write to the set: the concurrency token.
+    revision: integer("revision").notNull().default(1),
+    createdByStaffId: text("created_by_staff_id").notNull(),
+    updatedByStaffId: text("updated_by_staff_id").notNull(),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => ({
+    nameCk: check("faq_starter_sets_name_check", sql`char_length(${t.name}) BETWEEN 1 AND 120`),
+    nicheCk: check("faq_starter_sets_niche_check", sql`char_length(${t.niche}) BETWEEN 1 AND 120`),
+    descriptionCk: check(
+      "faq_starter_sets_description_check",
+      sql`char_length(${t.description}) <= 1000`,
+    ),
+    revisionCk: check("faq_starter_sets_revision_check", sql`${t.revision} >= 1`),
+    // The list: the offered sets (or not) by name.
+    activeNameIdx: index("faq_starter_sets_active_name_idx").on(t.active, t.name),
+  }),
+);
+
+export const faqStarterSetItems = pgTable(
+  "faq_starter_set_items",
+  {
+    id: uuidv7PrimaryKey(),
+    setId: uuidFk("set_id")
+      .notNull()
+      .references(() => faqStarterSets.id, { onDelete: "cascade" }),
+    // From 1, in the set's order.
+    position: integer("position").notNull(),
+    question: text("question").notNull(),
+    // The question trimmed, inner whitespace collapsed, lower-cased.
+    questionKey: text("question_key").notNull(),
+    answer: text("answer"),
+    category: text("category"),
+    keywords: text("keywords")
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    sensitive: boolean("sensitive").notNull().default(false),
+  },
+  (t) => ({
+    positionCk: check("faq_starter_set_items_position_check", sql`${t.position} >= 1`),
+    questionCk: check(
+      "faq_starter_set_items_question_check",
+      sql`char_length(${t.question}) BETWEEN 1 AND 500`,
+    ),
+    answerCk: check(
+      "faq_starter_set_items_answer_check",
+      sql`${t.answer} IS NULL OR char_length(${t.answer}) BETWEEN 1 AND 4000`,
+    ),
+    categoryCk: check(
+      "faq_starter_set_items_category_check",
+      sql`${t.category} IS NULL OR char_length(${t.category}) BETWEEN 1 AND 80`,
+    ),
+    keywordsCk: check(
+      "faq_starter_set_items_keywords_check",
+      sql`cardinality(${t.keywords}) <= 20`,
+    ),
+    // Also serves as the index of the set FK.
+    positionUniq: uniqueIndex("faq_starter_set_items_set_position_uniq").on(t.setId, t.position),
+    questionKeyUniq: uniqueIndex("faq_starter_set_items_set_question_key_uniq").on(
+      t.setId,
+      t.questionKey,
+    ),
+  }),
+);
+
+export const faqStarterSetChanges = pgTable(
+  "faq_starter_set_changes",
+  {
+    id: uuidv7PrimaryKey(),
+    setId: uuidFk("set_id")
+      .notNull()
+      .references(() => faqStarterSets.id),
+    // created | updated
+    action: text("action").notNull(),
+    actorStaffId: text("actor_staff_id").notNull(),
+    reason: text("reason").notNull(),
+    // The set's fields and its items; null on a creation.
+    beforeJson: jsonb("before_json"),
+    afterJson: jsonb("after_json").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => ({
+    actionCk: check(
+      "faq_starter_set_changes_action_check",
+      sql`${t.action} IN ('created','updated')`,
+    ),
+    // A creation has nothing before; an edit has what was there.
+    beforeCk: check(
+      "faq_starter_set_changes_before_check",
+      sql`(${t.action} = 'created') = (${t.beforeJson} IS NULL)`,
+    ),
+    setIdx: index("faq_starter_set_changes_set_created_idx").on(t.setId, t.createdAt),
+  }),
+);
+
 export type FaqItem = typeof faqItems.$inferSelect;
 export type NewFaqItem = typeof faqItems.$inferInsert;
 export type FaqItemVersion = typeof faqItemVersions.$inferSelect;
@@ -1115,3 +1248,9 @@ export type FaqAuditFinding = typeof faqAuditFindings.$inferSelect;
 export type NewFaqAuditFinding = typeof faqAuditFindings.$inferInsert;
 export type FaqAuditMessage = typeof faqAuditMessages.$inferSelect;
 export type NewFaqAuditMessage = typeof faqAuditMessages.$inferInsert;
+export type FaqStarterSet = typeof faqStarterSets.$inferSelect;
+export type NewFaqStarterSet = typeof faqStarterSets.$inferInsert;
+export type FaqStarterSetItem = typeof faqStarterSetItems.$inferSelect;
+export type NewFaqStarterSetItem = typeof faqStarterSetItems.$inferInsert;
+export type FaqStarterSetChange = typeof faqStarterSetChanges.$inferSelect;
+export type NewFaqStarterSetChange = typeof faqStarterSetChanges.$inferInsert;

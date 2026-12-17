@@ -1626,6 +1626,207 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/staff/faq-starter-sets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the FAQ starter sets (paginated)
+         * @description The starter sets of the platform, by name, each with how many items it
+         *     has and without the items. Any staff role.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Without it, offered and turned off. */
+                    active?: "true" | "false";
+                    /** @description The exact niche, compared trimmed and ignoring case. */
+                    niche?: string;
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of starter sets */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffFaqStarterSetPage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        /**
+         * Create a FAQ starter set (bevox_admin)
+         * @description Creates a starter set with its items. The set, its items and one
+         *     `created` row of the set's change log (who, the reason, the set and
+         *     its items after) are written in one transaction; nothing is written
+         *     when the body is refused. This route takes a body of up to 4 MiB.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffFaqStarterSetCreateRequest"];
+                };
+            };
+            responses: {
+                /** @description The set as it was created, with its items */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffFaqStarterSet"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                /** @description The body is over this route's limit of 4 MiB (`INVALID_INPUT`); nothing is written */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/faq-starter-sets/{set_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Not a UUID is 400. */
+                set_id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Read one FAQ starter set
+         * @description The set with its items, by position. Any staff role.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description Not a UUID is 400. */
+                    set_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The set with its items */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffFaqStarterSet"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Change a FAQ starter set (bevox_admin)
+         * @description Changes the fields sent; `items` replaces the whole list. The set
+         *     (its revision goes up by one), its items and one `updated` row of the
+         *     set's change log (who, the reason, the set and its items before and
+         *     after) are written in one transaction. A request that changes nothing
+         *     writes nothing. There is no deletion: `active: false` turns a set
+         *     off. This route takes a body of up to 4 MiB.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description Not a UUID is 400. */
+                    set_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StaffFaqStarterSetUpdateRequest"];
+                };
+            };
+            responses: {
+                /** @description The set as it is now, with its items */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StaffFaqStarterSet"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                /**
+                 * @description FAQ_VERSION_CONFLICT: `base_revision` is not the set's revision
+                 *     (`details.current_revision`); nothing is written
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The body is over this route's limit of 4 MiB (`INVALID_INPUT`); nothing is written */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        trace?: never;
+    };
     "/api/v1/staff/organizations": {
         parameters: {
             query?: never;
@@ -14040,6 +14241,111 @@ export interface components {
         StaffReasonRequest: {
             /** @description Why. Trimmed; blank is refused. Recorded with the change. */
             reason: string;
+        };
+        /** @description One question of a starter set, as an organization would copy it. */
+        StaffFaqStarterSetItem: {
+            /** @description From 1, in the set's order. */
+            position: number;
+            question: string;
+            answer: string | null;
+            category: string | null;
+            keywords: string[];
+            sensitive: boolean;
+        };
+        /**
+         * @description A starter set of the FAQ without its items: a list of ready questions
+         *     and answers for a kind of business, kept by Bevox's staff. It belongs
+         *     to the platform, not to an organization.
+         */
+        StaffFaqStarterSetSummary: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** @description The kind of business, free text, as an organization's niche. */
+            niche: string;
+            /** @description A language tag, such as `pt-BR`. */
+            language: string;
+            /** @description Empty when there is none. */
+            description: string;
+            /** @description Whether the set is offered. A set is turned off, never deleted. */
+            active: boolean;
+            /** @description Goes up by one on every change; a change sends it back as `base_revision`. */
+            revision: number;
+            item_count: number;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @description A starter set of the FAQ with its items, by position. */
+        StaffFaqStarterSet: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            niche: string;
+            language: string;
+            description: string;
+            active: boolean;
+            revision: number;
+            item_count: number;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** @description By position. */
+            items: components["schemas"]["StaffFaqStarterSetItem"][];
+        };
+        StaffFaqStarterSetPage: {
+            /** @description By name. */
+            data: components["schemas"]["StaffFaqStarterSetSummary"][];
+            pagination: components["schemas"]["StaffPagination"];
+        };
+        /**
+         * @description A new starter set, with the staff member's reason. Texts are trimmed
+         *     before they are measured and stored. Each item is judged as one
+         *     creation of a FAQ item (`FaqItemCreate`) and keeps the order given
+         *     (`position` 1, 2, 3...). The whole request is refused (400
+         *     `INVALID_INPUT`) for more items than the import's limit (500 by
+         *     default; `details.limit`), for an item that does not fit
+         *     (`details.rejected`, with the position and the rule of each), and
+         *     for a question repeated in the set, compared trimmed, with inner
+         *     spaces collapsed and ignoring case (`details.repeated_positions`, the
+         *     positions of each repeated question). No refusal carries a text.
+         */
+        StaffFaqStarterSetCreateRequest: {
+            /** @description Why. Trimmed; blank is refused. Recorded in the set's change log. */
+            reason: string;
+            name: string;
+            niche: string;
+            /** @description A well-formed language tag, such as `pt-BR`, checked as an organization's locale. */
+            language: string;
+            /** @description Empty when left out. */
+            description?: string;
+            /** @description True when left out. */
+            active?: boolean;
+            /** @description The questions, in order; may be empty. */
+            items: components["schemas"]["FaqItemCreate"][];
+        };
+        /**
+         * @description A change to a starter set: the reason, the revision the caller read
+         *     and at least one field. `items` replaces the whole list, judged as in
+         *     a creation. Fields with the values the set already has are no change:
+         *     a request that changes nothing writes nothing and answers the set as
+         *     it is, with its revision.
+         */
+        StaffFaqStarterSetUpdateRequest: {
+            /** @description Why. Trimmed; blank is refused. Recorded in the set's change log. */
+            reason: string;
+            base_revision: number;
+            name?: string;
+            niche?: string;
+            /** @description A well-formed language tag, such as `pt-BR`. */
+            language?: string;
+            description?: string;
+            /** @description `false` turns the set off: there is no deletion. */
+            active?: boolean;
+            /** @description The whole new list of questions, in order; may be empty. */
+            items?: components["schemas"]["FaqItemCreate"][];
         };
         /** @description The partner an organization belongs to. */
         StaffOrganizationPartner: {

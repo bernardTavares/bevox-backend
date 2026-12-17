@@ -5231,3 +5231,489 @@ describe("0034 FAQ auditor: reports, findings, the conversation and what a versi
     }
   });
 });
+
+describe("0035 FAQ starter sets: the sets of the platform, their items and their log", () => {
+  const STARTER_TAG = "0035_faq_starter_sets";
+  const STARTER_DB = "bevox_faq_starter_sets_test";
+  const CHECK_VIOLATION = "23514";
+  const NOT_NULL_VIOLATION = "23502";
+  const FOREIGN_KEY_VIOLATION = "23503";
+  const UNIQUE_VIOLATION = "23505";
+  const TIMESTAMP = "timestamp with time zone";
+  const STAFF = "01890a5d-ac96-774b-bcce-b302099a0000";
+
+  type Column = { type: string; nullable: boolean; fallback: string | null };
+  const nullable = (type: string): Column => ({ type, nullable: true, fallback: null });
+  const required = (type: string, fallback: string | null = null): Column => ({
+    type,
+    nullable: false,
+    fallback,
+  });
+
+  async function columnsOf(table: string): Promise<Record<string, Column>> {
+    const { rows } = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT column_name, data_type, is_nullable, column_default
+         FROM information_schema.columns
+        WHERE table_name = $1`,
+      [table],
+    );
+    return Object.fromEntries(
+      rows.map((r) => [
+        r.column_name,
+        { type: r.data_type, nullable: r.is_nullable === "YES", fallback: r.column_default },
+      ]),
+    );
+  }
+
+  async function foreignKeysOf(table: string) {
+    const { rows } = await pool.query<{ column: string; target: string; on_delete: string }>(
+      `SELECT kcu.column_name AS column, ccu.table_name AS target, rc.delete_rule AS on_delete
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name
+         JOIN information_schema.constraint_column_usage ccu
+           ON ccu.constraint_name = tc.constraint_name
+         JOIN information_schema.referential_constraints rc
+           ON rc.constraint_name = tc.constraint_name
+        WHERE tc.table_name = $1 AND tc.constraint_type = 'FOREIGN KEY'
+        ORDER BY kcu.column_name`,
+      [table],
+    );
+    return rows;
+  }
+
+  async function indexDef(name: string) {
+    const { rows } = await pool.query<{ indexdef: string; indisunique: boolean }>(
+      `SELECT i.indexdef, x.indisunique
+         FROM pg_indexes i
+         JOIN pg_class c ON c.relname = i.indexname
+         JOIN pg_index x ON x.indexrelid = c.oid
+        WHERE i.indexname = $1`,
+      [name],
+    );
+    expect(rows, `index ${name}`).toHaveLength(1);
+    return rows[0]!;
+  }
+
+  async function indexNamesOf(table: string): Promise<string[]> {
+    const { rows } = await pool.query<{ indexname: string }>(
+      `SELECT indexname FROM pg_indexes WHERE tablename = $1`,
+      [table],
+    );
+    return rows.map((r) => r.indexname).sort();
+  }
+
+  async function checksOf(table: string): Promise<string[]> {
+    const { rows } = await pool.query<{ conname: string }>(
+      `SELECT c.conname
+         FROM pg_constraint c
+         JOIN pg_class t ON t.oid = c.conrelid
+        WHERE t.relname = $1 AND c.contype = 'c'`,
+      [table],
+    );
+    return rows.map((r) => r.conname).sort();
+  }
+
+  interface SetFields {
+    name?: string | null;
+    niche?: string | null;
+    language?: string | null;
+    description?: string | null;
+    revision?: number | null;
+    createdBy?: string | null;
+  }
+
+  /** A set of an invented bakery; a field set to null is left null on purpose. */
+  async function newSet(fields: SetFields = {}): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_starter_sets
+         (id, name, niche, language, description, revision, created_by_staff_id,
+          updated_by_staff_id)
+       VALUES (uuid_generate_v7(), $1, $2, $3, COALESCE($4, ''), COALESCE($5, 1), $6, $7)
+       RETURNING id`,
+      [
+        fields.name === undefined ? "Bakery basics" : fields.name,
+        fields.niche === undefined ? "bakery" : fields.niche,
+        fields.language === undefined ? "pt-BR" : fields.language,
+        fields.description ?? null,
+        fields.revision ?? null,
+        fields.createdBy === undefined ? STAFF : fields.createdBy,
+        STAFF,
+      ],
+    );
+    return rows[0]!.id;
+  }
+
+  interface ItemFields {
+    position?: number | null;
+    question?: string | null;
+    questionKey?: string | null;
+    answer?: string | null;
+    category?: string | null;
+    keywords?: string[];
+  }
+
+  async function newSetItem(setId: string, fields: ItemFields = {}): Promise<void> {
+    const question = fields.question === undefined ? "Do you open on Sundays?" : fields.question;
+    await pool.query(
+      `INSERT INTO faq_starter_set_items
+         (id, set_id, position, question, question_key, answer, category, keywords)
+       VALUES (uuid_generate_v7(), $1, $2, $3, $4, $5, $6, COALESCE($7, '{}'::text[]))`,
+      [
+        setId,
+        fields.position === undefined ? 1 : fields.position,
+        question,
+        fields.questionKey === undefined ? (question?.toLowerCase() ?? null) : fields.questionKey,
+        fields.answer ?? null,
+        fields.category ?? null,
+        fields.keywords ?? null,
+      ],
+    );
+  }
+
+  async function newChange(
+    setId: string,
+    action: string,
+    before: unknown,
+    after: unknown = { name: "Bakery basics", items: [] },
+  ): Promise<void> {
+    await pool.query(
+      `INSERT INTO faq_starter_set_changes
+         (id, set_id, action, actor_staff_id, reason, before_json, after_json)
+       VALUES (uuid_generate_v7(), $1, $2, $3, 'A reason', $4::jsonb, $5::jsonb)`,
+      [
+        setId,
+        action,
+        STAFF,
+        before === null ? null : JSON.stringify(before),
+        after === null ? null : JSON.stringify(after),
+      ],
+    );
+  }
+
+  it("creates the three tables", async () => {
+    const { rows } = await pool.query<{ table_name: string }>(
+      `SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name LIKE 'faq_starter_set%'
+        ORDER BY table_name`,
+    );
+    expect(rows.map((r) => r.table_name)).toEqual([
+      "faq_starter_set_changes",
+      "faq_starter_set_items",
+      "faq_starter_sets",
+    ]);
+  });
+
+  // ----- faq_starter_sets -----
+
+  it("faq_starter_sets has its columns, offered and empty by default, and no organization", async () => {
+    expect(await columnsOf("faq_starter_sets")).toEqual({
+      id: required("uuid"),
+      name: required("text"),
+      niche: required("text"),
+      language: required("text"),
+      description: required("text", "''::text"),
+      active: required("boolean", "true"),
+      revision: required("integer", "1"),
+      created_by_staff_id: required("text"),
+      updated_by_staff_id: required("text"),
+      created_at: required(TIMESTAMP, "now()"),
+      updated_at: required(TIMESTAMP, "now()"),
+    });
+    expect(await foreignKeysOf("faq_starter_sets")).toEqual([]);
+  });
+
+  it("a new set is offered, at revision 1, with an empty description", async () => {
+    const id = await newSet();
+    const { rows } = await pool.query(
+      `SELECT active, revision, description FROM faq_starter_sets WHERE id = $1`,
+      [id],
+    );
+    expect(rows).toEqual([{ active: true, revision: 1, description: "" }]);
+  });
+
+  it("a set needs its name, niche, language and who created it", async () => {
+    for (const fields of [
+      { name: null },
+      { niche: null },
+      { language: null },
+      { createdBy: null },
+    ] as SetFields[]) {
+      await expect(newSet(fields), JSON.stringify(fields)).rejects.toMatchObject({
+        code: NOT_NULL_VIOLATION,
+      });
+    }
+  });
+
+  it("the name and the niche have 1 to 120 characters, the description at most 1000, the revision at least 1", async () => {
+    expect(await checksOf("faq_starter_sets")).toEqual([
+      "faq_starter_sets_description_check",
+      "faq_starter_sets_name_check",
+      "faq_starter_sets_niche_check",
+      "faq_starter_sets_revision_check",
+    ]);
+    const broken: Array<[SetFields, string]> = [
+      [{ name: "" }, "faq_starter_sets_name_check"],
+      [{ name: "n".repeat(121) }, "faq_starter_sets_name_check"],
+      [{ niche: "" }, "faq_starter_sets_niche_check"],
+      [{ niche: "b".repeat(121) }, "faq_starter_sets_niche_check"],
+      [{ description: "d".repeat(1001) }, "faq_starter_sets_description_check"],
+      [{ revision: 0 }, "faq_starter_sets_revision_check"],
+    ];
+    for (const [fields, constraint] of broken) {
+      await expect(newSet(fields), JSON.stringify(fields).slice(0, 60)).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint,
+      });
+    }
+    await newSet({ name: "n".repeat(120), niche: "b".repeat(120), description: "d".repeat(1000) });
+  });
+
+  it("faq_starter_sets has the index of the list: active, then name", async () => {
+    const list = await indexDef("faq_starter_sets_active_name_idx");
+    expect(list.indisunique).toBe(false);
+    expect(list.indexdef).toMatch(/\(active, name\)/);
+    expect(await indexNamesOf("faq_starter_sets")).toEqual([
+      "faq_starter_sets_active_name_idx",
+      "faq_starter_sets_pkey",
+    ]);
+  });
+
+  // ----- faq_starter_set_items -----
+
+  it("faq_starter_set_items has its columns", async () => {
+    expect(await columnsOf("faq_starter_set_items")).toEqual({
+      id: required("uuid"),
+      set_id: required("uuid"),
+      position: required("integer"),
+      question: required("text"),
+      question_key: required("text"),
+      answer: nullable("text"),
+      category: nullable("text"),
+      keywords: required("ARRAY", "'{}'::text[]"),
+      sensitive: required("boolean", "false"),
+    });
+  });
+
+  it("an item belongs to its set and goes with it", async () => {
+    expect(await foreignKeysOf("faq_starter_set_items")).toEqual([
+      { column: "set_id", target: "faq_starter_sets", on_delete: "CASCADE" },
+    ]);
+    await expect(newSetItem("01890a5d-ac96-774b-bcce-b302099a0fff")).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+    });
+    const set = await newSet();
+    await newSetItem(set, { position: 1, question: "Do you open on Sundays?" });
+    await newSetItem(set, { position: 2, question: "Do you sell croissants?" });
+    await pool.query(`DELETE FROM faq_starter_sets WHERE id = $1`, [set]);
+    const { rows } = await pool.query(
+      `SELECT count(*)::int AS n FROM faq_starter_set_items WHERE set_id = $1`,
+      [set],
+    );
+    expect(rows[0].n).toBe(0);
+  });
+
+  it("an item needs its position, question and normalized question", async () => {
+    const set = await newSet();
+    for (const fields of [
+      { position: null },
+      { question: null, questionKey: "do you deliver?" },
+      { question: "Do you deliver?", questionKey: null },
+    ] as ItemFields[]) {
+      await expect(newSetItem(set, fields), JSON.stringify(fields)).rejects.toMatchObject({
+        code: NOT_NULL_VIOLATION,
+      });
+    }
+  });
+
+  it("the limits of an item are a version's: position from 1, question, answer, category and keywords", async () => {
+    expect(await checksOf("faq_starter_set_items")).toEqual([
+      "faq_starter_set_items_answer_check",
+      "faq_starter_set_items_category_check",
+      "faq_starter_set_items_keywords_check",
+      "faq_starter_set_items_position_check",
+      "faq_starter_set_items_question_check",
+    ]);
+    const set = await newSet();
+    const broken: Array<[ItemFields, string]> = [
+      [{ position: 0 }, "faq_starter_set_items_position_check"],
+      [{ question: "", questionKey: "x" }, "faq_starter_set_items_question_check"],
+      [{ question: "q".repeat(501) }, "faq_starter_set_items_question_check"],
+      [{ answer: "" }, "faq_starter_set_items_answer_check"],
+      [{ answer: "a".repeat(4001) }, "faq_starter_set_items_answer_check"],
+      [{ category: "" }, "faq_starter_set_items_category_check"],
+      [{ category: "c".repeat(81) }, "faq_starter_set_items_category_check"],
+      [
+        { keywords: Array.from({ length: 21 }, (_, i) => `k${i}`) },
+        "faq_starter_set_items_keywords_check",
+      ],
+    ];
+    for (const [fields, constraint] of broken) {
+      await expect(newSetItem(set, fields), constraint).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint,
+      });
+    }
+    await newSetItem(set, {
+      question: "q".repeat(500),
+      answer: "a".repeat(4000),
+      category: "c".repeat(80),
+      keywords: Array.from({ length: 20 }, (_, i) => `k${i}`),
+    });
+  });
+
+  it("a position and a normalized question appear once in a set, and again in another set", async () => {
+    const position = await indexDef("faq_starter_set_items_set_position_uniq");
+    expect(position.indisunique).toBe(true);
+    expect(position.indexdef).toMatch(/\(set_id, "?position"?\)/);
+    const key = await indexDef("faq_starter_set_items_set_question_key_uniq");
+    expect(key.indisunique).toBe(true);
+    expect(key.indexdef).toMatch(/\(set_id, question_key\)/);
+    expect(await indexNamesOf("faq_starter_set_items")).toEqual([
+      "faq_starter_set_items_pkey",
+      "faq_starter_set_items_set_position_uniq",
+      "faq_starter_set_items_set_question_key_uniq",
+    ]);
+
+    const set = await newSet();
+    await newSetItem(set, { position: 1, question: "Do you open on Sundays?" });
+    await expect(
+      newSetItem(set, { position: 1, question: "Do you sell croissants?" }),
+    ).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+      constraint: "faq_starter_set_items_set_position_uniq",
+    });
+    await expect(
+      newSetItem(set, {
+        position: 2,
+        question: "DO YOU OPEN ON SUNDAYS?",
+        questionKey: "do you open on sundays?",
+      }),
+    ).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+      constraint: "faq_starter_set_items_set_question_key_uniq",
+    });
+    const other = await newSet({ name: "Another bakery set" });
+    await newSetItem(other, { position: 1, question: "Do you open on Sundays?" });
+  });
+
+  // ----- faq_starter_set_changes -----
+
+  it("faq_starter_set_changes has its columns", async () => {
+    expect(await columnsOf("faq_starter_set_changes")).toEqual({
+      id: required("uuid"),
+      set_id: required("uuid"),
+      action: required("text"),
+      actor_staff_id: required("text"),
+      reason: required("text"),
+      before_json: nullable("jsonb"),
+      after_json: required("jsonb"),
+      created_at: required(TIMESTAMP, "now()"),
+    });
+  });
+
+  it("a change belongs to its set, which cannot be deleted while it has a log", async () => {
+    expect(await foreignKeysOf("faq_starter_set_changes")).toEqual([
+      { column: "set_id", target: "faq_starter_sets", on_delete: "NO ACTION" },
+    ]);
+    await expect(
+      newChange("01890a5d-ac96-774b-bcce-b302099a0fff", "created", null),
+    ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+    const set = await newSet();
+    await newChange(set, "created", null);
+    await expect(
+      pool.query(`DELETE FROM faq_starter_sets WHERE id = $1`, [set]),
+    ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+  });
+
+  it("the action is created or updated; a creation has nothing before, an edit has what was there", async () => {
+    expect(await checksOf("faq_starter_set_changes")).toEqual([
+      "faq_starter_set_changes_action_check",
+      "faq_starter_set_changes_before_check",
+    ]);
+    const set = await newSet();
+    await newChange(set, "created", null);
+    await newChange(set, "updated", { name: "Bakery basics", items: [] });
+    await expect(newChange(set, "deleted", { name: "x" })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_starter_set_changes_action_check",
+    });
+    await expect(newChange(set, "created", { name: "x" })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_starter_set_changes_before_check",
+    });
+    await expect(newChange(set, "updated", null)).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_starter_set_changes_before_check",
+    });
+    await expect(newChange(set, "created", null, null)).rejects.toMatchObject({
+      code: NOT_NULL_VIOLATION,
+    });
+  });
+
+  it("faq_starter_set_changes has the index of a set's log, by time", async () => {
+    const log = await indexDef("faq_starter_set_changes_set_created_idx");
+    expect(log.indisunique).toBe(false);
+    expect(log.indexdef).toMatch(/\(set_id, created_at\)/);
+    expect(await indexNamesOf("faq_starter_set_changes")).toEqual([
+      "faq_starter_set_changes_pkey",
+      "faq_starter_set_changes_set_created_idx",
+    ]);
+  });
+
+  it("applies on a database that already holds an organization's FAQ", async () => {
+    await pool.query(`CREATE DATABASE ${STARTER_DB}`);
+    const starterPool = new pg.Pool({ connectionString: databaseUrl(STARTER_DB), max: 2 });
+    const before = migrationsBefore(STARTER_TAG);
+    try {
+      await migrate(drizzle(starterPool), { migrationsFolder: before });
+      const ids = (
+        await starterPool.query<Record<"org" | "item", string>>(
+          `SELECT uuid_generate_v7() AS org, uuid_generate_v7() AS item`,
+        )
+      ).rows[0]!;
+      await starterPool.query(
+        `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+         VALUES ($1,'Org Bakery','Org Bakery','bakery','America/Sao_Paulo','BRL','pt-BR')`,
+        [ids.org],
+      );
+      await starterPool.query(
+        `INSERT INTO faq_items (id, organization_id, source, created_by_type)
+         VALUES ($1, $2, 'preset', 'system')`,
+        [ids.item, ids.org],
+      );
+
+      await migrate(drizzle(starterPool), { migrationsFolder: "./db/migrations" });
+
+      const { rows: items } = await starterPool.query(
+        `SELECT source FROM faq_items WHERE id = $1`,
+        [ids.item],
+      );
+      expect(items).toEqual([{ source: "preset" }]);
+      const set = await starterPool.query<{ id: string }>(
+        `INSERT INTO faq_starter_sets (id, name, niche, language, created_by_staff_id,
+                                       updated_by_staff_id)
+         VALUES (uuid_generate_v7(), 'Bakery basics', 'bakery', 'pt-BR', $1, $1)
+         RETURNING id`,
+        [STAFF],
+      );
+      await starterPool.query(
+        `INSERT INTO faq_starter_set_items (id, set_id, position, question, question_key)
+         VALUES (uuid_generate_v7(), $1, 1, 'Do you open on Sundays?', 'do you open on sundays?')`,
+        [set.rows[0]!.id],
+      );
+      await starterPool.query(
+        `INSERT INTO faq_starter_set_changes (id, set_id, action, actor_staff_id, reason, after_json)
+         VALUES (uuid_generate_v7(), $1, 'created', $2, 'First set', '{"items": []}'::jsonb)`,
+        [set.rows[0]!.id, STAFF],
+      );
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await starterPool.end();
+    }
+  });
+});
