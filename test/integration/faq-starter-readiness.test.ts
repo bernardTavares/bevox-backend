@@ -684,7 +684,9 @@ describe("applying a starter set", () => {
     const p = await partnerOwning(viaKey, viaPerson);
 
     expect(applied(await applyAs(viaKey, setId, bearer(p.key))).created).toBe(3);
-    const audit = await auditOf(viaKey);
+    // Linking the organization to the partner wrote an event of its own first.
+    const audit = (await auditOf(viaKey)).filter((e) => e.action === "faq.starter_set_applied");
+    expect(audit).toHaveLength(1);
     expect(audit[0]).toMatchObject({ action: "faq.starter_set_applied", actor_type: "partner" });
 
     const operator = await personToken(p, viaPerson, "operator");
