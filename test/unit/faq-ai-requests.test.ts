@@ -165,6 +165,7 @@ vi.mock("@/db/client.js", () => {
             pending: view.pending ? copy(view.pending) : null,
             latest: copy(view.latest),
             evaluation: { ...view.evaluation },
+            open_findings: view.open_findings,
           },
         ]),
       );
@@ -492,6 +493,9 @@ function versionRow(over: Partial<FaqVersionView> = {}): FaqVersionView {
     validation_request_id: null,
     evaluation_skip: null,
     evaluation_run: null,
+    audit_finding_id: null,
+    merge_archive_item_ids: null,
+    merge_archive: [],
     ...over,
   };
 }
@@ -556,6 +560,7 @@ function seedItem(
     pending,
     latest,
     evaluation: { measured: 0, passed: 0 },
+    open_findings: 0,
   };
   h.items.set(item.id, view);
   return view;

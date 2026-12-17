@@ -25,6 +25,10 @@ import {
  * And the test questions and the evaluation rounds: how many generations and
  * rounds an organization may have in one day, how long each waits for its
  * result, and the least and the most test questions of an evaluation.
+ *
+ * And the auditor: how many reports an organization may ask for in one day,
+ * how many messages it may send the auditor, and how long a report waits for
+ * its result.
  */
 
 const base = {
@@ -428,5 +432,79 @@ describe("env schema — FAQ test questions and evaluation rounds", () => {
     const apart = load({ FAQ_EVALUATION_MIN_QUESTIONS: "10", FAQ_EVALUATION_MAX_QUESTIONS: "40" });
     expect(apart.FAQ_EVALUATION_MIN_QUESTIONS).toBe(10);
     expect(apart.FAQ_EVALUATION_MAX_QUESTIONS).toBe(40);
+  });
+});
+
+describe("env schema — FAQ auditor", () => {
+  const numbers = [
+    { name: "FAQ_AI_AUDIT_PER_DAY", fallback: 5, min: 1, max: 1000 },
+    { name: "FAQ_AI_AUDIT_CHAT_PER_DAY", fallback: 60, min: 1, max: 10_000 },
+    { name: "FAQ_AI_AUDIT_TIMEOUT_SECONDS", fallback: 900, min: 60, max: 7200 },
+  ] as const;
+
+  it("defaults: 5 reports and 60 messages to the auditor a day, 900 seconds for a report", () => {
+    const cfg = load({});
+    expect({
+      audit: cfg.FAQ_AI_AUDIT_PER_DAY,
+      auditChat: cfg.FAQ_AI_AUDIT_CHAT_PER_DAY,
+      auditTimeout: cfg.FAQ_AI_AUDIT_TIMEOUT_SECONDS,
+    }).toEqual({
+      audit: 5,
+      auditChat: 60,
+      auditTimeout: 900,
+    });
+  });
+
+  for (const { name, fallback, min, max } of numbers) {
+    it(`${name} is ${fallback} by default, from ${min} to ${max}, whole`, () => {
+      expect(load({})[name]).toBe(fallback);
+      expect(load({ [name]: "" })[name]).toBe(fallback);
+      expect(load({ [name]: " " })[name]).toBe(fallback);
+      expect(load({ [name]: String(min) })[name]).toBe(min);
+      expect(load({ [name]: String(max) })[name]).toBe(max);
+      for (const value of [String(min - 1), String(max + 1), "-1", `${min}.5`, "many"]) {
+        expect(issuePaths({ [name]: value }), value).toContain(name);
+      }
+    });
+  }
+
+  it("a report is limited and awaited as a generation of test questions is", () => {
+    const cfg = load({});
+    expect(cfg.FAQ_AI_AUDIT_PER_DAY).toBe(cfg.FAQ_AI_GENERATE_PER_DAY);
+    expect(cfg.FAQ_AI_AUDIT_TIMEOUT_SECONDS).toBe(cfg.FAQ_AI_GENERATE_TIMEOUT_SECONDS);
+    // The same bounds: what one takes the other takes, and what one refuses
+    // the other refuses.
+    const taken = (name: string, value: string): boolean => {
+      try {
+        load({ [name]: value });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    for (const [value, expected] of [
+      ["0", false],
+      ["1", true],
+      ["1000", true],
+      ["1001", false],
+    ] as const) {
+      expect(taken("FAQ_AI_AUDIT_PER_DAY", value), value).toBe(expected);
+      expect(taken("FAQ_AI_GENERATE_PER_DAY", value), value).toBe(expected);
+    }
+    for (const [value, expected] of [
+      ["59", false],
+      ["60", true],
+      ["7200", true],
+      ["7201", false],
+    ] as const) {
+      expect(taken("FAQ_AI_AUDIT_TIMEOUT_SECONDS", value), value).toBe(expected);
+      expect(taken("FAQ_AI_GENERATE_TIMEOUT_SECONDS", value), value).toBe(expected);
+    }
+  });
+
+  it("a message to the auditor is awaited as any short request: the variable there already was", () => {
+    const cfg = load({ FAQ_AI_AUDIT_TIMEOUT_SECONDS: "1800" });
+    expect(cfg.FAQ_AI_AUDIT_TIMEOUT_SECONDS).toBe(1800);
+    expect(cfg.FAQ_AI_REQUEST_TIMEOUT_SECONDS).toBe(120);
   });
 });

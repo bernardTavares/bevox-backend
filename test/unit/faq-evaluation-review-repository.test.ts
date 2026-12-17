@@ -143,6 +143,14 @@ const VERSION_COLUMNS =
 const EVALUATION_COLUMNS =
   "v.evaluation_skip, er.id AS evaluation_run_id, ea.state AS evaluation_state, ea.error_code AS evaluation_error_code, ea.version_id AS evaluation_version_id, er.content_version AS evaluation_content_version, er.evaluated_count AS evaluation_evaluated_count, er.passed_before AS evaluation_passed_before, er.measured_before AS evaluation_measured_before, er.passed_after AS evaluation_passed_after, er.measured_after AS evaluation_measured_after, er.worsened_count AS evaluation_worsened_count";
 
+/**
+ * What a version is read with besides its evaluation: the finding of the
+ * auditor it was created from, the items its publication archives, and those
+ * items as they stand now (test/unit/faq-audit-actions-repository.test.ts).
+ */
+const MERGE_COLUMNS =
+  "v.audit_finding_id, v.merge_archive_item_ids, (SELECT coalesce(jsonb_agg(jsonb_build_object('item_id', mi.id, 'question', mh.question, 'archived', mi.archived_at IS NOT NULL, 'published_version_id', mp.id, 'pending_state', mn.state) ORDER BY mi.id), '[]'::jsonb) FROM faq_items mi LEFT JOIN faq_item_versions mp ON mp.item_id = mi.id AND mp.organization_id = mi.organization_id AND mp.state = 'published' LEFT JOIN faq_item_versions mn ON mn.item_id = mi.id AND mn.organization_id = mi.organization_id AND mn.state IN ('draft', 'in_review') JOIN LATERAL ( SELECT h.question FROM faq_item_versions h WHERE h.item_id = mi.id AND h.organization_id = mi.organization_id ORDER BY CASE WHEN h.state IN ('draft', 'in_review') THEN 0 WHEN h.state = 'published' THEN 1 ELSE 2 END, h.number DESC LIMIT 1 ) mh ON true WHERE mi.organization_id = v.organization_id AND mi.id = ANY(v.merge_archive_item_ids)) AS merge_archive";
+
 const VERSIONS_FROM =
   "FROM faq_item_versions v LEFT JOIN faq_evaluation_runs er ON er.id = v.evaluation_run_id AND er.organization_id = v.organization_id LEFT JOIN faq_ai_requests ea ON ea.id = er.id AND ea.organization_id = er.organization_id";
 
@@ -165,7 +173,7 @@ describe("readFaqItem, the evaluation of each version", () => {
     expect(execute).toHaveBeenCalledTimes(2);
     const { sql, params } = sent(1);
     expect(sql).toBe(
-      `SELECT ${VERSION_COLUMNS}, ${EVALUATION_COLUMNS} ${VERSIONS_FROM} WHERE v.organization_id = $1 AND v.item_id = $2 AND (v.state IN ('published', 'draft', 'in_review') OR v.number = (SELECT max(number) FROM faq_item_versions WHERE organization_id = $3 AND item_id = $4))`,
+      `SELECT ${VERSION_COLUMNS}, ${EVALUATION_COLUMNS}, ${MERGE_COLUMNS} ${VERSIONS_FROM} WHERE v.organization_id = $1 AND v.item_id = $2 AND (v.state IN ('published', 'draft', 'in_review') OR v.number = (SELECT max(number) FROM faq_item_versions WHERE organization_id = $3 AND item_id = $4))`,
     );
     expect(params).toEqual([ORG, ITEM, ORG, ITEM]);
     expect(view!.pending).toMatchObject({
@@ -274,7 +282,7 @@ describe("listFaqVersions, the evaluation of each version", () => {
     expect(execute).toHaveBeenCalledTimes(1);
     const { sql, params } = sent();
     expect(sql).toBe(
-      `SELECT ${VERSION_COLUMNS}, ${EVALUATION_COLUMNS} ${VERSIONS_FROM} WHERE v.organization_id = $1 AND v.item_id = $2 AND v.state IN ('published', 'superseded', 'draft', 'in_review') ORDER BY v.number DESC`,
+      `SELECT ${VERSION_COLUMNS}, ${EVALUATION_COLUMNS}, ${MERGE_COLUMNS} ${VERSIONS_FROM} WHERE v.organization_id = $1 AND v.item_id = $2 AND v.state IN ('published', 'superseded', 'draft', 'in_review') ORDER BY v.number DESC`,
     );
     expect(params).toEqual([ORG, ITEM]);
     expect(versions.map((version) => version.evaluation_run?.id ?? null)).toEqual([RUN, null]);

@@ -6,7 +6,11 @@
  * Staff never comes through the organization's routes.
  *
  *  - Roles: reads, the three staff roles; writes, `bevox_admin` and
- *    `bevox_support` (`bevox_observer` gets 403).
+ *    `bevox_support` (`bevox_observer` gets 403). A read the table asks the
+ *    organization's `admin` for (the conversation with the auditor) is open
+ *    to the two roles that write, and to them only: what an organization
+ *    keeps from whoever only reads its FAQ, the staff role that only reads
+ *    does not read either.
  *  - The organization of the path must exist and not be `deleted`: 404
  *    otherwise, the same for a value that is not a UUID. A write to a
  *    `disabled` organization is 403 `ORGANIZATION_DISABLED`; reads work on
@@ -15,8 +19,9 @@
  *    missing or invalid: 400). The reason is taken out, and the rest is the
  *    route's body, so the route's strict schema never sees it.
  *  - But the writes the table marks `staffReason: false` (asking the AI for
- *    a suggested answer, for a validation and for an evaluation round): they
- *    change nothing of the organization's content, so they ask for no
+ *    a suggested answer, for a validation, for an evaluation round and for
+ *    a report of the auditor, and writing a message to the auditor): they
+ *    change nothing of the organization's items, so they ask for no
  *    reason. Their body is the route's own, and a `reason` in it is refused
  *    as any unknown field. The request row records the staff account that
  *    asked. Asking the AI for test questions adds content to the
@@ -36,12 +41,21 @@ import { STAFF_ROLES, type StaffRole } from "@/plugins/staff-auth.js";
 import { errors } from "@/shared/errors.js";
 
 import type { FaqCaller } from "./policy.js";
-import { FAQ_ROUTES, FAQ_STAFF_ROUTES } from "./route-table.js";
+import { FAQ_ROUTES, FAQ_STAFF_ROUTES, type FaqRoute } from "./route-table.js";
 
 export const FAQ_STAFF_PREFIX = "/api/v1/staff/organizations/:organization_id/faq";
 
 const READ_ROLES: StaffRole[] = [...STAFF_ROLES];
 const WRITE_ROLES: StaffRole[] = ["bevox_admin", "bevox_support"];
+
+/**
+ * The staff roles a route is open to: the two that write, for a write and
+ * for a read that asks an organization for its `admin`; every role, for any
+ * other read.
+ */
+export function staffRolesOf(route: Pick<FaqRoute, "write" | "minimum">): StaffRole[] {
+  return route.write || route.minimum === "admin" ? WRITE_ROLES : READ_ROLES;
+}
 
 /** A staff write's body: an object with the reason, and the route's own fields. */
 const staffWriteSchema = z.looseObject({ reason: staffReasonField });
@@ -85,7 +99,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
       url: `${FAQ_STAFF_PREFIX}${route.path}`,
       ...(route.bodyLimit !== undefined ? { bodyLimit: route.bodyLimit } : {}),
       preHandler: [
-        app.requireStaff({ roles: route.write ? WRITE_ROLES : READ_ROLES }),
+        app.requireStaff({ roles: staffRolesOf(route) }),
         organizationGuard(route.write),
       ],
       handler: async (req, reply) => {

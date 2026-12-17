@@ -107,6 +107,9 @@ function version(over: Partial<FaqVersionView> = {}): FaqVersionView {
     validation_request_id: null,
     evaluation_skip: null,
     evaluation_run: null,
+    audit_finding_id: null,
+    merge_archive_item_ids: null,
+    merge_archive: [],
     ...over,
   };
 }
@@ -428,6 +431,9 @@ describe("toFaqAiRequest", () => {
       // A triage is never shown: the system opens it, and nobody reads it.
       { kind: "triage" },
       { kind: "triage", state: "done", result_json: { outcome: "new" } },
+      // Nor is a message to the auditor: it is read in the conversation.
+      { kind: "audit_chat" },
+      { kind: "audit_chat", state: "done", result_json: { cited_items: 1, proposal: false } },
       { state: "running" as FaqAiRequestRow["state"] },
       { state: "failed", error_code: "some_new_code" },
       { state: "done", result_json: null },

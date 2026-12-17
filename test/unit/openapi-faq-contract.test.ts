@@ -29,6 +29,21 @@
  *    action with `confirm_evaluation`, on both sides, the refusal that asks
  *    for it, what a bulk publish says of an item it refused, and what a
  *    version shows of its evaluation;
+ *  - the auditor: the four routes on both sides, asking for a report with no
+ *    reason from the staff and its refusals, the filters of the list of
+ *    findings, setting a finding aside with the staff's reason and its
+ *    refusal, a report, a finding with its items and its fix, and what the
+ *    summary, an item and a line of the list say of the findings;
+ *  - the fix of a finding: the two routes on both sides, their bodies with
+ *    the staff's reason, their answer, their refusals in their order, what a
+ *    version shows of the finding it came from and of the items it archives,
+ *    and what a publication, a return to draft and a discarded change say of
+ *    a merge;
+ *  - the conversation with the auditor: the two routes on both sides, both
+ *    for whoever manages the auditor (on the staff side, the two roles that
+ *    write), a message sent with no reason from the staff and its refusals,
+ *    a message with its state, its author, its items and its finding, and
+ *    the page;
  *  - compile time: the zod wire formats of src/modules/faq/schemas.ts and the
  *    contract's components describe the same types.
  *
@@ -42,6 +57,7 @@ import { describe, expect, it } from "vitest";
 import type { z } from "zod";
 
 import type {
+  AiAuditFinding,
   AiEvaluateResultEntry,
   AiSuggestAnswerResult,
   AiValidateResult,
@@ -49,6 +65,15 @@ import type {
   KnowledgeResultErrorCode,
   KnowledgeUsage,
 } from "@/integration/knowledge-messages.schema.js";
+import {
+  FAQ_AUDIT_FIX_ACTIONS,
+  type FaqAuditFindingOrigin,
+  type FaqAuditFindingState,
+  type FaqAuditFindingType,
+  type FaqAuditFixKind,
+  type FaqAuditMessageRole,
+  type FaqAuditSeverity,
+} from "@/modules/faq/audit-policy.js";
 import type {
   FaqEvaluationExpect,
   FaqEvaluationExpectation,
@@ -85,6 +110,23 @@ import type {
   FaqAiSuggestAnswerResultSchema,
   FaqAiUsageSchema,
   FaqAiValidateResultSchema,
+  FaqAuditFindingActionSchema,
+  faqAuditFindingApplySchema,
+  FaqAuditFindingFixSchema,
+  faqAuditFindingIgnoreSchema,
+  FaqAuditFindingItemSchema,
+  faqAuditFindingListQuerySchema,
+  faqAuditFindingMergeSchema,
+  FaqAuditFindingPageSchema,
+  FaqAuditFindingSchema,
+  FaqAuditMessageItemSchema,
+  FaqAuditMessagePageSchema,
+  faqAuditMessageSchema,
+  FaqAuditMessageSchema,
+  FaqAuditRunPageSchema,
+  faqAuditRunRequestSchema,
+  FaqAuditRunSchema,
+  FaqAuditSummarySchema,
   FaqBulkResultSchema,
   faqBaseRevisionSchema,
   faqBulkSchema,
@@ -123,6 +165,7 @@ import type {
   FaqValidationFindingSchema,
   FaqVersionEvaluationSchema,
   FaqVersionListSchema,
+  FaqVersionMergeItemSchema,
   FaqVersionSchema,
   FaqVersionValidationSchema,
 } from "@/modules/faq/schemas.js";
@@ -182,6 +225,10 @@ const isAiPost = (route: FaqRoute) => route.method === "POST" && AI_POSTS.includ
 const GENERATE = "/evaluation/questions/generate";
 /** The rounds of the evaluation: asking for one is taken now and answered later, with no reason from the staff. */
 const RUNS = "/evaluation/runs";
+/** The reports of the auditor: asking for one is taken now and answered later, with no reason from the staff. */
+const AUDIT_RUNS = "/audit/runs";
+/** The conversation with the auditor: a message is taken now and answered later, with no reason from the staff. */
+const AUDIT_MESSAGES = "/audit/messages";
 /** The two creations: an item, and a test question. */
 const CREATIONS = ["/items", "/evaluation/questions"];
 
@@ -189,7 +236,9 @@ const CREATIONS = ["/items", "/evaluation/questions"];
 const successOf = (route: FaqRoute) => {
   if (route.method === "POST" && CREATIONS.includes(route.path)) return "201";
   if (route.method !== "POST") return "200";
-  return isAiPost(route) || route.path === GENERATE || route.path === RUNS ? "202" : "200";
+  return isAiPost(route) || [GENERATE, RUNS, AUDIT_RUNS, AUDIT_MESSAGES].includes(route.path)
+    ? "202"
+    : "200";
 };
 
 /** Every route the staff has: the table, and what only the staff has. */
@@ -201,25 +250,35 @@ const sides = [
 ] as const;
 
 describe("openapi contract — FAQ routes", () => {
-  it("has the twenty-six routes to check, and the one only the staff has", () => {
-    expect(FAQ_ROUTES).toHaveLength(26);
+  it("has the thirty-four routes to check, and the one only the staff has", () => {
+    expect(FAQ_ROUTES).toHaveLength(34);
+    expect(FAQ_ROUTES.filter((r) => r.write)).toHaveLength(22);
     expect(FAQ_STAFF_ROUTES.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /resync-all"]);
     expect(FAQ_ROUTES.filter(isAiPost)).toHaveLength(2);
-    // The four that answer 202: the two of a person who edits, the generation, and a round.
+    // The six that answer 202: the two of a person who edits, the generation,
+    // a round, a report, and a message to the auditor.
     expect(FAQ_ROUTES.filter((r) => successOf(r) === "202").map((r) => r.path)).toEqual([
       ...AI_POSTS,
       GENERATE,
       RUNS,
+      AUDIT_RUNS,
+      AUDIT_MESSAGES,
     ]);
-    // The writes that ask a staff member for no reason: the two of a person who edits, and a round.
+    // The writes that ask a staff member for no reason: the two of a person
+    // who edits, a round, a report of the auditor, and a message to it.
     expect(
       FAQ_ROUTES.filter((r) => r.staffReason === false).map((r) => `${r.method} ${r.path}`),
-    ).toEqual([...AI_POSTS.map((path) => `POST ${path}`), `POST ${RUNS}`]);
+    ).toEqual([
+      ...AI_POSTS.map((path) => `POST ${path}`),
+      `POST ${RUNS}`,
+      `POST ${AUDIT_RUNS}`,
+      `POST ${AUDIT_MESSAGES}`,
+    ]);
     expect(FAQ_ROUTES.filter((r) => successOf(r) === "201").map((r) => r.path)).toEqual(CREATIONS);
   });
 
-  it("is contract 1.21.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.21\.0$/m);
+  it("is contract 1.22.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.22\.0$/m);
   });
 
   it("declares nothing under the organization prefix that only the staff has", () => {
@@ -387,6 +446,26 @@ describe("openapi contract — FAQ routes", () => {
       "FaqStaffPublishRequest",
       "FaqVersionEvaluation",
       "FaqEvaluationConfirmation",
+      "FaqAuditSummary",
+      "FaqAuditRunRequest",
+      "FaqAuditRun",
+      "FaqAuditRunPage",
+      "FaqAuditFinding",
+      "FaqAuditFindingItem",
+      "FaqAuditFindingFix",
+      "FaqAuditFindingPage",
+      "FaqAuditFindingIgnoreRequest",
+      "FaqStaffAuditFindingIgnoreRequest",
+      "FaqVersionMergeItem",
+      "FaqAuditFindingApplyRequest",
+      "FaqAuditFindingMergeRequest",
+      "FaqAuditFindingAction",
+      "FaqStaffAuditFindingApplyRequest",
+      "FaqStaffAuditFindingMergeRequest",
+      "FaqAuditMessageRequest",
+      "FaqAuditMessage",
+      "FaqAuditMessageItem",
+      "FaqAuditMessagePage",
     ]) {
       expect(yaml, name).toMatch(new RegExp(`^ {4}${name}:\\s*$`, "m"));
     }
@@ -1143,6 +1222,640 @@ describe("openapi contract — FAQ routes", () => {
     }
   });
 
+  // ----- The auditor -----
+
+  const FINDINGS = "/audit/findings";
+  const IGNORE = "/audit/findings/{finding_id}/ignore";
+
+  it("asking for a report answers 202 with the report on both sides, and declares its refusals", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${AUDIT_RUNS}`, "POST") ?? "";
+      const taken = answerBlock(operation, "202") ?? "";
+      expect(taken, prefix).toContain('$ref: "#/components/schemas/FaqAuditRun"');
+      // Read as a report, never as a request.
+      expect(taken, prefix).toContain("the list of reports");
+      expect(operation, prefix).toContain("it is not read at `ai/requests/{request_id}`");
+      const conflict = answerBlock(operation, "409") ?? "";
+      expect(conflict, prefix).toContain("FAQ_INVALID_STATE");
+      for (const reason of ["audit_running", "nothing_to_compare", "too_many_items"]) {
+        expect(conflict, `${prefix} ${reason}`).toContain(`\`${reason}\``);
+      }
+      expect(conflict, prefix).toContain("`details.limit`");
+      const limited = answerBlock(operation, "429") ?? "";
+      expect(limited, prefix).toContain("RATE_LIMITED");
+      expect(limited, prefix).toContain("FAQ_AI_AUDIT_PER_DAY");
+      expect(limited, prefix).toContain("`faq-ai-audit`");
+      expect(limited, prefix).toContain("retry_after_seconds");
+      expect(limited, prefix).toMatch(/^ {10}headers:\n {12}Retry-After:/m);
+      expect(answerBlock(operation, "503") ?? "", prefix).toContain("FAQ_AI_DISABLED");
+      const down = answerBlock(operation, "502") ?? "";
+      expect(down, prefix).toContain("UPSTREAM_UNAVAILABLE");
+      expect(down, prefix).toContain("not_queued");
+      // Not a write to an item; what it records is the findings, with counts only.
+      expect(operation, prefix).not.toContain("FAQ_VERSION_CONFLICT");
+      expect(operation.replace(/\s+/g, " "), prefix).toContain("recorded in no audit event");
+      expect(operation, prefix).toContain("`faq.audit_findings_reported`");
+      // What a report is about, and what becomes of each finding.
+      for (const count of [
+        "in_review_left_out",
+        "findings_stale",
+        "findings_known",
+        "findings_new",
+      ]) {
+        expect(operation, `${prefix} ${count}`).toContain(`\`${count}\``);
+      }
+    }
+  });
+
+  it("a report takes the same body on both sides, with no field: the staff gives no reason", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${AUDIT_RUNS}`, "POST") ?? "";
+      expect(bodyBlock(operation), prefix).toContain(
+        '$ref: "#/components/schemas/FaqAuditRunRequest"',
+      );
+      expect(bodyBlock(operation), prefix).not.toContain("FaqStaff");
+      // No field: the body may be absent.
+      expect(operation, prefix).toMatch(/^ {6}requestBody:\n {8}required: false$/m);
+    }
+    expect(operationBlock(`${STAFF_PREFIX}${AUDIT_RUNS}`, "POST") ?? "").toContain(
+      "the body carries no `reason`",
+    );
+    const component = componentBlock("FaqAuditRunRequest");
+    expect(component).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(component).not.toMatch(/^ {6}properties:/m);
+    expect(component).not.toMatch(/^ {8}reason:/m);
+  });
+
+  it("the list of reports takes the page on both sides, the newest first", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${AUDIT_RUNS}`, "GET") ?? "";
+      for (const name of ["page", "per_page"]) {
+        expect(operation, `${prefix} ${name}`).toMatch(new RegExp(`^ {8}- name: ${name}$`, "m"));
+      }
+      expect(answerBlock(operation, "200") ?? "", prefix).toContain(
+        '$ref: "#/components/schemas/FaqAuditRunPage"',
+      );
+      expect(operation, prefix).toContain("the newest first");
+    }
+  });
+
+  it("a report shows where it stands, who asked, what was sent and what came back, and never a text", () => {
+    const component = componentBlock("FaqAuditRun");
+    const sent = ["published_count", "in_review_count", "in_review_left_out"];
+    const back = [
+      "audited",
+      "skipped",
+      "groups",
+      "groups_left_out",
+      "findings_left_out",
+      "findings_new",
+      "findings_known",
+      "findings_stale",
+    ];
+    for (const field of [
+      "id",
+      "state",
+      "error_code",
+      "requested_at",
+      "deadline_at",
+      "finished_at",
+      "requested_by",
+      ...sent,
+      ...back,
+    ]) {
+      expect(component, field).toMatch(new RegExp(`^ {8}- ${field}$`, "m"));
+      expect(component, field).toMatch(new RegExp(`^ {8}${field}:`, "m"));
+    }
+    expect(component.match(/^ {8}- /gm)).toHaveLength(18);
+    // Until when the result of its request is awaited, as a round shows its own.
+    expect(component).toMatch(/^ {8}deadline_at:\n {10}type: string\n {10}format: date-time$/m);
+    expect(component).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(component).toMatch(
+      /^ {8}state:\n {10}type: string\n {10}enum: \[queued, done, failed\]$/m,
+    );
+    for (const field of sent) {
+      expect(component, field).toMatch(
+        new RegExp(`^ {8}${field}: \\{ type: integer, minimum: 0 \\}$`, "m"),
+      );
+    }
+    // What came back is null until the result is applied.
+    for (const field of back) {
+      expect(component, field).toMatch(
+        new RegExp(`^ {8}${field}: \\{ type: \\[integer, "null"\\], minimum: 0 \\}$`, "m"),
+      );
+    }
+    // No explanation and no fix: those are in the findings.
+    expect(component).not.toMatch(/^ {8}(explanation|fix|findings|usage):/m);
+  });
+
+  it("the list of findings takes its filters and the page on both sides, the most severe first", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${FINDINGS}`, "GET") ?? "";
+      const enums: Record<string, string> = {
+        state: "open, ignored, applied, outdated",
+        type: "contradiction, overlap, ambiguity",
+        severity: "high, medium, low",
+        origin: "report, chat",
+      };
+      for (const [name, values] of Object.entries(enums)) {
+        expect(operation, `${prefix} ${name}`).toContain(
+          `        - name: ${name}\n          in: query\n          required: false\n`,
+        );
+        expect(operation, `${prefix} ${name}`).toContain(`enum: [${values}]`);
+      }
+      expect(operation, prefix).toMatch(
+        /^ {8}- name: item_id\n {10}in: query\n {10}required: false\n {10}description: .*\n {10}schema: \{ type: string, format: uuid \}$/m,
+      );
+      for (const name of ["page", "per_page"]) {
+        expect(operation, `${prefix} ${name}`).toMatch(new RegExp(`^ {8}- name: ${name}$`, "m"));
+      }
+      expect(answerBlock(operation, "200") ?? "", prefix).toContain(
+        '$ref: "#/components/schemas/FaqAuditFindingPage"',
+      );
+      expect(operation, prefix).toContain("the most severe first");
+      expect(operation, prefix).toContain("then the newest");
+    }
+  });
+
+  it("a finding shows its items with their question and status, its fix or null, and who changed its state", () => {
+    const component = componentBlock("FaqAuditFinding");
+    for (const field of [
+      "id",
+      "origin",
+      "run_id",
+      "type",
+      "severity",
+      "state",
+      "explanation",
+      "items",
+      "fix",
+      "created_at",
+      "state_changed_at",
+      "state_changed_by",
+      "applied_version_id",
+    ]) {
+      expect(component, field).toMatch(new RegExp(`^ {8}- ${field}$`, "m"));
+      expect(component, field).toMatch(new RegExp(`^ {8}${field}:`, "m"));
+    }
+    expect(component.match(/^ {8}- /gm)).toHaveLength(13);
+    expect(component).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(component).toContain("enum: [report, chat]");
+    expect(component).toContain("enum: [contradiction, overlap, ambiguity]");
+    expect(component).toContain("enum: [high, medium, low]");
+    expect(component).toContain("enum: [open, ignored, applied, outdated]");
+    expect(component).toContain('$ref: "#/components/schemas/FaqAuditFindingItem"');
+    expect(component).toMatch(
+      /^ {8}fix:[\s\S]*\$ref: "#\/components\/schemas\/FaqAuditFindingFix"[\s\S]*- type: "null"/m,
+    );
+    expect(component).toMatch(/^ {8}state_changed_by:[\s\S]*- type: "null"/m);
+    // A new report never closes a finding it did not find again.
+    expect(component).toContain("never closes a");
+
+    const item = componentBlock("FaqAuditFindingItem");
+    expect(item).toMatch(/^ {6}required: \[item_id, version_id, question, status\]$/m);
+    expect(item).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(item).toContain("enum: [draft, in_review, published, archived]");
+
+    const fix = componentBlock("FaqAuditFindingFix");
+    expect(fix).toMatch(/^ {6}required: \[kind, item_id, archive_item_ids, question, answer\]$/m);
+    expect(fix).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(fix).toContain("enum: [rewrite, merge]");
+    expect(fix).toContain("empty for a rewrite");
+  });
+
+  it("setting a finding aside answers the finding; the staff gives its reason, and both declare the refusal", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${IGNORE}`, "POST") ?? "";
+      expect(operation, prefix).toContain('$ref: "#/components/parameters/FaqAuditFindingId"');
+      expect(answerBlock(operation, "200") ?? "", prefix).toContain(
+        '$ref: "#/components/schemas/FaqAuditFinding"',
+      );
+      const conflict = answerBlock(operation, "409") ?? "";
+      expect(conflict, prefix).toContain("FAQ_INVALID_STATE");
+      expect(conflict, prefix).toContain("`finding_not_open`");
+      expect(conflict, prefix).toContain("`details.state`");
+      expect(answerBlock(operation, "404") ?? "", prefix).toContain("finding");
+      // A finding has no revision to conflict with.
+      expect(operation, prefix).not.toContain("FAQ_VERSION_CONFLICT");
+      expect(operation, prefix).toContain("`faq.audit_finding_ignored`");
+    }
+    // The organization's body has no field and may be absent; the staff's is the reason.
+    const organization = operationBlock(`${ORGANIZATION_PREFIX}${IGNORE}`, "POST") ?? "";
+    expect(organization).toMatch(/^ {6}requestBody:\n {8}required: false$/m);
+    expect(bodyBlock(organization)).toContain(
+      '$ref: "#/components/schemas/FaqAuditFindingIgnoreRequest"',
+    );
+    const staff = operationBlock(`${STAFF_PREFIX}${IGNORE}`, "POST") ?? "";
+    expect(staff).toMatch(/^ {6}requestBody:\n {8}required: true$/m);
+    expect(bodyBlock(staff)).toContain(
+      '$ref: "#/components/schemas/FaqStaffAuditFindingIgnoreRequest"',
+    );
+    const body = componentBlock("FaqAuditFindingIgnoreRequest");
+    expect(body).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(body).not.toMatch(/^ {6}properties:/m);
+    expect(componentBlock("FaqStaffAuditFindingIgnoreRequest")).toMatch(
+      /^ {6}required: \[reason\]$/m,
+    );
+    // The parameter asks for a UUID.
+    const start = yamlLines.findIndex((line) => line === "    FaqAuditFindingId:");
+    const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
+    const parameter = yamlLines.slice(start, end).join("\n");
+    expect(start).toBeGreaterThan(-1);
+    expect(parameter).toContain("name: finding_id");
+    expect(parameter).toContain("format: uuid");
+  });
+
+  it("the summary says of the auditor its open findings, its last report and the one on its way", () => {
+    const summary = componentBlock("FaqSummary");
+    expect(summary).toMatch(/^ {8}- audit$/m);
+    expect(summary).toMatch(/^ {8}audit:\n {10}\$ref: "#\/components\/schemas\/FaqAuditSummary"$/m);
+    // What a validation found consistent is not validated while the auditor says it contradicts.
+    expect(summary.replace(/\s+/g, " ")).toContain(
+      "are in no open finding of the auditor of type `contradiction` (`validated`)",
+    );
+    const audit = componentBlock("FaqAuditSummary");
+    expect(audit).toMatch(
+      /^ {6}required:\n {8}- open_findings\n {8}- open_contradictions\n {8}- last_run\n {8}- queued_run_id$/m,
+    );
+    expect(audit).toMatch(/^ {6}additionalProperties: false$/m);
+    for (const field of ["open_findings", "open_contradictions"]) {
+      expect(audit, field).toMatch(
+        new RegExp(`^ {8}${field}: \\{ type: integer, minimum: 0 \\}$`, "m"),
+      );
+    }
+    expect(audit).toMatch(
+      /^ {8}last_run:[\s\S]*\$ref: "#\/components\/schemas\/FaqAuditRun"[\s\S]*- type: "null"/m,
+    );
+    expect(audit).toMatch(
+      /^ {8}queued_run_id:\n {10}type: \[string, "null"\]\n {10}format: uuid$/m,
+    );
+  });
+
+  it("an item and a line of the list count the open findings that name them", () => {
+    for (const name of ["FaqItem", "FaqItemSummary"]) {
+      const component = componentBlock(name);
+      expect(component, name).toMatch(/^ {8}- open_findings$/m);
+      expect(component, name).toMatch(/^ {8}open_findings:\n {10}type: integer\n {10}minimum: 0$/m);
+    }
+  });
+
+  // ----- The fix of a finding -----
+
+  /** The two actions, each with its body on both sides, its audit event and what its fix is. */
+  const FIX_ACTIONS = [
+    {
+      action: "apply",
+      body: "FaqAuditFindingApplyRequest",
+      staffBody: "FaqStaffAuditFindingApplyRequest",
+      event: "`faq.audit_finding_applied`",
+      kind: "`rewrite`",
+    },
+    {
+      action: "merge",
+      body: "FaqAuditFindingMergeRequest",
+      staffBody: "FaqStaffAuditFindingMergeRequest",
+      event: "`faq.audit_finding_merged`",
+      kind: "`merge`",
+    },
+  ] as const;
+
+  it("the two actions on the fix of a finding are the ones the rules name", () => {
+    expect(FIX_ACTIONS.map((entry) => entry.action)).toEqual([...FAQ_AUDIT_FIX_ACTIONS]);
+    for (const { action } of FIX_ACTIONS) {
+      const route = FAQ_ROUTES.find(
+        (r) => r.method === "POST" && r.path === `/audit/findings/:finding_id/${action}`,
+      );
+      expect(route, action).toMatchObject({ write: true, minimum: "admin" });
+      // A staff member gives a reason: the action writes the organization's content.
+      expect(route?.staffReason, action).toBeUndefined();
+    }
+  });
+
+  it("applying a rewrite and taking a merge answer the finding and the item, on both sides", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      for (const { action, event, kind } of FIX_ACTIONS) {
+        const label = `${prefix} ${action}`;
+        const operation =
+          operationBlock(`${prefix}/audit/findings/{finding_id}/${action}`, "POST") ?? "";
+        expect(operation, label).toContain('$ref: "#/components/parameters/FaqAuditFindingId"');
+        expect(answerBlock(operation, "200") ?? "", label).toContain(
+          '$ref: "#/components/schemas/FaqAuditFindingAction"',
+        );
+        expect(answerBlock(operation, "404") ?? "", label).toContain("finding");
+        // Whatever the line a sentence breaks on.
+        const said = operation.replace(/\s+/g, " ");
+        // What it creates, and that nothing is published by it.
+        expect(said, label).toContain(`\`fix.kind\` ${kind}`);
+        expect(said, label).toContain("already in review");
+        expect(said, label).toContain("Nothing is published");
+        expect(said, label).toContain("`audit_finding_id`");
+        expect(said, label).toContain("`applied_version_id`");
+        // The review round of the change, which never fails the action.
+        expect(said, label).toContain("as after a submit");
+        expect(said, label).toContain("never fails for it");
+        // The two audit events.
+        expect(said, label).toContain("`faq.item_updated`");
+        expect(said, label).toContain(event);
+        // A finding has no revision to conflict with.
+        expect(operation, label).not.toContain("FAQ_VERSION_CONFLICT");
+        expect(operation, label).not.toContain("FAQ_EVALUATION_CONFIRMATION_REQUIRED");
+      }
+      // A merge archives nothing by itself: the publication of its version does.
+      const merge = (
+        operationBlock(`${prefix}/audit/findings/{finding_id}/merge`, "POST") ?? ""
+      ).replace(/\s+/g, " ");
+      expect(merge, prefix).toContain("nothing is archived");
+      expect(merge, prefix).toContain("`merge_archive`");
+    }
+  });
+
+  it("they declare their refusals in their order: 409 with the action, the reason and ids", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      for (const { action } of FIX_ACTIONS) {
+        const label = `${prefix} ${action}`;
+        const operation =
+          operationBlock(`${prefix}/audit/findings/{finding_id}/${action}`, "POST") ?? "";
+        const conflict = answerBlock(operation, "409") ?? "";
+        expect(conflict, label).toContain("FAQ_INVALID_STATE");
+        expect(conflict, label).toContain(`\`details.action\` \`${action}\``);
+        for (const said of [
+          "`details.reason`",
+          "`finding_not_open`",
+          "`details.state`",
+          "`fix_unavailable`",
+          "`pending_change`",
+          "`details.item_id`",
+        ]) {
+          expect(conflict, `${label} ${said}`).toContain(said);
+        }
+        // In the order the server decides them.
+        expect(conflict.indexOf("`finding_not_open`"), label).toBeLessThan(
+          conflict.indexOf("`fix_unavailable`"),
+        );
+        expect(conflict.indexOf("`fix_unavailable`"), label).toBeLessThan(
+          conflict.indexOf("`pending_change`"),
+        );
+        // Two people at once, and no text in a refusal.
+        expect(conflict, label).toContain("one succeeds");
+        expect(conflict, label).toContain("never a text");
+      }
+      // Only a merge compares the marks of several items, after the pending changes.
+      const merge = answerBlock(
+        operationBlock(`${prefix}/audit/findings/{finding_id}/merge`, "POST") ?? "",
+        "409",
+      );
+      expect(merge, prefix).toContain("sensitive");
+      expect(merge!.lastIndexOf("`fix_unavailable`"), prefix).toBeGreaterThan(
+        merge!.indexOf("`pending_change`"),
+      );
+      const apply = answerBlock(
+        operationBlock(`${prefix}/audit/findings/{finding_id}/apply`, "POST") ?? "",
+        "409",
+      );
+      expect(apply, prefix).not.toContain("sensitive");
+    }
+  });
+
+  it("their body has no field for the organization and may be absent; the staff's is the reason", () => {
+    for (const { action, body, staffBody } of FIX_ACTIONS) {
+      const organization =
+        operationBlock(`${ORGANIZATION_PREFIX}/audit/findings/{finding_id}/${action}`, "POST") ??
+        "";
+      expect(organization, action).toMatch(/^ {6}requestBody:\n {8}required: false$/m);
+      expect(bodyBlock(organization), action).toContain(`$ref: "#/components/schemas/${body}"`);
+      expect(organization, action).toContain("The body has no field.");
+      const staff =
+        operationBlock(`${STAFF_PREFIX}/audit/findings/{finding_id}/${action}`, "POST") ?? "";
+      expect(staff, action).toMatch(/^ {6}requestBody:\n {8}required: true$/m);
+      expect(bodyBlock(staff), action).toContain(`$ref: "#/components/schemas/${staffBody}"`);
+      expect(staff.replace(/\s+/g, " "), action).toContain(
+        "The body carries `reason` and nothing else",
+      );
+
+      const component = componentBlock(body);
+      expect(component, body).toMatch(/^ {6}additionalProperties: false$/m);
+      expect(component, body).not.toMatch(/^ {6}properties:/m);
+      const staffComponent = componentBlock(staffBody);
+      expect(staffComponent, staffBody).toMatch(/^ {6}required: \[reason\]$/m);
+      expect(staffComponent, staffBody).toMatch(/^ {6}additionalProperties: false$/m);
+      expect(staffComponent.match(/^ {8}[a-z_]+:$/gm), staffBody).toEqual(["        reason:"]);
+    }
+  });
+
+  it("the answer of the two actions is the finding and the item, each as its own route shows it", () => {
+    const component = componentBlock("FaqAuditFindingAction");
+    expect(component).toMatch(/^ {6}required: \[finding, item\]$/m);
+    expect(component).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(component).toMatch(
+      /^ {8}finding:\n {10}\$ref: "#\/components\/schemas\/FaqAuditFinding"$/m,
+    );
+    expect(component).toMatch(/^ {8}item:\n {10}\$ref: "#\/components\/schemas\/FaqItem"$/m);
+    expect(component.match(/^ {8}[a-z_]+:$/gm)).toEqual(["        finding:", "        item:"]);
+  });
+
+  it("a version shows the finding it came from and the items its publication archives", () => {
+    const version = componentBlock("FaqVersion");
+    for (const field of ["audit_finding_id", "merge_archive"]) {
+      expect(version, field).toMatch(new RegExp(`^ {8}- ${field}$`, "m"));
+      expect(version, field).toMatch(new RegExp(`^ {8}${field}:$`, "m"));
+    }
+    // Seventeen fields in all: the fifteen it had, and these two.
+    expect(version.match(/^ {8}- /gm)).toHaveLength(17);
+    expect(version).toMatch(
+      /^ {8}audit_finding_id:\n {10}type: \[string, "null"\]\n {10}format: uuid$/m,
+    );
+    expect(version).toMatch(
+      /^ {8}merge_archive:\n {10}type: array\n[\s\S]*\$ref: "#\/components\/schemas\/FaqVersionMergeItem"/m,
+    );
+    expect(version).toContain("Empty for any other version");
+
+    const item = componentBlock("FaqVersionMergeItem");
+    expect(item).toMatch(/^ {6}required: \[item_id, question, status\]$/m);
+    expect(item).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(item).toContain("enum: [draft, in_review, published, archived]");
+    expect(item).toContain("head version");
+  });
+
+  it("a publication says what it does with a merge, a return to draft that it keeps it, and a discarded change that it archives nothing", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const publish = operationBlock(`${prefix}/items/{item_id}/publish`, "POST") ?? "";
+      for (const said of [
+        "`merge_archive`",
+        "also archives those",
+        "in the order of their ids",
+        "`faq.item_archived`",
+        "`merged_into_item_id`",
+        "already archived is skipped",
+        "`archived_item_ids`",
+        "`moved_questions`",
+      ]) {
+        expect(publish, `${prefix} ${said}`).toContain(said);
+      }
+      // The test questions go along, and the round is never promoted.
+      expect(publish.replace(/\s+/g, " "), prefix).toContain(
+        "now expects the answer of this item, and loses its last result",
+      );
+      expect(publish.replace(/\s+/g, " "), prefix).toContain(
+        "never takes the results of its round as the last results of the test questions",
+      );
+      const back = operationBlock(`${prefix}/items/{item_id}/return-to-draft`, "POST") ?? "";
+      expect(back.replace(/\s+/g, " "), prefix).toContain(
+        "still archives its items when it is published",
+      );
+      const discard = operationBlock(`${prefix}/items/{item_id}/discard-change`, "POST") ?? "";
+      expect(discard.replace(/\s+/g, " "), prefix).toContain(
+        "A discarded version of a merge archives nothing, and the finding it came from stays `applied`",
+      );
+      const bulk = operationBlock(`${prefix}/items/bulk`, "POST") ?? "";
+      expect(bulk.replace(/\s+/g, " "), prefix).toContain("archives the items that version names");
+    }
+    expect(componentBlock("FaqAuditFindingFix").replace(/\s+/g, " ")).toContain(
+      "with `…/apply` for a rewrite and with `…/merge` for a merge",
+    );
+  });
+
+  // ----- The conversation with the auditor -----
+
+  it("a message to the auditor answers 202 with the message on both sides, and declares its refusals", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${AUDIT_MESSAGES}`, "POST") ?? "";
+      const taken = answerBlock(operation, "202") ?? "";
+      expect(taken, prefix).toContain('$ref: "#/components/schemas/FaqAuditMessage"');
+      // Read in the conversation, never as a request.
+      expect(taken, prefix).toContain("read the conversation");
+      expect(operation, prefix).toContain("it is not read at `ai/requests/{request_id}`");
+      const limited = answerBlock(operation, "429") ?? "";
+      expect(limited, prefix).toContain("RATE_LIMITED");
+      expect(limited, prefix).toContain("FAQ_AI_AUDIT_CHAT_PER_DAY");
+      expect(limited, prefix).toContain("`faq-ai-audit-chat`");
+      expect(limited, prefix).toContain("retry_after_seconds");
+      expect(limited, prefix).toMatch(/^ {10}headers:\n {12}Retry-After:/m);
+      expect(answerBlock(operation, "503") ?? "", prefix).toContain("FAQ_AI_DISABLED");
+      const down = answerBlock(operation, "502") ?? "";
+      expect(down, prefix).toContain("UPSTREAM_UNAVAILABLE");
+      expect(down, prefix).toContain("not_queued");
+      // An item named that is not the organization's.
+      expect(answerBlock(operation, "404") ?? "", prefix).toContain("`item_ids`");
+      // No state of an item or of a report stops a message: nothing to conflict with.
+      expect(answerBlock(operation, "409"), prefix).toBeNull();
+      expect(operation, prefix).not.toContain("FAQ_VERSION_CONFLICT");
+      expect(operation.replace(/\s+/g, " "), prefix).toContain("recorded in no audit event");
+      // What becomes of the finding an answer proposes.
+      const said = operation.replace(/\s+/g, " ");
+      expect(said, prefix).toContain("`origin` `chat`");
+      expect(said, prefix).toContain("the answer points at that one");
+      expect(said, prefix).toContain("is dropped, and the answer stays");
+      expect(said, prefix).toContain("ignored the same finding before");
+    }
+  });
+
+  it("a message takes the same body on both sides, with its text: the staff gives no reason", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${AUDIT_MESSAGES}`, "POST") ?? "";
+      expect(bodyBlock(operation), prefix).toContain(
+        '$ref: "#/components/schemas/FaqAuditMessageRequest"',
+      );
+      expect(bodyBlock(operation), prefix).not.toContain("FaqStaff");
+      // A message is its text: the body is required.
+      expect(operation, prefix).toMatch(/^ {6}requestBody:\n {8}required: true$/m);
+    }
+    expect(operationBlock(`${STAFF_PREFIX}${AUDIT_MESSAGES}`, "POST") ?? "").toContain(
+      "the body carries no `reason`",
+    );
+    const component = componentBlock("FaqAuditMessageRequest");
+    expect(component).toMatch(/^ {6}required: \[text\]$/m);
+    expect(component).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(component).toMatch(/^ {8}text: \{ type: string, minLength: 1, maxLength: 1000 \}$/m);
+    expect(component).toMatch(
+      /^ {8}item_ids:\n {10}type: array\n {10}maxItems: 10\n {10}items: \{ type: string, format: uuid \}$/m,
+    );
+    expect(component).not.toMatch(/^ {8}reason:/m);
+  });
+
+  it("the conversation is read by page on both sides, the newest first, by whoever manages the auditor", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}${AUDIT_MESSAGES}`, "GET") ?? "";
+      for (const name of ["page", "per_page"]) {
+        expect(operation, `${prefix} ${name}`).toMatch(new RegExp(`^ {8}- name: ${name}$`, "m"));
+      }
+      expect(answerBlock(operation, "200") ?? "", prefix).toContain(
+        '$ref: "#/components/schemas/FaqAuditMessagePage"',
+      );
+      expect(operation, prefix).toContain("the newest message first");
+      expect(operation.replace(/\s+/g, " "), prefix).toContain("the answer before its question");
+      // Refused by the role, on both sides.
+      expect(answerBlock(operation, "403") ?? "", prefix).toContain("FORBIDDEN");
+    }
+    // The organization asks for `admin`, not for the role that reads the FAQ.
+    const organization = operationBlock(`${ORGANIZATION_PREFIX}${AUDIT_MESSAGES}`, "GET") ?? "";
+    expect(organization).toContain("organization role `admin` or above");
+    expect(answerBlock(organization, "403") ?? "").toContain("below `admin`");
+    expect(organization).not.toContain("`operator`");
+    // The staff: the two roles that write, on this one read.
+    const staff = operationBlock(`${STAFF_PREFIX}${AUDIT_MESSAGES}`, "GET") ?? "";
+    expect(staff).toContain(
+      "Who may call: bevox_admin and bevox_support; bevox_observer answers 403",
+    );
+    expect(staff).not.toContain("any staff role");
+    expect(answerBlock(staff, "403") ?? "").toContain("bevox_observer");
+    // Every other read of the FAQ stays open to the three staff roles.
+    const otherReads = STAFF_ROUTES.filter((r) => !r.write && r.path !== AUDIT_MESSAGES);
+    expect(otherReads.length).toBeGreaterThan(0);
+    for (const r of otherReads) {
+      const read = operationBlock(`${STAFF_PREFIX}${contractPath(r.path)}`, r.method) ?? "";
+      expect(read, `${r.method} ${r.path}`).toContain("Who may call: any staff role");
+    }
+  });
+
+  it("a message shows who wrote it, where it stands, its items and the finding it points at", () => {
+    const component = componentBlock("FaqAuditMessage");
+    const fields = [
+      "id",
+      "role",
+      "text",
+      "created_at",
+      "request_id",
+      "state",
+      "error_code",
+      "deadline_at",
+      "author",
+      "items",
+      "finding",
+    ];
+    for (const field of fields) {
+      expect(component, field).toMatch(new RegExp(`^ {8}- ${field}$`, "m"));
+      expect(component, field).toMatch(new RegExp(`^ {8}${field}:`, "m"));
+    }
+    expect(component.match(/^ {8}- /gm)).toHaveLength(fields.length);
+    expect(component).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(component).toMatch(/^ {8}role:\n {10}type: string\n {10}enum: \[user, assistant\]$/m);
+    expect(component).toMatch(
+      /^ {8}state:\n {10}type: string\n {10}enum: \[queued, done, failed\]$/m,
+    );
+    expect(component).toMatch(/^ {8}author:[\s\S]*- type: "null"/m);
+    // The deadline of the request of the turn on a message of a person; null on an answer.
+    expect(component).toMatch(
+      /^ {8}deadline_at:\n {10}type: \[string, "null"\]\n {10}format: date-time$/m,
+    );
+    expect(component).toContain('$ref: "#/components/schemas/FaqAuditMessageItem"');
+    expect(component).toMatch(
+      /^ {8}finding:[\s\S]*\$ref: "#\/components\/schemas\/FaqAuditFinding"[\s\S]*- type: "null"/m,
+    );
+    // Never who is not its author, and nothing of the request but its state.
+    expect(component).not.toMatch(/^ {8}(usage|organization_id|finding_id|item_ids):/m);
+
+    const item = componentBlock("FaqAuditMessageItem");
+    expect(item).toMatch(/^ {6}required: \[item_id, question, status\]$/m);
+    expect(item).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(item).toContain("enum: [draft, in_review, published, archived]");
+    // No version: a message names items, not versions of them.
+    expect(item).not.toMatch(/^ {8}version_id:/m);
+
+    const page = componentBlock("FaqAuditMessagePage");
+    expect(page).toMatch(/^ {6}required: \[data, pagination\]$/m);
+    expect(page).toContain('$ref: "#/components/schemas/FaqAuditMessage"');
+  });
+
   it("documents knowledge_gaps as an optional field of the /complete callback", () => {
     const start = yamlLines.findIndex((line) => line === "    ExecutionCompleteCallback:");
     const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
@@ -1239,6 +1952,61 @@ describe("openapi contract — FAQ routes", () => {
     expect(types).toContain('state: "running" | "done" | "failed" | "skipped";');
     expect(types).toContain('state: "running" | "failed" | "worse" | "missing";');
     expect(types).toContain('skip: "limit" | "ai_disabled" | null;');
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      expect(types).toContain(`"${prefix}/audit/runs"`);
+      expect(types).toContain(`"${prefix}/audit/findings"`);
+      expect(types).toContain(`"${prefix}/audit/findings/{finding_id}/ignore"`);
+      expect(types).toContain(`"${prefix}/audit/findings/{finding_id}/apply"`);
+      expect(types).toContain(`"${prefix}/audit/findings/{finding_id}/merge"`);
+    }
+    for (const name of [
+      "FaqAuditSummary",
+      "FaqAuditRunRequest",
+      "FaqAuditRun",
+      "FaqAuditRunPage",
+      "FaqAuditFinding",
+      "FaqAuditFindingItem",
+      "FaqAuditFindingFix",
+      "FaqAuditFindingPage",
+      "FaqAuditFindingIgnoreRequest",
+      "FaqStaffAuditFindingIgnoreRequest",
+    ]) {
+      expect(types, name).toContain(`${name}: `);
+    }
+    expect(types).toContain("open_findings: number;");
+    expect(types).toContain("open_contradictions: number;");
+    expect(types).toContain('audit: components["schemas"]["FaqAuditSummary"];');
+    expect(types).toContain('last_run: components["schemas"]["FaqAuditRun"] | null;');
+    expect(types).toContain('state: "open" | "ignored" | "applied" | "outdated";');
+    expect(types).toContain('severity?: "high" | "medium" | "low";');
+    expect(types).toContain('fix: components["schemas"]["FaqAuditFindingFix"] | null;');
+    for (const name of [
+      "FaqVersionMergeItem",
+      "FaqAuditFindingApplyRequest",
+      "FaqAuditFindingMergeRequest",
+      "FaqAuditFindingAction",
+      "FaqStaffAuditFindingApplyRequest",
+      "FaqStaffAuditFindingMergeRequest",
+    ]) {
+      expect(types, name).toContain(`${name}: `);
+    }
+    expect(types).toContain("audit_finding_id: string | null;");
+    expect(types).toContain('merge_archive: components["schemas"]["FaqVersionMergeItem"][];');
+    expect(types).toContain('finding: components["schemas"]["FaqAuditFinding"];');
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      expect(types).toContain(`"${prefix}/audit/messages"`);
+    }
+    for (const name of [
+      "FaqAuditMessageRequest",
+      "FaqAuditMessage",
+      "FaqAuditMessageItem",
+      "FaqAuditMessagePage",
+    ]) {
+      expect(types, name).toContain(`${name}: `);
+    }
+    expect(types).toContain('role: "user" | "assistant";');
+    expect(types).toContain('finding: components["schemas"]["FaqAuditFinding"] | null;');
+    expect(types).toContain('items: components["schemas"]["FaqAuditMessageItem"][];');
   });
 });
 
@@ -1321,6 +2089,64 @@ type StaffSubmitBody =
   paths["/api/v1/staff/organizations/{organization_id}/faq/items/{item_id}/submit"]["post"]["requestBody"]["content"]["application/json"];
 /** One item's result of a bulk action. */
 type BulkItemResult = Api["FaqBulkResult"]["results"][number];
+/** The query of the list of findings as the contract declares it, on both sides. */
+type OrganizationFindingQuery = NonNullable<
+  paths["/api/v1/organizations/{organization_id}/faq/audit/findings"]["get"]["parameters"]["query"]
+>;
+type StaffFindingQuery = NonNullable<
+  paths["/api/v1/staff/organizations/{organization_id}/faq/audit/findings"]["get"]["parameters"]["query"]
+>;
+/** The query of the list of reports: the page, and nothing else. */
+type OrganizationAuditRunQuery = NonNullable<
+  paths["/api/v1/organizations/{organization_id}/faq/audit/runs"]["get"]["parameters"]["query"]
+>;
+/** The body of the two writes of the auditor as the contract declares it under each prefix. */
+type OrganizationAuditRunBody = NonNullable<
+  paths["/api/v1/organizations/{organization_id}/faq/audit/runs"]["post"]["requestBody"]
+>["content"]["application/json"];
+type StaffAuditRunBody = NonNullable<
+  paths["/api/v1/staff/organizations/{organization_id}/faq/audit/runs"]["post"]["requestBody"]
+>["content"]["application/json"];
+type OrganizationIgnoreBody = NonNullable<
+  paths["/api/v1/organizations/{organization_id}/faq/audit/findings/{finding_id}/ignore"]["post"]["requestBody"]
+>["content"]["application/json"];
+type StaffIgnoreBody =
+  paths["/api/v1/staff/organizations/{organization_id}/faq/audit/findings/{finding_id}/ignore"]["post"]["requestBody"]["content"]["application/json"];
+/** The body of the two actions on the fix of a finding, and their answer, under each prefix. */
+type OrganizationApplyBody = NonNullable<
+  paths["/api/v1/organizations/{organization_id}/faq/audit/findings/{finding_id}/apply"]["post"]["requestBody"]
+>["content"]["application/json"];
+type StaffApplyBody =
+  paths["/api/v1/staff/organizations/{organization_id}/faq/audit/findings/{finding_id}/apply"]["post"]["requestBody"]["content"]["application/json"];
+type OrganizationMergeBody = NonNullable<
+  paths["/api/v1/organizations/{organization_id}/faq/audit/findings/{finding_id}/merge"]["post"]["requestBody"]
+>["content"]["application/json"];
+type StaffMergeBody =
+  paths["/api/v1/staff/organizations/{organization_id}/faq/audit/findings/{finding_id}/merge"]["post"]["requestBody"]["content"]["application/json"];
+type OrganizationApplyAnswer =
+  paths["/api/v1/organizations/{organization_id}/faq/audit/findings/{finding_id}/apply"]["post"]["responses"]["200"]["content"]["application/json"];
+type StaffMergeAnswer =
+  paths["/api/v1/staff/organizations/{organization_id}/faq/audit/findings/{finding_id}/merge"]["post"]["responses"]["200"]["content"]["application/json"];
+/** The conversation with the auditor: the body of a message, its answer and the page, under each prefix. */
+type OrganizationMessageBody =
+  paths["/api/v1/organizations/{organization_id}/faq/audit/messages"]["post"]["requestBody"]["content"]["application/json"];
+type StaffMessageBody =
+  paths["/api/v1/staff/organizations/{organization_id}/faq/audit/messages"]["post"]["requestBody"]["content"]["application/json"];
+type OrganizationMessageAnswer =
+  paths["/api/v1/organizations/{organization_id}/faq/audit/messages"]["post"]["responses"]["202"]["content"]["application/json"];
+type StaffMessageAnswer =
+  paths["/api/v1/staff/organizations/{organization_id}/faq/audit/messages"]["post"]["responses"]["202"]["content"]["application/json"];
+type OrganizationMessagePage =
+  paths["/api/v1/organizations/{organization_id}/faq/audit/messages"]["get"]["responses"]["200"]["content"]["application/json"];
+type StaffMessagePage =
+  paths["/api/v1/staff/organizations/{organization_id}/faq/audit/messages"]["get"]["responses"]["200"]["content"]["application/json"];
+/** The query of the conversation: the page, and nothing else. */
+type OrganizationMessageQuery = NonNullable<
+  paths["/api/v1/organizations/{organization_id}/faq/audit/messages"]["get"]["parameters"]["query"]
+>;
+type StaffMessageQuery = NonNullable<
+  paths["/api/v1/staff/organizations/{organization_id}/faq/audit/messages"]["get"]["parameters"]["query"]
+>;
 
 // Whole formats: a field added, removed, renamed, retyped or made nullable on
 // one side only breaks the build.
@@ -1484,4 +2310,103 @@ export type FaqContractAssertions = [
   Expect<Same<Api["FaqEvaluationConfirmation"], FaqPublishRefusal>>,
   Expect<Same<Api["FaqEvaluationConfirmation"]["state"], FaqPublishGateState>>,
   Expect<Same<BulkItemResult["evaluation"], Api["FaqEvaluationConfirmation"] | null>>,
+
+  // The auditor: the answers.
+  Expect<Same<Api["FaqAuditRun"], z.infer<typeof FaqAuditRunSchema>>>,
+  Expect<Same<Api["FaqAuditRunPage"], z.infer<typeof FaqAuditRunPageSchema>>>,
+  Expect<Same<Api["FaqAuditFinding"], z.infer<typeof FaqAuditFindingSchema>>>,
+  Expect<Same<Api["FaqAuditFindingItem"], z.infer<typeof FaqAuditFindingItemSchema>>>,
+  Expect<Same<Api["FaqAuditFindingFix"], z.infer<typeof FaqAuditFindingFixSchema>>>,
+  Expect<Same<Api["FaqAuditFindingPage"], z.infer<typeof FaqAuditFindingPageSchema>>>,
+  Expect<Same<Api["FaqAuditSummary"], z.infer<typeof FaqAuditSummarySchema>>>,
+  Expect<Same<Api["FaqSummary"]["audit"], z.infer<typeof FaqAuditSummarySchema>>>,
+  Expect<Same<Api["FaqItem"]["open_findings"], Api["FaqItemSummary"]["open_findings"]>>,
+  // Asking for a report: a body with no field, the same for the organization and for the staff.
+  Expect<Same<Api["FaqAuditRunRequest"], z.input<typeof faqAuditRunRequestSchema>>>,
+  Expect<Same<Api["FaqAuditRunRequest"], Record<string, never>>>,
+  Expect<Same<OrganizationAuditRunBody, Api["FaqAuditRunRequest"]>>,
+  Expect<Same<StaffAuditRunBody, Api["FaqAuditRunRequest"]>>,
+  // Setting a finding aside: no field for the organization, the reason alone for the staff.
+  Expect<Same<Api["FaqAuditFindingIgnoreRequest"], z.input<typeof faqAuditFindingIgnoreSchema>>>,
+  Expect<Same<Api["FaqAuditFindingIgnoreRequest"], Record<string, never>>>,
+  Expect<Same<Api["FaqStaffAuditFindingIgnoreRequest"], z.input<typeof staffReasonSchema>>>,
+  Expect<Same<OrganizationIgnoreBody, Api["FaqAuditFindingIgnoreRequest"]>>,
+  Expect<Same<StaffIgnoreBody, Api["FaqStaffAuditFindingIgnoreRequest"]>>,
+  // The filters of the list of findings, on both sides; the list of reports takes the page only.
+  Expect<
+    Same<ListFilters<OrganizationFindingQuery>, z.output<typeof faqAuditFindingListQuerySchema>>
+  >,
+  Expect<Same<ListFilters<StaffFindingQuery>, z.output<typeof faqAuditFindingListQuerySchema>>>,
+  Expect<Same<ListFilters<OrganizationAuditRunQuery>, Record<never, never>>>,
+  // What the module's rules name is what a report and a finding can show.
+  Expect<Same<Api["FaqAuditRun"]["state"], FaqAiState>>,
+  Expect<Same<NonNullable<Api["FaqAuditRun"]["error_code"]>, FaqAiErrorCode>>,
+  Expect<Same<Api["FaqAuditRun"]["requested_by"]["type"], FaqAuthorType>>,
+  Expect<Same<Api["FaqAuditRun"]["requested_by"], Api["FaqEvaluationRun"]["requested_by"]>>,
+  // A report shows its deadline as a round shows its own.
+  Expect<Same<Api["FaqAuditRun"]["deadline_at"], Api["FaqEvaluationRun"]["deadline_at"]>>,
+  Expect<Same<Api["FaqAuditFinding"]["type"], FaqAuditFindingType>>,
+  Expect<Same<Api["FaqAuditFinding"]["severity"], FaqAuditSeverity>>,
+  Expect<Same<Api["FaqAuditFinding"]["state"], FaqAuditFindingState>>,
+  Expect<Same<Api["FaqAuditFinding"]["origin"], FaqAuditFindingOrigin>>,
+  Expect<Same<Api["FaqAuditFindingFix"]["kind"], FaqAuditFixKind>>,
+  Expect<Same<Api["FaqAuditFindingItem"]["status"], Api["FaqItemSummary"]["status"]>>,
+  Expect<Same<NonNullable<Api["FaqAuditFinding"]["state_changed_by"]>["type"], FaqAuthorType>>,
+  Expect<Same<NonNullable<OrganizationFindingQuery["state"]>, FaqAuditFindingState>>,
+  // What the harness says of a finding is what a finding shows of it.
+  Expect<AiAuditFinding["type"] extends Api["FaqAuditFinding"]["type"] ? true : false>,
+  Expect<AiAuditFinding["severity"] extends Api["FaqAuditFinding"]["severity"] ? true : false>,
+
+  // The fix of a finding. What a version shows of the finding it came from
+  // and of the items its publication archives.
+  Expect<Same<Api["FaqVersionMergeItem"], z.infer<typeof FaqVersionMergeItemSchema>>>,
+  Expect<Same<Api["FaqVersion"]["merge_archive"], Api["FaqVersionMergeItem"][]>>,
+  Expect<Same<Api["FaqVersion"]["audit_finding_id"], string | null>>,
+  Expect<Same<Api["FaqVersionMergeItem"]["status"], Api["FaqItemSummary"]["status"]>>,
+  // The answer of the two actions: the finding and the item, on both sides.
+  Expect<Same<Api["FaqAuditFindingAction"], z.infer<typeof FaqAuditFindingActionSchema>>>,
+  Expect<Same<Api["FaqAuditFindingAction"]["finding"], Api["FaqAuditFinding"]>>,
+  Expect<Same<Api["FaqAuditFindingAction"]["item"], Api["FaqItem"]>>,
+  Expect<Same<OrganizationApplyAnswer, Api["FaqAuditFindingAction"]>>,
+  Expect<Same<StaffMergeAnswer, Api["FaqAuditFindingAction"]>>,
+  // Their bodies: no field for the organization, the reason alone for the staff.
+  Expect<Same<Api["FaqAuditFindingApplyRequest"], z.input<typeof faqAuditFindingApplySchema>>>,
+  Expect<Same<Api["FaqAuditFindingApplyRequest"], Record<string, never>>>,
+  Expect<Same<Api["FaqAuditFindingMergeRequest"], z.input<typeof faqAuditFindingMergeSchema>>>,
+  Expect<Same<Api["FaqAuditFindingMergeRequest"], Record<string, never>>>,
+  Expect<Same<Api["FaqStaffAuditFindingApplyRequest"], z.input<typeof staffReasonSchema>>>,
+  Expect<Same<Api["FaqStaffAuditFindingMergeRequest"], z.input<typeof staffReasonSchema>>>,
+  Expect<Same<OrganizationApplyBody, Api["FaqAuditFindingApplyRequest"]>>,
+  Expect<Same<StaffApplyBody, Api["FaqStaffAuditFindingApplyRequest"]>>,
+  Expect<Same<OrganizationMergeBody, Api["FaqAuditFindingMergeRequest"]>>,
+  Expect<Same<StaffMergeBody, Api["FaqStaffAuditFindingMergeRequest"]>>,
+
+  // The conversation with the auditor: the answers.
+  Expect<Same<Api["FaqAuditMessage"], z.infer<typeof FaqAuditMessageSchema>>>,
+  Expect<Same<Api["FaqAuditMessageItem"], z.infer<typeof FaqAuditMessageItemSchema>>>,
+  Expect<Same<Api["FaqAuditMessagePage"], z.infer<typeof FaqAuditMessagePageSchema>>>,
+  Expect<Same<OrganizationMessageAnswer, Api["FaqAuditMessage"]>>,
+  Expect<Same<StaffMessageAnswer, Api["FaqAuditMessage"]>>,
+  Expect<Same<OrganizationMessagePage, Api["FaqAuditMessagePage"]>>,
+  Expect<Same<StaffMessagePage, Api["FaqAuditMessagePage"]>>,
+  // A message: the same body for the organization and for the staff, with no reason.
+  Expect<Same<Api["FaqAuditMessageRequest"], z.input<typeof faqAuditMessageSchema>>>,
+  Expect<Same<OrganizationMessageBody, Api["FaqAuditMessageRequest"]>>,
+  Expect<Same<StaffMessageBody, Api["FaqAuditMessageRequest"]>>,
+  // The conversation takes the page only, on both sides.
+  Expect<Same<ListFilters<OrganizationMessageQuery>, Record<never, never>>>,
+  Expect<Same<ListFilters<StaffMessageQuery>, Record<never, never>>>,
+  // What the module's rules name is what a message can show.
+  Expect<Same<Api["FaqAuditMessage"]["role"], FaqAuditMessageRole>>,
+  Expect<Same<Api["FaqAuditMessage"]["state"], FaqAiState>>,
+  Expect<Same<NonNullable<Api["FaqAuditMessage"]["error_code"]>, FaqAiErrorCode>>,
+  Expect<Same<NonNullable<Api["FaqAuditMessage"]["author"]>["type"], FaqAuthorType>>,
+  Expect<Same<NonNullable<Api["FaqAuditMessage"]["author"]>, Api["FaqAuditRun"]["requested_by"]>>,
+  Expect<Same<Api["FaqAuditMessage"]["finding"], Api["FaqAuditFinding"] | null>>,
+  Expect<Same<Api["FaqAuditMessage"]["items"], Api["FaqAuditMessageItem"][]>>,
+  // The deadline of the request of the turn, on a message of a person; null on an answer.
+  Expect<Same<Api["FaqAuditMessage"]["deadline_at"], string | null>>,
+  Expect<Same<Api["FaqAuditMessageItem"]["status"], Api["FaqItemSummary"]["status"]>>,
+  // An item of a message is shown as an item the publication of a merge archives is.
+  Expect<Same<Api["FaqAuditMessageItem"], Api["FaqVersionMergeItem"]>>,
 ];

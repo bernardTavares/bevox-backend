@@ -715,6 +715,9 @@ describe("0029 FAQ items and versions", () => {
   it("faq_item_versions has its columns, with keywords empty and sensitive false by default", async () => {
     expect(await columnsOf("faq_item_versions")).toEqual([
       { column_name: "answer", data_type: "text", is_nullable: "YES" },
+      // The two columns of the auditor, this one and `merge_archive_item_ids`,
+      // were added by 0034 (see below).
+      { column_name: "audit_finding_id", data_type: "uuid", is_nullable: "YES" },
       { column_name: "category", data_type: "text", is_nullable: "YES" },
       { column_name: "created_at", data_type: "timestamp with time zone", is_nullable: "NO" },
       { column_name: "created_by_id", data_type: "uuid", is_nullable: "YES" },
@@ -725,6 +728,7 @@ describe("0029 FAQ items and versions", () => {
       { column_name: "id", data_type: "uuid", is_nullable: "NO" },
       { column_name: "item_id", data_type: "uuid", is_nullable: "NO" },
       { column_name: "keywords", data_type: "ARRAY", is_nullable: "NO" },
+      { column_name: "merge_archive_item_ids", data_type: "ARRAY", is_nullable: "YES" },
       { column_name: "number", data_type: "integer", is_nullable: "NO" },
       { column_name: "organization_id", data_type: "uuid", is_nullable: "NO" },
       { column_name: "published_at", data_type: "timestamp with time zone", is_nullable: "YES" },
@@ -3570,7 +3574,8 @@ describe("0033 FAQ test questions, evaluation rounds and what they store", () =>
 
   // ----- faq_ai_requests -----
 
-  it("the kind of a request is one of five: the two long ones were added", async () => {
+  // 0034 added `audit` and `audit_chat` to the kinds (see below).
+  it("the kind of a request is one of the five of 0033: the two long ones were added", async () => {
     expect(await constraintDef("faq_ai_requests_kind_check")).toMatch(
       /kind.*'suggest_answer'.*'validate'.*'triage'.*'generate_questions'.*'evaluation'/s,
     );
@@ -3747,6 +3752,1482 @@ describe("0033 FAQ test questions, evaluation rounds and what they store", () =>
     } finally {
       rmSync(before, { recursive: true, force: true });
       await evaluationPool.end();
+    }
+  });
+});
+
+describe("0034 FAQ auditor: reports, findings, the conversation and what a version stores", () => {
+  const AUDITOR_TAG = "0034_faq_auditor";
+  const AUDITOR_DB = "bevox_faq_auditor_test";
+  const CHECK_VIOLATION = "23514";
+  const NOT_NULL_VIOLATION = "23502";
+  const FOREIGN_KEY_VIOLATION = "23503";
+  const UNIQUE_VIOLATION = "23505";
+  const AUTHOR_TYPES = ["user", "partner", "partner_person", "staff", "system"];
+
+  type Column = { type: string; nullable: boolean; fallback: string | null };
+
+  /** The columns of a table by name, whatever their order. */
+  async function columnsOf(table: string, names?: string[]): Promise<Record<string, Column>> {
+    const { rows } = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT column_name, data_type, is_nullable, column_default
+         FROM information_schema.columns
+        WHERE table_name = $1 AND ($2::text[] IS NULL OR column_name::text = ANY($2::text[]))`,
+      [table, names ?? null],
+    );
+    return Object.fromEntries(
+      rows.map((r) => [
+        r.column_name,
+        { type: r.data_type, nullable: r.is_nullable === "YES", fallback: r.column_default },
+      ]),
+    );
+  }
+
+  const nullable = (type: string): Column => ({ type, nullable: true, fallback: null });
+  const required = (type: string, fallback: string | null = null): Column => ({
+    type,
+    nullable: false,
+    fallback,
+  });
+  const TIMESTAMP = "timestamp with time zone";
+
+  /** The type of the elements of an array column, as the catalog names it. */
+  async function arrayTypeOf(table: string, column: string): Promise<string | undefined> {
+    const { rows } = await pool.query<{ udt_name: string }>(
+      `SELECT udt_name FROM information_schema.columns
+        WHERE table_name = $1 AND column_name::text = $2`,
+      [table, column],
+    );
+    expect(rows, `${table}.${column}`).toHaveLength(1);
+    return rows[0]?.udt_name;
+  }
+
+  async function foreignKeysOf(table: string) {
+    const { rows } = await pool.query<{ column: string; target: string; on_delete: string }>(
+      `SELECT kcu.column_name AS column, ccu.table_name AS target, rc.delete_rule AS on_delete
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name
+         JOIN information_schema.constraint_column_usage ccu
+           ON ccu.constraint_name = tc.constraint_name
+         JOIN information_schema.referential_constraints rc
+           ON rc.constraint_name = tc.constraint_name
+        WHERE tc.table_name = $1 AND tc.constraint_type = 'FOREIGN KEY'
+        ORDER BY kcu.column_name`,
+      [table],
+    );
+    return rows;
+  }
+
+  /** The columns of the primary key of a table, in the order of the key. */
+  async function primaryKeyOf(table: string): Promise<string[]> {
+    const { rows } = await pool.query<{ column_name: string }>(
+      `SELECT kcu.column_name
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name
+        WHERE tc.table_name = $1 AND tc.constraint_type = 'PRIMARY KEY'
+        ORDER BY kcu.ordinal_position`,
+      [table],
+    );
+    return rows.map((r) => r.column_name);
+  }
+
+  async function indexDef(name: string) {
+    const { rows } = await pool.query<{ indexdef: string; indisunique: boolean }>(
+      `SELECT i.indexdef, x.indisunique
+         FROM pg_indexes i
+         JOIN pg_class c ON c.relname = i.indexname
+         JOIN pg_index x ON x.indexrelid = c.oid
+        WHERE i.indexname = $1`,
+      [name],
+    );
+    expect(rows, `index ${name}`).toHaveLength(1);
+    return rows[0]!;
+  }
+
+  async function indexNamesOf(table: string): Promise<string[]> {
+    const { rows } = await pool.query<{ indexname: string }>(
+      `SELECT indexname FROM pg_indexes WHERE tablename = $1`,
+      [table],
+    );
+    return rows.map((r) => r.indexname).sort();
+  }
+
+  async function constraintDef(name: string): Promise<string> {
+    const { rows } = await pool.query<{ def: string }>(
+      `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = $1`,
+      [name],
+    );
+    expect(rows, `constraint ${name}`).toHaveLength(1);
+    return rows[0]!.def;
+  }
+
+  async function newId(): Promise<string> {
+    return (await pool.query<{ id: string }>(`SELECT uuid_generate_v7() AS id`)).rows[0]!.id;
+  }
+
+  /** `count` ids of no row: what a finding, a message and a merge name is only recorded. */
+  async function newIds(count: number): Promise<string[]> {
+    const { rows } = await pool.query<{ id: string }>(
+      `SELECT uuid_generate_v7() AS id FROM generate_series(1, $1::int)`,
+      [count],
+    );
+    return rows.map((r) => r.id);
+  }
+
+  async function newOrganization(): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+       VALUES (uuid_generate_v7(),'Org FAQ','Org FAQ','clinic','America/Sao_Paulo','BRL','pt-BR')
+       RETURNING id`,
+    );
+    return rows[0]!.id;
+  }
+
+  async function newItem(org: string): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_items (id, organization_id, source, created_by_type)
+       VALUES (uuid_generate_v7(), $1, 'form', 'system') RETURNING id`,
+      [org],
+    );
+    return rows[0]!.id;
+  }
+
+  async function newVersion(item: string, org: string, number = 1): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_item_versions
+         (id, item_id, organization_id, number, state, question, question_key, created_by_type)
+       VALUES (uuid_generate_v7(), $1, $2, $3, 'superseded', 'Do you open on Saturdays?',
+               'do you open on saturdays?', 'system')
+       RETURNING id`,
+      [item, org, number],
+    );
+    return rows[0]!.id;
+  }
+
+  /** A request that calls a model, queued. */
+  async function newAiRequest(org: string, kind = "audit"): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type, deadline_at)
+       VALUES (uuid_generate_v7(), $1, $2, 'system', now() + interval '15 minutes')
+       RETURNING id`,
+      [org, kind],
+    );
+    return rows[0]!.id;
+  }
+
+  type RunFields = {
+    id?: string;
+    publishedCount?: number | null;
+    inReviewCount?: number | null;
+    inReviewLeftOut?: number | null;
+  };
+
+  /** A report of the auditor, on a request of its own unless `id` names one. */
+  async function newRun(org: string, fields: RunFields = {}): Promise<string> {
+    const id = fields.id ?? (await newAiRequest(org));
+    await pool.query(
+      `INSERT INTO faq_audit_runs
+         (id, organization_id, published_count, in_review_count, in_review_left_out)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [
+        id,
+        org,
+        fields.publishedCount === undefined ? 2 : fields.publishedCount,
+        fields.inReviewCount === undefined ? 0 : fields.inReviewCount,
+        fields.inReviewLeftOut === undefined ? 0 : fields.inReviewLeftOut,
+      ],
+    );
+    return id;
+  }
+
+  type FindingFields = {
+    origin?: string | null;
+    runId?: string | null;
+    messageId?: string | null;
+    type?: string | null;
+    severity?: string | null;
+    explanation?: string | null;
+    itemIds?: string[] | null;
+    versionIds?: string[] | null;
+    itemsKey?: string | null;
+    fixKind?: string | null;
+    fixItemId?: string | null;
+    fixArchiveItemIds?: string[] | null;
+    fixQuestion?: string | null;
+    fixAnswer?: string | null;
+    state?: string;
+    stateChangedByType?: string | null;
+  };
+
+  let sequence = 0;
+
+  /**
+   * A finding; by default an open one of a report, about two items at one
+   * version each, with no fix and a key of its own.
+   */
+  async function newFinding(org: string, fields: FindingFields = {}): Promise<string> {
+    sequence += 1;
+    const itemIds = fields.itemIds === undefined ? await newIds(2) : fields.itemIds;
+    const versionIds =
+      fields.versionIds === undefined ? await newIds(itemIds?.length ?? 2) : fields.versionIds;
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_audit_findings
+         (id, organization_id, origin, run_id, message_id, "type", severity, explanation,
+          item_ids, version_ids, items_key, fix_kind, fix_item_id, fix_archive_item_ids,
+          fix_question, fix_answer, state, state_changed_by_type)
+       VALUES (uuid_generate_v7(), $1, $2, $3, $4, $5, $6, $7, $8::uuid[], $9::uuid[], $10, $11,
+               $12, $13::uuid[], $14, $15, $16, $17)
+       RETURNING id`,
+      [
+        org,
+        fields.origin === undefined ? "report" : fields.origin,
+        fields.runId ?? null,
+        fields.messageId ?? null,
+        fields.type === undefined ? "contradiction" : fields.type,
+        fields.severity === undefined ? "high" : fields.severity,
+        fields.explanation === undefined
+          ? "The two items give different opening hours."
+          : fields.explanation,
+        itemIds,
+        versionIds,
+        fields.itemsKey === undefined ? `key ${sequence}` : fields.itemsKey,
+        fields.fixKind ?? null,
+        fields.fixItemId ?? null,
+        fields.fixArchiveItemIds ?? null,
+        fields.fixQuestion ?? null,
+        fields.fixAnswer ?? null,
+        fields.state ?? "open",
+        fields.stateChangedByType ?? null,
+      ],
+    );
+    return rows[0]!.id;
+  }
+
+  const FIX_QUESTION = "What are your opening hours?";
+  const FIX_ANSWER = "From nine to six, Monday to Friday.";
+
+  /** The new text of `item`. */
+  const rewrite = (item: string): FindingFields => ({
+    fixKind: "rewrite",
+    fixItemId: item,
+    fixQuestion: FIX_QUESTION,
+    fixAnswer: FIX_ANSWER,
+  });
+
+  /** One text for `item`, which stays, while the ones of `archive` are archived. */
+  const merge = (item: string, archive: string[]): FindingFields => ({
+    fixKind: "merge",
+    fixItemId: item,
+    fixArchiveItemIds: archive,
+    fixQuestion: FIX_QUESTION,
+    fixAnswer: FIX_ANSWER,
+  });
+
+  type MessageFields = {
+    role?: string | null;
+    text?: string | null;
+    authorType?: string | null;
+    authorId?: string | null;
+    itemIds?: string[];
+    findingId?: string | null;
+  };
+
+  /**
+   * A message of the conversation with the auditor, on the request of its
+   * turn; by default one of a person, written by a user, about no item.
+   */
+  async function newMessage(
+    org: string,
+    request: string | null,
+    fields: MessageFields = {},
+  ): Promise<string> {
+    const role = fields.role === undefined ? "user" : fields.role;
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO faq_audit_messages
+         (id, organization_id, "role", "text", request_id, author_type, author_id, item_ids,
+          finding_id)
+       VALUES (uuid_generate_v7(), $1, $2, $3, $4, $5, $6, $7::uuid[], $8)
+       RETURNING id`,
+      [
+        org,
+        role,
+        fields.text === undefined ? "Do these two items say the same thing?" : fields.text,
+        request,
+        fields.authorType === undefined
+          ? role === "assistant"
+            ? null
+            : "user"
+          : fields.authorType,
+        fields.authorId ?? null,
+        fields.itemIds ?? [],
+        fields.findingId ?? null,
+      ],
+    );
+    return rows[0]!.id;
+  }
+
+  async function countWhere(table: string, column: string, id: string): Promise<number> {
+    const { rows } = await pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM ${table} WHERE ${column} = $1`,
+      [id],
+    );
+    return rows[0]!.n;
+  }
+
+  it("creates the three tables", async () => {
+    const { rows } = await pool.query<{ table_name: string }>(
+      `SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name LIKE 'faq_audit_%'
+        ORDER BY table_name`,
+    );
+    expect(rows.map((r) => r.table_name)).toEqual([
+      "faq_audit_findings",
+      "faq_audit_messages",
+      "faq_audit_runs",
+    ]);
+  });
+
+  // ----- faq_audit_runs -----
+
+  it("faq_audit_runs has its columns, and none for the state, the deadline or the consumption", async () => {
+    expect(await columnsOf("faq_audit_runs")).toEqual({
+      id: required("uuid"),
+      organization_id: required("uuid"),
+      published_count: required("integer"),
+      in_review_count: required("integer"),
+      in_review_left_out: required("integer"),
+      audited: nullable("integer"),
+      skipped: nullable("integer"),
+      groups: nullable("integer"),
+      groups_left_out: nullable("integer"),
+      findings_left_out: nullable("integer"),
+      findings_new: nullable("integer"),
+      findings_known: nullable("integer"),
+      findings_stale: nullable("integer"),
+      created_at: required(TIMESTAMP, "now()"),
+    });
+    expect(await primaryKeyOf("faq_audit_runs")).toEqual(["id"]);
+  });
+
+  it("a report is the request of the same id, and goes with it", async () => {
+    expect(await foreignKeysOf("faq_audit_runs")).toEqual([
+      { column: "id", target: "faq_ai_requests", on_delete: "CASCADE" },
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+    ]);
+
+    const org = await newOrganization();
+    // A report without a request of that id is refused, and so is one without an id.
+    await expect(newRun(org, { id: await newId() })).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+      constraint: "faq_audit_runs_id_faq_ai_requests_id_fk",
+    });
+    await expect(
+      pool.query(
+        `INSERT INTO faq_audit_runs
+           (organization_id, published_count, in_review_count, in_review_left_out)
+         VALUES ($1, 2, 0, 0)`,
+        [org],
+      ),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+
+    const request = await newAiRequest(org);
+    const run = await newRun(org, { id: request });
+    expect(run).toBe(request);
+    // One report per request.
+    await expect(newRun(org, { id: request })).rejects.toMatchObject({ code: UNIQUE_VIOLATION });
+
+    // An organization with a report cannot be deleted.
+    await expect(
+      pool.query(`DELETE FROM organizations WHERE id = $1`, [org]),
+    ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+
+    await pool.query(`DELETE FROM faq_ai_requests WHERE id = $1`, [request]);
+    expect(await countWhere("faq_audit_runs", "id", run)).toBe(0);
+  });
+
+  it("a new report says what was sent, and has nothing of its result yet", async () => {
+    const org = await newOrganization();
+    const run = await newRun(org, { publishedCount: 40, inReviewCount: 3, inReviewLeftOut: 1 });
+    const { rows } = await pool.query(
+      `SELECT published_count, in_review_count, in_review_left_out, audited, skipped, "groups",
+              groups_left_out, findings_left_out, findings_new, findings_known, findings_stale,
+              created_at IS NOT NULL AS has_created_at
+         FROM faq_audit_runs WHERE id = $1`,
+      [run],
+    );
+    expect(rows).toEqual([
+      {
+        published_count: 40,
+        in_review_count: 3,
+        in_review_left_out: 1,
+        audited: null,
+        skipped: null,
+        groups: null,
+        groups_left_out: null,
+        findings_left_out: null,
+        findings_new: null,
+        findings_known: null,
+        findings_stale: null,
+        has_created_at: true,
+      },
+    ]);
+  });
+
+  it("a report needs its organization and the three counts of what was sent", async () => {
+    const org = await newOrganization();
+    for (const fields of [
+      { publishedCount: null },
+      { inReviewCount: null },
+      { inReviewLeftOut: null },
+    ] as RunFields[]) {
+      await expect(newRun(org, fields), JSON.stringify(fields)).rejects.toMatchObject({
+        code: NOT_NULL_VIOLATION,
+      });
+    }
+    const request = await newAiRequest(org);
+    await expect(
+      pool.query(
+        `INSERT INTO faq_audit_runs (id, published_count, in_review_count, in_review_left_out)
+         VALUES ($1, 2, 0, 0)`,
+        [request],
+      ),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+  });
+
+  it("no count of a report is negative", async () => {
+    const org = await newOrganization();
+    const sent: Array<[RunFields, string]> = [
+      [{ publishedCount: -1 }, "published_count"],
+      [{ inReviewCount: -1 }, "in_review_count"],
+      [{ inReviewLeftOut: -1 }, "in_review_left_out"],
+    ];
+    for (const [fields, column] of sent) {
+      expect(await constraintDef(`faq_audit_runs_${column}_check`), column).toMatch(
+        new RegExp(`${column} >= 0`),
+      );
+      await expect(newRun(org, fields), column).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: `faq_audit_runs_${column}_check`,
+      });
+    }
+    // Nothing published, nothing in review and nothing left out is still a row.
+    await newRun(org, { publishedCount: 0, inReviewCount: 0, inReviewLeftOut: 0 });
+
+    const run = await newRun(org, {
+      publishedCount: 2000,
+      inReviewCount: 200,
+      inReviewLeftOut: 35,
+    });
+    for (const column of [
+      "audited",
+      "skipped",
+      "groups",
+      "groups_left_out",
+      "findings_left_out",
+      "findings_new",
+      "findings_known",
+      "findings_stale",
+    ]) {
+      expect(await constraintDef(`faq_audit_runs_${column}_check`), column).toMatch(
+        new RegExp(`"?${column}"? IS NULL.*"?${column}"? >= 0`, "s"),
+      );
+      await expect(
+        pool.query(`UPDATE faq_audit_runs SET "${column}" = -1 WHERE id = $1`, [run]),
+        column,
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: `faq_audit_runs_${column}_check`,
+      });
+      await pool.query(`UPDATE faq_audit_runs SET "${column}" = 0 WHERE id = $1`, [run]);
+    }
+    // What a result brings, and what was done with its findings.
+    await pool.query(
+      `UPDATE faq_audit_runs
+          SET audited = 2190, skipped = 10, "groups" = 180, groups_left_out = 20,
+              findings_left_out = 4, findings_new = 31, findings_known = 6, findings_stale = 2
+        WHERE id = $1`,
+      [run],
+    );
+  });
+
+  it("faq_audit_runs has its indexes", async () => {
+    const created = await indexDef("faq_audit_runs_org_created_idx");
+    expect(created.indisunique).toBe(false);
+    expect(created.indexdef).toMatch(/\(organization_id, created_at\)/);
+    expect(await indexNamesOf("faq_audit_runs")).toEqual([
+      "faq_audit_runs_org_created_idx",
+      "faq_audit_runs_pkey",
+    ]);
+  });
+
+  // ----- faq_audit_findings -----
+
+  it("faq_audit_findings has its columns, open by default", async () => {
+    expect(await columnsOf("faq_audit_findings")).toEqual({
+      id: required("uuid"),
+      organization_id: required("uuid"),
+      origin: required("text"),
+      run_id: nullable("uuid"),
+      message_id: nullable("uuid"),
+      type: required("text"),
+      severity: required("text"),
+      explanation: required("text"),
+      item_ids: required("ARRAY"),
+      version_ids: required("ARRAY"),
+      items_key: required("text"),
+      fix_kind: nullable("text"),
+      fix_item_id: nullable("uuid"),
+      fix_archive_item_ids: nullable("ARRAY"),
+      fix_question: nullable("text"),
+      fix_answer: nullable("text"),
+      state: required("text", "'open'::text"),
+      state_changed_at: nullable(TIMESTAMP),
+      state_changed_by_type: nullable("text"),
+      state_changed_by_id: nullable("uuid"),
+      applied_version_id: nullable("uuid"),
+      created_at: required(TIMESTAMP, "now()"),
+      updated_at: required(TIMESTAMP, "now()"),
+    });
+    expect(await primaryKeyOf("faq_audit_findings")).toEqual(["id"]);
+    for (const column of ["item_ids", "version_ids", "fix_archive_item_ids"]) {
+      expect(await arrayTypeOf("faq_audit_findings", column), column).toBe("_uuid");
+    }
+  });
+
+  it("a new finding is open, with no fix and nobody who changed its state", async () => {
+    const org = await newOrganization();
+    const items = await newIds(2);
+    const versions = await newIds(2);
+    const { rows } = await pool.query(
+      `INSERT INTO faq_audit_findings
+         (id, organization_id, origin, "type", severity, explanation, item_ids, version_ids,
+          items_key)
+       VALUES (uuid_generate_v7(), $1, 'report', 'overlap', 'low', 'The two items say the same.',
+               $2::uuid[], $3::uuid[], 'a key')
+       RETURNING run_id, message_id, item_ids, version_ids, fix_kind, fix_item_id,
+                 fix_archive_item_ids, fix_question, fix_answer, state, state_changed_at,
+                 state_changed_by_type, state_changed_by_id, applied_version_id,
+                 created_at IS NOT NULL AS has_created_at,
+                 updated_at IS NOT NULL AS has_updated_at`,
+      [org, items, versions],
+    );
+    // The items and the versions come back in the order they were written:
+    // the version of an item is the one at its position.
+    expect(rows).toEqual([
+      {
+        run_id: null,
+        message_id: null,
+        item_ids: items,
+        version_ids: versions,
+        fix_kind: null,
+        fix_item_id: null,
+        fix_archive_item_ids: null,
+        fix_question: null,
+        fix_answer: null,
+        state: "open",
+        state_changed_at: null,
+        state_changed_by_type: null,
+        state_changed_by_id: null,
+        applied_version_id: null,
+        has_created_at: true,
+        has_updated_at: true,
+      },
+    ]);
+  });
+
+  it("a finding needs its organization, where it came from, its type, its severity, its explanation, its items, their versions and its key", async () => {
+    const org = await newOrganization();
+    for (const fields of [
+      { origin: null },
+      { type: null },
+      { severity: null },
+      { explanation: null },
+      { itemIds: null },
+      { versionIds: null },
+      { itemsKey: null },
+    ] as FindingFields[]) {
+      await expect(
+        newFinding(org, fields),
+        JSON.stringify(Object.keys(fields)),
+      ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+    }
+    await expect(
+      pool.query(
+        `INSERT INTO faq_audit_findings
+           (id, origin, "type", severity, explanation, item_ids, version_ids, items_key)
+         VALUES (uuid_generate_v7(), 'report', 'overlap', 'low', 'The two items say the same.',
+                 $1::uuid[], $2::uuid[], 'a key')`,
+        [await newIds(2), await newIds(2)],
+      ),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+    const finding = await newFinding(org);
+    await expect(
+      pool.query(`UPDATE faq_audit_findings SET state = NULL WHERE id = $1`, [finding]),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+  });
+
+  it("a finding belongs to its organization; where it came from and what it points at are only recorded", async () => {
+    expect(await foreignKeysOf("faq_audit_findings")).toEqual([
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+    ]);
+
+    const org = await newOrganization();
+    // A report, a message, an item and a version that do not exist: no foreign key.
+    const finding = await newFinding(org, { runId: await newId(), ...rewrite(await newId()) });
+    await newFinding(org, { origin: "chat", messageId: await newId() });
+    await pool.query(
+      `UPDATE faq_audit_findings
+          SET state = 'applied', state_changed_at = now(), state_changed_by_type = 'user',
+              state_changed_by_id = uuid_generate_v7(), applied_version_id = uuid_generate_v7()
+        WHERE id = $1`,
+      [finding],
+    );
+
+    // An organization that does not exist is refused.
+    await expect(newFinding(await newId())).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+      constraint: "faq_audit_findings_organization_id_organizations_id_fk",
+    });
+    // An organization with a finding cannot be deleted.
+    await expect(
+      pool.query(`DELETE FROM organizations WHERE id = $1`, [org]),
+    ).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+      constraint: "faq_audit_findings_organization_id_organizations_id_fk",
+    });
+  });
+
+  it("a finding came from a report or from the conversation, and its type and its severity are of the contract", async () => {
+    expect(await constraintDef("faq_audit_findings_origin_check")).toMatch(
+      /origin.*'report'.*'chat'/s,
+    );
+    expect(await constraintDef("faq_audit_findings_type_check")).toMatch(
+      /type.*'contradiction'.*'overlap'.*'ambiguity'/s,
+    );
+    expect(await constraintDef("faq_audit_findings_severity_check")).toMatch(
+      /severity.*'high'.*'medium'.*'low'/s,
+    );
+    const org = await newOrganization();
+
+    for (const origin of ["report", "chat"]) await newFinding(org, { origin });
+    for (const origin of ["audit", "validation", ""]) {
+      await expect(newFinding(org, { origin }), origin).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_findings_origin_check",
+      });
+    }
+    for (const type of ["contradiction", "overlap", "ambiguity"]) await newFinding(org, { type });
+    for (const type of ["typo", "duplicate", ""]) {
+      await expect(newFinding(org, { type }), type).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_findings_type_check",
+      });
+    }
+    for (const severity of ["high", "medium", "low"]) await newFinding(org, { severity });
+    for (const severity of ["critical", "info", ""]) {
+      await expect(newFinding(org, { severity }), severity).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_findings_severity_check",
+      });
+    }
+  });
+
+  it("the explanation has 1 to 500 characters", async () => {
+    expect(await constraintDef("faq_audit_findings_explanation_check")).toMatch(
+      /char_length\(explanation\).*1.*500/s,
+    );
+    const org = await newOrganization();
+    await newFinding(org, { explanation: "e" });
+    await newFinding(org, { explanation: "e".repeat(500) });
+    for (const explanation of ["", "e".repeat(501)]) {
+      await expect(
+        newFinding(org, { explanation }),
+        String(explanation.length),
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_findings_explanation_check",
+      });
+    }
+  });
+
+  it("a finding is about 2 to 6 items, with one version for each", async () => {
+    expect(await constraintDef("faq_audit_findings_item_ids_check")).toMatch(
+      /cardinality\(item_ids\).*2.*6/s,
+    );
+    expect(await constraintDef("faq_audit_findings_version_ids_check")).toMatch(
+      /cardinality\(version_ids\) = cardinality\(item_ids\)/,
+    );
+    const org = await newOrganization();
+
+    for (const count of [2, 6]) await newFinding(org, { itemIds: await newIds(count) });
+    // As many versions as items each time: only the number of items is refused.
+    for (const count of [0, 1, 7]) {
+      await expect(
+        newFinding(org, { itemIds: await newIds(count) }),
+        `${count} items`,
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_findings_item_ids_check",
+      });
+    }
+    // One version for each item: not fewer, not more.
+    for (const [items, versions] of [
+      [2, 1],
+      [2, 3],
+      [6, 5],
+      [3, 0],
+    ] as const) {
+      await expect(
+        newFinding(org, { itemIds: await newIds(items), versionIds: await newIds(versions) }),
+        `${items} items, ${versions} versions`,
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_findings_version_ids_check",
+      });
+    }
+  });
+
+  it("a fix is a rewrite or a merge; a finding with none has nothing of one, and one with a fix has its item and its text", async () => {
+    expect(await constraintDef("faq_audit_findings_fix_kind_check")).toMatch(
+      /fix_kind IS NULL.*'rewrite'.*'merge'/s,
+    );
+    expect(await constraintDef("faq_audit_findings_no_fix_check")).toMatch(
+      /fix_kind IS NOT NULL.*fix_item_id IS NULL.*fix_archive_item_ids IS NULL.*fix_question IS NULL.*fix_answer IS NULL/s,
+    );
+    expect(await constraintDef("faq_audit_findings_fix_text_check")).toMatch(
+      /fix_kind IS NULL.*fix_item_id IS NOT NULL.*fix_question IS NOT NULL.*fix_answer IS NOT NULL/s,
+    );
+    const org = await newOrganization();
+    const item = await newId();
+    const other = await newId();
+
+    await newFinding(org);
+    await newFinding(org, rewrite(item));
+    await newFinding(org, merge(item, [other]));
+    for (const fixKind of ["delete", "split", ""]) {
+      await expect(newFinding(org, { ...rewrite(item), fixKind }), fixKind).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_findings_fix_kind_check",
+      });
+    }
+
+    // With no kind, nothing of a fix.
+    const loose: FindingFields[] = [
+      { fixItemId: item },
+      { fixQuestion: FIX_QUESTION },
+      { fixAnswer: FIX_ANSWER },
+    ];
+    for (const fields of loose) {
+      await expect(
+        newFinding(org, fields),
+        JSON.stringify(Object.keys(fields)),
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_findings_no_fix_check",
+      });
+    }
+    // Nor the items to archive, which the rule of a merge refuses as well.
+    await expect(newFinding(org, { fixArchiveItemIds: [other] })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+    });
+
+    // With a kind, the item that takes the text, the question and the answer.
+    const lacking = (
+      fix: FindingFields,
+      key: "fixItemId" | "fixQuestion" | "fixAnswer",
+    ): FindingFields => {
+      const copy = { ...fix };
+      copy[key] = null;
+      return copy;
+    };
+    for (const fix of [rewrite(item), merge(item, [other])]) {
+      for (const key of ["fixItemId", "fixQuestion", "fixAnswer"] as const) {
+        await expect(
+          newFinding(org, lacking(fix, key)),
+          `${fix.fixKind} without ${key}`,
+        ).rejects.toMatchObject({
+          code: CHECK_VIOLATION,
+          constraint: "faq_audit_findings_fix_text_check",
+        });
+      }
+    }
+  });
+
+  it("the question of a fix has 1 to 500 characters, and its answer 1 to 4000", async () => {
+    expect(await constraintDef("faq_audit_findings_fix_question_check")).toMatch(
+      /fix_question IS NULL.*char_length\(fix_question\).*1.*500/s,
+    );
+    expect(await constraintDef("faq_audit_findings_fix_answer_check")).toMatch(
+      /fix_answer IS NULL.*char_length\(fix_answer\).*1.*4000/s,
+    );
+    const org = await newOrganization();
+    const item = await newId();
+
+    await newFinding(org, { ...rewrite(item), fixQuestion: "q", fixAnswer: "a" });
+    await newFinding(org, {
+      ...rewrite(item),
+      fixQuestion: "q".repeat(500),
+      fixAnswer: "a".repeat(4000),
+    });
+    for (const fixQuestion of ["", "q".repeat(501)]) {
+      await expect(
+        newFinding(org, { ...rewrite(item), fixQuestion }),
+        String(fixQuestion.length),
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_findings_fix_question_check",
+      });
+    }
+    for (const fixAnswer of ["", "a".repeat(4001)]) {
+      await expect(
+        newFinding(org, { ...rewrite(item), fixAnswer }),
+        String(fixAnswer.length),
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_findings_fix_answer_check",
+      });
+    }
+  });
+
+  it("the items to archive are there, and not empty, exactly when the fix is a merge", async () => {
+    expect(await constraintDef("faq_audit_findings_fix_merge_archive_check")).toMatch(
+      /fix_archive_item_ids IS NOT NULL.*fix_kind IS NOT NULL.*fix_kind = 'merge'/s,
+    );
+    expect(await constraintDef("faq_audit_findings_fix_archive_item_ids_check")).toMatch(
+      /fix_archive_item_ids IS NULL.*cardinality\(fix_archive_item_ids\) >= 1/s,
+    );
+    const org = await newOrganization();
+    const item = await newId();
+    const others = await newIds(5);
+
+    await newFinding(org, merge(item, others.slice(0, 1)));
+    await newFinding(org, merge(item, others));
+    // A merge without them.
+    await expect(newFinding(org, { ...rewrite(item), fixKind: "merge" })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_audit_findings_fix_merge_archive_check",
+    });
+    // A rewrite with them.
+    await expect(
+      newFinding(org, { ...rewrite(item), fixArchiveItemIds: others.slice(0, 1) }),
+    ).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_audit_findings_fix_merge_archive_check",
+    });
+    // A merge that archives nothing.
+    await expect(newFinding(org, merge(item, []))).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_audit_findings_fix_archive_item_ids_check",
+    });
+  });
+
+  it("the state is open, ignored, applied or outdated, and whoever changed it one of the five author types", async () => {
+    expect(await constraintDef("faq_audit_findings_state_check")).toMatch(
+      /state.*'open'.*'ignored'.*'applied'.*'outdated'/s,
+    );
+    expect(await constraintDef("faq_audit_findings_state_changed_by_type_check")).toMatch(
+      /state_changed_by_type IS NULL.*'user'.*'partner'.*'partner_person'.*'staff'.*'system'/s,
+    );
+    const org = await newOrganization();
+
+    for (const state of ["open", "ignored", "applied", "outdated"]) {
+      await newFinding(org, { state });
+    }
+    for (const state of ["closed", "done", ""]) {
+      await expect(newFinding(org, { state }), state).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_findings_state_check",
+      });
+    }
+    for (const stateChangedByType of AUTHOR_TYPES) {
+      await newFinding(org, { state: "ignored", stateChangedByType });
+    }
+    for (const stateChangedByType of ["customer", "ai", ""]) {
+      await expect(
+        newFinding(org, { state: "ignored", stateChangedByType }),
+        stateChangedByType,
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_findings_state_changed_by_type_check",
+      });
+    }
+  });
+
+  it("faq_audit_findings has its indexes: the state and the time, the items, and the open finding of a type and a key", async () => {
+    const byState = await indexDef("faq_audit_findings_org_state_created_idx");
+    expect(byState.indisunique).toBe(false);
+    expect(byState.indexdef).toMatch(/\(organization_id, state, created_at\)/);
+    const byItem = await indexDef("faq_audit_findings_item_ids_idx");
+    expect(byItem.indisunique).toBe(false);
+    expect(byItem.indexdef).toMatch(/USING gin \(item_ids\)/);
+    const oneOpen = await indexDef("faq_audit_findings_one_open_uniq");
+    expect(oneOpen.indisunique).toBe(true);
+    expect(oneOpen.indexdef).toMatch(/\(organization_id, "?type"?, items_key\)/);
+    expect(oneOpen.indexdef).toMatch(/WHERE \(?state = 'open'/i);
+    expect(await indexNamesOf("faq_audit_findings")).toEqual([
+      "faq_audit_findings_item_ids_idx",
+      "faq_audit_findings_one_open_uniq",
+      "faq_audit_findings_org_state_created_idx",
+      "faq_audit_findings_pkey",
+    ]);
+  });
+
+  it("the findings an item is in are found by the item", async () => {
+    const org = await newOrganization();
+    const [a, b, c] = (await newIds(3)) as [string, string, string];
+    const first = await newFinding(org, { itemIds: [a, b] });
+    const second = await newFinding(org, { itemIds: [b, c] });
+    const findingsOf = async (item: string): Promise<string[]> => {
+      const { rows } = await pool.query<{ id: string }>(
+        `SELECT id FROM faq_audit_findings
+          WHERE organization_id = $1 AND item_ids @> ARRAY[$2::uuid]`,
+        [org, item],
+      );
+      return rows.map((r) => r.id).sort();
+    };
+    expect(await findingsOf(a)).toEqual([first]);
+    expect(await findingsOf(b)).toEqual([first, second].sort());
+    expect(await findingsOf(c)).toEqual([second]);
+    expect(await findingsOf(await newId())).toEqual([]);
+  });
+
+  it("an organization never has two open findings of one type about the same versions of the same items", async () => {
+    const org = await newOrganization();
+    const other = await newOrganization();
+    const same = { type: "overlap", itemsKey: "the same items at the same versions" };
+    const refused = { code: UNIQUE_VIOLATION, constraint: "faq_audit_findings_one_open_uniq" };
+
+    const first = await newFinding(org, same);
+    await expect(newFinding(org, same)).rejects.toMatchObject(refused);
+    // Whatever else differs: where it came from, its severity, its explanation.
+    await expect(
+      newFinding(org, {
+        ...same,
+        origin: "chat",
+        severity: "low",
+        explanation: "Said in other words.",
+      }),
+    ).rejects.toMatchObject(refused);
+    // Another type, another key and another organization are other findings.
+    await newFinding(org, { ...same, type: "contradiction" });
+    await newFinding(org, { ...same, itemsKey: "other versions of the same items" });
+    await newFinding(other, same);
+    // A finding that is not open does not hold the type and the key.
+    for (const state of ["ignored", "applied", "outdated"]) {
+      await newFinding(org, { ...same, state });
+    }
+
+    // Once the first is ignored, a new open one is accepted.
+    await pool.query(
+      `UPDATE faq_audit_findings
+          SET state = 'ignored', state_changed_at = now(), state_changed_by_type = 'user',
+              state_changed_by_id = uuid_generate_v7()
+        WHERE id = $1`,
+      [first],
+    );
+    const second = await newFinding(org, same);
+    // And the ignored one is not opened again while that one is open.
+    await expect(
+      pool.query(`UPDATE faq_audit_findings SET state = 'open' WHERE id = $1`, [first]),
+    ).rejects.toMatchObject(refused);
+
+    // An applied finding and an outdated one free the type and the key as well.
+    await pool.query(`UPDATE faq_audit_findings SET state = 'applied' WHERE id = $1`, [second]);
+    const third = await newFinding(org, same);
+    await pool.query(`UPDATE faq_audit_findings SET state = 'outdated' WHERE id = $1`, [third]);
+    await newFinding(org, same);
+  });
+
+  // ----- faq_audit_messages -----
+
+  it("faq_audit_messages has its columns, with no item named by default", async () => {
+    expect(await columnsOf("faq_audit_messages")).toEqual({
+      id: required("uuid"),
+      organization_id: required("uuid"),
+      role: required("text"),
+      text: required("text"),
+      request_id: required("uuid"),
+      author_type: nullable("text"),
+      author_id: nullable("uuid"),
+      item_ids: required("ARRAY", "'{}'::uuid[]"),
+      finding_id: nullable("uuid"),
+      created_at: required(TIMESTAMP, "now()"),
+    });
+    expect(await primaryKeyOf("faq_audit_messages")).toEqual(["id"]);
+    expect(await arrayTypeOf("faq_audit_messages", "item_ids")).toBe("_uuid");
+  });
+
+  it("a new message names no item and proposes no finding", async () => {
+    const org = await newOrganization();
+    const request = await newAiRequest(org, "audit_chat");
+    const { rows } = await pool.query(
+      `INSERT INTO faq_audit_messages
+         (id, organization_id, "role", "text", request_id, author_type)
+       VALUES (uuid_generate_v7(), $1, 'user', 'Do these two items say the same thing?', $2,
+               'user')
+       RETURNING author_id, item_ids, finding_id, created_at IS NOT NULL AS has_created_at`,
+      [org, request],
+    );
+    expect(rows).toEqual([
+      { author_id: null, item_ids: [], finding_id: null, has_created_at: true },
+    ]);
+  });
+
+  it("a message needs its organization, its role, its text and its request", async () => {
+    const org = await newOrganization();
+    const request = await newAiRequest(org, "audit_chat");
+    for (const fields of [{ role: null }, { text: null }] as MessageFields[]) {
+      await expect(
+        newMessage(org, request, fields),
+        JSON.stringify(Object.keys(fields)),
+      ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+    }
+    await expect(newMessage(org, null)).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+    await expect(
+      pool.query(
+        `INSERT INTO faq_audit_messages (id, "role", "text", request_id, author_type)
+         VALUES (uuid_generate_v7(), 'user', 'A question?', $1, 'user')`,
+        [request],
+      ),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+    // The list of the items is never null.
+    const message = await newMessage(org, request);
+    await expect(
+      pool.query(`UPDATE faq_audit_messages SET item_ids = NULL WHERE id = $1`, [message]),
+    ).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+  });
+
+  it("a message belongs to its organization and goes with the request of its turn", async () => {
+    expect(await foreignKeysOf("faq_audit_messages")).toEqual([
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+      { column: "request_id", target: "faq_ai_requests", on_delete: "CASCADE" },
+    ]);
+
+    const org = await newOrganization();
+    const request = await newAiRequest(org, "audit_chat");
+    const kept = await newAiRequest(org, "audit_chat");
+    // The author, the items and the finding are only recorded: they need not exist.
+    const named = await newIds(2);
+    const asked = await newMessage(org, request, { authorId: await newId(), itemIds: named });
+    const answered = await newMessage(org, request, {
+      role: "assistant",
+      text: "No: they give different closing hours.",
+      itemIds: named,
+      findingId: await newId(),
+    });
+    const other = await newMessage(org, kept);
+    const { rows } = await pool.query(`SELECT item_ids FROM faq_audit_messages WHERE id = $1`, [
+      asked,
+    ]);
+    expect(rows).toEqual([{ item_ids: named }]);
+
+    // A request that does not exist is refused.
+    await expect(newMessage(org, await newId())).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+      constraint: "faq_audit_messages_request_id_faq_ai_requests_id_fk",
+    });
+    // An organization with a message cannot be deleted.
+    await expect(
+      pool.query(`DELETE FROM organizations WHERE id = $1`, [org]),
+    ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+
+    // The request takes the message of the person and the answer to it.
+    await pool.query(`DELETE FROM faq_ai_requests WHERE id = $1`, [request]);
+    expect(await countWhere("faq_audit_messages", "id", asked)).toBe(0);
+    expect(await countWhere("faq_audit_messages", "id", answered)).toBe(0);
+    expect(await countWhere("faq_audit_messages", "id", other)).toBe(1);
+  });
+
+  it("the role is user or assistant, and the text has 1 to 2000 characters", async () => {
+    expect(await constraintDef("faq_audit_messages_role_check")).toMatch(
+      /role.*'user'.*'assistant'/s,
+    );
+    expect(await constraintDef("faq_audit_messages_text_check")).toMatch(
+      /char_length\("?text"?\).*1.*2000/s,
+    );
+    const org = await newOrganization();
+    const turn = (): Promise<string> => newAiRequest(org, "audit_chat");
+
+    await newMessage(org, await turn(), { role: "user" });
+    await newMessage(org, await turn(), { role: "assistant" });
+    for (const role of ["system", "tool", ""]) {
+      await expect(newMessage(org, await turn(), { role }), role).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_messages_role_check",
+      });
+    }
+    await newMessage(org, await turn(), { text: "t" });
+    await newMessage(org, await turn(), { text: "t".repeat(2000) });
+    for (const text of ["", "t".repeat(2001)]) {
+      await expect(
+        newMessage(org, await turn(), { text }),
+        String(text.length),
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_audit_messages_text_check",
+      });
+    }
+  });
+
+  it("the message of a person says who wrote it, and the one of the auditor has no author", async () => {
+    expect(await constraintDef("faq_audit_messages_author_type_check")).toMatch(
+      /author_type IS NULL.*'user'.*'partner'.*'partner_person'.*'staff'.*'system'/s,
+    );
+    expect(await constraintDef("faq_audit_messages_author_role_check")).toMatch(
+      /role"? <> 'user'.*author_type IS NOT NULL.*role"? <> 'assistant'.*author_type IS NULL.*author_id IS NULL/s,
+    );
+    const org = await newOrganization();
+    const turn = (): Promise<string> => newAiRequest(org, "audit_chat");
+    const refused = { code: CHECK_VIOLATION, constraint: "faq_audit_messages_author_role_check" };
+
+    // The id of the author is null for the system, as everywhere in the module.
+    for (const authorType of AUTHOR_TYPES) {
+      await newMessage(org, await turn(), {
+        authorType,
+        authorId: authorType === "system" ? null : await newId(),
+      });
+    }
+    for (const authorType of ["customer", "ai", ""]) {
+      await expect(newMessage(org, await turn(), { authorType }), authorType).rejects.toMatchObject(
+        {
+          code: CHECK_VIOLATION,
+          constraint: "faq_audit_messages_author_type_check",
+        },
+      );
+    }
+
+    // The message of a person with nobody who wrote it.
+    await expect(newMessage(org, await turn(), { authorType: null })).rejects.toMatchObject(
+      refused,
+    );
+    await expect(
+      newMessage(org, await turn(), { authorType: null, authorId: await newId() }),
+    ).rejects.toMatchObject(refused);
+    // The message of the auditor with an author.
+    await newMessage(org, await turn(), { role: "assistant" });
+    await expect(
+      newMessage(org, await turn(), { role: "assistant", authorType: "system" }),
+    ).rejects.toMatchObject(refused);
+    await expect(
+      newMessage(org, await turn(), { role: "assistant", authorId: await newId() }),
+    ).rejects.toMatchObject(refused);
+  });
+
+  it("faq_audit_messages has its indexes, and a request has one message of each role", async () => {
+    const inOrder = await indexDef("faq_audit_messages_org_created_idx");
+    expect(inOrder.indisunique).toBe(false);
+    expect(inOrder.indexdef).toMatch(/\(organization_id, created_at, id\)/);
+    const perRole = await indexDef("faq_audit_messages_request_role_uniq");
+    expect(perRole.indisunique).toBe(true);
+    expect(perRole.indexdef).toMatch(/\(request_id, "?role"?\)/);
+    expect(perRole.indexdef).not.toMatch(/WHERE/i);
+    expect(await indexNamesOf("faq_audit_messages")).toEqual([
+      "faq_audit_messages_org_created_idx",
+      "faq_audit_messages_pkey",
+      "faq_audit_messages_request_role_uniq",
+    ]);
+
+    const org = await newOrganization();
+    const request = await newAiRequest(org, "audit_chat");
+    const refused = { code: UNIQUE_VIOLATION, constraint: "faq_audit_messages_request_role_uniq" };
+    await newMessage(org, request);
+    await expect(newMessage(org, request, { text: "And these other two?" })).rejects.toMatchObject(
+      refused,
+    );
+    await newMessage(org, request, { role: "assistant" });
+    await expect(newMessage(org, request, { role: "assistant" })).rejects.toMatchObject(refused);
+    // Another request is another turn.
+    await newMessage(org, await newAiRequest(org, "audit_chat"));
+  });
+
+  // ----- faq_item_versions -----
+
+  it("faq_item_versions has the two columns of the auditor, both null on a new version", async () => {
+    expect(
+      await columnsOf("faq_item_versions", ["audit_finding_id", "merge_archive_item_ids"]),
+    ).toEqual({
+      audit_finding_id: nullable("uuid"),
+      merge_archive_item_ids: nullable("ARRAY"),
+    });
+    expect(await arrayTypeOf("faq_item_versions", "merge_archive_item_ids")).toBe("_uuid");
+
+    const org = await newOrganization();
+    const item = await newItem(org);
+    const version = await newVersion(item, org);
+    const { rows } = await pool.query(
+      `SELECT audit_finding_id, merge_archive_item_ids FROM faq_item_versions WHERE id = $1`,
+      [version],
+    );
+    expect(rows).toEqual([{ audit_finding_id: null, merge_archive_item_ids: null }]);
+
+    // The finding and the items to archive are only recorded: no foreign key was added.
+    expect(await foreignKeysOf("faq_item_versions")).toEqual([
+      { column: "item_id", target: "faq_items", on_delete: "CASCADE" },
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+    ]);
+    const archived = await newIds(2);
+    await pool.query(
+      `UPDATE faq_item_versions
+          SET audit_finding_id = uuid_generate_v7(), merge_archive_item_ids = $2::uuid[]
+        WHERE id = $1`,
+      [version, archived],
+    );
+    const after = await pool.query(
+      `SELECT merge_archive_item_ids FROM faq_item_versions WHERE id = $1`,
+      [version],
+    );
+    expect(after.rows).toEqual([{ merge_archive_item_ids: archived }]);
+  });
+
+  it("the items the publication of a version archives are null or at least one, never an empty list", async () => {
+    expect(await constraintDef("faq_item_versions_merge_archive_item_ids_check")).toMatch(
+      /merge_archive_item_ids IS NULL.*cardinality\(merge_archive_item_ids\) >= 1/s,
+    );
+
+    const org = await newOrganization();
+    const item = await newItem(org);
+    const version = await newVersion(item, org);
+    const set = (ids: string[] | null) =>
+      pool.query(`UPDATE faq_item_versions SET merge_archive_item_ids = $2::uuid[] WHERE id = $1`, [
+        version,
+        ids,
+      ]);
+
+    await set(await newIds(1));
+    await set(await newIds(5));
+    await set(null);
+    await expect(set([])).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+      constraint: "faq_item_versions_merge_archive_item_ids_check",
+    });
+  });
+
+  // ----- faq_ai_requests -----
+
+  it("the kind of a request is one of seven: the two of the auditor were added", async () => {
+    expect(await constraintDef("faq_ai_requests_kind_check")).toMatch(
+      /kind.*'suggest_answer'.*'validate'.*'triage'.*'generate_questions'.*'evaluation'.*'audit'.*'audit_chat'/s,
+    );
+    const org = await newOrganization();
+    for (const kind of [
+      "suggest_answer",
+      "validate",
+      "triage",
+      "generate_questions",
+      "evaluation",
+      "audit",
+      "audit_chat",
+    ]) {
+      await newAiRequest(org, kind);
+    }
+    // The name of the row is not the name on the queue.
+    for (const kind of ["ai.audit", "ai.audit_chat", "auditor", "chat", ""]) {
+      await expect(newAiRequest(org, kind), kind).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "faq_ai_requests_kind_check",
+      });
+    }
+    // Nothing else of the table changed: the same nineteen columns.
+    expect(Object.keys(await columnsOf("faq_ai_requests"))).toHaveLength(19);
+  });
+
+  // ----- On a database that already holds rows -----
+
+  it("applies on a database that already holds items, versions, requests and a round", async () => {
+    await pool.query(`CREATE DATABASE ${AUDITOR_DB}`);
+    const auditorPool = new pg.Pool({ connectionString: databaseUrl(AUDITOR_DB), max: 2 });
+    const before = migrationsBefore(AUDITOR_TAG);
+    try {
+      const db = drizzle(auditorPool);
+      await migrate(db, { migrationsFolder: before });
+
+      const ids = (
+        await auditorPool.query<
+          Record<"org" | "item" | "published" | "pending" | "suggest" | "round", string>
+        >(
+          `SELECT uuid_generate_v7() AS org, uuid_generate_v7() AS item,
+                  uuid_generate_v7() AS published, uuid_generate_v7() AS pending,
+                  uuid_generate_v7() AS suggest, uuid_generate_v7() AS round`,
+        )
+      ).rows[0]!;
+      await auditorPool.query(
+        `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+         VALUES ($1,'Org FAQ','Org FAQ','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+        [ids.org],
+      );
+      await auditorPool.query(
+        `INSERT INTO faq_items (id, organization_id, source, created_by_type, revision)
+         VALUES ($1, $2, 'form', 'system', 3)`,
+        [ids.item, ids.org],
+      );
+      await auditorPool.query(
+        `INSERT INTO faq_item_versions
+           (id, item_id, organization_id, number, state, question, question_key, answer,
+            created_by_type)
+         VALUES ($1, $2, $3, 1, 'published', 'What are your opening hours?',
+                 'what are your opening hours?', 'From 9 to 18.', 'system')`,
+        [ids.published, ids.item, ids.org],
+      );
+      // What the code before this migration leaves: requests of the kinds it
+      // knew, a round, and a pending version that round evaluated.
+      await auditorPool.query(
+        `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type, deadline_at)
+         VALUES ($1, $2, 'suggest_answer', 'user', now() + interval '2 minutes')`,
+        [ids.suggest, ids.org],
+      );
+      await auditorPool.query(
+        `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type, deadline_at)
+         VALUES ($1, $2, 'evaluation', 'system', now() + interval '30 minutes')`,
+        [ids.round, ids.org],
+      );
+      await auditorPool.query(
+        `INSERT INTO faq_evaluation_runs
+           (id, organization_id, mode, "trigger", content_version, question_count)
+         VALUES ($1, $2, 'review', 'submit', 1, 0)`,
+        [ids.round, ids.org],
+      );
+      await auditorPool.query(
+        `INSERT INTO faq_item_versions
+           (id, item_id, organization_id, number, state, question, question_key, answer,
+            created_by_type, evaluation_run_id)
+         VALUES ($1, $2, $3, 2, 'in_review', 'What are your opening hours?',
+                 'what are your opening hours?', 'From 9 to 19.', 'system', $4)`,
+        [ids.pending, ids.item, ids.org, ids.round],
+      );
+      // Before the migration the two kinds of the auditor are refused.
+      for (const kind of ["audit", "audit_chat"]) {
+        await expect(
+          auditorPool.query(
+            `INSERT INTO faq_ai_requests
+               (id, organization_id, kind, requested_by_type, deadline_at)
+             VALUES (uuid_generate_v7(), $1, $2, 'user', now())`,
+            [ids.org, kind],
+          ),
+          kind,
+        ).rejects.toMatchObject({
+          code: CHECK_VIOLATION,
+          constraint: "faq_ai_requests_kind_check",
+        });
+      }
+
+      await migrate(db, { migrationsFolder: "./db/migrations" });
+
+      // Every existing version has the two new columns null, and keeps the rest.
+      const versions = await auditorPool.query(
+        `SELECT number, state, evaluation_run_id, evaluation_skip, audit_finding_id,
+                merge_archive_item_ids
+           FROM faq_item_versions WHERE item_id = $1 ORDER BY number`,
+        [ids.item],
+      );
+      expect(versions.rows).toEqual([
+        {
+          number: 1,
+          state: "published",
+          evaluation_run_id: null,
+          evaluation_skip: null,
+          audit_finding_id: null,
+          merge_archive_item_ids: null,
+        },
+        {
+          number: 2,
+          state: "in_review",
+          evaluation_run_id: ids.round,
+          evaluation_skip: null,
+          audit_finding_id: null,
+          merge_archive_item_ids: null,
+        },
+      ]);
+
+      // The requests and the round are as they were.
+      const requests = await auditorPool.query(
+        `SELECT kind, state FROM faq_ai_requests WHERE organization_id = $1 ORDER BY kind`,
+        [ids.org],
+      );
+      expect(requests.rows).toEqual([
+        { kind: "evaluation", state: "queued" },
+        { kind: "suggest_answer", state: "queued" },
+      ]);
+      const rounds = await auditorPool.query(
+        `SELECT mode, "trigger" FROM faq_evaluation_runs WHERE id = $1`,
+        [ids.round],
+      );
+      expect(rounds.rows).toEqual([{ mode: "review", trigger: "submit" }]);
+
+      // The kind check was replaced, not lost: the new kinds are in, and an
+      // unknown one is still refused.
+      const report = await auditorPool.query<{ id: string }>(
+        `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type, deadline_at)
+         VALUES (uuid_generate_v7(), $1, 'audit', 'user', now() + interval '15 minutes')
+         RETURNING id`,
+        [ids.org],
+      );
+      const turn = await auditorPool.query<{ id: string }>(
+        `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type, deadline_at)
+         VALUES (uuid_generate_v7(), $1, 'audit_chat', 'user', now() + interval '2 minutes')
+         RETURNING id`,
+        [ids.org],
+      );
+      await expect(
+        auditorPool.query(
+          `INSERT INTO faq_ai_requests (id, organization_id, kind, requested_by_type, deadline_at)
+           VALUES (uuid_generate_v7(), $1, 'summarize', 'system', now())`,
+          [ids.org],
+        ),
+      ).rejects.toMatchObject({ code: CHECK_VIOLATION, constraint: "faq_ai_requests_kind_check" });
+
+      // The new tables are there and empty, and take a report, a finding of
+      // it and a turn of the conversation of the organization.
+      for (const table of ["faq_audit_runs", "faq_audit_findings", "faq_audit_messages"]) {
+        const count = await auditorPool.query(`SELECT count(*)::int AS n FROM ${table}`);
+        expect(count.rows, table).toEqual([{ n: 0 }]);
+      }
+      await auditorPool.query(
+        `INSERT INTO faq_audit_runs
+           (id, organization_id, published_count, in_review_count, in_review_left_out)
+         VALUES ($1, $2, 1, 1, 0)`,
+        [report.rows[0]!.id, ids.org],
+      );
+      const finding = await auditorPool.query<{ id: string }>(
+        `INSERT INTO faq_audit_findings
+           (id, organization_id, origin, run_id, "type", severity, explanation, item_ids,
+            version_ids, items_key, fix_kind, fix_item_id, fix_question, fix_answer)
+         VALUES (uuid_generate_v7(), $1, 'report', $2, 'contradiction', 'high',
+                 'The two items give different closing hours.',
+                 ARRAY[$3::uuid, uuid_generate_v7()], ARRAY[$4::uuid, uuid_generate_v7()],
+                 'a key', 'rewrite', $3::uuid, 'What are your opening hours?', 'From 9 to 19.')
+         RETURNING id`,
+        [ids.org, report.rows[0]!.id, ids.item, ids.published],
+      );
+      await auditorPool.query(
+        `INSERT INTO faq_audit_messages
+           (id, organization_id, "role", "text", request_id, author_type)
+         VALUES (uuid_generate_v7(), $1, 'user', 'Do these two items say the same thing?', $2,
+                 'user')`,
+        [ids.org, turn.rows[0]!.id],
+      );
+      await auditorPool.query(
+        `INSERT INTO faq_audit_messages
+           (id, organization_id, "role", "text", request_id, finding_id)
+         VALUES (uuid_generate_v7(), $1, 'assistant', 'No: they give different closing hours.',
+                 $2, $3)`,
+        [ids.org, turn.rows[0]!.id, finding.rows[0]!.id],
+      );
+      // And a version takes the finding it was created from, and the items
+      // its publication archives.
+      await auditorPool.query(
+        `UPDATE faq_item_versions
+            SET audit_finding_id = $2, merge_archive_item_ids = ARRAY[uuid_generate_v7()]
+          WHERE id = $1`,
+        [ids.pending, finding.rows[0]!.id],
+      );
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await auditorPool.end();
     }
   });
 });

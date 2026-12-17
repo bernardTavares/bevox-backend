@@ -261,12 +261,22 @@ function viewOf(version: StoredVersion): FaqVersionView {
             measured_after: round.measured_after,
             worsened_count: round.worsened_count,
           },
+    // No version here was created from a finding of the auditor
+    // (test/unit/faq-audit-merge-publish.test.ts).
+    audit_finding_id: null,
+    merge_archive_item_ids: null,
+    merge_archive: [],
   };
 }
 
 const versionsOfItem = (itemId: string) =>
   [...h.versions.values()].filter((version) => version.item_id === itemId);
 
+// What a transition makes of the findings of the auditor is not this file's:
+// no item here has one (test/unit/faq-audit-outdating.test.ts).
+vi.mock("@/modules/faq/audit.repository.js", () => ({
+  outdateFaqAuditFindings: async () => 0,
+}));
 vi.mock("@/modules/faq/repository.js", () => ({
   isFaqId: (value: unknown) => typeof value === "string" && UUID_SHAPE.test(value),
   lockFaqOrganization: async (_db: unknown, organizationId: string) => {
@@ -302,6 +312,7 @@ vi.mock("@/modules/faq/repository.js", () => ({
       pending: pending ? viewOf(pending) : null,
       latest: viewOf(latest),
       evaluation: { measured: 0, passed: 0 },
+      open_findings: 0,
     };
   },
   listFaqVersions: async (_db: unknown, organizationId: string, itemId: string) =>
@@ -2888,6 +2899,9 @@ describe("the confirmation to publish", () => {
       expect(h.events).toEqual([
         "begin",
         "lock-organization",
+        // Read with no lock first: a publication learns here which items it
+        // has to lock together with its own.
+        "read-item",
         "lock-item",
         "count-questions",
         "rollback",

@@ -7227,7 +7227,10 @@ export interface paths {
          * @description Moves the pending version in review back to `draft`. `base_revision` is the item's
          *     `revision` the caller read. Recorded as `faq.item_returned_to_draft`.
          *     It clears the evaluation the version recorded when it was sent to review: the round that
-         *     was running ends by itself, and submitting again starts another.
+         *     was running ends by itself, and submitting again starts another. What the version
+         *     records of a finding of the auditor (`audit_finding_id`, `merge_archive`) stays: adjusted
+         *     and submitted again, the version of a merge still archives its items when it is
+         *     published.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, the person only when it was given the `faq`
          *     module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -7327,7 +7330,8 @@ export interface paths {
          * Discard a FAQ item's pending change
          * @description Discards the pending version. An item that was never published is archived with it.
          *     `base_revision` is the item's `revision` the caller read. Recorded as
-         *     `faq.change_discarded`.
+         *     `faq.change_discarded`. A discarded version of a merge archives nothing, and the
+         *     finding it came from stays `applied`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, the person only when it was given the `faq`
          *     module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -7439,6 +7443,17 @@ export interface paths {
          *     (`evaluation`, with the questions that got worse). When the round measured exactly what
          *     is published afterwards (it carried this change alone, and nothing else was published
          *     since it was asked for), its results become the last results of the test questions.
+         *     When the version being published is the version of a merge (its `merge_archive` is not
+         *     empty: see `…/audit/findings/{finding_id}/merge`), the publication also archives those
+         *     items, in the same step and in the order of their ids, each exactly as `…/archive`
+         *     archives it: its published version superseded, its pending version discarded, and its
+         *     own `faq.item_archived` event, which says into which item it was merged
+         *     (`merged_into_item_id`). An item that is already archived is skipped. Every test
+         *     question that expected the answer of an archived item now expects the answer of this
+         *     item, and loses its last result. The `faq.item_published` event then says which items
+         *     were archived (`archived_item_ids`) and how many test questions moved
+         *     (`moved_questions`). A publication that archived at least one item never takes the
+         *     results of its round as the last results of the test questions.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `admin` or above, the person only when it was given the `faq` module;
          *     and the partner with its key, which reaches every FAQ route. With the partner key, the
@@ -8044,7 +8059,9 @@ export interface paths {
          *     what to confirm (`evaluation`). With another action `confirm_evaluation` is refused
          *     (400). A bulk `submit` starts the review rounds of the changes it sent to review after
          *     the whole batch: one round for every 50 changes that were submitted, in the order of
-         *     the request. A round that cannot be started never fails the request.
+         *     the request. A round that cannot be started never fails the request. A bulk `publish`
+         *     of the version of a merge archives the items that version names, as the publication of
+         *     one item does, in that item's transaction.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, the person only when it was given the `faq`
          *     module; and the partner with its key, which reaches every FAQ route. With the partner
@@ -9340,6 +9357,861 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/organizations/{organization_id}/faq/audit/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the reports of the FAQ auditor (paginated)
+         * @description The organization's reports of the auditor, the newest first. A report compares the
+         *     items of the organization that are alike and answers what it finds between them; each
+         *     line says where the report stands, what it was asked with and, once its result is
+         *     applied, what came back and what was done with its findings.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of reports */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditRunPage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        /**
+         * Ask for a report of the FAQ auditor
+         * @description Asks for a report of the auditor: the AI compares the items of the organization that
+         *     are alike, and answers what it finds between two or more of them, a contradiction, an
+         *     overlap or an ambiguity, as findings. What is compared: every item that is not archived
+         *     and has a published version, at that version, whatever pending change it has; and the
+         *     items with nothing published whose pending version is in review, with the text of that
+         *     version, at most 200 of them (the ones submitted last first; how many did not fit is
+         *     the report's `in_review_left_out`). A draft that was never published and an archived
+         *     item are not audited. The answer is 202 with the report, `queued`; the work takes
+         *     minutes. Read the report in the list of reports (`audit/runs`) until it is `done` or
+         *     `failed` (it is not read at `ai/requests/{request_id}`), and its findings at
+         *     `audit/findings`. When its result arrives, a finding about a version that is no longer
+         *     the current one is dropped (`findings_stale`), one the organization already has, open
+         *     or ignored, with the same type about the same versions of the same items, is not
+         *     written again (`findings_known`), and every other is written, `open`
+         *     (`findings_new`). An organization has one report on its way at a time. The body has no
+         *     field. Asking writes none of the organization's content and is recorded in no audit
+         *     event: the report is the record, with who asked. When findings are written, the audit
+         *     trail records it once, as `faq.audit_findings_reported`, with counts only.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["FaqAuditRunRequest"];
+                };
+            };
+            responses: {
+                /** @description The report, `queued`; read it in the list of reports until it ends */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditRun"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with the reason in `details.reason`: `audit_running`, a report of
+                 *     the organization is still on its way; `nothing_to_compare`, the organization has
+                 *     fewer than two items that are published or in review; `too_many_items`, it has more
+                 *     published items than one report takes (`details.limit`, 2000), which only happens
+                 *     where the limit of items per organization was raised above it. None is counted
+                 *     against the limit.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description RATE_LIMITED: the organization already asked for as many reports as it may in 24
+                 *     hours (`FAQ_AI_AUDIT_PER_DAY`, 5 by default; `details.scope` is `faq-ai-audit`),
+                 *     whatever became of them. `Retry-After` and `details.retry_after_seconds` say in how
+                 *     many seconds the oldest of them leaves those 24 hours. A refused request is not
+                 *     counted. With a partner key, also the per-key limit.
+                 */
+                429: {
+                    headers: {
+                        /** @description Seconds to wait before asking again, at least 1. */
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the report could not be put on the queue of the AI. It is kept
+                 *     as `failed` with `not_queued` (`details.request_id` is the report's id); ask again.
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+                 *     server
+                 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/audit/findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the findings of the FAQ auditor (paginated)
+         * @description The organization's findings of the auditor: the most severe first (`high`, `medium`,
+         *     `low`), then the newest. Each finding says which items it is about, at which version,
+         *     with the question of that version and the status of the item now, what the auditor
+         *     says of the problem and, when it proposes something, the fix. `state`, `type`,
+         *     `severity` and `origin` keep the findings with that value, and `item_id` the ones that
+         *     name that item; the filters combine. Without a `state` every finding is listed,
+         *     whatever its state.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Only the findings in this state. */
+                    state?: "open" | "ignored" | "applied" | "outdated";
+                    /** @description Only the findings of this type. */
+                    type?: "contradiction" | "overlap" | "ambiguity";
+                    /** @description Only the findings of this severity. */
+                    severity?: "high" | "medium" | "low";
+                    /** @description Only the findings that came from a report, or from the conversation with the auditor. */
+                    origin?: "report" | "chat";
+                    /** @description Only the findings that name this item. */
+                    item_id?: string;
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of findings */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditFindingPage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/audit/findings/{finding_id}/ignore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set a finding of the FAQ auditor aside
+         * @description Sets an open finding of the auditor aside: it becomes `ignored`, with who did it and
+         *     when. A new report that finds the same problem, of the same type between the same
+         *     versions of the same items, does not bring it back. Only a finding that is `open` can
+         *     be set aside. A finding has no revision: no `base_revision`. Recorded in the audit
+         *     trail as `faq.audit_finding_ignored`, with the state before and after.
+         *     The body has no field.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The id of a finding of the FAQ auditor (UUID). */
+                    finding_id: components["parameters"]["FaqAuditFindingId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["FaqAuditFindingIgnoreRequest"];
+                };
+            };
+            responses: {
+                /** @description The finding as it is now, `ignored` */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditFinding"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The finding is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with `details.reason` `finding_not_open`: the finding is not
+                 *     `open` any more (`details.state` says what it is: `ignored`, `applied` or
+                 *     `outdated`). Two people who set the same finding aside at once: one succeeds, the
+                 *     other gets this answer.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/audit/findings/{finding_id}/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply the rewrite a finding of the FAQ auditor proposes
+         * @description Turns the rewrite a finding proposes (`fix.kind` `rewrite`) into a pending change of its
+         *     item (`fix.item_id`), already in review: a new version of the item, numbered after its
+         *     last one, with the fields of the published version and the question and the answer of
+         *     the fix, the caller as its author, and `audit_finding_id` the finding. The item's
+         *     `revision` goes up by one, and the finding becomes `applied`, with who did it and when
+         *     and `applied_version_id` the version created. Nothing is published: the published
+         *     version stays in force until a person publishes the change, as any other change. The
+         *     review round of the change is then started as after a submit; whatever becomes of that
+         *     round, the action stands and never fails for it. A finding has no revision: no
+         *     `base_revision`. Recorded in the audit trail as `faq.item_updated`, on the item, and as
+         *     `faq.audit_finding_applied`, on the finding.
+         *     The body has no field.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The id of a finding of the FAQ auditor (UUID). */
+                    finding_id: components["parameters"]["FaqAuditFindingId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["FaqAuditFindingApplyRequest"];
+                };
+            };
+            responses: {
+                /** @description The finding, now `applied`, and its item with the change in review */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditFindingAction"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The finding is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with `details.action` `apply` and the reason in `details.reason`,
+                 *     in this order: `finding_not_open`, the finding is not `open` any more
+                 *     (`details.state` says what it is: `ignored`, `applied` or `outdated`);
+                 *     `fix_unavailable`, the finding proposes nothing, or its fix is not a rewrite;
+                 *     `pending_change`, the item of the fix has a pending version, a draft or one in
+                 *     review (`details.item_id`): that change is published or discarded first. Two people
+                 *     who act on the same finding at once: one succeeds, the other gets
+                 *     `finding_not_open`. Ids and codes only: never a text.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/audit/findings/{finding_id}/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Take the merge a finding of the FAQ auditor proposes
+         * @description Turns the merge a finding proposes (`fix.kind` `merge`) into a pending change of the
+         *     item that stays (`fix.item_id`), already in review: a new version of that item, numbered
+         *     after its last one, with the fields of the published version and the unified question
+         *     and answer of the fix, the caller as its author, `audit_finding_id` the finding, and the
+         *     items to archive (`fix.archive_item_ids`) recorded on it (`merge_archive`). The
+         *     `revision` of the item that stays goes up by one, and the finding becomes `applied`,
+         *     with who did it and when and `applied_version_id` the version created. Nothing is
+         *     published and nothing is archived: when a person publishes that version, the
+         *     publication archives those items in the same step (see `…/items/{item_id}/publish`).
+         *     The review round of the change is then started as after a submit; whatever becomes of
+         *     that round, the action stands and never fails for it. A finding has no revision: no
+         *     `base_revision`. Recorded in the audit trail as `faq.item_updated`, on the item that
+         *     stays, and as `faq.audit_finding_merged`, on the finding.
+         *     The body has no field.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The id of a finding of the FAQ auditor (UUID). */
+                    finding_id: components["parameters"]["FaqAuditFindingId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["FaqAuditFindingMergeRequest"];
+                };
+            };
+            responses: {
+                /** @description The finding, now `applied`, and the item that stays with the change in review */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditFindingAction"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The finding is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with `details.action` `merge` and the reason in `details.reason`,
+                 *     in this order: `finding_not_open`, the finding is not `open` any more
+                 *     (`details.state` says what it is: `ignored`, `applied` or `outdated`);
+                 *     `fix_unavailable`, the finding proposes nothing, or its fix is not a merge;
+                 *     `pending_change`, the item that stays has a pending version, or an item to archive
+                 *     that has a published version also has a pending one (`details.item_id`, the first
+                 *     such item in the order of the ids; an item to archive that was never published and
+                 *     is in review is fine); `fix_unavailable` again, when the item that stays and the
+                 *     items to archive are not all marked sensitive or all not marked. Two people who act
+                 *     on the same finding at once, with either action: one succeeds, the other gets
+                 *     `finding_not_open`. Ids and codes only: never a text.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/faq/audit/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the conversation with the FAQ auditor (paginated)
+         * @description The organization's conversation with the auditor, the newest message first; of two
+         *     messages of the same instant, the answer before its question. An organization has one
+         *     conversation, shared by whoever manages its auditor. Each message says who wrote it,
+         *     where it stands (`state`), the items it named or cites, each with the question of its
+         *     head version and its status now, and, for an answer that proposes a finding, that
+         *     finding with its state now. The conversation holds what the people who manage the
+         *     auditor wrote, so reading it asks for the same role as writing to it, not for the role
+         *     that reads the FAQ.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of messages */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditMessagePage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        /**
+         * Write a message to the FAQ auditor
+         * @description Sends one message of a person to the auditor, in free text: what the base says about a
+         *     subject, whether two items say the same thing. `item_ids` are the items the person is
+         *     asking about, when they chose some; the AI is shown the ones that are published now,
+         *     the published items closest to the message, and the last turns of the conversation that
+         *     have an answer (at most ten). The answer is 202 with the message, `queued`. The answer
+         *     of the auditor arrives later, as the next message of the conversation, with the same
+         *     `request_id`: read the conversation (`audit/messages`) until the message is `done` or
+         *     `failed` (it is not read at `ai/requests/{request_id}`). A message that failed gets no
+         *     answer: send it again, as a new one. Several messages may be on their way at once, each
+         *     with its own answer.
+         *     An answer may propose a finding. It is kept by the rules the findings of a report
+         *     follow: when the organization already has it open, with the same type about the same
+         *     versions of the same items, nothing is written and the answer points at that one;
+         *     otherwise it is written, `open`, with `origin` `chat`, even when the organization has
+         *     ignored the same finding before. A proposal about a version that is no longer the
+         *     current one, or that names an item that is not the organization's, is dropped, and the
+         *     answer stays. The person then applies, merges or sets the finding aside through the
+         *     routes of the findings. Sending writes none of the items and is recorded in no audit
+         *     event: the message is the record, with who wrote it.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `faq`
+         *     module; and the partner with its key, which reaches every FAQ route. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
+         *     same for another partner's, one with no partner and one that does not exist), and the
+         *     request counts against the per-key limit (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqAuditMessageRequest"];
+                };
+            };
+            responses: {
+                /** @description The message, `queued`; read the conversation until it ends */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditMessage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
+                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
+                 *     disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description One of `item_ids` is not an item of the organization, or (partner key) the
+                 *     organization is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description RATE_LIMITED: the organization already sent as many messages as it may in 24 hours
+                 *     (`FAQ_AI_AUDIT_CHAT_PER_DAY`, 60 by default; `details.scope` is
+                 *     `faq-ai-audit-chat`), whatever became of them. `Retry-After` and
+                 *     `details.retry_after_seconds` say in how many seconds the oldest of them leaves
+                 *     those 24 hours. A refused message is not counted. With a partner key, also the
+                 *     per-key limit.
+                 */
+                429: {
+                    headers: {
+                        /** @description Seconds to wait before writing again, at least 1. */
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the message could not be put on the queue of the AI. Its
+                 *     request is kept as `failed` with `not_queued` (`details.request_id`), and the
+                 *     message stays in the conversation with that state; send it again.
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+                 *     server
+                 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/staff/organizations/{organization_id}/faq/items": {
         parameters: {
             query?: never;
@@ -9755,7 +10627,10 @@ export interface paths {
          * @description Moves the pending version in review back to `draft`. `base_revision` is the item's
          *     `revision` the caller read. Recorded as `faq.item_returned_to_draft`.
          *     It clears the evaluation the version recorded when it was sent to review: the round that
-         *     was running ends by itself, and submitting again starts another.
+         *     was running ends by itself, and submitting again starts another. What the version
+         *     records of a finding of the auditor (`audit_finding_id`, `merge_archive`) stays: adjusted
+         *     and submitted again, the version of a merge still archives its items when it is
+         *     published.
          *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
          *     body carries `reason` next to the route's own fields; the reason is required and
          *     recorded with the change in the organization's audit trail, with the action prefixed
@@ -9849,7 +10724,8 @@ export interface paths {
          * Discard a FAQ item's pending change (bevox_admin, bevox_support)
          * @description Discards the pending version. An item that was never published is archived with it.
          *     `base_revision` is the item's `revision` the caller read. Recorded as
-         *     `faq.change_discarded`.
+         *     `faq.change_discarded`. A discarded version of a merge archives nothing, and the
+         *     finding it came from stays `applied`.
          *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
          *     body carries `reason` next to the route's own fields; the reason is required and
          *     recorded with the change in the organization's audit trail, with the action prefixed
@@ -9955,6 +10831,17 @@ export interface paths {
          *     (`evaluation`, with the questions that got worse). When the round measured exactly what
          *     is published afterwards (it carried this change alone, and nothing else was published
          *     since it was asked for), its results become the last results of the test questions.
+         *     When the version being published is the version of a merge (its `merge_archive` is not
+         *     empty: see `…/audit/findings/{finding_id}/merge`), the publication also archives those
+         *     items, in the same step and in the order of their ids, each exactly as `…/archive`
+         *     archives it: its published version superseded, its pending version discarded, and its
+         *     own `faq.item_archived` event, which says into which item it was merged
+         *     (`merged_into_item_id`). An item that is already archived is skipped. Every test
+         *     question that expected the answer of an archived item now expects the answer of this
+         *     item, and loses its last result. The `faq.item_published` event then says which items
+         *     were archived (`archived_item_ids`) and how many test questions moved
+         *     (`moved_questions`). A publication that archived at least one item never takes the
+         *     results of its round as the last results of the test questions.
          *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
          *     body carries `reason` next to the route's own fields; the reason is required and
          *     recorded with the change in the organization's audit trail, with the action prefixed
@@ -10512,7 +11399,9 @@ export interface paths {
          *     what to confirm (`evaluation`). With another action `confirm_evaluation` is refused
          *     (400). A bulk `submit` starts the review rounds of the changes it sent to review after
          *     the whole batch: one round for every 50 changes that were submitted, in the order of
-         *     the request. A round that cannot be started never fails the request.
+         *     the request. A round that cannot be started never fails the request. A bulk `publish`
+         *     of the version of a merge archives the items that version names, as the publication of
+         *     one item does, in that item's transaction.
          *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
          *     body carries `reason` next to the route's own fields; the reason is required and
          *     recorded with the change in the organization's audit trail, with the action prefixed
@@ -11653,6 +12542,787 @@ export interface paths {
         };
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/audit/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the reports of the FAQ auditor (paginated)
+         * @description The organization's reports of the auditor, the newest first. A report compares the
+         *     items of the organization that are alike and answers what it finds between them; each
+         *     line says where the report stands, what it was asked with and, once its result is
+         *     applied, what came back and what was done with its findings.
+         *     Who may call: any staff role. An organization that does not exist or is deleted answers
+         *     404; a disabled organization is read as any other.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of reports */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditRunPage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /**
+         * Ask for a report of the FAQ auditor (bevox_admin, bevox_support)
+         * @description Asks for a report of the auditor: the AI compares the items of the organization that
+         *     are alike, and answers what it finds between two or more of them, a contradiction, an
+         *     overlap or an ambiguity, as findings. What is compared: every item that is not archived
+         *     and has a published version, at that version, whatever pending change it has; and the
+         *     items with nothing published whose pending version is in review, with the text of that
+         *     version, at most 200 of them (the ones submitted last first; how many did not fit is
+         *     the report's `in_review_left_out`). A draft that was never published and an archived
+         *     item are not audited. The answer is 202 with the report, `queued`; the work takes
+         *     minutes. Read the report in the list of reports (`audit/runs`) until it is `done` or
+         *     `failed` (it is not read at `ai/requests/{request_id}`), and its findings at
+         *     `audit/findings`. When its result arrives, a finding about a version that is no longer
+         *     the current one is dropped (`findings_stale`), one the organization already has, open
+         *     or ignored, with the same type about the same versions of the same items, is not
+         *     written again (`findings_known`), and every other is written, `open`
+         *     (`findings_new`). An organization has one report on its way at a time. The body has no
+         *     field. Asking writes none of the organization's content and is recorded in no audit
+         *     event: the report is the record, with who asked. When findings are written, the audit
+         *     trail records it once, as `faq.audit_findings_reported`, with counts only.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. Unlike
+         *     the other staff writes, the body carries no `reason`: asking for a report writes none
+         *     of the organization's content, and the report records the staff account that asked. A
+         *     `reason` is refused as any unknown field (400). An organization that does not exist or
+         *     is deleted answers 404; a disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["FaqAuditRunRequest"];
+                };
+            };
+            responses: {
+                /** @description The report, `queued`; read it in the list of reports until it ends */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditRun"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with the reason in `details.reason`: `audit_running`, a report of
+                 *     the organization is still on its way; `nothing_to_compare`, the organization has
+                 *     fewer than two items that are published or in review; `too_many_items`, it has more
+                 *     published items than one report takes (`details.limit`, 2000), which only happens
+                 *     where the limit of items per organization was raised above it. None is counted
+                 *     against the limit.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description RATE_LIMITED: the organization already asked for as many reports as it may in 24
+                 *     hours (`FAQ_AI_AUDIT_PER_DAY`, 5 by default; `details.scope` is `faq-ai-audit`),
+                 *     whatever became of them. `Retry-After` and `details.retry_after_seconds` say in how
+                 *     many seconds the oldest of them leaves those 24 hours. A refused request is not
+                 *     counted.
+                 */
+                429: {
+                    headers: {
+                        /** @description Seconds to wait before asking again, at least 1. */
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the report could not be put on the queue of the AI. It is kept
+                 *     as `failed` with `not_queued` (`details.request_id` is the report's id); ask again.
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+                 *     server
+                 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/audit/findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the findings of the FAQ auditor (paginated)
+         * @description The organization's findings of the auditor: the most severe first (`high`, `medium`,
+         *     `low`), then the newest. Each finding says which items it is about, at which version,
+         *     with the question of that version and the status of the item now, what the auditor
+         *     says of the problem and, when it proposes something, the fix. `state`, `type`,
+         *     `severity` and `origin` keep the findings with that value, and `item_id` the ones that
+         *     name that item; the filters combine. Without a `state` every finding is listed,
+         *     whatever its state.
+         *     Who may call: any staff role. An organization that does not exist or is deleted answers
+         *     404; a disabled organization is read as any other.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Only the findings in this state. */
+                    state?: "open" | "ignored" | "applied" | "outdated";
+                    /** @description Only the findings of this type. */
+                    type?: "contradiction" | "overlap" | "ambiguity";
+                    /** @description Only the findings of this severity. */
+                    severity?: "high" | "medium" | "low";
+                    /** @description Only the findings that came from a report, or from the conversation with the auditor. */
+                    origin?: "report" | "chat";
+                    /** @description Only the findings that name this item. */
+                    item_id?: string;
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of findings */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditFindingPage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/audit/findings/{finding_id}/ignore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set a finding of the FAQ auditor aside (bevox_admin, bevox_support)
+         * @description Sets an open finding of the auditor aside: it becomes `ignored`, with who did it and
+         *     when. A new report that finds the same problem, of the same type between the same
+         *     versions of the same items, does not bring it back. Only a finding that is `open` can
+         *     be set aside. A finding has no revision: no `base_revision`. Recorded in the audit
+         *     trail as `faq.audit_finding_ignored`, with the state before and after.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` and nothing else; the reason is required and recorded with the
+         *     change in the organization's audit trail, with the action prefixed `staff.` and the
+         *     staff account. An organization that does not exist or is deleted answers 404; a
+         *     disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The id of a finding of the FAQ auditor (UUID). */
+                    finding_id: components["parameters"]["FaqAuditFindingId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffAuditFindingIgnoreRequest"];
+                };
+            };
+            responses: {
+                /** @description The finding as it is now, `ignored` */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditFinding"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the finding is not the
+                 *     organization's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with `details.reason` `finding_not_open`: the finding is not
+                 *     `open` any more (`details.state` says what it is: `ignored`, `applied` or
+                 *     `outdated`). Two people who set the same finding aside at once: one succeeds, the
+                 *     other gets this answer.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/audit/findings/{finding_id}/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply the rewrite a finding of the FAQ auditor proposes (bevox_admin, bevox_support)
+         * @description Turns the rewrite a finding proposes (`fix.kind` `rewrite`) into a pending change of its
+         *     item (`fix.item_id`), already in review: a new version of the item, numbered after its
+         *     last one, with the fields of the published version and the question and the answer of
+         *     the fix, the caller as its author, and `audit_finding_id` the finding. The item's
+         *     `revision` goes up by one, and the finding becomes `applied`, with who did it and when
+         *     and `applied_version_id` the version created. Nothing is published: the published
+         *     version stays in force until a person publishes the change, as any other change. The
+         *     review round of the change is then started as after a submit; whatever becomes of that
+         *     round, the action stands and never fails for it. A finding has no revision: no
+         *     `base_revision`. Recorded in the audit trail as `faq.item_updated`, on the item, and as
+         *     `faq.audit_finding_applied`, on the finding.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` and nothing else; the reason is required and recorded with the
+         *     change in the organization's audit trail, with the action prefixed `staff.` and the
+         *     staff account. An organization that does not exist or is deleted answers 404; a
+         *     disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The id of a finding of the FAQ auditor (UUID). */
+                    finding_id: components["parameters"]["FaqAuditFindingId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffAuditFindingApplyRequest"];
+                };
+            };
+            responses: {
+                /** @description The finding, now `applied`, and its item with the change in review */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditFindingAction"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the finding is not the
+                 *     organization's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with `details.action` `apply` and the reason in `details.reason`,
+                 *     in this order: `finding_not_open`, the finding is not `open` any more
+                 *     (`details.state` says what it is: `ignored`, `applied` or `outdated`);
+                 *     `fix_unavailable`, the finding proposes nothing, or its fix is not a rewrite;
+                 *     `pending_change`, the item of the fix has a pending version, a draft or one in
+                 *     review (`details.item_id`): that change is published or discarded first. Two people
+                 *     who act on the same finding at once: one succeeds, the other gets
+                 *     `finding_not_open`. Ids and codes only: never a text.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/audit/findings/{finding_id}/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Take the merge a finding of the FAQ auditor proposes (bevox_admin, bevox_support)
+         * @description Turns the merge a finding proposes (`fix.kind` `merge`) into a pending change of the
+         *     item that stays (`fix.item_id`), already in review: a new version of that item, numbered
+         *     after its last one, with the fields of the published version and the unified question
+         *     and answer of the fix, the caller as its author, `audit_finding_id` the finding, and the
+         *     items to archive (`fix.archive_item_ids`) recorded on it (`merge_archive`). The
+         *     `revision` of the item that stays goes up by one, and the finding becomes `applied`,
+         *     with who did it and when and `applied_version_id` the version created. Nothing is
+         *     published and nothing is archived: when a person publishes that version, the
+         *     publication archives those items in the same step (see `…/items/{item_id}/publish`).
+         *     The review round of the change is then started as after a submit; whatever becomes of
+         *     that round, the action stands and never fails for it. A finding has no revision: no
+         *     `base_revision`. Recorded in the audit trail as `faq.item_updated`, on the item that
+         *     stays, and as `faq.audit_finding_merged`, on the finding.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+         *     body carries `reason` and nothing else; the reason is required and recorded with the
+         *     change in the organization's audit trail, with the action prefixed `staff.` and the
+         *     staff account. An organization that does not exist or is deleted answers 404; a
+         *     disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    /** @description The id of a finding of the FAQ auditor (UUID). */
+                    finding_id: components["parameters"]["FaqAuditFindingId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqStaffAuditFindingMergeRequest"];
+                };
+            };
+            responses: {
+                /** @description The finding, now `applied`, and the item that stays with the change in review */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditFindingAction"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or the finding is not the
+                 *     organization's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_INVALID_STATE, with `details.action` `merge` and the reason in `details.reason`,
+                 *     in this order: `finding_not_open`, the finding is not `open` any more
+                 *     (`details.state` says what it is: `ignored`, `applied` or `outdated`);
+                 *     `fix_unavailable`, the finding proposes nothing, or its fix is not a merge;
+                 *     `pending_change`, the item that stays has a pending version, or an item to archive
+                 *     that has a published version also has a pending one (`details.item_id`, the first
+                 *     such item in the order of the ids; an item to archive that was never published and
+                 *     is in review is fine); `fix_unavailable` again, when the item that stays and the
+                 *     items to archive are not all marked sensitive or all not marked. Two people who act
+                 *     on the same finding at once, with either action: one succeeds, the other gets
+                 *     `finding_not_open`. Ids and codes only: never a text.
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/faq/audit/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the conversation with the FAQ auditor (paginated; bevox_admin, bevox_support)
+         * @description The organization's conversation with the auditor, the newest message first; of two
+         *     messages of the same instant, the answer before its question. An organization has one
+         *     conversation, shared by whoever manages its auditor. Each message says who wrote it,
+         *     where it stands (`state`), the items it named or cites, each with the question of its
+         *     head version and its status now, and, for an answer that proposes a finding, that
+         *     finding with its state now. The conversation holds what the people who manage the
+         *     auditor wrote, so reading it asks for the same role as writing to it, not for the role
+         *     that reads the FAQ.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. It
+         *     is the one read of the FAQ that is not open to the three staff roles: what an
+         *     organization keeps from whoever only reads its FAQ, the staff role that only reads does
+         *     not read either. An organization that does not exist or is deleted answers 404; a
+         *     disabled organization is read as any other.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of messages */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditMessagePage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /** @description bevox_observer (`FORBIDDEN`) */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /**
+         * Write a message to the FAQ auditor (bevox_admin, bevox_support)
+         * @description Sends one message of a person to the auditor, in free text: what the base says about a
+         *     subject, whether two items say the same thing. `item_ids` are the items the person is
+         *     asking about, when they chose some; the AI is shown the ones that are published now,
+         *     the published items closest to the message, and the last turns of the conversation that
+         *     have an answer (at most ten). The answer is 202 with the message, `queued`. The answer
+         *     of the auditor arrives later, as the next message of the conversation, with the same
+         *     `request_id`: read the conversation (`audit/messages`) until the message is `done` or
+         *     `failed` (it is not read at `ai/requests/{request_id}`). A message that failed gets no
+         *     answer: send it again, as a new one. Several messages may be on their way at once, each
+         *     with its own answer.
+         *     An answer may propose a finding. It is kept by the rules the findings of a report
+         *     follow: when the organization already has it open, with the same type about the same
+         *     versions of the same items, nothing is written and the answer points at that one;
+         *     otherwise it is written, `open`, with `origin` `chat`, even when the organization has
+         *     ignored the same finding before. A proposal about a version that is no longer the
+         *     current one, or that names an item that is not the organization's, is dropped, and the
+         *     answer stays. The person then applies, merges or sets the finding aside through the
+         *     routes of the findings. Sending writes none of the items and is recorded in no audit
+         *     event: the message is the record, with who wrote it.
+         *     Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. Unlike
+         *     the other staff writes, the body carries no `reason`: a message writes none of the
+         *     items, and it records the staff account that wrote it. A `reason` is refused as any
+         *     unknown field (400). An organization that does not exist or is deleted answers 404; a
+         *     disabled organization answers 403 `ORGANIZATION_DISABLED`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FaqAuditMessageRequest"];
+                };
+            };
+            responses: {
+                /** @description The message, `queued`; read the conversation until it ends */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FaqAuditMessage"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description bevox_observer (`FORBIDDEN`), or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The organization does not exist or is deleted, or one of `item_ids` is not an item
+                 *     of the organization (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description RATE_LIMITED: the organization already sent as many messages as it may in 24 hours
+                 *     (`FAQ_AI_AUDIT_CHAT_PER_DAY`, 60 by default; `details.scope` is
+                 *     `faq-ai-audit-chat`), whatever became of them. `Retry-After` and
+                 *     `details.retry_after_seconds` say in how many seconds the oldest of them leaves
+                 *     those 24 hours. A refused message is not counted.
+                 */
+                429: {
+                    headers: {
+                        /** @description Seconds to wait before writing again, at least 1. */
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the message could not be put on the queue of the AI. Its
+                 *     request is kept as `failed` with `not_queued` (`details.request_id`), and the
+                 *     message stays in the conversation with that state; send it again.
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description FAQ_AI_DISABLED: the requests that call a language model are turned off on this
+                 *     server
+                 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
         delete?: never;
         options?: never;
         head?: never;
@@ -13023,6 +14693,36 @@ export interface components {
              *     draft since: a return to draft clears it).
              */
             evaluation: components["schemas"]["FaqVersionEvaluation"] | null;
+            /**
+             * Format: uuid
+             * @description The finding of the auditor the version was created from, by applying
+             *     its rewrite or taking its merge (`FaqAuditFinding`); null for a
+             *     version a person wrote. A return to draft and a save of that draft
+             *     keep it.
+             */
+            audit_finding_id: string | null;
+            /**
+             * @description The items the publication of this version archives, in the order of
+             *     their ids: the version of a merge. Empty for any other version. A
+             *     return to draft and a save of that draft keep them; a discarded
+             *     version is never published, so it archives nothing. On a version
+             *     that was published, they are the items its publication archived.
+             */
+            merge_archive: components["schemas"]["FaqVersionMergeItem"][];
+        };
+        /**
+         * @description An item the publication of a version archives (`merge_archive`): the
+         *     item, the question of its head version (its pending version; without
+         *     one, the published; without one, the latest) and its `status` now, as
+         *     the list of items shows it. An item that is already `archived` is
+         *     skipped by the publication.
+         */
+        FaqVersionMergeItem: {
+            /** Format: uuid */
+            item_id: string;
+            question: string;
+            /** @enum {string} */
+            status: "draft" | "in_review" | "published" | "archived";
         };
         /**
          * @description The evaluation of a change sent to review: a review round of the FAQ
@@ -13237,11 +14937,12 @@ export interface components {
          *     in the search copy the AI uses; it changes without a change of
          *     `revision` or of `updated_at`. So do `asked_count` and
          *     `last_asked_at`, which say how much customers asked what the item
-         *     asks, and `confidence`, which says how the test questions of the
-         *     evaluation that refer to the item last fared. An item of `source`
-         *     `usage` that was never published is a candidate question that came
-         *     from use; archived, it is one a person discarded, and it is still
-         *     counted.
+         *     asks, `confidence`, which says how the test questions of the
+         *     evaluation that refer to the item last fared, and `open_findings`,
+         *     which says how many open findings of the auditor name the item. An
+         *     item of `source` `usage` that was never published is a candidate
+         *     question that came from use; archived, it is one a person discarded,
+         *     and it is still counted.
          */
         FaqItem: {
             /** Format: uuid */
@@ -13280,6 +14981,11 @@ export interface components {
              *     version, and for one none of whose questions in use was measured.
              */
             confidence: components["schemas"]["FaqItemConfidence"] | null;
+            /**
+             * @description How many findings of the auditor that are `open` name the item
+             *     (`FaqAuditFinding`; list them with `audit/findings?item_id=`).
+             */
+            open_findings: number;
             /** Format: date-time */
             archived_at: string | null;
             /** Format: date-time */
@@ -13343,8 +15049,8 @@ export interface components {
          * @description One line of the FAQ list, with the fields of the item's head version,
          *     the item's state in the search copy (`index_state`, as
          *     `FaqItemIndex.state`), how much customers asked what it asks
-         *     (`asked_count`, `last_asked_at`, as on `FaqItem`) and its
-         *     `confidence`, as on `FaqItem`.
+         *     (`asked_count`, `last_asked_at`, as on `FaqItem`), its `confidence`
+         *     and its `open_findings`, as on `FaqItem`.
          */
         FaqItemSummary: {
             /** Format: uuid */
@@ -13379,6 +15085,8 @@ export interface components {
              *     was measured.
              */
             confidence: components["schemas"]["FaqItemConfidence"] | null;
+            /** @description As on `FaqItem`, how many open findings of the auditor name the item. */
+            open_findings: number;
         };
         FaqItemPage: {
             data: components["schemas"]["FaqItemSummary"][];
@@ -13408,9 +15116,13 @@ export interface components {
          *     that is items of `source` `usage` that were never published and are
          *     not archived (`usage_candidates`), and how many items that are not
          *     archived have a published version whose last validation found
-         *     nothing to point out (`validated`). And the evaluation
-         *     (`evaluation`): its test questions, their last results, its last
-         *     full round and what is on its way.
+         *     nothing to point out and are in no open finding of the auditor of
+         *     type `contradiction` (`validated`): what a validation found
+         *     consistent is not counted while the auditor says it contradicts
+         *     another item. And the evaluation (`evaluation`): its test questions,
+         *     their last results, its last full round and what is on its way. And
+         *     the auditor (`audit`): its open findings, its last report and the
+         *     one on its way.
          */
         FaqSummary: {
             draft: number;
@@ -13425,6 +15137,26 @@ export interface components {
             usage_candidates: number;
             validated: number;
             evaluation: components["schemas"]["FaqEvaluationSummary"];
+            audit: components["schemas"]["FaqAuditSummary"];
+        };
+        /**
+         * @description The auditor, in the summary. `open_findings`: how many of the
+         *     organization's findings are `open`; `open_contradictions`: how many
+         *     of those are of type `contradiction`. `last_run`: the newest report
+         *     that is `done`, as the list of reports shows it; null when no report
+         *     was ever done. `queued_run_id`: the report on its way, when there is
+         *     one.
+         */
+        FaqAuditSummary: {
+            open_findings: number;
+            open_contradictions: number;
+            /** @description The newest report that is `done`; null when there is none. */
+            last_run: components["schemas"]["FaqAuditRun"] | null;
+            /**
+             * Format: uuid
+             * @description The report on its way; null when there is none.
+             */
+            queued_run_id: string | null;
         };
         /**
          * @description The evaluation, in the summary.
@@ -14019,6 +15751,336 @@ export interface components {
             run: components["schemas"]["FaqEvaluationRun"];
             results: components["schemas"]["FaqEvaluationResult"][];
         };
+        /**
+         * @description The body of a request for a report of the auditor: no field. The
+         *     body may be `{}` or absent (an absent body comes without a JSON
+         *     content type). A report reads every published item and the items in
+         *     review. The same body on the organization routes and on the staff
+         *     routes: a staff member gives no `reason` here, and one is refused as
+         *     any unknown field.
+         */
+        FaqAuditRunRequest: Record<string, never>;
+        /**
+         * @description A report of the auditor of the FAQ: the AI compares the items of the
+         *     organization that are alike, and answers what it finds between them
+         *     (`FaqAuditFinding`). `state`: `queued` (on its way; nothing says
+         *     when the work starts), `done` or `failed` (see `error_code`). Read
+         *     the list of reports again until it is `done` or `failed`; by
+         *     `deadline_at` at the latest it is one of the two.
+         *     `error_code`: `invalid_payload`, `embedding_failed`, `store_failed`,
+         *     `internal`, `llm_failed` and `llm_invalid_output` are the reasons of
+         *     the AI; `timeout`: no result came by the deadline; `not_queued`: the
+         *     report never reached the queue.
+         *     `requested_at`: when it was asked for; `finished_at`: when it became
+         *     `done` or `failed`. `requested_by`: who asked.
+         *     What was sent: `published_count`, the items that are not archived
+         *     and have a published version, each at that version, whatever
+         *     pending change it has; `in_review_count`, the items with nothing
+         *     published whose pending version is in review, sent with the text of
+         *     that version; `in_review_left_out`, the items in review that did not
+         *     fit in the request (the ones submitted last are sent first). A draft
+         *     that was never published and an archived item are not audited.
+         *     What came back, null until the result is applied: `audited`, the
+         *     items the AI read; `skipped`, the published items it left out
+         *     because its search copy does not hold them at that version;
+         *     `groups`, the groups of similar items it compared, and
+         *     `groups_left_out`, the ones it did not; `findings_left_out`, the
+         *     findings it cut; `findings_new`, the findings that were written;
+         *     `findings_known`, the ones the organization already had, open or
+         *     ignored; `findings_stale`, the ones about a version that was no
+         *     longer the current one when the result arrived.
+         *     A report never shows a text: the explanations are in its findings.
+         */
+        FaqAuditRun: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            state: "queued" | "done" | "failed";
+            /**
+             * @description Why the report failed; null unless `state` is `failed`.
+             * @enum {string|null}
+             */
+            error_code: "invalid_payload" | "embedding_failed" | "store_failed" | "internal" | "llm_failed" | "llm_invalid_output" | "timeout" | "not_queued" | null;
+            /** Format: date-time */
+            requested_at: string;
+            /**
+             * Format: date-time
+             * @description Until when a result is awaited; past it the report fails with `timeout`.
+             */
+            deadline_at: string;
+            /**
+             * Format: date-time
+             * @description When the report became `done` or `failed`; null while it is `queued`.
+             */
+            finished_at: string | null;
+            /** @description Who asked for the report. */
+            requested_by: {
+                /** @enum {string} */
+                type: "user" | "partner" | "partner_person" | "staff" | "system";
+                /** Format: uuid */
+                id: string | null;
+            };
+            published_count: number;
+            in_review_count: number;
+            in_review_left_out: number;
+            audited: number | null;
+            skipped: number | null;
+            groups: number | null;
+            groups_left_out: number | null;
+            findings_left_out: number | null;
+            findings_new: number | null;
+            findings_known: number | null;
+            findings_stale: number | null;
+        };
+        FaqAuditRunPage: {
+            data: components["schemas"]["FaqAuditRun"][];
+            pagination: {
+                page: number;
+                per_page: number;
+                total: number;
+                total_pages: number;
+            };
+        };
+        /**
+         * @description A finding of the auditor: a problem between two or more items of the
+         *     FAQ, each at the version that was read (`items`). `type`: the items
+         *     contradict each other (`contradiction`), repeat each other
+         *     (`overlap`) or can be mistaken for each other (`ambiguity`).
+         *     `severity`: `high`, `medium` or `low`. `origin`: where it came from,
+         *     a report (`report`, with `run_id`) or the conversation with the
+         *     auditor (`chat`). `explanation` is what the auditor says of the
+         *     problem, and `fix` what it proposes for it, when it proposes
+         *     something: both are written by the AI about the organization's
+         *     items.
+         *     `state`: `open`, nobody acted on it and its texts are current;
+         *     `ignored`, a person set it aside, and a new report does not bring it
+         *     back; `applied`, its fix was applied (`applied_version_id` is the
+         *     version that created); `outdated`, one of the texts it was about is
+         *     no longer current: another version of the item was published, the
+         *     item was archived, or its version in review went back to draft or
+         *     was discarded. A finding stays `open` until a person acts on it or
+         *     one of its texts stops being current: a new report never closes a
+         *     finding it did not find again. `state_changed_at` and
+         *     `state_changed_by` say when and by whom it left `open` (`system`,
+         *     with no id, for one that became outdated); both are null while it is
+         *     open.
+         */
+        FaqAuditFinding: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            origin: "report" | "chat";
+            /**
+             * Format: uuid
+             * @description The report the finding came from; null unless it came from one.
+             */
+            run_id: string | null;
+            /** @enum {string} */
+            type: "contradiction" | "overlap" | "ambiguity";
+            /** @enum {string} */
+            severity: "high" | "medium" | "low";
+            /** @enum {string} */
+            state: "open" | "ignored" | "applied" | "outdated";
+            explanation: string;
+            /** @description The items the finding is about, in the order the auditor named them. */
+            items: components["schemas"]["FaqAuditFindingItem"][];
+            /** @description What the auditor proposes for the finding; null when it proposes nothing. */
+            fix: components["schemas"]["FaqAuditFindingFix"] | null;
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description When the finding left `open`; null while it is open.
+             */
+            state_changed_at: string | null;
+            /** @description Who took the finding out of `open`; null while it is open. */
+            state_changed_by: {
+                /** @enum {string} */
+                type: "user" | "partner" | "partner_person" | "staff" | "system";
+                /** Format: uuid */
+                id: string | null;
+            } | null;
+            /**
+             * Format: uuid
+             * @description The version an applied finding created; null otherwise.
+             */
+            applied_version_id: string | null;
+        };
+        /**
+         * @description One item of a finding: the version of it the finding is about
+         *     (`version_id`), the question of that version, and the `status` of
+         *     the item now, as the list of items shows it.
+         */
+        FaqAuditFindingItem: {
+            /** Format: uuid */
+            item_id: string;
+            /** Format: uuid */
+            version_id: string;
+            question: string;
+            /** @enum {string} */
+            status: "draft" | "in_review" | "published" | "archived";
+        };
+        /**
+         * @description What a finding proposes. `kind`: `rewrite`, the new text of one item
+         *     (`item_id`); or `merge`, one text for the item that stays
+         *     (`item_id`) while the items of `archive_item_ids` would be archived.
+         *     `archive_item_ids` is empty for a rewrite. `question` and `answer`
+         *     are the proposed text. A proposal and nothing more: nothing is
+         *     changed until a person applies it, with `…/apply` for a rewrite and
+         *     with `…/merge` for a merge.
+         */
+        FaqAuditFindingFix: {
+            /** @enum {string} */
+            kind: "rewrite" | "merge";
+            /** Format: uuid */
+            item_id: string;
+            archive_item_ids: string[];
+            question: string;
+            answer: string;
+        };
+        FaqAuditFindingPage: {
+            data: components["schemas"]["FaqAuditFinding"][];
+            pagination: {
+                page: number;
+                per_page: number;
+                total: number;
+                total_pages: number;
+            };
+        };
+        /**
+         * @description The body of the request that sets a finding aside: no field. The
+         *     body may be `{}` or absent (an absent body comes without a JSON
+         *     content type). A finding has no revision, so it carries no
+         *     `base_revision`.
+         */
+        FaqAuditFindingIgnoreRequest: Record<string, never>;
+        /**
+         * @description The body of the request that applies the rewrite a finding proposes:
+         *     no field. The body may be `{}` or absent (an absent body comes
+         *     without a JSON content type). The text is the finding's own, and a
+         *     finding has no revision, so it carries no `base_revision`.
+         */
+        FaqAuditFindingApplyRequest: Record<string, never>;
+        /**
+         * @description The body of the request that takes the merge a finding proposes: no
+         *     field, as the body of an apply. The body may be `{}` or absent (an
+         *     absent body comes without a JSON content type).
+         */
+        FaqAuditFindingMergeRequest: Record<string, never>;
+        /**
+         * @description What applying the fix of a finding answers: the finding, now
+         *     `applied`, as the list of findings shows one, and the item the change
+         *     is of (the item of a rewrite, or the item that stays of a merge), as
+         *     the read of an item shows it, with its pending version in review and
+         *     the evaluation of that change.
+         */
+        FaqAuditFindingAction: {
+            finding: components["schemas"]["FaqAuditFinding"];
+            item: components["schemas"]["FaqItem"];
+        };
+        /**
+         * @description A message of a person to the auditor of the FAQ. `text` is what the
+         *     person wrote, trimmed before it is measured. `item_ids` are the
+         *     items the person is asking about, when they chose some: at most 10,
+         *     none twice (the ids are compared whatever their letters), each an
+         *     item of the organization. Every one of them is kept on the message;
+         *     the AI is shown the ones that are published now (not archived, and
+         *     with a published version). The same body on the organization routes
+         *     and on the staff routes: a staff member gives no `reason` here, and
+         *     one is refused as any unknown field.
+         */
+        FaqAuditMessageRequest: {
+            text: string;
+            item_ids?: string[];
+        };
+        /**
+         * @description A message of the conversation with the auditor of the FAQ. An
+         *     organization has one conversation, shared by whoever manages its
+         *     auditor. `role`: `user`, written by a person, or `assistant`, an
+         *     answer of the auditor. `request_id` is the request of the turn: the
+         *     message of a person and the answer to it share it.
+         *     `state`: for a message of a person, where that request stands:
+         *     `queued` (on its way; nothing says when the work starts), `done`
+         *     (the answer is the message of the auditor with the same
+         *     `request_id`) or `failed` (see `error_code`; there is no answer:
+         *     send the message again, as a new one). An answer is always `done`.
+         *     `deadline_at`: for a message of a person, until when the answer is
+         *     awaited; by then the message is `done` or `failed`. Null for an
+         *     answer.
+         *     `error_code`: `invalid_payload`, `embedding_failed`, `store_failed`,
+         *     `internal`, `llm_failed` and `llm_invalid_output` are the reasons of
+         *     the AI; `timeout`: no result came by the deadline; `not_queued`: the
+         *     message never reached the queue.
+         *     `author`: who wrote a message of a person; null for an answer.
+         *     `items`: on a message of a person, the items it named; on an answer,
+         *     the items it cites; in the order they came.
+         *     `finding`: on an answer that proposes a finding, that finding, as
+         *     the list of findings shows one, with its state now: the one written
+         *     for the proposal (`origin` `chat`) or, when the organization already
+         *     had it open, that one. Null when the answer proposes nothing, when
+         *     what it proposed was dropped, and on a message of a person.
+         *     `text` is written by a person of the organization, or by the AI
+         *     about its items.
+         */
+        FaqAuditMessage: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            role: "user" | "assistant";
+            text: string;
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description The request of the turn, shared by the message of a person and the answer to it.
+             */
+            request_id: string;
+            /** @enum {string} */
+            state: "queued" | "done" | "failed";
+            /**
+             * @description Why the request of the turn failed; null unless `state` is `failed`.
+             * @enum {string|null}
+             */
+            error_code: "invalid_payload" | "embedding_failed" | "store_failed" | "internal" | "llm_failed" | "llm_invalid_output" | "timeout" | "not_queued" | null;
+            /**
+             * Format: date-time
+             * @description Until when the answer to a message of a person is awaited; null for an answer.
+             */
+            deadline_at: string | null;
+            /** @description Who wrote a message of a person; null for an answer. */
+            author: {
+                /** @enum {string} */
+                type: "user" | "partner" | "partner_person" | "staff" | "system";
+                /** Format: uuid */
+                id: string | null;
+            } | null;
+            /** @description The items the person named, or the ones the answer cites, in the order they came. */
+            items: components["schemas"]["FaqAuditMessageItem"][];
+            /** @description The finding an answer points at, with its state now; null when it points at none. */
+            finding: components["schemas"]["FaqAuditFinding"] | null;
+        };
+        /**
+         * @description One item of a message of the conversation with the auditor: the
+         *     question of its head version (the pending version; without one, the
+         *     published one) and the `status` of the item now, as the list of
+         *     items shows it.
+         */
+        FaqAuditMessageItem: {
+            /** Format: uuid */
+            item_id: string;
+            question: string;
+            /** @enum {string} */
+            status: "draft" | "in_review" | "published" | "archived";
+        };
+        FaqAuditMessagePage: {
+            data: components["schemas"]["FaqAuditMessage"][];
+            pagination: {
+                page: number;
+                per_page: number;
+                total: number;
+                total_pages: number;
+            };
+        };
         /** @description `FaqEvaluationQuestionCreate`, with the staff member's reason, in each format. */
         FaqStaffEvaluationQuestionCreate: {
             text: string;
@@ -14069,6 +16131,32 @@ export interface components {
          */
         FaqStaffEvaluationGenerateRequest: {
             /** @description Why. Trimmed; blank is refused. Recorded with the request. */
+            reason: string;
+        };
+        /**
+         * @description `FaqAuditFindingIgnoreRequest`, with the staff member's reason: the
+         *     body of the request that sets a finding aside, on the staff routes.
+         */
+        FaqStaffAuditFindingIgnoreRequest: {
+            /** @description Why. Trimmed; blank is refused. Recorded with the change. */
+            reason: string;
+        };
+        /**
+         * @description `FaqAuditFindingApplyRequest`, with the staff member's reason: the
+         *     body of the request that applies the rewrite a finding proposes, on
+         *     the staff routes.
+         */
+        FaqStaffAuditFindingApplyRequest: {
+            /** @description Why. Trimmed; blank is refused. Recorded with the change. */
+            reason: string;
+        };
+        /**
+         * @description `FaqAuditFindingMergeRequest`, with the staff member's reason: the
+         *     body of the request that takes the merge a finding proposes, on the
+         *     staff routes.
+         */
+        FaqStaffAuditFindingMergeRequest: {
+            /** @description Why. Trimmed; blank is refused. Recorded with the change. */
             reason: string;
         };
     };
@@ -14161,6 +16249,8 @@ export interface components {
          *     that is no UUID names no round: it answers 404, as a round that does not exist.
          */
         FaqEvaluationRunId: string;
+        /** @description The id of a finding of the FAQ auditor (UUID). */
+        FaqAuditFindingId: string;
     };
     requestBodies: never;
     headers: never;

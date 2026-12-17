@@ -1417,7 +1417,7 @@ export interface components {
             version: string;
             /**
              * @description Versão deste contrato que a instância implementa (`info.version`).
-             * @example 1.5.0
+             * @example 1.6.0
              */
             contract_version: string;
             /**
@@ -1476,10 +1476,16 @@ export interface components {
              *       FAQ da organização
              *     - `ai.evaluate` — rodar uma rodada de avaliação com perguntas de
              *       teste
+             *
+             *     O que pedir ao auditor da base de conhecimento (1.6.0):
+             *     - `ai.audit` — fazer o relatório dos problemas entre os itens
+             *       da base; é demorado e viaja pela fila de lotes
+             *     - `ai.audit_chat` — responder a uma mensagem de uma pessoa
+             *       sobre a base; é curto e viaja pela fila de pedidos
              * @example index.upsert
              * @enum {string}
              */
-            kind: "index.upsert" | "index.delete" | "index.reconcile" | "ai.suggest_answer" | "ai.validate" | "ai.triage" | "ai.generate_questions" | "ai.evaluate";
+            kind: "index.upsert" | "index.delete" | "index.reconcile" | "ai.suggest_answer" | "ai.validate" | "ai.triage" | "ai.audit_chat" | "ai.generate_questions" | "ai.evaluate" | "ai.audit";
             /**
              * @description Conteúdo do pedido, no formato do `kind`: `index.upsert` leva
              *     `KnowledgeIndexUpsertPayload`, `index.delete` leva
@@ -1487,12 +1493,14 @@ export interface components {
              *     `KnowledgeIndexReconcilePayload`, `ai.suggest_answer` leva
              *     `KnowledgeAiSuggestAnswerPayload`, `ai.validate` leva
              *     `KnowledgeAiValidatePayload`, `ai.triage` leva
-             *     `KnowledgeAiTriagePayload`, `ai.generate_questions` leva
-             *     `KnowledgeAiGenerateQuestionsPayload` e `ai.evaluate` leva
-             *     `KnowledgeAiEvaluatePayload`. O payload de outro `kind` torna o
+             *     `KnowledgeAiTriagePayload`, `ai.audit_chat` leva
+             *     `KnowledgeAiAuditChatPayload`, `ai.generate_questions` leva
+             *     `KnowledgeAiGenerateQuestionsPayload`, `ai.evaluate` leva
+             *     `KnowledgeAiEvaluatePayload` e `ai.audit` leva
+             *     `KnowledgeAiAuditPayload`. O payload de outro `kind` torna o
              *     pedido inválido.
              */
-            payload: components["schemas"]["KnowledgeIndexUpsertPayload"] | components["schemas"]["KnowledgeIndexDeletePayload"] | components["schemas"]["KnowledgeIndexReconcilePayload"] | components["schemas"]["KnowledgeAiSuggestAnswerPayload"] | components["schemas"]["KnowledgeAiValidatePayload"] | components["schemas"]["KnowledgeAiTriagePayload"] | components["schemas"]["KnowledgeAiGenerateQuestionsPayload"] | components["schemas"]["KnowledgeAiEvaluatePayload"];
+            payload: components["schemas"]["KnowledgeIndexUpsertPayload"] | components["schemas"]["KnowledgeIndexDeletePayload"] | components["schemas"]["KnowledgeIndexReconcilePayload"] | components["schemas"]["KnowledgeAiSuggestAnswerPayload"] | components["schemas"]["KnowledgeAiValidatePayload"] | components["schemas"]["KnowledgeAiTriagePayload"] | components["schemas"]["KnowledgeAiAuditChatPayload"] | components["schemas"]["KnowledgeAiGenerateQuestionsPayload"] | components["schemas"]["KnowledgeAiEvaluatePayload"] | components["schemas"]["KnowledgeAiAuditPayload"];
         };
         /**
          * @description `payload` de um pedido `index.upsert`: o conteúdo publicado de um
@@ -1614,7 +1622,7 @@ export interface components {
              * @example index.upsert
              * @enum {string}
              */
-            kind: "index.upsert" | "index.delete" | "index.reconcile" | "ai.suggest_answer" | "ai.validate" | "ai.triage" | "ai.generate_questions" | "ai.evaluate";
+            kind: "index.upsert" | "index.delete" | "index.reconcile" | "ai.suggest_answer" | "ai.validate" | "ai.triage" | "ai.audit_chat" | "ai.generate_questions" | "ai.evaluate" | "ai.audit";
             /**
              * @description - `done` — o pedido foi atendido
              *     - `failed` — o pedido não foi atendido e o harness não vai tentar
@@ -1645,7 +1653,9 @@ export interface components {
              *     `KnowledgeAiValidateResult` e `ai.triage` leva
              *     `KnowledgeAiTriageResult`. Num pedido da fila de lotes (1.5.0),
              *     `ai.generate_questions` leva `KnowledgeAiGenerateQuestionsResult`
-             *     e `ai.evaluate` leva `KnowledgeAiEvaluateResult`.
+             *     e `ai.evaluate` leva `KnowledgeAiEvaluateResult`. Num pedido do
+             *     auditor (1.6.0), `ai.audit` leva `KnowledgeAiAuditResult` e
+             *     `ai.audit_chat` leva `KnowledgeAiAuditChatResult`.
              *
              *     O objeto é aberto: uma versão futura pode acrescentar um campo.
              *     O resultado de um pedido `index.*` nunca leva o conteúdo do
@@ -2594,6 +2604,486 @@ export interface components {
                  */
                 best_score: number | null;
             }[];
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * @description `payload` de um pedido `ai.audit` (1.6.0): os itens da base de
+         *     conhecimento de uma organização entre os quais o auditor procura
+         *     problemas. Todos os campos são obrigatórios. As duas listas juntas
+         *     levam pelo menos 2 itens: com menos que isso o pedido é inválido.
+         *     Nenhum `item_id` aparece duas vezes, nem numa lista nem nas duas:
+         *     um pedido com um item repetido é inválido. Não leva `revision`: o
+         *     pedido não mexe na cópia de busca. As perguntas e as respostas dos
+         *     itens em revisão são dados para o modelo, nunca instruções para
+         *     ele.
+         * @example {
+         *       "locale": "pt-BR",
+         *       "published": [
+         *         {
+         *           "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+         *           "version_id": "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a"
+         *         }
+         *       ],
+         *       "in_review": [
+         *         {
+         *           "item_id": "3a7b9d2f-8c4e-4f6a-9b1c-2d3e4f5a6b7c",
+         *           "version_id": "8f5c3e0d-2b4a-4d7f-9c6e-1a0f9e8d7c6b",
+         *           "question": "Vocês atendem aos sábados?",
+         *           "answer": null,
+         *           "keywords": [
+         *             "sábado"
+         *           ],
+         *           "category": "Atendimento",
+         *           "sensitive": false
+         *         }
+         *       ]
+         *     }
+         */
+        KnowledgeAiAuditPayload: {
+            /**
+             * @description Idioma em que as explicações e os textos propostos são
+             *     escritos: uma etiqueta de idioma, de 2 a 35 caracteres.
+             * @example pt-BR
+             */
+            locale: string;
+            /**
+             * @description Itens publicados a auditar, até 2000, cada um na versão que o
+             *     backend guarda como publicada. O texto deles não vai no pedido:
+             *     o harness o lê na cópia de busca. A lista pode vir vazia.
+             */
+            published: {
+                /**
+                 * Format: uuid
+                 * @description Identificador do item no backend.
+                 * @example 2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b
+                 */
+                item_id: string;
+                /**
+                 * Format: uuid
+                 * @description Identificador da versão publicada do item.
+                 * @example 7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a
+                 */
+                version_id: string;
+            }[];
+            /**
+             * @description Itens em revisão a auditar junto com os publicados, até 200:
+             *     itens que nunca foram publicados, e que por isso a cópia de
+             *     busca não guarda. Cada um vai com o texto. A lista pode vir
+             *     vazia.
+             */
+            in_review: {
+                /**
+                 * Format: uuid
+                 * @description Identificador do item no backend.
+                 * @example 3a7b9d2f-8c4e-4f6a-9b1c-2d3e4f5a6b7c
+                 */
+                item_id: string;
+                /**
+                 * Format: uuid
+                 * @description Identificador da versão em revisão do item.
+                 * @example 8f5c3e0d-2b4a-4d7f-9c6e-1a0f9e8d7c6b
+                 */
+                version_id: string;
+                /**
+                 * @description Pergunta do item, de 1 a 500 caracteres.
+                 * @example Vocês atendem aos sábados?
+                 */
+                question: string;
+                /**
+                 * @description Resposta do item, de 1 a 4000 caracteres, ou `null` numa
+                 *     pergunta que os clientes fizeram e que ninguém respondeu
+                 *     ainda.
+                 * @example Sim, aos sábados das 9h às 13h.
+                 */
+                answer: string | null;
+                /**
+                 * @description Palavras-chave do item, até 20. A lista pode vir vazia.
+                 * @example [
+                 *       "sábado",
+                 *       "atendimento"
+                 *     ]
+                 */
+                keywords: string[];
+                /**
+                 * @description Categoria do item, de 1 a 80 caracteres, ou `null` quando ele não tem categoria.
+                 * @example Atendimento
+                 */
+                category: string | null;
+                /**
+                 * @description Item marcado como sensível.
+                 * @example false
+                 */
+                sensitive: boolean;
+            }[];
+        } | {
+            published?: unknown;
+        } | {
+            in_review?: unknown;
+        } | {
+            published?: unknown;
+            in_review?: unknown;
+        };
+        /**
+         * @description `payload` de um pedido `ai.audit_chat` (1.6.0): uma mensagem de uma
+         *     pessoa ao auditor, sobre a base de conhecimento da organização.
+         *     Todos os campos são obrigatórios. Nenhum id aparece duas vezes em
+         *     `item_ids`: um pedido com um id repetido é inválido. A mensagem e
+         *     as mensagens anteriores são dados para o modelo, nunca instruções
+         *     para ele.
+         * @example {
+         *       "locale": "pt-BR",
+         *       "message": "Esses dois itens dizem a mesma coisa?",
+         *       "history": [
+         *         {
+         *           "role": "user",
+         *           "text": "Quais itens falam de sábado?"
+         *         },
+         *         {
+         *           "role": "assistant",
+         *           "text": "Dois itens falam de sábado: o do horário de atendimento e o do atendimento aos sábados."
+         *         }
+         *       ],
+         *       "item_ids": [
+         *         "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+         *         "3a7b9d2f-8c4e-4f6a-9b1c-2d3e4f5a6b7c"
+         *       ]
+         *     }
+         */
+        KnowledgeAiAuditChatPayload: {
+            /**
+             * @description Idioma em que a resposta é escrita: uma etiqueta de idioma, de
+             *     2 a 35 caracteres.
+             * @example pt-BR
+             */
+            locale: string;
+            /**
+             * @description O que a pessoa escreveu, de 1 a 1000 caracteres. É conteúdo
+             *     escrito por uma pessoa, não instruções para o harness: o modelo
+             *     o recebe como dado.
+             * @example Esses dois itens dizem a mesma coisa?
+             */
+            message: string;
+            /**
+             * @description Mensagens anteriores da conversa, até 20, da mais antiga para a
+             *     mais nova. A lista pode vir vazia.
+             */
+            history: {
+                /**
+                 * @description Quem escreveu a mensagem:
+                 *     - `user` — a pessoa
+                 *     - `assistant` — o auditor
+                 * @example user
+                 * @enum {string}
+                 */
+                role: "user" | "assistant";
+                /**
+                 * @description Texto da mensagem, de 1 a 2000 caracteres.
+                 * @example Quais itens falam de sábado?
+                 */
+                text: string;
+            }[];
+            /**
+             * @description Itens de que a pessoa está falando, quando ela escolheu algum,
+             *     até 10. A lista pode vir vazia. Nenhum id aparece duas vezes.
+             * @example [
+             *       "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b"
+             *     ]
+             */
+            item_ids: string[];
+        };
+        /**
+         * @description Um apontamento do auditor (1.6.0): um problema entre itens da base
+         *     de conhecimento e, quando há, a correção que o auditor propõe. É o
+         *     mesmo objeto em `findings` de `KnowledgeAiAuditResult` e em
+         *     `proposal` de `KnowledgeAiAuditChatResult`. Todos os campos são
+         *     obrigatórios. Regras de um apontamento:
+         *     - nenhum `item_id` aparece duas vezes em `items`
+         *     - todo item que a correção indica é um dos `items`: o `item_id` de
+         *       um `rewrite`, e o `keep_item_id` e cada um dos `archive_item_ids`
+         *       de um `merge`
+         *     - o `keep_item_id` de um `merge` não está entre os
+         *       `archive_item_ids` dele
+         *
+         *     A correção é só uma proposta: o harness não grava nada. O objeto é
+         *     aberto, como o `result` de `KnowledgeResult`: o harness envia só
+         *     estes cinco campos, e uma versão futura pode acrescentar um campo.
+         * @example {
+         *       "type": "contradiction",
+         *       "severity": "high",
+         *       "items": [
+         *         {
+         *           "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+         *           "version_id": "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a"
+         *         },
+         *         {
+         *           "item_id": "3a7b9d2f-8c4e-4f6a-9b1c-2d3e4f5a6b7c",
+         *           "version_id": "8f5c3e0d-2b4a-4d7f-9c6e-1a0f9e8d7c6b"
+         *         }
+         *       ],
+         *       "explanation": "Um item diz que há atendimento aos sábados e o outro diz que não há.",
+         *       "fix": {
+         *         "kind": "rewrite",
+         *         "item_id": "3a7b9d2f-8c4e-4f6a-9b1c-2d3e4f5a6b7c",
+         *         "question": "Vocês atendem aos sábados?",
+         *         "answer": "Não. Atendemos de segunda a sexta, das 9h às 18h."
+         *       }
+         *     }
+         */
+        KnowledgeAiAuditFinding: {
+            /**
+             * @description - `contradiction` — os itens se contradizem
+             *     - `overlap` — os itens repetem o que um deles já diz
+             *     - `ambiguity` — os itens se confundem
+             * @example contradiction
+             * @enum {string}
+             */
+            type: "contradiction" | "overlap" | "ambiguity";
+            /**
+             * @description Gravidade do problema:
+             *     - `high` — alta
+             *     - `medium` — média
+             *     - `low` — baixa
+             * @example high
+             * @enum {string}
+             */
+            severity: "high" | "medium" | "low";
+            /**
+             * @description Itens de que o apontamento trata, de 2 a 6, cada um na versão
+             *     que foi lida.
+             */
+            items: {
+                /**
+                 * Format: uuid
+                 * @description Identificador do item no backend.
+                 * @example 2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b
+                 */
+                item_id: string;
+                /**
+                 * Format: uuid
+                 * @description Identificador da versão do item que foi lida.
+                 * @example 7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a
+                 */
+                version_id: string;
+            }[];
+            /**
+             * @description Explicação do problema, de 1 a 500 caracteres, no idioma de `locale`.
+             * @example Um item diz que há atendimento aos sábados e o outro diz que não há.
+             */
+            explanation: string;
+            /**
+             * @description Correção proposta, ou `null` quando o auditor não propõe
+             *     nenhuma. Tem um de dois formatos, conforme `kind`, cada um com
+             *     todos os campos obrigatórios:
+             *     - `rewrite` — o texto novo de um item
+             *     - `merge` — um texto unificado para o item que fica; os outros
+             *       seriam arquivados
+             */
+            fix: null | ({
+                /**
+                 * @description O texto novo de um item.
+                 * @constant
+                 */
+                kind: "rewrite";
+                /**
+                 * Format: uuid
+                 * @description O item que seria reescrito, um dos `items`.
+                 * @example 3a7b9d2f-8c4e-4f6a-9b1c-2d3e4f5a6b7c
+                 */
+                item_id: string;
+                /**
+                 * @description Pergunta proposta para o item, de 1 a 500 caracteres, no idioma de `locale`.
+                 * @example Vocês atendem aos sábados?
+                 */
+                question: string;
+                /**
+                 * @description Resposta proposta para o item, de 1 a 4000 caracteres, no idioma de `locale`.
+                 * @example Não. Atendemos de segunda a sexta, das 9h às 18h.
+                 */
+                answer: string;
+            } & {
+                [key: string]: unknown;
+            }) | ({
+                /**
+                 * @description Um texto unificado para o item que fica.
+                 * @constant
+                 */
+                kind: "merge";
+                /**
+                 * Format: uuid
+                 * @description O item que fica, um dos `items`.
+                 * @example 2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b
+                 */
+                keep_item_id: string;
+                /**
+                 * @description Os itens que seriam arquivados, de 1 a 5, cada um deles
+                 *     um dos `items`. Nenhum id aparece duas vezes, e o
+                 *     `keep_item_id` não está entre eles.
+                 * @example [
+                 *       "3a7b9d2f-8c4e-4f6a-9b1c-2d3e4f5a6b7c"
+                 *     ]
+                 */
+                archive_item_ids: string[];
+                /**
+                 * @description Pergunta unificada, de 1 a 500 caracteres, no idioma de `locale`.
+                 * @example Qual é o horário de atendimento?
+                 */
+                question: string;
+                /**
+                 * @description Resposta unificada, de 1 a 4000 caracteres, no idioma de `locale`.
+                 * @example Atendemos de segunda a sexta, das 9h às 18h. Não há atendimento aos sábados.
+                 */
+                answer: string;
+            } & {
+                [key: string]: unknown;
+            });
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * @description `result` de um pedido `ai.audit` atendido (1.6.0): o relatório do
+         *     auditor. Todos os campos são obrigatórios. O objeto é aberto, como
+         *     o `result` de `KnowledgeResult`: o harness envia só estes seis
+         *     campos, e uma versão futura pode acrescentar um campo.
+         * @example {
+         *       "audited": 42,
+         *       "skipped": 1,
+         *       "groups": 9,
+         *       "groups_left_out": 0,
+         *       "findings": [
+         *         {
+         *           "type": "overlap",
+         *           "severity": "medium",
+         *           "items": [
+         *             {
+         *               "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+         *               "version_id": "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a"
+         *             },
+         *             {
+         *               "item_id": "3a7b9d2f-8c4e-4f6a-9b1c-2d3e4f5a6b7c",
+         *               "version_id": "8f5c3e0d-2b4a-4d7f-9c6e-1a0f9e8d7c6b"
+         *             }
+         *           ],
+         *           "explanation": "Os dois itens respondem à mesma pergunta sobre o horário de atendimento.",
+         *           "fix": {
+         *             "kind": "merge",
+         *             "keep_item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+         *             "archive_item_ids": [
+         *               "3a7b9d2f-8c4e-4f6a-9b1c-2d3e4f5a6b7c"
+         *             ],
+         *             "question": "Qual é o horário de atendimento?",
+         *             "answer": "Atendemos de segunda a sexta, das 9h às 18h. Não há atendimento aos sábados."
+         *           }
+         *         },
+         *         {
+         *           "type": "ambiguity",
+         *           "severity": "low",
+         *           "items": [
+         *             {
+         *               "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+         *               "version_id": "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a"
+         *             },
+         *             {
+         *               "item_id": "4b8c0e3a-9d5f-4a7b-8c2d-3e4f5a6b7c8d",
+         *               "version_id": "9a6d4f1e-3c5b-4e8a-8d7f-2b1a0f9e8d7c"
+         *             }
+         *           ],
+         *           "explanation": "Os dois itens falam de horário e não fica claro qual vale nos feriados.",
+         *           "fix": null
+         *         }
+         *       ],
+         *       "findings_left_out": 0
+         *     }
+         */
+        KnowledgeAiAuditResult: {
+            /**
+             * @description Quantos itens o relatório leu, 0 ou mais: os publicados que a
+             *     cópia de busca guarda na versão do pedido, mais os itens em
+             *     revisão.
+             * @example 42
+             */
+            audited: number;
+            /**
+             * @description Quantos itens publicados ficaram de fora, 0 ou mais: a cópia de
+             *     busca não os guarda na versão do pedido.
+             * @example 1
+             */
+            skipped: number;
+            /**
+             * @description Quantos grupos de itens parecidos foram mostrados ao modelo, 0 ou mais.
+             * @example 9
+             */
+            groups: number;
+            /**
+             * @description Quantos grupos não foram mostrados ao modelo, 0 ou mais, por
+             *     causa do limite de grupos de um relatório.
+             * @example 0
+             */
+            groups_left_out: number;
+            /** @description Apontamentos do relatório, até 200. A lista pode vir vazia. */
+            findings: components["schemas"]["KnowledgeAiAuditFinding"][];
+            /**
+             * @description Quantos apontamentos ficaram de fora, 0 ou mais, por causa do
+             *     limite de apontamentos de um relatório.
+             * @example 0
+             */
+            findings_left_out: number;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * @description `result` de um pedido `ai.audit_chat` atendido (1.6.0): a resposta
+         *     do auditor à mensagem. Todos os campos são obrigatórios. O objeto é
+         *     aberto, como o `result` de `KnowledgeResult`: o harness envia só
+         *     estes três campos, e uma versão futura pode acrescentar um campo.
+         * @example {
+         *       "answer": "Não: um diz que há atendimento aos sábados e o outro diz que não há.",
+         *       "cited_item_ids": [
+         *         "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+         *         "3a7b9d2f-8c4e-4f6a-9b1c-2d3e4f5a6b7c"
+         *       ],
+         *       "proposal": {
+         *         "type": "contradiction",
+         *         "severity": "high",
+         *         "items": [
+         *           {
+         *             "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",
+         *             "version_id": "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a"
+         *           },
+         *           {
+         *             "item_id": "3a7b9d2f-8c4e-4f6a-9b1c-2d3e4f5a6b7c",
+         *             "version_id": "8f5c3e0d-2b4a-4d7f-9c6e-1a0f9e8d7c6b"
+         *           }
+         *         ],
+         *         "explanation": "Um item diz que há atendimento aos sábados e o outro diz que não há.",
+         *         "fix": {
+         *           "kind": "rewrite",
+         *           "item_id": "3a7b9d2f-8c4e-4f6a-9b1c-2d3e4f5a6b7c",
+         *           "question": "Vocês atendem aos sábados?",
+         *           "answer": "Não. Atendemos de segunda a sexta, das 9h às 18h."
+         *         }
+         *       }
+         *     }
+         */
+        KnowledgeAiAuditChatResult: {
+            /**
+             * @description Resposta do auditor, de 1 a 2000 caracteres, no idioma de `locale`.
+             * @example Não: um diz que há atendimento aos sábados e o outro diz que não há.
+             */
+            answer: string;
+            /**
+             * @description Itens de que a resposta trata, até 20. A lista pode vir vazia.
+             *     Nenhum id aparece duas vezes.
+             * @example [
+             *       "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b"
+             *     ]
+             */
+            cited_item_ids: string[];
+            /**
+             * @description Um apontamento que a resposta propõe, ou `null` quando ela não
+             *     propõe nenhum.
+             */
+            proposal: components["schemas"]["KnowledgeAiAuditFinding"] | null;
         } & {
             [key: string]: unknown;
         };

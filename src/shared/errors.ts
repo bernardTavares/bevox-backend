@@ -339,6 +339,69 @@ export const errors = {
       details: { action: "evaluate", reason: "agent_config_invalid" },
     }),
 
+  /** A report of the auditor of the organization's FAQ is still on its way. */
+  faqAuditRunning: () =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "A report of the auditor is already on its way for this organization",
+      details: { action: "audit", reason: "audit_running" },
+    }),
+
+  /**
+   * There is nothing for the auditor to compare: the organization has fewer
+   * than two items that are published or in review.
+   */
+  faqAuditNothingToCompare: () =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "The organization has fewer than two items to compare",
+      details: { action: "audit", reason: "nothing_to_compare" },
+    }),
+
+  /** The organization has more published items than one report of the auditor takes. */
+  faqAuditTooManyItems: (limit: number) =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: `The organization has more than the ${limit} published items one report takes`,
+      details: { action: "audit", reason: "too_many_items", limit },
+    }),
+
+  /**
+   * The finding of the auditor is not open any more: there is nothing to set
+   * aside, and no fix of it to apply or to merge. `action` is what was asked
+   * of it.
+   */
+  faqAuditFindingNotOpen: (state: string, action: "ignore" | "apply" | "merge" = "ignore") =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: `The finding is ${state}, not open`,
+      details: { action, reason: "finding_not_open", state },
+    }),
+
+  /**
+   * The finding of the auditor has no fix this action takes: it proposes
+   * nothing, it proposes a fix of the other kind (`apply` takes a rewrite,
+   * `merge` a merge), or its fix is one the server does not take. Nothing of
+   * the fix is said here.
+   */
+  faqAuditFixUnavailable: (action: "apply" | "merge") =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: `The finding has no fix to ${action}`,
+      details: { action, reason: "fix_unavailable" },
+    }),
+
+  /**
+   * An item the fix of a finding is about has a pending change, a draft or
+   * one in review: it is resolved first (published, or discarded).
+   */
+  faqAuditPendingChange: (action: "apply" | "merge", itemId: string) =>
+    new AppError({
+      code: "FAQ_INVALID_STATE",
+      message: "An item of the fix has a pending change: publish or discard it first",
+      details: { action, reason: "pending_change", item_id: itemId },
+    }),
+
   /**
    * The evaluation of the change being published asks for a confirmation:
    * its round is still on its way, ended with no result, shows a question

@@ -7,7 +7,8 @@
  * table under its prefix; on the organization side the actor, scope and role
  * guards in that order, the role guard built with the route's minimum and the
  * `faq` module, and the idempotency guard on writes only; on the staff side
- * the roles of reads and writes, the organization that must exist (and not be
+ * the roles of reads and writes (and of the one read that asks an
+ * organization for its admin), the organization that must exist (and not be
  * disabled, on a write), the reason taken out of the body; the caller each
  * side builds; the import's own body limit.
  *
@@ -16,12 +17,19 @@
  * and a reason in it is refused as any unknown field. They answer 202. The
  * generation of test questions answers 202 too, and takes its reason as any
  * other write. The request for an evaluation round answers 202 with the
- * round, and asks a staff member for no reason either.
+ * round, and asks a staff member for no reason either. So does the request
+ * for a report of the auditor, with the report; setting a finding aside takes
+ * the staff's reason as any other write, and so do the two actions that turn
+ * the fix of a finding into a change in review. A message to the auditor
+ * answers 202 with the message and asks a staff member for no reason; the
+ * conversation is read by whoever manages the auditor, which on the staff
+ * side is the two roles that write.
  *
  * The service, the import, the bulk action, the two resyncs, the requests
- * that call a model, the test questions of the evaluation, its rounds and
- * the organization's status read are replaced; the real ones run in the
- * integration tests.
+ * that call a model, the test questions of the evaluation, its rounds, the
+ * auditor, the two actions on the fix of a finding, the conversation with
+ * the auditor and the organization's status read are replaced; the real ones
+ * run in the integration tests.
  */
 import Fastify, { type FastifyInstance, type preHandlerHookHandler } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -49,6 +57,14 @@ const svc = vi.hoisted(() => ({
   requestEvaluationRun: vi.fn(),
   listEvaluationRuns: vi.fn(),
   getEvaluationRun: vi.fn(),
+  requestAuditRun: vi.fn(),
+  listAuditRuns: vi.fn(),
+  listAuditFindings: vi.fn(),
+  ignoreAuditFinding: vi.fn(),
+  applyAuditFinding: vi.fn(),
+  mergeAuditFinding: vi.fn(),
+  requestAuditMessage: vi.fn(),
+  listAuditMessages: vi.fn(),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(),
 }));
 vi.mock("@/modules/faq/service.js", () => ({
@@ -72,7 +88,21 @@ vi.mock("@/modules/faq/ai-requests.js", () => ({
   requestValidation: svc.requestValidation,
   requestQuestionGeneration: svc.requestQuestionGeneration,
   requestEvaluationRun: svc.requestEvaluationRun,
+  requestAuditRun: svc.requestAuditRun,
+  requestAuditMessage: svc.requestAuditMessage,
   getAiRequest: svc.getAiRequest,
+}));
+vi.mock("@/modules/faq/audit-chat.js", () => ({
+  listAuditMessages: svc.listAuditMessages,
+}));
+vi.mock("@/modules/faq/audit-runs.js", () => ({
+  listAuditRuns: svc.listAuditRuns,
+  listAuditFindings: svc.listAuditFindings,
+  ignoreAuditFinding: svc.ignoreAuditFinding,
+}));
+vi.mock("@/modules/faq/audit-actions.js", () => ({
+  applyAuditFinding: svc.applyAuditFinding,
+  mergeAuditFinding: svc.mergeAuditFinding,
 }));
 vi.mock("@/modules/faq/evaluation-runs.js", () => ({
   listEvaluationRuns: svc.listEvaluationRuns,
@@ -90,7 +120,7 @@ vi.mock("@/modules/organizations/repository.js", async (importOriginal) => ({
 
 import { FAQ_ROUTES, FAQ_STAFF_ROUTES, type FaqRoute } from "@/modules/faq/route-table.js";
 import { faqRoutes, organizationFaqCaller } from "@/modules/faq/routes.js";
-import { staffFaqCaller, staffFaqRoutes } from "@/modules/faq/staff.routes.js";
+import { staffFaqCaller, staffFaqRoutes, staffRolesOf } from "@/modules/faq/staff.routes.js";
 import errorHandlerPlugin from "@/plugins/error-handler.js";
 import type { OrgActor } from "@/plugins/organization-actor.js";
 import type { OrganizationRoleRequirement } from "@/plugins/organization-role.js";
@@ -106,7 +136,14 @@ const STAFF_ID = "01890a5d-ac96-774b-bcce-b302099af005";
 const REQUEST = "01890a5d-ac96-774b-bcce-b302099af006";
 const QUESTION = "01890a5d-ac96-774b-bcce-b302099af007";
 const RUN = "01890a5d-ac96-774b-bcce-b302099af008";
+const FINDING = "01890a5d-ac96-774b-bcce-b302099af009";
+const AUDIT_RUN = "01890a5d-ac96-774b-bcce-b302099af00a";
+const VERSION = "01890a5d-ac96-774b-bcce-b302099af00b";
+const CHANGE = "01890a5d-ac96-774b-bcce-b302099af00c";
+const MESSAGE = "01890a5d-ac96-774b-bcce-b302099af00d";
 const ISO = "2026-01-02T03:04:05.000Z";
+/** Until when the result of a request of the auditor is awaited. */
+const DEADLINE_ISO = "2026-01-02T03:19:05.000Z";
 
 /** A request that calls a model, as the service hands it to a route. */
 const REQUEST_ROW = {
@@ -138,7 +175,169 @@ const concrete = (path: string) =>
     .replace(":item_id", ITEM)
     .replace(":request_id", REQUEST)
     .replace(":question_id", QUESTION)
-    .replace(":run_id", RUN);
+    .replace(":run_id", RUN)
+    .replace(":finding_id", FINDING);
+
+/** A report of the auditor on its way, as the service hands it to a route. */
+const AUDIT_RUN_ROW = {
+  id: AUDIT_RUN,
+  organization_id: ORG,
+  published_count: 3,
+  in_review_count: 1,
+  in_review_left_out: 0,
+  audited: null,
+  skipped: null,
+  groups: null,
+  groups_left_out: null,
+  findings_left_out: null,
+  findings_new: null,
+  findings_known: null,
+  findings_stale: null,
+  created_at: new Date(ISO),
+  state: "queued",
+  error_code: null,
+  requested_by_type: "staff",
+  requested_by_id: STAFF_ID,
+  deadline_at: new Date(DEADLINE_ISO),
+  finished_at: null,
+} as const;
+
+/** A finding that was set aside, as the service hands it to a route. */
+const FINDING_VIEW = {
+  id: FINDING,
+  organization_id: ORG,
+  origin: "report",
+  run_id: AUDIT_RUN,
+  type: "overlap",
+  severity: "medium",
+  state: "ignored",
+  explanation: "The two items answer the same question.",
+  item_ids: [ITEM, QUESTION],
+  version_ids: [VERSION, VERSION],
+  fix: null,
+  state_changed_at: new Date(ISO),
+  state_changed_by_type: "staff",
+  state_changed_by_id: STAFF_ID,
+  applied_version_id: null,
+  created_at: new Date(ISO),
+  items: [
+    {
+      item_id: ITEM,
+      version_id: VERSION,
+      question: "What are your opening hours?",
+      archived: false,
+      published_version_id: VERSION,
+      pending_state: null,
+    },
+  ],
+} as const;
+
+/** A message of a person to the auditor on its way, as the service hands it to a route. */
+const MESSAGE_VIEW = {
+  id: MESSAGE,
+  organization_id: ORG,
+  role: "user",
+  text: "What do we have about cancelling?",
+  request_id: REQUEST,
+  author_type: "staff",
+  author_id: STAFF_ID,
+  item_ids: [],
+  finding_id: null,
+  created_at: new Date(ISO),
+  request_state: "queued",
+  request_error_code: null,
+  request_deadline_at: new Date(DEADLINE_ISO),
+  items: [],
+  finding: null,
+} as const;
+
+/** A version of an item, as the service hands it to a route inside an item. */
+const VERSION_VIEW = {
+  id: VERSION,
+  item_id: ITEM,
+  organization_id: ORG,
+  number: 1,
+  state: "published",
+  question: "What are your opening hours?",
+  question_key: "what are your opening hours?",
+  answer: "We open at nine.",
+  category: null,
+  keywords: [],
+  sensitive: false,
+  created_by_type: "staff",
+  created_by_id: STAFF_ID,
+  created_at: new Date(ISO),
+  updated_at: new Date(ISO),
+  submitted_at: null,
+  submitted_by_type: null,
+  submitted_by_id: null,
+  published_at: new Date(ISO),
+  published_by_type: "staff",
+  published_by_id: STAFF_ID,
+  validation_state: null,
+  validation_json: null,
+  validated_at: null,
+  validation_request_id: null,
+  evaluation_skip: null,
+  evaluation_run: null,
+  audit_finding_id: null,
+  merge_archive_item_ids: null,
+  merge_archive: [],
+} as const;
+
+/** The change the fix of a finding created: the pending version of the item, in review. */
+const CHANGE_VIEW = {
+  ...VERSION_VIEW,
+  id: CHANGE,
+  number: 2,
+  state: "in_review",
+  answer: "We open at nine, from Monday to Saturday.",
+  submitted_at: new Date(ISO),
+  submitted_by_type: "staff",
+  submitted_by_id: STAFF_ID,
+  published_at: null,
+  published_by_type: null,
+  published_by_id: null,
+  audit_finding_id: FINDING,
+} as const;
+
+/** What an action on the fix of a finding hands to a route: the finding applied, and the item. */
+const FIX_DONE = {
+  finding: {
+    ...FINDING_VIEW,
+    state: "applied",
+    applied_version_id: CHANGE,
+  },
+  item: {
+    item: {
+      id: ITEM,
+      organization_id: ORG,
+      source: "form",
+      archived_at: null,
+      archived_by_type: null,
+      archived_by_id: null,
+      revision: 5,
+      created_by_type: "staff",
+      created_by_id: STAFF_ID,
+      created_at: new Date(ISO),
+      updated_at: new Date(ISO),
+      index_state: "indexed",
+      index_request_id: null,
+      index_requested_at: null,
+      index_attempts: 0,
+      index_error: null,
+      indexed_version_id: VERSION,
+      indexed_at: new Date(ISO),
+      asked_count: 0,
+      last_asked_at: null,
+    },
+    published: VERSION_VIEW,
+    pending: CHANGE_VIEW,
+    latest: CHANGE_VIEW,
+    evaluation: { measured: 0, passed: 0 },
+    open_findings: 0,
+  },
+} as const;
 
 /** A round of the evaluation on its way, as the service hands it to a route. */
 const RUN_ROW = {
@@ -208,6 +407,14 @@ function bodyOf(route: FaqRoute): Record<string, unknown> | undefined {
   if (route.path === "/evaluation/questions/generate") return {};
   // A round takes no field: it asks every question in use.
   if (route.path === "/evaluation/runs") return {};
+  // A report of the auditor takes no field, and neither does setting a finding aside.
+  if (route.path === "/audit/runs") return {};
+  if (route.path === "/audit/findings/:finding_id/ignore") return {};
+  // Nor applying the rewrite a finding proposes, nor taking its merge.
+  if (route.path === "/audit/findings/:finding_id/apply") return {};
+  if (route.path === "/audit/findings/:finding_id/merge") return {};
+  // A message to the auditor is its text.
+  if (route.path === "/audit/messages") return { text: "What do we have about cancelling?" };
   if (route.path === "/items/:item_id" && route.method === "PATCH") {
     return { base_revision: 1, answer: "We open at nine." };
   }
@@ -253,6 +460,14 @@ beforeEach(() => {
     svc.requestEvaluationRun,
     svc.listEvaluationRuns,
     svc.getEvaluationRun,
+    svc.requestAuditRun,
+    svc.listAuditRuns,
+    svc.listAuditFindings,
+    svc.ignoreAuditFinding,
+    svc.applyAuditFinding,
+    svc.mergeAuditFinding,
+    svc.requestAuditMessage,
+    svc.listAuditMessages,
   ]) {
     fn.mockRejectedValue(errors.notFound("FAQ item", ITEM));
   }
@@ -921,14 +1136,30 @@ describe("the staff mount", () => {
   it("opens reads to the three staff roles and writes to admin and support", async () => {
     app = await buildStaffApp();
     expect(staffRolesByRoute).toHaveLength(STAFF_ROUTES.length);
-    const reads = STAFF_ROUTES.filter((r) => !r.write).length;
     const sorted = (roles: StaffRole[]) => [...roles].sort().join(",");
     const seen = staffRolesByRoute.map(sorted);
+    // But the one read that asks an organization for its admin: the two roles that write.
+    const guarded = STAFF_ROUTES.filter((r) => !r.write && r.minimum === "admin");
+    expect(guarded.map((r) => `${r.method} ${r.path}`)).toEqual(["GET /audit/messages"]);
+    const reads = STAFF_ROUTES.filter((r) => !r.write).length - guarded.length;
     expect(seen.filter((s) => s === "bevox_admin,bevox_observer,bevox_support")).toHaveLength(
       reads,
     );
     expect(seen.filter((s) => s === "bevox_admin,bevox_support")).toHaveLength(
       STAFF_ROUTES.length - reads,
+    );
+    // Route by route: what each was mounted with is what the rule says of it.
+    STAFF_ROUTES.forEach((r, at) => {
+      expect(seen[at], `${r.method} ${r.path}`).toBe(sorted(staffRolesOf(r)));
+    });
+    expect(sorted(staffRolesOf({ write: false, minimum: "operator" }))).toBe(
+      "bevox_admin,bevox_observer,bevox_support",
+    );
+    expect(sorted(staffRolesOf({ write: false, minimum: "admin" }))).toBe(
+      "bevox_admin,bevox_support",
+    );
+    expect(sorted(staffRolesOf({ write: true, minimum: "operator" }))).toBe(
+      "bevox_admin,bevox_support",
     );
   });
 
@@ -1339,6 +1570,513 @@ describe("the staff mount, the rounds of the evaluation", () => {
     expect(res.statusCode).toBe(429);
     expect(res.headers["retry-after"]).toBe("120");
     expect(errorCode(res.body)).toBe("RATE_LIMITED");
+  });
+});
+
+describe("the auditor, on both mounts", () => {
+  const ask = () => routeOf("POST", "/audit/runs");
+  const runs = () => routeOf("GET", "/audit/runs");
+  const findings = () => routeOf("GET", "/audit/findings");
+  const ignore = () => routeOf("POST", "/audit/findings/:finding_id/ignore");
+
+  beforeEach(() => {
+    actor = { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: USER_ID };
+    role = "admin";
+  });
+
+  it("the organization: asking for a report is a write of an admin, behind the idempotency guard, and answers 202", async () => {
+    svc.requestAuditRun.mockResolvedValue(AUDIT_RUN_ROW);
+    app = await buildOrganizationApp();
+
+    // No body at all: a report takes no field.
+    const asked = await app.inject({ method: "POST", url: `${ORG_PREFIX}/audit/runs` });
+
+    expect(asked.statusCode, asked.body).toBe(202);
+    expect(asked.json()).toMatchObject({
+      id: AUDIT_RUN,
+      state: "queued",
+      deadline_at: DEADLINE_ISO,
+      published_count: 3,
+      in_review_count: 1,
+      findings_new: null,
+    });
+    expect(calls).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+    const [org, caller] = svc.requestAuditRun.mock.calls[0]!;
+    expect(org).toBe(ORG);
+    expect(caller.author).toEqual({ kind: "user", userId: USER_ID });
+    expect(caller.reason).toBeNull();
+  });
+
+  it("the organization: the two reads are reads of an operator, and ignoring a write of an admin", async () => {
+    svc.listAuditRuns.mockResolvedValue({ rows: [AUDIT_RUN_ROW], total: 1 });
+    svc.listAuditFindings.mockResolvedValue({ rows: [FINDING_VIEW], total: 1 });
+    svc.ignoreAuditFinding.mockResolvedValue(FINDING_VIEW);
+    app = await buildOrganizationApp();
+
+    calls = [];
+    const listed = await app.inject({ method: "GET", url: `${ORG_PREFIX}/audit/runs?per_page=5` });
+    expect(listed.statusCode, listed.body).toBe(200);
+    expect(listed.json()).toMatchObject({
+      data: [{ id: AUDIT_RUN }],
+      pagination: { page: 1, per_page: 5, total: 1, total_pages: 1 },
+    });
+    expect(calls).toEqual(["actor", "scope", "role:operator"]);
+
+    calls = [];
+    const found = await app.inject({
+      method: "GET",
+      url: `${ORG_PREFIX}/audit/findings?state=ignored&item_id=${ITEM}`,
+    });
+    expect(found.statusCode, found.body).toBe(200);
+    expect(found.json()).toMatchObject({
+      data: [{ id: FINDING, state: "ignored", items: [{ item_id: ITEM, status: "published" }] }],
+    });
+    expect(calls).toEqual(["actor", "scope", "role:operator"]);
+    expect(svc.listAuditFindings.mock.calls[0]!.slice(0, 2)).toEqual([
+      ORG,
+      { state: "ignored", item_id: ITEM },
+    ]);
+
+    calls = [];
+    const ignored = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/audit/findings/${FINDING}/ignore`,
+    });
+    expect(ignored.statusCode, ignored.body).toBe(200);
+    expect(ignored.json()).toMatchObject({
+      id: FINDING,
+      state: "ignored",
+      state_changed_by: { type: "staff", id: STAFF_ID },
+    });
+    expect(calls).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+    expect(svc.ignoreAuditFinding.mock.calls[0]!.slice(0, 2)).toEqual([ORG, FINDING]);
+  });
+
+  it("the organization: a refusal of a report passes on as it is", async () => {
+    app = await buildOrganizationApp();
+    for (const [refusal, status, reason] of [
+      [errors.faqAuditRunning(), 409, "audit_running"],
+      [errors.faqAuditNothingToCompare(), 409, "nothing_to_compare"],
+      [errors.faqAuditTooManyItems(2000), 409, "too_many_items"],
+    ] as const) {
+      svc.requestAuditRun.mockRejectedValueOnce(refusal);
+      const res = await app.inject({ method: "POST", url: `${ORG_PREFIX}/audit/runs` });
+      expect(res.statusCode, reason).toBe(status);
+      const error = (res.json() as { error: { code: string; details: Record<string, unknown> } })
+        .error;
+      expect(error.code).toBe("FAQ_INVALID_STATE");
+      expect(error.details).toMatchObject({ action: "audit", reason });
+    }
+    svc.requestAuditRun.mockRejectedValueOnce(errors.rateLimited(3600, "faq-ai-audit"));
+    const limited = await app.inject({ method: "POST", url: `${ORG_PREFIX}/audit/runs` });
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers["retry-after"]).toBe("3600");
+
+    svc.ignoreAuditFinding.mockRejectedValueOnce(errors.faqAuditFindingNotOpen("outdated"));
+    const closed = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/audit/findings/${FINDING}/ignore`,
+    });
+    expect(closed.statusCode).toBe(409);
+    expect(
+      (closed.json() as { error: { details: Record<string, unknown> } }).error.details,
+    ).toEqual({ action: "ignore", reason: "finding_not_open", state: "outdated" });
+  });
+
+  it("the staff: admin and support ask for a report without a reason, and a reason is refused", async () => {
+    svc.requestAuditRun.mockResolvedValue(AUDIT_RUN_ROW);
+    app = await buildStaffApp();
+
+    for (const staffRole of ["bevox_admin", "bevox_support"] as const) {
+      const withBody = await staffCall(ask(), { staffRole, body: {} });
+      expect(withBody.statusCode, withBody.body).toBe(202);
+      const without = await staffCall(ask(), { staffRole });
+      expect(without.statusCode, without.body).toBe(202);
+      expect(without.json()).toMatchObject({
+        id: AUDIT_RUN,
+        requested_by: { type: "staff", id: STAFF_ID },
+      });
+    }
+    const [org, caller] = svc.requestAuditRun.mock.calls[3]!;
+    expect(org).toBe(ORG);
+    expect(caller.author).toEqual({ kind: "staff", staffId: STAFF_ID, role: "bevox_support" });
+    expect(caller.reason).toBeNull();
+
+    svc.requestAuditRun.mockClear();
+    const refused = await staffCall(ask(), { body: { reason: "Example reason" } });
+    expect(refused.statusCode).toBe(400);
+    expect(errorCode(refused.body)).toBe("INVALID_INPUT");
+    expect(svc.requestAuditRun).not.toHaveBeenCalled();
+  });
+
+  it("the staff: ignoring takes the reason, hands it to the service, and is refused without it", async () => {
+    svc.ignoreAuditFinding.mockResolvedValue(FINDING_VIEW);
+    app = await buildStaffApp();
+
+    const res = await staffCall(ignore(), { staffRole: "bevox_support", body: { reason: "Why" } });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toMatchObject({ id: FINDING, state: "ignored" });
+    const [org, findingId, caller] = svc.ignoreAuditFinding.mock.calls[0]!;
+    expect([org, findingId]).toEqual([ORG, FINDING]);
+    expect(caller.author).toEqual({ kind: "staff", staffId: STAFF_ID, role: "bevox_support" });
+    expect(caller.reason).toBe("Why");
+
+    svc.ignoreAuditFinding.mockClear();
+    for (const body of [undefined, {}, { reason: "   " }]) {
+      const refused = await staffCall(ignore(), { body });
+      expect(refused.statusCode, JSON.stringify(body)).toBe(400);
+    }
+    expect(svc.ignoreAuditFinding).not.toHaveBeenCalled();
+  });
+
+  it("the staff: the observer reads the reports and the findings, of a disabled organization too, and is refused the two writes", async () => {
+    svc.listAuditRuns.mockResolvedValue({ rows: [AUDIT_RUN_ROW], total: 1 });
+    svc.listAuditFindings.mockResolvedValue({ rows: [FINDING_VIEW], total: 1 });
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    app = await buildStaffApp();
+    for (const staffRole of ["bevox_admin", "bevox_support", "bevox_observer"] as const) {
+      const listed = await staffCall(runs(), { staffRole });
+      expect(listed.statusCode, `${staffRole}: ${listed.body}`).toBe(200);
+      expect(listed.json()).toMatchObject({ data: [{ id: AUDIT_RUN }] });
+      const found = await staffCall(findings(), { staffRole });
+      expect(found.statusCode, `${staffRole}: ${found.body}`).toBe(200);
+      expect(found.json()).toMatchObject({ data: [{ id: FINDING }] });
+    }
+
+    svc.getOrganizationStatus.mockResolvedValue("active");
+    for (const [route, body] of [
+      [ask(), {}],
+      [ignore(), { reason: "Example reason" }],
+    ] as const) {
+      const observer = await staffCall(route, { staffRole: "bevox_observer", body });
+      expect(observer.statusCode, route.path).toBe(403);
+      expect(errorCode(observer.body)).toBe("FORBIDDEN");
+    }
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    const disabled = await staffCall(ask(), { body: {} });
+    expect(disabled.statusCode).toBe(403);
+    expect(errorCode(disabled.body)).toBe("ORGANIZATION_DISABLED");
+    expect(svc.requestAuditRun).not.toHaveBeenCalled();
+    expect(svc.ignoreAuditFinding).not.toHaveBeenCalled();
+  });
+});
+
+describe("the conversation with the auditor, on both mounts", () => {
+  const sendRoute = () => routeOf("POST", "/audit/messages");
+  const readRoute = () => routeOf("GET", "/audit/messages");
+  const BODY = { text: "What do we have about cancelling?", item_ids: [ITEM] };
+
+  beforeEach(() => {
+    actor = { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: USER_ID };
+    role = "admin";
+  });
+
+  it("the organization: sending is a write of an admin, behind the idempotency guard, and answers 202 with the message", async () => {
+    svc.requestAuditMessage.mockResolvedValue(MESSAGE_VIEW);
+    app = await buildOrganizationApp();
+
+    const sent = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/audit/messages`,
+      payload: BODY,
+    });
+
+    expect(sent.statusCode, sent.body).toBe(202);
+    expect(sent.json()).toEqual({
+      id: MESSAGE,
+      role: "user",
+      text: "What do we have about cancelling?",
+      created_at: ISO,
+      request_id: REQUEST,
+      state: "queued",
+      error_code: null,
+      deadline_at: DEADLINE_ISO,
+      author: { type: "staff", id: STAFF_ID },
+      items: [],
+      finding: null,
+    });
+    expect(calls).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+    const [org, input, caller] = svc.requestAuditMessage.mock.calls[0]!;
+    expect(org).toBe(ORG);
+    expect(input).toEqual(BODY);
+    expect(caller.author).toEqual({ kind: "user", userId: USER_ID });
+    expect(caller.reason).toBeNull();
+  });
+
+  it("the organization: reading the conversation is a read of an admin too, with no idempotency guard", async () => {
+    svc.listAuditMessages.mockResolvedValue({ rows: [MESSAGE_VIEW], total: 1 });
+    app = await buildOrganizationApp();
+
+    const read = await app.inject({
+      method: "GET",
+      url: `${ORG_PREFIX}/audit/messages?per_page=5`,
+    });
+
+    expect(read.statusCode, read.body).toBe(200);
+    expect(read.json()).toMatchObject({
+      data: [{ id: MESSAGE, state: "queued" }],
+      pagination: { page: 1, per_page: 5, total: 1, total_pages: 1 },
+    });
+    // The role guard is built with `admin`: an operator is stopped there.
+    expect(calls).toEqual(["actor", "scope", "role:admin"]);
+    expect(svc.listAuditMessages.mock.calls[0]!.slice(0, 3)).toEqual([ORG, 1, 5]);
+  });
+
+  it("the organization: a refusal of a message passes on as it is", async () => {
+    app = await buildOrganizationApp();
+    const send = () =>
+      app!.inject({ method: "POST", url: `${ORG_PREFIX}/audit/messages`, payload: BODY });
+
+    svc.requestAuditMessage.mockRejectedValueOnce(errors.rateLimited(3600, "faq-ai-audit-chat"));
+    const limited = await send();
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers["retry-after"]).toBe("3600");
+    expect(
+      (limited.json() as { error: { details: Record<string, unknown> } }).error.details,
+    ).toMatchObject({ scope: "faq-ai-audit-chat", retry_after_seconds: 3600 });
+
+    svc.requestAuditMessage.mockRejectedValueOnce(errors.faqAiDisabled());
+    expect((await send()).statusCode).toBe(503);
+
+    svc.requestAuditMessage.mockRejectedValueOnce(
+      errors.upstreamUnavailable(undefined, {
+        dependency: "knowledge_requests_queue",
+        request_id: REQUEST,
+      }),
+    );
+    const down = await send();
+    expect(down.statusCode).toBe(502);
+    expect(errorCode(down.body)).toBe("UPSTREAM_UNAVAILABLE");
+
+    svc.requestAuditMessage.mockRejectedValueOnce(errors.notFound("FAQ item", ITEM));
+    const missing = await send();
+    expect(missing.statusCode).toBe(404);
+
+    // A body that does not fit is refused before the service.
+    svc.requestAuditMessage.mockClear();
+    const bad = await app.inject({
+      method: "POST",
+      url: `${ORG_PREFIX}/audit/messages`,
+      payload: { text: "   " },
+    });
+    expect(bad.statusCode).toBe(400);
+    expect(errorCode(bad.body)).toBe("INVALID_INPUT");
+    expect(svc.requestAuditMessage).not.toHaveBeenCalled();
+  });
+
+  it("the staff: admin and support send with no reason, and a reason is refused as any unknown field", async () => {
+    svc.requestAuditMessage.mockResolvedValue(MESSAGE_VIEW);
+    app = await buildStaffApp();
+
+    for (const staffRole of ["bevox_admin", "bevox_support"] as const) {
+      const sent = await staffCall(sendRoute(), { staffRole, body: BODY });
+      expect(sent.statusCode, sent.body).toBe(202);
+      expect(sent.json()).toMatchObject({
+        id: MESSAGE,
+        state: "queued",
+        author: { type: "staff", id: STAFF_ID },
+      });
+    }
+    const [org, input, caller] = svc.requestAuditMessage.mock.calls[1]!;
+    expect(org).toBe(ORG);
+    // The body is the route's own: nothing was taken out of it.
+    expect(input).toEqual(BODY);
+    expect(caller.author).toEqual({ kind: "staff", staffId: STAFF_ID, role: "bevox_support" });
+    expect(caller.reason).toBeNull();
+
+    svc.requestAuditMessage.mockClear();
+    for (const body of [{ ...BODY, reason: "Example reason" }, { reason: "Example reason" }, {}]) {
+      const refused = await staffCall(sendRoute(), { body });
+      expect(refused.statusCode, JSON.stringify(body)).toBe(400);
+      expect(errorCode(refused.body)).toBe("INVALID_INPUT");
+    }
+    expect(svc.requestAuditMessage).not.toHaveBeenCalled();
+  });
+
+  it("the staff: admin and support read the conversation, of a disabled organization too; the observer is refused both routes", async () => {
+    svc.listAuditMessages.mockResolvedValue({ rows: [MESSAGE_VIEW], total: 1 });
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    app = await buildStaffApp();
+    for (const staffRole of ["bevox_admin", "bevox_support"] as const) {
+      const read = await staffCall(readRoute(), { staffRole });
+      expect(read.statusCode, `${staffRole}: ${read.body}`).toBe(200);
+      expect(read.json()).toMatchObject({ data: [{ id: MESSAGE }] });
+    }
+    expect(svc.listAuditMessages).toHaveBeenCalledTimes(2);
+
+    // What an organization keeps from whoever only reads its FAQ, the staff
+    // role that only reads does not read either.
+    svc.getOrganizationStatus.mockResolvedValue("active");
+    svc.getOrganizationStatus.mockClear();
+    for (const [route, body] of [
+      [readRoute(), undefined],
+      [sendRoute(), BODY],
+    ] as const) {
+      const observer = await staffCall(route, { staffRole: "bevox_observer", body });
+      expect(observer.statusCode, `${route.method} ${route.path}`).toBe(403);
+      expect(errorCode(observer.body)).toBe("FORBIDDEN");
+    }
+    // Refused by its role, before the organization is even looked at.
+    expect(svc.getOrganizationStatus).not.toHaveBeenCalled();
+    expect(svc.listAuditMessages).toHaveBeenCalledTimes(2);
+
+    svc.getOrganizationStatus.mockResolvedValue("disabled");
+    const disabled = await staffCall(sendRoute(), { body: BODY });
+    expect(disabled.statusCode).toBe(403);
+    expect(errorCode(disabled.body)).toBe("ORGANIZATION_DISABLED");
+    expect(svc.requestAuditMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe("the fix of a finding, on both mounts", () => {
+  const actions = [
+    ["apply", svc.applyAuditFinding],
+    ["merge", svc.mergeAuditFinding],
+  ] as const;
+  const actionRoute = (action: string) => routeOf("POST", `/audit/findings/:finding_id/${action}`);
+
+  beforeEach(() => {
+    actor = { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: USER_ID };
+    role = "admin";
+  });
+
+  it("the organization: each is a write of an admin, behind the idempotency guard, with or without a body, and answers the finding and the item", async () => {
+    app = await buildOrganizationApp();
+    for (const [action, service] of actions) {
+      service.mockResolvedValue(FIX_DONE);
+      for (const payload of [undefined, {}]) {
+        calls = [];
+        const res = await app.inject({
+          method: "POST",
+          url: `${ORG_PREFIX}/audit/findings/${FINDING}/${action}`,
+          ...(payload === undefined ? {} : { payload }),
+        });
+        expect(res.statusCode, `${action}: ${res.body}`).toBe(200);
+        expect(Object.keys(res.json() as object)).toEqual(["finding", "item"]);
+        expect(res.json()).toMatchObject({
+          finding: { id: FINDING, state: "applied", applied_version_id: CHANGE },
+          item: {
+            id: ITEM,
+            status: "published",
+            has_pending_change: true,
+            pending_state: "in_review",
+            pending: { id: CHANGE, audit_finding_id: FINDING, merge_archive: [] },
+          },
+        });
+        expect(calls, action).toEqual(["actor", "scope", "role:admin", "idempotency"]);
+      }
+      expect(service).toHaveBeenCalledTimes(2);
+      const [org, findingId, caller] = service.mock.calls[0]!;
+      expect([org, findingId]).toEqual([ORG, FINDING]);
+      expect(caller.author).toEqual({ kind: "user", userId: USER_ID });
+      expect(caller.reason).toBeNull();
+    }
+  });
+
+  it("the organization: a body with a field, and a finding id that is no UUID, are 400 before the service", async () => {
+    app = await buildOrganizationApp();
+    for (const [action, service] of actions) {
+      for (const payload of [{ base_revision: 1 }, { reason: "Example reason" }]) {
+        const res = await app.inject({
+          method: "POST",
+          url: `${ORG_PREFIX}/audit/findings/${FINDING}/${action}`,
+          payload,
+        });
+        expect(res.statusCode, `${action} ${JSON.stringify(payload)}`).toBe(400);
+        expect(errorCode(res.body)).toBe("INVALID_INPUT");
+      }
+      const notAnId = await app.inject({
+        method: "POST",
+        url: `${ORG_PREFIX}/audit/findings/abc/${action}`,
+      });
+      expect(notAnId.statusCode, action).toBe(400);
+      expect(service).not.toHaveBeenCalled();
+    }
+  });
+
+  it("the organization: each refusal passes on as it is, 409 with the action, the reason and ids", async () => {
+    app = await buildOrganizationApp();
+    for (const [action, service] of actions) {
+      for (const [refusal, details] of [
+        [
+          errors.faqAuditFindingNotOpen("applied", action),
+          { action, reason: "finding_not_open", state: "applied" },
+        ],
+        [errors.faqAuditFixUnavailable(action), { action, reason: "fix_unavailable" }],
+        [
+          errors.faqAuditPendingChange(action, ITEM),
+          { action, reason: "pending_change", item_id: ITEM },
+        ],
+      ] as const) {
+        service.mockRejectedValueOnce(refusal);
+        const res = await app.inject({
+          method: "POST",
+          url: `${ORG_PREFIX}/audit/findings/${FINDING}/${action}`,
+        });
+        expect(res.statusCode, `${action} ${details.reason}`).toBe(409);
+        const error = (res.json() as { error: { code: string; details: Record<string, unknown> } })
+          .error;
+        expect(error.code).toBe("FAQ_INVALID_STATE");
+        expect(error.details).toEqual(details);
+      }
+      // A finding of another organization, and one that does not exist: the service's 404.
+      service.mockRejectedValueOnce(errors.notFound("FAQ audit finding", FINDING));
+      const missing = await app.inject({
+        method: "POST",
+        url: `${ORG_PREFIX}/audit/findings/${FINDING}/${action}`,
+      });
+      expect(missing.statusCode, action).toBe(404);
+    }
+  });
+
+  it("the staff: admin and support act with the reason, which goes to the caller and not to the route", async () => {
+    app = await buildStaffApp();
+    for (const [action, service] of actions) {
+      service.mockResolvedValue(FIX_DONE);
+      for (const staffRole of ["bevox_admin", "bevox_support"] as const) {
+        const res = await staffCall(actionRoute(action), {
+          staffRole,
+          body: { reason: "  Example reason  " },
+        });
+        expect(res.statusCode, `${action} ${staffRole}: ${res.body}`).toBe(200);
+        expect(res.json()).toMatchObject({
+          finding: { id: FINDING, state: "applied" },
+          item: { id: ITEM, pending: { id: CHANGE } },
+        });
+      }
+      const [org, findingId, caller] = service.mock.calls[1]!;
+      expect([org, findingId]).toEqual([ORG, FINDING]);
+      expect(caller.author).toEqual({ kind: "staff", staffId: STAFF_ID, role: "bevox_support" });
+      expect(caller.reason).toBe("Example reason");
+    }
+  });
+
+  it("the staff: refused without a reason, with a blank one, with a field of its own, for the observer and in a disabled organization", async () => {
+    app = await buildStaffApp();
+    for (const [action, service] of actions) {
+      for (const body of [undefined, {}, { reason: "   " }]) {
+        const res = await staffCall(actionRoute(action), { body });
+        expect(res.statusCode, `${action} ${JSON.stringify(body)}`).toBe(400);
+      }
+      const extra = await staffCall(actionRoute(action), {
+        body: { reason: "Example reason", base_revision: 1 },
+      });
+      expect(extra.statusCode, action).toBe(400);
+
+      const observer = await staffCall(actionRoute(action), {
+        staffRole: "bevox_observer",
+        body: { reason: "Example reason" },
+      });
+      expect(observer.statusCode, action).toBe(403);
+      expect(errorCode(observer.body)).toBe("FORBIDDEN");
+
+      svc.getOrganizationStatus.mockResolvedValue("disabled");
+      const disabled = await staffCall(actionRoute(action), { body: { reason: "Example reason" } });
+      expect(disabled.statusCode, action).toBe(403);
+      expect(errorCode(disabled.body)).toBe("ORGANIZATION_DISABLED");
+      svc.getOrganizationStatus.mockResolvedValue("active");
+      expect(service).not.toHaveBeenCalled();
+    }
   });
 });
 

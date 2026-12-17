@@ -351,6 +351,9 @@ function version(overrides: Partial<FaqVersionView> = {}): FaqVersionView {
     validation_request_id: null,
     evaluation_skip: null,
     evaluation_run: null,
+    audit_finding_id: null,
+    merge_archive_item_ids: null,
+    merge_archive: [],
     ...overrides,
   };
 }
@@ -410,7 +413,53 @@ describe("toFaqVersion", () => {
       validation: null,
       // Never sent to review. What an evaluation shows is in faq-evaluation-review-schemas.test.ts.
       evaluation: null,
+      // A version a person wrote. What the version of a finding shows is in
+      // faq-audit-merge-publish.test.ts.
+      audit_finding_id: null,
+      merge_archive: [],
     });
+  });
+
+  it("a version created from a finding shows it, and the items its publication archives with their status now", () => {
+    const FINDING = "01890a5d-ac96-774b-bcce-b302099ab0f1";
+    const OTHER_ITEM = "01890a5d-ac96-774b-bcce-b302099ab0f2";
+    const shown = toFaqVersion(
+      version({
+        state: "in_review",
+        audit_finding_id: FINDING,
+        merge_archive_item_ids: [OTHER_ITEM],
+        merge_archive: [
+          {
+            item_id: OTHER_ITEM,
+            question: "When do you open?",
+            archived: false,
+            published_version_id: V1,
+            pending_state: "draft",
+          },
+        ],
+      }),
+    );
+    expect(shown.audit_finding_id).toBe(FINDING);
+    // The ids the version records are not shown twice: the items are.
+    expect(shown).not.toHaveProperty("merge_archive_item_ids");
+    expect(shown.merge_archive).toEqual([
+      { item_id: OTHER_ITEM, question: "When do you open?", status: "published" },
+    ]);
+  });
+
+  it("an item to archive that does not fit is an error, not a silent pass", () => {
+    const bad = version({
+      merge_archive: [
+        {
+          item_id: "not-an-id",
+          question: "When do you open?",
+          archived: false,
+          published_version_id: null,
+          pending_state: null,
+        },
+      ],
+    });
+    expect(thrown(() => toFaqVersion(bad))?.code).toBe("INTERNAL");
   });
 
   it("a date given as the driver's text leaves as the same ISO string as a Date", () => {
@@ -455,6 +504,7 @@ describe("faqItemStateOf and toFaqItem", () => {
     pending,
     latest: pending,
     evaluation: { measured: 0, passed: 0 },
+    open_findings: 0,
   };
 
   it("builds what the rules need from a view", () => {
@@ -493,6 +543,14 @@ describe("faqItemStateOf and toFaqItem", () => {
       indexed_at: null,
       error: null,
     });
+  });
+
+  it("counts the open findings of the auditor that name it", () => {
+    expect(toFaqItem(view).open_findings).toBe(0);
+    expect(toFaqItem({ ...view, open_findings: 2 }).open_findings).toBe(2);
+    expect(Object.keys(toFaqItem(view))).toContain("open_findings");
+    const bad: FaqItemView = { ...view, open_findings: Number.NaN };
+    expect(thrown(() => toFaqItem(bad))?.code).toBe("INTERNAL");
   });
 
   it("shows how many times customers asked it, and when last", () => {
@@ -590,6 +648,7 @@ describe("faqItemStateOf and toFaqItem", () => {
       pending: null,
       latest,
       evaluation: { measured: 3, passed: 2 },
+      open_findings: 0,
     };
     expect(toFaqItem(archived)).toMatchObject({
       status: "archived",
@@ -623,6 +682,7 @@ describe("faqItemStateOf and toFaqItem", () => {
       pending: asText(pending),
       latest: asText(pending),
       evaluation: { measured: 0, passed: 0 },
+      open_findings: 0,
     };
     expect(toFaqItem(textView)).toEqual(toFaqItem(view));
   });
@@ -656,6 +716,7 @@ describe("toFaqItemSummary and toFaqItemPage", () => {
     asked_count: 0,
     last_asked_at: null,
     evaluation: { measured: 0, passed: 0 },
+    open_findings: 0,
   };
 
   it("leaves the declared fields only", () => {
@@ -675,8 +736,14 @@ describe("toFaqItemSummary and toFaqItemPage", () => {
       asked_count: 0,
       last_asked_at: null,
       confidence: null,
+      open_findings: 0,
     });
     expect(toFaqItemSummary(asText(row))).toEqual(toFaqItemSummary(row));
+  });
+
+  it("a line counts the open findings of the auditor that name its item", () => {
+    expect(toFaqItemSummary({ ...row, open_findings: 3 }).open_findings).toBe(3);
+    expect(thrown(() => toFaqItemSummary({ ...row, open_findings: 0.5 }))?.code).toBe("INTERNAL");
   });
 
   it("a line shows the confidence of a published item, and none of any other", () => {
@@ -754,6 +821,14 @@ describe("toFaqVersionList, toFaqCategories, toFaqSummary", () => {
     queued_generation_id: null,
   };
 
+  /** The auditor of an organization that never asked for a report. */
+  const noAudit = {
+    open_findings: 0,
+    open_contradictions: 0,
+    last_run: null,
+    queued_run_id: null,
+  };
+
   it("counts, as integers", () => {
     const counts = {
       draft: 1,
@@ -768,6 +843,7 @@ describe("toFaqVersionList, toFaqCategories, toFaqSummary", () => {
       usage_candidates: 2,
       validated: 1,
       evaluation: noRounds,
+      audit: noAudit,
     };
     expect(toFaqSummary(counts)).toEqual(counts);
     expect(thrown(() => toFaqSummary({ ...counts, draft: 1.5 }))?.code).toBe("INTERNAL");
@@ -790,6 +866,7 @@ describe("toFaqVersionList, toFaqCategories, toFaqSummary", () => {
       usage_candidates: 0,
       validated: 0,
       evaluation: { ...noRounds, active_questions: 0 },
+      audit: noAudit,
     };
     expect(toFaqSummary(counts).evaluation).toEqual({ ...noRounds, active_questions: 0 });
 

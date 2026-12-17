@@ -1064,7 +1064,9 @@ describe("listFaqItemsPage, the confidence of each line", () => {
     expect(sql).toContain(
       "CASE WHEN s.status = 'published' THEN coalesce(ev.measured, 0) ELSE 0 END AS evaluation_measured, CASE WHEN s.status = 'published' THEN coalesce(ev.passed, 0) ELSE 0 END AS evaluation_passed",
     );
-    expect(params).toEqual([ORG, ORG, 20, 0]);
+    // The items, what the evaluation measured, and the open findings of the
+    // auditor (test/unit/faq-audit-repository.test.ts): all the organization's.
+    expect(params).toEqual([ORG, ORG, ORG, 20, 0]);
     expect(page.rows[0]!.evaluation).toEqual({ measured: 4, passed: 1 });
   });
 
@@ -1082,9 +1084,9 @@ describe("listFaqItemsPage, the confidence of each line", () => {
     await listFaqItemsPage(db, ORG, { confidence_below: 70 }, { limit: 20, offset: 0 });
 
     const condition =
-      "(s.status = 'published' AND ev.measured > 0 AND ev.passed * 100 < $3 * ev.measured)";
+      "(s.status = 'published' AND ev.measured > 0 AND ev.passed * 100 < $4 * ev.measured)";
     expect(sent(0).sql).toContain(`WHERE s.status <> 'archived' AND ${condition} ORDER BY`);
-    expect(sent(0).params).toEqual([ORG, ORG, 70, 20, 0]);
+    expect(sent(0).params).toEqual([ORG, ORG, ORG, 70, 20, 0]);
     // The total counts the same set: the same join, the same condition.
     expect(sent(1).sql).toContain(EVALUATIONS);
     expect(sent(1).sql).toMatch(
@@ -1104,11 +1106,11 @@ describe("listFaqItemsPage, the confidence of each line", () => {
     );
 
     const { sql, params } = sent(0);
-    expect(sql).toContain("s.category = $3 AND s.source = $4 AND (s.status = 'published'");
+    expect(sql).toContain("s.category = $4 AND s.source = $5 AND (s.status = 'published'");
     expect(sql).toMatch(
-      /ORDER BY s\.asked_count DESC, s\.last_asked_at DESC NULLS LAST, s\.id LIMIT \$6 OFFSET \$7$/,
+      /ORDER BY s\.asked_count DESC, s\.last_asked_at DESC NULLS LAST, s\.id LIMIT \$7 OFFSET \$8$/,
     );
-    expect(params).toEqual([ORG, ORG, "Hours", "usage", 50, 10, 10]);
+    expect(params).toEqual([ORG, ORG, ORG, "Hours", "usage", 50, 10, 10]);
   });
 
   it("an archived item is left out even when archived items are asked for", async () => {
@@ -1121,7 +1123,7 @@ describe("listFaqItemsPage, the confidence of each line", () => {
     );
     // The two conditions exclude each other: an archived item has no confidence.
     expect(sent(0).sql).toContain(
-      "WHERE s.status = $3 AND (s.status = 'published' AND ev.measured > 0",
+      "WHERE s.status = $4 AND (s.status = 'published' AND ev.measured > 0",
     );
   });
 });

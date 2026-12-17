@@ -33,6 +33,14 @@
  * | GET   /evaluation/runs                   | read              | 200 page of rounds      |
  * | POST  /evaluation/runs                   | manage_evaluation | 202 the round           |
  * | GET   /evaluation/runs/:run_id           | read              | 200 the round, results  |
+ * | GET   /audit/runs                        | read              | 200 page of reports     |
+ * | POST  /audit/runs                        | manage_audit      | 202 the report          |
+ * | GET   /audit/findings                    | read              | 200 page of findings    |
+ * | POST  /audit/findings/:finding_id/ignore | manage_audit      | 200 the finding         |
+ * | POST  /audit/findings/:finding_id/apply  | manage_audit      | 200 the finding, item   |
+ * | POST  /audit/findings/:finding_id/merge  | manage_audit      | 200 the finding, item   |
+ * | GET   /audit/messages                    | manage_audit      | 200 page of messages    |
+ * | POST  /audit/messages                    | manage_audit      | 202 the message         |
  *
  * `GET /items` takes the filters and the order of the page (`sort`: `updated`
  * or `asked`) from the query. The candidate questions that came from use are
@@ -79,6 +87,35 @@
  * organization's and for an id that is no UUID: its `run_id` is handed to the
  * service as it came.
  *
+ * The auditor (`audit-runs.ts`): `POST /audit/runs` asks for a report and
+ * answers 202 with the report, which is read in the list of the reports
+ * until it is `done` or `failed` (never at `/ai/requests`: a report is not
+ * read as a request). As a round, it writes none of the organization's
+ * content, so a staff member gives no reason for it (`staffReason: false`).
+ * The list of findings takes its filters from the query. Setting a finding
+ * aside (`ignore`) has no field of its own and no `base_revision`: a finding
+ * has no revision. It changes what the organization keeps, so a staff member
+ * gives a reason for it as for any other write.
+ *
+ * The fix of a finding (`audit-actions.ts`): `apply` takes the rewrite a
+ * finding proposes and `merge` the merge, and each creates a pending change
+ * of an item that is already in review; nothing is published by either. As
+ * `ignore`, they have no field of their own and no `base_revision`, and a
+ * staff member gives a reason: they write the organization's content. Both
+ * answer the finding, as the list shows one, and the item the change is of,
+ * as the item route shows it.
+ *
+ * The conversation with the auditor (`audit-chat.ts`): `POST /audit/messages`
+ * sends one message of a person and answers 202 with it, `queued`; the answer
+ * of the auditor comes later, as the next message of the conversation, which
+ * `GET /audit/messages` lists, the newest first (never at `/ai/requests`: a
+ * message is not read as a request). Sending writes none of the items, and
+ * the message row records who wrote it, so a staff member gives no reason
+ * for it (`staffReason: false`). Both routes ask for the minimum of whoever
+ * manages the auditor, the read included: the conversation holds what those
+ * people wrote. It is the one read of the table that asks for more than the
+ * role that reads the FAQ, and each mount honours that in its own guard.
+ *
  * `FAQ_STAFF_ROUTES` holds what only the staff mount has, in the same form:
  *
  * | Method and path                       | Answer                              |
@@ -96,11 +133,16 @@ import { paginationSchema } from "@/modules/staff-ops/schemas.js";
 
 import {
   getAiRequest,
+  requestAuditMessage,
+  requestAuditRun,
   requestEvaluationRun,
   requestQuestionGeneration,
   requestSuggestion,
   requestValidation,
 } from "./ai-requests.js";
+import { applyAuditFinding, mergeAuditFinding } from "./audit-actions.js";
+import { listAuditMessages } from "./audit-chat.js";
+import { ignoreAuditFinding, listAuditFindings, listAuditRuns } from "./audit-runs.js";
 import { bulkTransition } from "./bulk.js";
 import {
   createEvaluationQuestion,
@@ -115,6 +157,12 @@ import {
   FAQ_BULK_ACTIONS,
   faqAiSuggestAnswerSchema,
   faqAiValidateSchema,
+  faqAuditFindingApplySchema,
+  faqAuditFindingIgnoreSchema,
+  faqAuditFindingListQuerySchema,
+  faqAuditFindingMergeSchema,
+  faqAuditMessageSchema,
+  faqAuditRunRequestSchema,
   faqBaseRevisionSchema,
   faqBulkSchema,
   faqEvaluationGenerateSchema,
@@ -131,6 +179,13 @@ import {
   faqPublishSchema,
   faqResyncSchema,
   toFaqAiRequest,
+  toFaqAuditFinding,
+  toFaqAuditFindingAction,
+  toFaqAuditFindingPage,
+  toFaqAuditMessage,
+  toFaqAuditMessagePage,
+  toFaqAuditRun,
+  toFaqAuditRunPage,
   toFaqBulkResult,
   toFaqCategories,
   toFaqEvaluationQuestion,
@@ -193,6 +248,7 @@ type Transition = Exclude<FaqAction, "save">;
 const itemParamsSchema = z.object({ item_id: z.string().uuid() });
 const requestParamsSchema = z.object({ request_id: z.string().uuid() });
 const questionParamsSchema = z.object({ question_id: z.string().uuid() });
+const findingParamsSchema = z.object({ finding_id: z.string().uuid() });
 
 function itemIdOf(params: Record<string, string>): string {
   return itemParamsSchema.parse(params).item_id;
@@ -204,6 +260,10 @@ function requestIdOf(params: Record<string, string>): string {
 
 function questionIdOf(params: Record<string, string>): string {
   return questionParamsSchema.parse(params).question_id;
+}
+
+function findingIdOf(params: Record<string, string>): string {
+  return findingParamsSchema.parse(params).finding_id;
 }
 
 function ok(body: unknown): { status: 200; body: unknown } {
@@ -510,6 +570,122 @@ export const FAQ_ROUTES: readonly FaqRoute[] = Object.freeze([
         caller,
       );
       return ok(toFaqEvaluationRunDetail(detail));
+    },
+  },
+  {
+    // The reports of the auditor, the newest first.
+    method: "GET",
+    path: "/audit/runs",
+    minimum: FAQ_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, query, caller }) {
+      const { page, perPage } = paginationSchema.parse(query ?? {});
+      const { rows, total } = await listAuditRuns(organizationId, page, perPage, caller);
+      return ok(toFaqAuditRunPage(rows, page, perPage, total));
+    },
+  },
+  {
+    // Asks for a report of the auditor: the published items and the ones in
+    // review are compared, and what is found between them comes later, as
+    // findings. The body has no field (it may be absent), and a staff member
+    // gives no reason: asking writes none of the organization's content.
+    method: "POST",
+    path: "/audit/runs",
+    minimum: FAQ_MINIMUM.manage_audit,
+    write: true,
+    staffReason: false,
+    async handle({ organizationId, body, caller }) {
+      faqAuditRunRequestSchema.parse(body ?? {});
+      return accepted(toFaqAuditRun(await requestAuditRun(organizationId, caller)));
+    },
+  },
+  {
+    // The findings of the auditor, the most severe first, then the newest.
+    method: "GET",
+    path: "/audit/findings",
+    minimum: FAQ_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, query, caller }) {
+      const filters = faqAuditFindingListQuerySchema.parse(query ?? {});
+      const { page, perPage } = paginationSchema.parse(query ?? {});
+      const { rows, total } = await listAuditFindings(
+        organizationId,
+        filters,
+        page,
+        perPage,
+        caller,
+      );
+      return ok(toFaqAuditFindingPage(rows, page, perPage, total));
+    },
+  },
+  {
+    // Sets an open finding aside. A finding has no revision: no
+    // `base_revision`, and the body has no field (it may be absent).
+    method: "POST",
+    path: "/audit/findings/:finding_id/ignore",
+    minimum: FAQ_MINIMUM.manage_audit,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const findingId = findingIdOf(params);
+      faqAuditFindingIgnoreSchema.parse(body ?? {});
+      return ok(toFaqAuditFinding(await ignoreAuditFinding(organizationId, findingId, caller)));
+    },
+  },
+  {
+    // Applies the rewrite a finding proposes: a pending change of its item,
+    // already in review. No `base_revision`, and the body has no field (it
+    // may be absent): the text is the finding's own.
+    method: "POST",
+    path: "/audit/findings/:finding_id/apply",
+    minimum: FAQ_MINIMUM.manage_audit,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const findingId = findingIdOf(params);
+      faqAuditFindingApplySchema.parse(body ?? {});
+      const done = await applyAuditFinding(organizationId, findingId, caller);
+      return ok(toFaqAuditFindingAction(done));
+    },
+  },
+  {
+    // Takes the merge a finding proposes: a pending change of the item that
+    // stays, already in review, which archives the other items when it is
+    // published. The same body as an apply.
+    method: "POST",
+    path: "/audit/findings/:finding_id/merge",
+    minimum: FAQ_MINIMUM.manage_audit,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const findingId = findingIdOf(params);
+      faqAuditFindingMergeSchema.parse(body ?? {});
+      const done = await mergeAuditFinding(organizationId, findingId, caller);
+      return ok(toFaqAuditFindingAction(done));
+    },
+  },
+  {
+    // The conversation with the auditor, the newest message first. A read of
+    // whoever manages the auditor, not of whoever reads the FAQ.
+    method: "GET",
+    path: "/audit/messages",
+    minimum: FAQ_MINIMUM.manage_audit,
+    write: false,
+    async handle({ organizationId, query, caller }) {
+      const { page, perPage } = paginationSchema.parse(query ?? {});
+      const { rows, total } = await listAuditMessages(organizationId, page, perPage, caller);
+      return ok(toFaqAuditMessagePage(rows, page, perPage, total));
+    },
+  },
+  {
+    // Sends one message to the auditor. The answer comes later, as the next
+    // message of the conversation. A staff member gives no reason: the
+    // message records who wrote it, and writes none of the items.
+    method: "POST",
+    path: "/audit/messages",
+    minimum: FAQ_MINIMUM.manage_audit,
+    write: true,
+    staffReason: false,
+    async handle({ organizationId, body, caller }) {
+      const input = faqAuditMessageSchema.parse(body);
+      return accepted(toFaqAuditMessage(await requestAuditMessage(organizationId, input, caller)));
     },
   },
 ] satisfies FaqRoute[]);

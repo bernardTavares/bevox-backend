@@ -18,6 +18,18 @@
  * round's request says of it), or why none was made. The two reads an answer
  * is built from (`readFaqItem`, `listFaqVersions`) bring it in the statement
  * that reads the versions.
+ *
+ * An item is shown with how many open findings of the auditor name it
+ * (`faq_audit_findings`, read through the index of `item_ids`): the read of
+ * one item counts them in the statement that reads the item, and the list in
+ * the statement that reads the page. The findings themselves are read and
+ * written by `audit.repository.ts`.
+ *
+ * A version is also shown with the finding of the auditor it was created
+ * from, when it was created from one, and with the items its publication
+ * archives, when it is the version of a merge: each of those items as it
+ * stands now, read with a join in the statement that reads the versions,
+ * never one query per item.
  */
 
 import { sql, type SQL } from "drizzle-orm";
@@ -128,6 +140,33 @@ export interface FaqVersionView extends FaqVersionRow {
    * round it names is no longer there.
    */
   evaluation_run: FaqVersionRound | null;
+  /**
+   * The finding of the auditor the version was created from
+   * (`faq_audit_findings.id`); null for a version a person wrote.
+   */
+  audit_finding_id: string | null;
+  /**
+   * The items the publication of the version archives, as the version
+   * records them: the version of a merge. Null for any other version.
+   */
+  merge_archive_item_ids: string[] | null;
+  /**
+   * Those items as they stand now, in the order of their ids; empty for a
+   * version that is not a merge. An id that names no item of the
+   * organization is not among them.
+   */
+  merge_archive: FaqMergeArchiveItemRow[];
+}
+
+/** An item the publication of a merge archives, as it stands now. */
+export interface FaqMergeArchiveItemRow {
+  item_id: string;
+  /** The question of the item's head version: the pending one; without one, the published; without one, the latest. */
+  question: string;
+  archived: boolean;
+  /** The item's published version now, and the state of its pending one; null without one. */
+  published_version_id: string | null;
+  pending_state: "draft" | "in_review" | null;
 }
 
 /**
@@ -181,6 +220,8 @@ export interface FaqItemView {
   latest: FaqVersionView;
   /** The last results of the test questions in use that refer to the item. */
   evaluation: FaqItemEvaluationCounts;
+  /** How many open findings of the auditor name the item. */
+  open_findings: number;
 }
 
 /** One line of the list: the item, its displayed status and its head version's fields. */
@@ -205,6 +246,8 @@ export interface FaqItemSummaryRow {
    * zero of both for an item that is archived or has nothing published.
    */
   evaluation: FaqItemEvaluationCounts;
+  /** How many open findings of the auditor name the item. */
+  open_findings: number;
 }
 
 export interface FaqSummaryCounts {
@@ -222,7 +265,11 @@ export interface FaqSummaryCounts {
   unanswered_waiting: number;
   /** Candidate questions that came from use: source `usage`, never published, not archived. */
   usage_candidates: number;
-  /** Items not archived whose published version was validated with nothing to point out. */
+  /**
+   * Items not archived whose published version was validated with nothing to
+   * point out, and that no open finding of the auditor says contradict
+   * another item.
+   */
   validated: number;
 }
 
@@ -386,7 +433,41 @@ function toVersionView(row: unknown): FaqVersionView | null {
             measured_after: numberOrNull(r["evaluation_measured_after"]),
             worsened_count: numberOrNull(r["evaluation_worsened_count"]),
           },
+    audit_finding_id: textOrNull(r["audit_finding_id"]),
+    merge_archive_item_ids: idListOrNull(r["merge_archive_item_ids"]),
+    merge_archive: mergeArchiveOf(r["merge_archive"]),
   };
+}
+
+/** A column of ids, or null when the row has none. */
+function idListOrNull(value: unknown): string[] | null {
+  if (value === null || value === undefined) return null;
+  if (!Array.isArray(value)) throw errors.internal("faq: unexpected list of ids");
+  return value.map(String);
+}
+
+/**
+ * The items the publication of a version archives, as the statement that
+ * reads the version aggregates them (`VERSION_VIEW_SELECT`): a json list, in
+ * the order of the items' ids. A row read without it archives nothing.
+ */
+function mergeArchiveOf(value: unknown): FaqMergeArchiveItemRow[] {
+  const read = jsonOrNull(value);
+  if (read === null) return [];
+  if (!Array.isArray(read)) throw errors.internal("faq: unexpected merge items value");
+  return read.map((entry) => {
+    if (typeof entry !== "object" || entry === null) {
+      throw errors.internal("faq: unexpected merge item value");
+    }
+    const e = entry as Raw;
+    return {
+      item_id: String(e["item_id"]),
+      question: String(e["question"]),
+      archived: e["archived"] === true,
+      published_version_id: textOrNull(e["published_version_id"]),
+      pending_state: textOrNull(e["pending_state"]) as "draft" | "in_review" | null,
+    };
+  });
 }
 
 function toAiRequestRow(row: unknown): FaqAiRequestRow | null {
@@ -434,6 +515,7 @@ function toSummaryRow(row: unknown): FaqItemSummaryRow {
     asked_count: Number(r["asked_count"]),
     last_asked_at: asDateOrNull(r["last_asked_at"]),
     evaluation: evaluationCountsOf(r),
+    open_findings: Number(r["open_findings"] ?? 0),
   };
 }
 
@@ -460,6 +542,12 @@ const VERSION_SELECT = sql`id, item_id, organization_id, number, state, question
  * A version with its evaluation: the version's own columns, why no round was
  * made for it, and the round that evaluated it with what the round's request
  * says. Goes with `VERSION_VIEW_FROM`, which names the three tables.
+ *
+ * Then the finding of the auditor the version was created from, the items
+ * its publication archives as it records them, and those items as they stand
+ * now: one aggregate per version, joined over the items and their versions
+ * (`mi`, `mp`, `mn`, `mh`), in the order of the items' ids. A version that
+ * records no item gets an empty list; nothing of it is locked.
  */
 const VERSION_VIEW_SELECT = sql`v.id, v.item_id, v.organization_id, v.number, v.state, v.question,
                                 v.question_key, v.answer, v.category, v.keywords, v.sensitive,
@@ -479,7 +567,36 @@ const VERSION_VIEW_SELECT = sql`v.id, v.item_id, v.organization_id, v.number, v.
                                 er.measured_before AS evaluation_measured_before,
                                 er.passed_after AS evaluation_passed_after,
                                 er.measured_after AS evaluation_measured_after,
-                                er.worsened_count AS evaluation_worsened_count`;
+                                er.worsened_count AS evaluation_worsened_count,
+                                v.audit_finding_id, v.merge_archive_item_ids,
+                                (SELECT coalesce(jsonb_agg(jsonb_build_object('item_id', mi.id,
+                                           'question', mh.question,
+                                           'archived', mi.archived_at IS NOT NULL,
+                                           'published_version_id', mp.id,
+                                           'pending_state', mn.state)
+                                         ORDER BY mi.id), '[]'::jsonb)
+                                   FROM faq_items mi
+                                   LEFT JOIN faq_item_versions mp
+                                     ON mp.item_id = mi.id
+                                    AND mp.organization_id = mi.organization_id
+                                    AND mp.state = 'published'
+                                   LEFT JOIN faq_item_versions mn
+                                     ON mn.item_id = mi.id
+                                    AND mn.organization_id = mi.organization_id
+                                    AND mn.state IN ('draft', 'in_review')
+                                   JOIN LATERAL (
+                                     SELECT h.question
+                                       FROM faq_item_versions h
+                                      WHERE h.item_id = mi.id
+                                        AND h.organization_id = mi.organization_id
+                                      ORDER BY CASE WHEN h.state IN ('draft', 'in_review') THEN 0
+                                                    WHEN h.state = 'published' THEN 1
+                                                    ELSE 2 END,
+                                               h.number DESC
+                                      LIMIT 1
+                                   ) mh ON true
+                                  WHERE mi.organization_id = v.organization_id
+                                    AND mi.id = ANY(v.merge_archive_item_ids)) AS merge_archive`;
 
 /**
  * The versions (`v`), each with the round it records (`er`) and that round's
@@ -518,6 +635,17 @@ const ITEM_EVALUATION_SELECT = sql`(SELECT count(*) FROM faq_evaluation_question
                                        AND q.active
                                        AND q.last_passed)::int
                                      AS evaluation_passed`;
+
+/**
+ * How many open findings of the auditor name the item of a statement over
+ * `faq_items`. A scalar subquery, so the item's own row is still the only
+ * one the statement locks.
+ */
+const ITEM_AUDIT_SELECT = sql`(SELECT count(*) FROM faq_audit_findings f
+                                WHERE f.organization_id = faq_items.organization_id
+                                  AND f.state = 'open'
+                                  AND f.item_ids @> ARRAY[faq_items.id])::int
+                                AS open_findings`;
 
 function textArray(values: readonly string[]): SQL {
   if (values.length === 0) return sql`'{}'::text[]`;
@@ -573,8 +701,9 @@ export function isFaqId(value: unknown): value is string {
 
 /**
  * The item with its published version, its pending version and its latest
- * version (by number), and what the evaluation measured of it, or null when
- * the organization has no such item. With `forUpdate`, the item row is
+ * version (by number), what the evaluation measured of it and how many open
+ * findings of the auditor name it, or null when the organization has no such
+ * item. With `forUpdate`, the item row is
  * locked until the caller's transaction ends; the versions are read after
  * the lock is held. Each version comes with the evaluation of the change it
  * is, in the statement that reads the versions.
@@ -588,12 +717,13 @@ export async function readFaqItem(
   if (!isFaqId(organizationId) || !isFaqId(itemId)) return null;
   const lock = opts.forUpdate ? sql` FOR UPDATE` : sql``;
   const itemRes = await db.execute(
-    sql`SELECT ${ITEM_SELECT}, ${ITEM_EVALUATION_SELECT} FROM faq_items
+    sql`SELECT ${ITEM_SELECT}, ${ITEM_EVALUATION_SELECT}, ${ITEM_AUDIT_SELECT} FROM faq_items
          WHERE organization_id = ${organizationId} AND id = ${itemId}${lock}`,
   );
   const item = toItemRow(itemRes.rows[0]);
   if (!item) return null;
   const evaluation = evaluationCountsOf(itemRes.rows[0] as Raw);
+  const openFindings = Number((itemRes.rows[0] as Raw)["open_findings"] ?? 0);
 
   const versionsRes = await db.execute(
     sql`SELECT ${VERSION_VIEW_SELECT}
@@ -617,6 +747,7 @@ export async function readFaqItem(
     pending: versions.find((v) => v.state === "draft" || v.state === "in_review") ?? null,
     latest,
     evaluation,
+    open_findings: openFindings,
   };
 }
 
@@ -684,6 +815,17 @@ export async function insertFaqItem(
   );
 }
 
+/**
+ * Inserts a version of an item. A `draft` is what a person writes. A version
+ * `in_review` is one created already in review: it is submitted as it is
+ * created, by its author and now. `audit` says the version was created from
+ * a finding of the auditor: the finding, and, for the version of a merge,
+ * the items its publication archives (none, and an empty list, are written
+ * as no list: the column never holds an empty one).
+ *
+ * A draft with no finding sends the statement it always did: only a version
+ * that has a submission or a finding names those columns.
+ */
 export async function insertFaqVersion(
   db: FaqDbOrTx,
   v: {
@@ -691,19 +833,36 @@ export async function insertFaqVersion(
     organizationId: string;
     itemId: string;
     number: number;
-    state: "draft";
+    state: "draft" | "in_review";
     fields: FaqVersionFields;
     createdBy: FaqAuthorRef;
+    audit?: { findingId: string; mergeArchiveItemIds: readonly string[] | null };
   },
 ): Promise<void> {
   const f = v.fields;
+  const columns: SQL[] = [];
+  const values: SQL[] = [];
+  if (v.state === "in_review") {
+    columns.push(sql`, submitted_at, submitted_by_type, submitted_by_id`);
+    values.push(sql`, now(), ${v.createdBy.type}, ${v.createdBy.id}`);
+  }
+  if (v.audit !== undefined) {
+    const archive = v.audit.mergeArchiveItemIds;
+    columns.push(sql`, audit_finding_id, merge_archive_item_ids`);
+    values.push(
+      sql`, ${v.audit.findingId}, ${
+        archive === null || archive.length === 0 ? sql`NULL` : uuidArray(archive)
+      }`,
+    );
+  }
   await db.execute(
     sql`INSERT INTO faq_item_versions
           (id, item_id, organization_id, number, state, question, question_key, answer,
-           category, keywords, sensitive, created_by_type, created_by_id)
+           category, keywords, sensitive, created_by_type, created_by_id${sql.join(columns)})
         VALUES (${v.id}, ${v.itemId}, ${v.organizationId}, ${v.number}, ${v.state},
                 ${f.question}, ${f.questionKey}, ${f.answer}, ${f.category},
-                ${textArray(f.keywords)}, ${f.sensitive}, ${v.createdBy.type}, ${v.createdBy.id})`,
+                ${textArray(f.keywords)}, ${f.sensitive}, ${v.createdBy.type},
+                ${v.createdBy.id}${sql.join(values)})`,
   );
 }
 
@@ -793,7 +952,8 @@ export async function findLiveFaqQuestionKeys(
 /**
  * Sets the fields of a version that is still a draft. Returns whether one was
  * updated. The validation the draft had goes with its old text: the four
- * validation columns are cleared in the same statement.
+ * validation columns are cleared in the same statement. The finding the
+ * draft was created from, and the items its publication archives, stay.
  */
 export async function updateFaqDraftVersion(
   db: FaqDbOrTx,
@@ -829,6 +989,11 @@ export async function updateFaqDraftVersion(
  * round that evaluated it, or why none was made): that was of the change as
  * it was sent to review. `superseded` and `discarded` keep what the version
  * recorded, and so does `published`.
+ *
+ * No state touches the finding of the auditor a version was created from,
+ * nor the items its publication archives: a version returned to draft is
+ * still the version of that merge when it is submitted and published again,
+ * and a discarded one is never published.
  */
 export async function setFaqVersionState(
   db: FaqDbOrTx,
@@ -963,6 +1128,32 @@ export async function lockFaqReviewChanges(
   return changes;
 }
 
+/**
+ * Locks these items of the organization until the caller's transaction ends,
+ * in the order of their ids (the order every statement that locks several
+ * items uses), and returns the ids of the ones that are the organization's,
+ * in that order. Nothing of them is read: the caller reads each one
+ * afterwards, under its lock. A list with no id sends nothing to the
+ * database.
+ */
+export async function lockFaqItems(
+  db: FaqDbOrTx,
+  organizationId: string,
+  itemIds: readonly string[],
+): Promise<string[]> {
+  const ids = itemIds.filter(isFaqId);
+  if (!isFaqId(organizationId) || ids.length === 0) return [];
+  const res = await db.execute(
+    sql`SELECT i.id
+          FROM faq_items i
+         WHERE i.organization_id = ${organizationId}
+           AND i.id = ANY(${uuidArray(ids)})
+         ORDER BY i.id
+           FOR UPDATE OF i`,
+  );
+  return res.rows.map((row) => String((row as Raw)["id"]));
+}
+
 /** Archives the item: when, and by whom. */
 export async function archiveFaqItemRow(
   db: FaqDbOrTx,
@@ -1067,6 +1258,32 @@ function itemEvaluations(organizationId: string): SQL {
 }
 
 /**
+ * Per item of the organization that open findings of the auditor name: how
+ * many of them. One row per item, so joining it never multiplies the items.
+ */
+function itemOpenFindings(organizationId: string): SQL {
+  return sql`SELECT u.item_id, count(*)::int AS open_findings
+               FROM faq_audit_findings f
+              CROSS JOIN LATERAL unnest(f.item_ids) AS u(item_id)
+              WHERE f.organization_id = ${organizationId}
+                AND f.state = 'open'
+              GROUP BY u.item_id`;
+}
+
+/**
+ * The items of the organization that an open finding of the auditor says
+ * contradict another item, each once: joining it never multiplies the items.
+ */
+function itemsInOpenContradiction(organizationId: string): SQL {
+  return sql`SELECT DISTINCT u.item_id
+               FROM faq_audit_findings f
+              CROSS JOIN LATERAL unnest(f.item_ids) AS u(item_id)
+              WHERE f.organization_id = ${organizationId}
+                AND f.state = 'open'
+                AND f.type = 'contradiction'`;
+}
+
+/**
  * A page of the organization's items and how many there are in all with the
  * same filters. Without a `status` filter, archived items are left out. `q`
  * matches the head version's question or answer, case-insensitively, with
@@ -1077,6 +1294,9 @@ function itemEvaluations(organizationId: string): SQL {
  * nothing published carries zero of both, as it has no confidence to show.
  * `confidence_below` keeps only the items that have a confidence, and one
  * below that percentage: `passed * 100 < confidence_below * measured`.
+ *
+ * Each line also carries how many open findings of the auditor name its
+ * item, joined in that same statement.
  *
  * The order is `filters.sort`: `updated` (the default) puts the most
  * recently changed first; `asked` the most asked first, then the most
@@ -1116,6 +1336,9 @@ export async function listFaqItemsPage(
       : sql`s.updated_at DESC, s.id DESC`;
   const from = sql`(${itemStates(organizationId)}) s
           LEFT JOIN (${itemEvaluations(organizationId)}) ev ON ev.item_id = s.id`;
+  // Joined to the page only: no filter looks at the findings, so the count
+  // of the lines does not need them.
+  const findings = sql`LEFT JOIN (${itemOpenFindings(organizationId)}) af ON af.item_id = s.id`;
 
   const res = await db.execute(
     sql`SELECT s.id, s.organization_id, s.source, s.status, s.has_pending_change,
@@ -1124,8 +1347,10 @@ export async function listFaqItemsPage(
                CASE WHEN s.status = 'published' THEN coalesce(ev.measured, 0) ELSE 0 END
                  AS evaluation_measured,
                CASE WHEN s.status = 'published' THEN coalesce(ev.passed, 0) ELSE 0 END
-                 AS evaluation_passed
+                 AS evaluation_passed,
+               coalesce(af.open_findings, 0) AS open_findings
           FROM ${from}
+          ${findings}
          WHERE ${where}
          ORDER BY ${order}
          LIMIT ${page.limit} OFFSET ${page.offset}`,
@@ -1178,7 +1403,9 @@ export async function listFaqCategories(db: FaqDbOrTx, organizationId: string): 
  * came from use and what was checked: how many candidate questions there are
  * (source `usage`, never published, not archived), and how many items not
  * archived have a published version whose last validation found nothing to
- * point out.
+ * point out and are in no open finding of the auditor of type
+ * `contradiction`: what a validation found consistent is not counted as
+ * validated while the auditor says it contradicts another item.
  */
 export async function summarizeFaq(
   db: FaqDbOrTx,
@@ -1194,7 +1421,8 @@ export async function summarizeFaq(
                count(*) FILTER (WHERE s.index_state = 'pending')::int AS index_pending,
                count(*) FILTER (WHERE s.index_state = 'failed')::int AS index_failed,
                count(*) FILTER (WHERE s.status = 'published'
-                                  AND s.published_validation_state = 'consistent')::int
+                                  AND s.published_validation_state = 'consistent'
+                                  AND oc.item_id IS NULL)::int
                  AS validated,
                (SELECT count(*) FROM faq_unanswered u
                  WHERE u.organization_id = ${organizationId}
@@ -1204,7 +1432,8 @@ export async function summarizeFaq(
                    AND c.source = 'usage'
                    AND c.archived_at IS NULL
                    AND ${neverPublished("c")})::int AS usage_candidates
-          FROM (${itemStates(organizationId)}) s`,
+          FROM (${itemStates(organizationId)}) s
+          LEFT JOIN (${itemsInOpenContradiction(organizationId)}) oc ON oc.item_id = s.id`,
   );
   const r = (res.rows[0] ?? {}) as Raw;
   return {

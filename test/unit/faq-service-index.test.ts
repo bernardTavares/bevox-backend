@@ -21,10 +21,16 @@
  * review round after its commit, unless the caller says it does that itself.
  * What those do is checked in test/unit/faq-evaluation-review.test.ts.
  *
+ * And where it tells the auditor: every transition, in its transaction,
+ * after its writes and before its audit event, hands the item as the action
+ * left it to what makes findings outdated; a save does not. What becomes
+ * outdated is checked in test/unit/faq-audit-outdating.test.ts.
+ *
  * The repository, the database handle, the audit trail, the two functions
  * of `index-sync.ts`, the one of `evaluation-questions.ts`, the one of
- * `evaluation.repository.ts` and the four of `evaluation-review.ts` are
- * replaced by recorders; the real ones run in
+ * `evaluation.repository.ts`, the four of `evaluation-review.ts` and the
+ * statement of the auditor's repository are replaced by recorders; the real
+ * ones run in
  * test/integration/faq-index-sync.test.ts,
  * test/integration/faq-evaluation-questions.test.ts,
  * test/integration/faq-evaluation-runs.test.ts and
@@ -54,6 +60,8 @@ const h = vi.hoisted(() => ({
   reviewArgs: [] as unknown[][],
   /** What planning a promotion hands back: null when there is none to make. */
   promotion: null as unknown,
+  /** What the statement that makes findings outdated was called with. */
+  outdateArgs: [] as unknown[],
 }));
 
 vi.mock("@/config/env.js", () => ({ env: () => ({ FAQ_MAX_ITEMS_PER_ORGANIZATION: 2000 }) }));
@@ -125,6 +133,13 @@ vi.mock("@/modules/faq/evaluation-review.js", () => ({
     h.reviewArgs.push(args);
     // As the real one when nothing was recorded: the item as it was submitted.
     return args[1];
+  },
+}));
+vi.mock("@/modules/faq/audit.repository.js", () => ({
+  outdateFaqAuditFindings: async (_tx: unknown, v: unknown) => {
+    h.events.push("outdate-findings");
+    h.outdateArgs.push(v);
+    return 0;
   },
 }));
 vi.mock("@/modules/faq/repository.js", () => {
@@ -205,6 +220,9 @@ function version(id: string, state: FaqVersionView["state"]): FaqVersionView {
     validation_request_id: null,
     evaluation_skip: null,
     evaluation_run: null,
+    audit_finding_id: null,
+    merge_archive_item_ids: null,
+    merge_archive: [],
   };
 }
 
@@ -244,6 +262,7 @@ function setView(opts: {
     pending,
     latest: pending ?? published ?? version(V1, "superseded"),
     evaluation: { measured: 0, passed: 0 },
+    open_findings: 0,
   };
 }
 
@@ -261,6 +280,7 @@ beforeEach(() => {
   h.promoteArgs.length = 0;
   h.reviewArgs.length = 0;
   h.promotion = null;
+  h.outdateArgs.length = 0;
 });
 
 describe("a write that changes what is published", () => {
@@ -691,5 +711,80 @@ describe("the evaluation of a change", () => {
       code: "FAQ_INVALID_STATE",
     });
     expect(h.reviewArgs).toEqual([]);
+  });
+});
+
+describe("what the auditor found about the item", () => {
+  const cases = [
+    ["submit", { pending: "draft" }, null],
+    // The version that left review: its ignored findings go with it.
+    ["return_to_draft", { pending: "in_review" }, V2],
+    ["discard_change", { published: true, pending: "draft" }, null],
+    ["publish", { pending: "in_review" }, null],
+    ["archive", { published: true }, null],
+    ["unarchive", { archived: true }, null],
+  ] as const;
+
+  for (const [action, state, leftReview] of cases) {
+    it(`${action}: is looked at in the transaction, after the writes and before the audit event`, async () => {
+      setView(state);
+
+      await transitionItem(ORG, ITEM, action, 3, ADMIN);
+
+      expect(h.outdateArgs).toHaveLength(1);
+      expect(h.outdateArgs[0]).toMatchObject({
+        organizationId: ORG,
+        itemId: ITEM,
+        leftReviewVersionId: leftReview,
+      });
+      const order = (name: string) => h.events.indexOf(name);
+      expect(order("outdate-findings")).toBeGreaterThan(order("touch"));
+      expect(order("audit")).toBeGreaterThan(order("outdate-findings"));
+      expect(order("commit")).toBeGreaterThan(order("audit"));
+    });
+  }
+
+  it("the audited version handed over is the one of the item as it is read after the writes", async () => {
+    // Published, with a pending change: what a report reads is the published version.
+    setView({ published: true, pending: "draft" });
+    await transitionItem(ORG, ITEM, "submit", 3, ADMIN);
+    expect(h.outdateArgs).toEqual([
+      { organizationId: ORG, itemId: ITEM, auditedVersionId: V1, leftReviewVersionId: null },
+    ]);
+
+    // Never published, in review: its version in review.
+    h.outdateArgs.length = 0;
+    setView({ pending: "in_review" });
+    await transitionItem(ORG, ITEM, "return_to_draft", 3, ADMIN);
+    expect(h.outdateArgs).toEqual([
+      { organizationId: ORG, itemId: ITEM, auditedVersionId: V2, leftReviewVersionId: V2 },
+    ]);
+
+    // Archived (the stand-in reads the item the same before and after): none.
+    h.outdateArgs.length = 0;
+    setView({ archived: true });
+    await transitionItem(ORG, ITEM, "unarchive", 3, ADMIN);
+    expect(h.outdateArgs).toEqual([
+      { organizationId: ORG, itemId: ITEM, auditedVersionId: null, leftReviewVersionId: null },
+    ]);
+  });
+
+  it("a save is not: it never changes which text of an item a report is about", async () => {
+    setView({ published: true });
+
+    await saveItem(ORG, ITEM, 3, { answer: "We open at ten." }, ADMIN);
+
+    expect(h.events).toContain("commit");
+    expect(h.events).not.toContain("outdate-findings");
+  });
+
+  it("a refused transition is not", async () => {
+    setView({ pending: "draft" });
+
+    await expect(transitionItem(ORG, ITEM, "publish", 2, ADMIN)).rejects.toMatchObject({
+      code: "FAQ_VERSION_CONFLICT",
+    });
+
+    expect(h.outdateArgs).toEqual([]);
   });
 });

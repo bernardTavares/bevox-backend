@@ -10,9 +10,11 @@
  * is deleted, or is not a UUID) is 404; a disabled organization is read, and
  * refused a write with `ORGANIZATION_DISABLED`; support and admin publish.
  *
- * The two requests that call a language model are the only writes that ask
- * for no reason. Here only the guards every write shares see them; what they
- * do is in test/integration/faq-ai-requests.test.ts.
+ * The writes that ask for no reason are the ones that write none of the
+ * organization's items: the two requests of a person who edits, a round of
+ * the evaluation, a report of the auditor and a message to it. Here only the
+ * guards every write shares see them; what they do is in the integration
+ * tests of each (test/integration/faq-ai-requests.test.ts and the others).
  *
  * The synchronization of the search copy is on, as by default: publishing
  * puts a request on the knowledge queue of this Redis, which nobody consumes
@@ -250,7 +252,8 @@ function sample(
       .replace(":item_id", itemId)
       .replace(":request_id", newId())
       .replace(":question_id", newId())
-      .replace(":run_id", newId()),
+      .replace(":run_id", newId())
+      .replace(":finding_id", newId()),
   );
   if (!route.write) return { url, body: undefined };
   // A request that calls a model: its own fields, and no reason.
@@ -258,6 +261,10 @@ function sample(
   if (route.path.endsWith("/validate")) return { url, body: {} };
   // A round of the evaluation: no field, and no reason either.
   if (route.path === "/evaluation/runs") return { url, body: {} };
+  // A report of the auditor: the same.
+  if (route.path === "/audit/runs") return { url, body: {} };
+  // A message to the auditor: its text, and no reason.
+  if (route.path === "/audit/messages") return { url, body: { text: QUESTION } };
   let body: Record<string, unknown> = { base_revision: 1 };
   if (route.path === "/items") body = { question: QUESTION };
   if (route.method === "PATCH") body = { base_revision: 1, answer: ANSWER };
@@ -271,6 +278,11 @@ function sample(
   if (route.path === "/evaluation/questions") body = { text: QUESTION, expectation: "handoff" };
   if (route.path === "/evaluation/questions/:question_id") body = { active: false };
   if (route.path === "/evaluation/questions/generate") body = {};
+  // Setting a finding of the auditor aside takes the reason only.
+  if (route.path === "/audit/findings/:finding_id/ignore") body = {};
+  // So do applying the rewrite a finding proposes, and taking its merge.
+  if (route.path === "/audit/findings/:finding_id/apply") body = {};
+  if (route.path === "/audit/findings/:finding_id/merge") body = {};
   return { url, body: { ...body, reason: REASON } };
 }
 
@@ -313,9 +325,9 @@ describe("writes", () => {
   it("the observer gets 403 on every write", async () => {
     const org = await seedOrganization();
     const writes = routes.filter((r) => r.write);
-    // Twenty-six routes: nine reads and seventeen writes.
-    expect(routes).toHaveLength(26);
-    expect(writes).toHaveLength(17);
+    // Thirty-four routes: twelve reads and twenty-two writes.
+    expect(routes).toHaveLength(34);
+    expect(writes).toHaveLength(22);
     for (const route of writes) {
       const { url, body } = sample(route, org);
       const res = await call(route.method, url, "observer", body);

@@ -428,12 +428,14 @@ A FAQ é o conteúdo de perguntas e respostas de uma organização
 (`src/modules/faq/`). O backend é o dono do conteúdo; o harness guarda só
 uma cópia de busca dos itens publicados, mantida em dia por duas filas
 (ver "Cópia de busca" abaixo). Tabelas: `faq_items`, `faq_item_versions`,
-`faq_unanswered`, `faq_ai_requests` e as quatro da avaliação
+`faq_unanswered`, `faq_ai_requests`, as quatro da avaliação
 (`faq_evaluation_questions`, `faq_evaluation_runs`,
-`faq_evaluation_results`, `faq_evaluation_state`), todas em
+`faq_evaluation_results`, `faq_evaluation_state`) e as três do auditor
+(`faq_audit_runs`, `faq_audit_findings`, `faq_audit_messages`), todas em
 `db/schema/faq.ts` (migrations `0029_faq_core.sql`,
 `0030_faq_item_revision.sql`, `0031_faq_index_and_unanswered.sql`,
-`0032_faq_ai_requests.sql` e `0033_faq_evaluation.sql`).
+`0032_faq_ai_requests.sql`, `0033_faq_evaluation.sql` e
+`0034_faq_auditor.sql`).
 
 - **Item e versões:** o item guarda a origem (`form`, `import`, `usage`,
   `preset`), a autoria, o arquivamento e a revisão. O texto fica nas
@@ -458,8 +460,10 @@ uma cópia de busca dos itens publicados, mantida em dia por duas filas
   para revisão, devolver para rascunho, descartar a alteração e importar
   pedem `operator`; publicar, arquivar e desarquivar pedem `admin`, e
   também gerir a avaliação (`manage_evaluation`: acrescentar e mudar
-  pergunta de teste, pedir a geração e pedir uma rodada). O serviço
-  confere de novo o que a rota já conferiu.
+  pergunta de teste, pedir a geração e pedir uma rodada) e o auditor
+  (`manage_audit`: pedir um relatório, ignorar, aplicar e mesclar um
+  achado, e a conversa, inclusive lê-la). O serviço confere de novo o que
+  a rota já conferiu.
 - **Rotas:** declaradas uma vez em `route-table.ts` (`FAQ_ROUTES`) e
   montadas duas vezes, por `routes.ts` (organização) e `staff.routes.ts`
   (staff). Rota nova entra na tabela, nunca num montador só. Detalhe na
@@ -574,6 +578,8 @@ resposta do callback.
 Gerar perguntas de teste e avaliar também são pedidos de IA (tipos
 `generate_questions` e `evaluation`, contrato 1.5.0). O que vale para
 todo pedido está aqui; o que é só deles está em "Avaliação", mais abaixo.
+O relatório do auditor e cada mensagem da conversa também (tipos `audit`
+e `audit_chat`, contrato 1.6.0); o que é só deles está em "Auditor".
 
 Todo uso de modelo pela FAQ é um **pedido de IA**: uma linha em
 `faq_ai_requests` e um job na fila de pedidos do harness, pelas mesmas
@@ -763,3 +769,114 @@ pedido continua em `ai-requests.ts`, onde todo pedido de IA é aberto.
 - **Ordem de implantação:** o harness com o contrato 1.5.0 sobe antes.
   Com um harness anterior, gerações e rodadas ficam na fila longa sem
   quem atenda e vencem no prazo.
+
+### Auditor (relatório, achados, ações e conversa; contrato do harness 1.6.0)
+
+O auditor procura problemas **entre** os itens de uma organização: dois
+ou mais itens que se contradizem, que se sobrepõem ou que ficam ambíguos
+juntos. Quem compara é o harness; o backend pede, guarda o que voltou e
+deixa uma pessoa agir. Código em `src/modules/faq/`: `audit-policy.ts`
+(as regras, sem banco), `audit-runs.ts` (o relatório, os achados,
+ignorar e o que os desatualiza), `audit-actions.ts` (aplicar e mesclar),
+`audit-chat.ts` (a conversa) e `audit.repository.ts`. Abrir e fechar o
+pedido continua em `ai-requests.ts`.
+
+- **Qual texto de um item é auditado** (`auditedVersion`): a versão
+  publicada de um item não arquivado; para um item sem versão publicada,
+  a versão em revisão; nenhum outro. A alteração pendente de um item
+  publicado nunca é auditada: o que a IA responde é o publicado.
+- **Relatório:** um pedido de IA do tipo `audit` e uma linha em
+  `faq_audit_runs` com o mesmo id. Viaja na fila longa. A carga leva os
+  publicados só por id e versão (o harness lê o texto da cópia de busca)
+  e os itens em revisão com o texto, os mandados para revisão por último
+  primeiro, até 200. Um relatório por organização de cada vez (409
+  `FAQ_INVALID_STATE` com `reason` `audit_running`); limite
+  `FAQ_AI_AUDIT_PER_DAY`; prazo `FAQ_AI_AUDIT_TIMEOUT_SECONDS`. Com menos
+  de dois itens, `nothing_to_compare`; com mais publicados do que o
+  contrato leva num pedido (2000), `too_many_items`: não há relatório
+  parcial de publicados. O relatório não aparece em
+  `/ai/requests/:request_id` (404): lê-se pelas rotas dele.
+- **Achado** (`faq_audit_findings`): o tipo (`contradiction`, `overlap`,
+  `ambiguity`), a gravidade (`high`, `medium`, `low`), os itens com a
+  versão que foi lida, a explicação e, às vezes, a correção: `rewrite`
+  (o texto novo de um item) ou `merge` (um texto único para o item que
+  fica, e os itens a arquivar). A identidade de um achado é o tipo mais o
+  conjunto de pares item e versão; um índice único parcial impede dois
+  achados abertos com a mesma identidade.
+- **Ao chegar o resultado** (`applyAuditResult`), na transação que fecha
+  o pedido, sob a trava da FAQ da organização e com as linhas dos itens
+  citados trancadas em ordem de id: achado sobre uma versão que não é
+  mais a auditada do item é contado como velho e não é gravado; achado
+  igual a um aberto ou ignorado é contado como conhecido (é o que impede
+  um relatório novo de trazer de volta o que alguém ignorou); os outros
+  são gravados, abertos. Um item que não é da organização fecha o pedido
+  como `failed` com `internal`, sem gravar nada.
+- **Estados de um achado:** `open`, `ignored`, `applied`, `outdated`. Um
+  achado só deixa de estar aberto por ação de uma pessoa ou porque um
+  dos textos dele deixou de valer. **Um relatório novo nunca fecha o que
+  não achou de novo.**
+- **Desatualizar** (`outdateItemFindings`): toda transição de item, na
+  própria transação e depois das escritas, marca `outdated` os achados
+  abertos que citam uma versão que não é mais a auditada do item
+  (publicou outra versão, foi arquivado, a versão em revisão foi
+  devolvida ou descartada). Devolver para rascunho desatualiza também os
+  ignorados daquela versão: o texto pode mudar com o mesmo id. Publicar
+  uma versão em revisão como ela está mantém o id e os achados.
+- **Ignorar, aplicar e mesclar** (mínimo `manage_audit`; sem
+  `base_revision`: quem garante que o texto não mudou é o achado estar
+  aberto). Recusas, 409 `FAQ_INVALID_STATE` com `details.action` e
+  `details.reason`: `finding_not_open` (com `state`), `fix_unavailable`
+  (sem correção, ou de outro tipo) e `pending_change` (com `item_id`: o
+  item tem alteração pendente, que a pessoa resolve primeiro).
+  - **Aplicar** (correção `rewrite`) e **mesclar** (correção `merge`)
+    criam no item uma versão **já em revisão**, com a pergunta e a
+    resposta sugeridas e o resto igual ao publicado, anotada com o achado
+    (`audit_finding_id`) e, na mescla, com os itens a arquivar
+    (`merge_archive_item_ids`). O achado fica `applied`. A rodada de
+    revisão dispara depois do commit, como em qualquer envio. Nada é
+    publicado nem arquivado por essas ações.
+  - Ordem das travas das duas ações: a FAQ da organização, os itens em
+    ordem de id, depois o achado.
+- **Publicar uma mescla** arquiva os itens anotados na mesma transação,
+  cada um como a ação de arquivar faria (evento próprio, com
+  `merged_into_item_id`), pula o que já está arquivado, leva para o item
+  que fica as perguntas de teste que esperavam a resposta dos arquivados
+  (sem o último resultado) e não promove a rodada da versão. O item e os
+  anotados são trancados juntos, em ordem de id, antes de qualquer
+  escrita. Devolver para rascunho mantém a anotação; descartar a
+  alteração a desfaz e o achado continua `applied`.
+- **Conversa** (`faq_audit_messages`): uma por organização. Cada
+  mensagem é um pedido de IA do tipo `audit_chat`, na fila de sempre, com
+  o histórico das trocas já respondidas (até 10) e os itens indicados que
+  estão publicados. Limite `FAQ_AI_AUDIT_CHAT_PER_DAY`; prazo
+  `FAQ_AI_REQUEST_TIMEOUT_SECONDS`. Na volta, a resposta vira uma
+  mensagem; os itens citados que não são da organização são tirados; a
+  proposta, quando vem, vira um achado aberto de origem `chat` (ou aponta
+  para um aberto igual), mesmo que exista um ignorado igual. Proposta
+  velha ou com item de fora é descartada e a resposta fica. A mensagem
+  não aparece em `/ai/requests/:request_id`. Como a rodada, o relatório e
+  a mensagem de uma pessoa mostram `deadline_at`, o prazo do pedido (na
+  resposta do auditor, nulo).
+- **"Validada"** no resumo: a versão publicada foi validada como
+  consistente **e** o item não está em nenhum achado aberto de
+  contradição. O resumo traz `audit` (achados abertos, contradições
+  abertas, o último relatório, o que está a caminho); o item e a linha
+  da lista trazem `open_findings`.
+- **Staff:** ignorar, aplicar e mesclar levam `reason`; pedir um
+  relatório e mandar mensagem não levam. A conversa (as duas rotas) é só
+  de `bevox_admin` e `bevox_support`: uma leitura que pede `admin` da
+  organização não é aberta ao observador (`staffRolesOf`).
+- **Auditoria:** `faq.audit_finding_ignored`,
+  `faq.audit_finding_applied` e `faq.audit_finding_merged`
+  (`entity_type` `faq_audit_finding`); `faq.audit_findings_reported`, do
+  autor sistema e só com contagens (`entity_type` `faq_audit_run`); a
+  alteração criada no item grava `faq.item_updated` com o achado de
+  origem. Relatório pedido e mensagem não geram evento: a linha é o
+  registro.
+- **Texto:** a explicação e a correção de um achado, as mensagens e as
+  respostas são conteúdo da organização. Ficam nas tabelas do auditor;
+  nunca em log, em erro nem na linha do pedido, que guarda ids,
+  contagens e códigos.
+- **Ordem de implantação:** o harness com o contrato 1.6.0 sobe antes.
+  Com um harness anterior, relatórios e mensagens ficam sem quem atenda
+  e vencem no prazo.

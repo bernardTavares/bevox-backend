@@ -1728,6 +1728,13 @@ describe("what came from use, in the list and the summary", () => {
         queued_full_run_id: null,
         queued_generation_id: null,
       },
+      // No report of the auditor was ever asked for: nothing found, nothing on its way.
+      audit: {
+        open_findings: 0,
+        open_contradictions: 0,
+        last_run: null,
+        queued_run_id: null,
+      },
     });
   });
 
