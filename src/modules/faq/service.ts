@@ -95,6 +95,7 @@ import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 import { auditMergeArchiveIds } from "./audit-policy.js";
+import { countFaqOpenHighContradictions } from "./audit.repository.js";
 import { outdateItemFindings, summarizeAudit } from "./audit-runs.js";
 import { addUsageQuestion, summarizeEvaluation } from "./evaluation-questions.js";
 import {
@@ -105,7 +106,12 @@ import {
   type FaqPublishConfirmation,
   type FaqRoundPromotionPlan,
 } from "./evaluation-review.js";
-import { bumpFaqContentVersion, moveFaqEvaluationQuestions } from "./evaluation.repository.js";
+import { resultsCurrent } from "./evaluation-policy.js";
+import {
+  bumpFaqContentVersion,
+  moveFaqEvaluationQuestions,
+  summarizeFaqEvaluation,
+} from "./evaluation.repository.js";
 import { enqueueIndexRequest, markIndexPending } from "./index-sync.js";
 import {
   FAQ_SOURCES,
@@ -123,6 +129,7 @@ import {
 import {
   archiveFaqItemRow,
   countActiveFaqItems,
+  countFaqPublishedNotIndexed,
   insertFaqItem,
   insertFaqVersion,
   isFaqId,
@@ -147,6 +154,7 @@ import {
   type FaqVersionRow,
   type FaqVersionView,
 } from "./repository.js";
+import { readinessOf, type FaqReadiness } from "./readiness-policy.js";
 import {
   checkFaqInput,
   faqBaseRevisionSchema,
@@ -513,6 +521,47 @@ export async function summarize(
     evaluation: await summarizeEvaluation(db, organizationId),
     audit: await summarizeAudit(db, organizationId),
   };
+}
+
+/**
+ * Whether the organization's FAQ is ready (`readinessOf`,
+ * `readiness-policy.ts`). Only a reading: no lock, no write, no audit
+ * event. Four statements: the summary's counts of the items
+ * (`summarizeFaq`) and of the evaluation (`summarizeFaqEvaluation`), the open
+ * contradictions of severity high, and the published items the search copy
+ * does not hold at their published version.
+ */
+export async function readiness(organizationId: string, caller: FaqCaller): Promise<FaqReadiness> {
+  requireFaqMinimum(caller, "read");
+  checkOrganizationId(organizationId);
+  const db = getDb();
+  const counts = await summarizeFaq(db, organizationId);
+  const evaluation = await summarizeFaqEvaluation(db, organizationId);
+  const openHighContradictions = await countFaqOpenHighContradictions(db, organizationId);
+  const publishedNotIndexed = await countFaqPublishedNotIndexed(db, organizationId);
+  const cfg = env();
+  return readinessOf(
+    {
+      published: counts.published,
+      publishedNotIndexed,
+      indexPending: counts.index_pending,
+      indexFailed: counts.index_failed,
+      openHighContradictions,
+      activeQuestions: evaluation.active_questions,
+      measured: evaluation.measured,
+      passed: evaluation.passed,
+      resultsCurrent: resultsCurrent({
+        resultsRunId: evaluation.results_run_id,
+        resultsContentVersion: evaluation.results_content_version,
+        contentVersion: evaluation.content_version,
+      }),
+    },
+    {
+      indexEnabled: cfg.FAQ_INDEX_ENABLED,
+      minQuestions: cfg.FAQ_EVALUATION_MIN_QUESTIONS,
+      minPassRate: cfg.FAQ_READINESS_MIN_PASS_RATE,
+    },
+  );
 }
 
 // ----- Writes -----

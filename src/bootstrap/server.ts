@@ -68,6 +68,7 @@ import { staffOrganizationsRoutes } from "@/modules/organizations/staff.routes.j
 import { staffPartnersRoutes } from "@/modules/partners/staff.routes.js";
 import { faqRoutes } from "@/modules/faq/routes.js";
 import { staffFaqRoutes } from "@/modules/faq/staff.routes.js";
+import { staffFaqStarterSetRoutes } from "@/modules/faq/starter-sets.staff.routes.js";
 import { embedServiceRoutes } from "@/modules/embed/service.routes.js";
 import { calendarRoutes } from "@/modules/calendar/routes.js";
 import { waitlistRoutes } from "@/modules/calendar/waitlist/routes.js";
@@ -236,6 +237,9 @@ export async function buildServer(): Promise<FastifyInstance> {
   await app.register(staffOpsActionsRoutes);
   // Platform alerts: the list, the rules, a rule edit and a test notice.
   await app.register(alertRoutes);
+  // FAQ starter sets of the platform, kept by the staff: reads, and the
+  // admin's creations and changes, each with a reason.
+  await app.register(staffFaqStarterSetRoutes);
   // Organizations and partners for the staff: reads, and the admin's (and
   // support's, for a status) changes, each with a reason.
   await app.register(staffOrganizationsRoutes);

@@ -220,6 +220,14 @@ export const errors = {
       details: { item_id: itemId, current_revision: currentRevision },
     }),
 
+  /** The FAQ starter set changed since the caller read it: read it again. */
+  faqStarterSetVersionConflict: (setId: string, currentRevision: number) =>
+    new AppError({
+      code: "FAQ_VERSION_CONFLICT",
+      message: "The starter set changed since it was read",
+      details: { set_id: setId, current_revision: currentRevision },
+    }),
+
   /** The FAQ item's status does not allow this action. */
   faqInvalidState: (itemId: string, action: string, status: string) =>
     new AppError({

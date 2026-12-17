@@ -17,10 +17,11 @@
  *   with more cells than the header is rejected; missing cells are empty.
  *   `line` is the line of the text where the record starts.
  * - JSON: each entry is one creation's body; `line` is its 1-based position.
- * - `importItems` then, in one transaction under the organization's FAQ
- *   lock: skips as `skipped_duplicate` a line whose normalized question is
- *   already the key of a `draft`, `in_review` or `published` version of an
- *   item not archived, or of an earlier line created by the same import;
+ * - `importItems` then hands the accepted lines to `createDraftItems`
+ *   (`draft-batch.ts`), which, in one transaction under the organization's
+ *   FAQ lock: skips as `skipped_duplicate` a line whose normalized question
+ *   is already the key of a `draft`, `in_review` or `published` version of
+ *   an item not archived, or of an earlier line created by the same import;
  *   refuses the whole import with `FAQ_ITEM_LIMIT` when the items not
  *   archived plus the new ones would pass `FAQ_MAX_ITEMS_PER_ORGANIZATION`;
  *   creates the rest (source `import`, the caller as author, version 1 in
@@ -31,26 +32,11 @@
 import type { z } from "zod";
 
 import { env } from "@/config/env.js";
-import { getDb } from "@/db/client.js";
-import { writeAuditEvent } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
-import { uuidv7 } from "@/shared/uuid.js";
 
 import { parseCsv } from "./csv.js";
-import {
-  faqAuthorRef,
-  faqCallerReason,
-  normalizeQuestion,
-  requireFaqMinimum,
-  type FaqCaller,
-} from "./policy.js";
-import {
-  countActiveFaqItems,
-  findLiveFaqQuestionKeys,
-  insertFaqItems,
-  insertFaqVersions,
-  lockFaqOrganization,
-} from "./repository.js";
+import { createDraftItems, type FaqDraftFields } from "./draft-batch.js";
+import { normalizeQuestion, requireFaqMinimum, type FaqCaller } from "./policy.js";
 import {
   checkFaqInput,
   faqImportSchema,
@@ -70,13 +56,7 @@ export interface FaqImportLine {
 }
 
 /** The fields of one item to create, as the creation of one item would store them. */
-export interface FaqImportItem {
-  question: string;
-  answer: string | null;
-  category: string | null;
-  keywords: string[];
-  sensitive: boolean;
-}
+export type FaqImportItem = FaqDraftFields;
 
 /** One line of an import, judged alone. */
 export type FaqImportCandidate =
@@ -229,92 +209,35 @@ export async function importItems(
   requireFaqMinimum(caller, "import");
   const checked = checkFaqInput(faqImportSchema, body);
   const candidates = readImport(checked, env().FAQ_IMPORT_MAX_ITEMS);
-  const author = faqAuthorRef(caller.author);
+  const accepted = candidates.flatMap((c) =>
+    c.outcome === "accepted" ? [{ questionKey: c.questionKey, input: c.input }] : [],
+  );
+  const rejected = candidates.length - accepted.length;
 
-  return getDb().transaction(async (tx) => {
-    if (!(await lockFaqOrganization(tx, organizationId))) {
-      throw errors.notFound("Organization", organizationId);
-    }
-
-    const keys = [
-      ...new Set(candidates.flatMap((c) => (c.outcome === "accepted" ? [c.questionKey] : []))),
-    ];
-    const existing = await findLiveFaqQuestionKeys(tx, organizationId, keys);
-
-    const seen = new Set<string>();
-    const lines: FaqImportLine[] = [];
-    const toCreate: Array<{ itemId: string; versionId: string; item: FaqImportItem; key: string }> =
-      [];
-    for (const c of candidates) {
-      if (c.outcome === "rejected") {
-        lines.push({ line: c.line, outcome: "rejected", item_id: null, error: c.error });
-        continue;
-      }
-      if (existing.has(c.questionKey) || seen.has(c.questionKey)) {
-        lines.push({ line: c.line, outcome: "skipped_duplicate", item_id: null, error: null });
-        continue;
-      }
-      seen.add(c.questionKey);
-      const itemId = uuidv7();
-      toCreate.push({ itemId, versionId: uuidv7(), item: c.input, key: c.questionKey });
-      lines.push({ line: c.line, outcome: "created", item_id: itemId, error: null });
-    }
-
-    const outcome: FaqImportOutcome = {
-      created: toCreate.length,
-      skipped: lines.filter((l) => l.outcome === "skipped_duplicate").length,
-      rejected: lines.filter((l) => l.outcome === "rejected").length,
-      lines,
-    };
-    if (toCreate.length === 0) return outcome;
-
-    const limit = env().FAQ_MAX_ITEMS_PER_ORGANIZATION;
-    const count = await countActiveFaqItems(tx, organizationId);
-    if (count + toCreate.length > limit) throw errors.faqItemLimit(limit);
-
-    await insertFaqItems(
-      tx,
-      organizationId,
-      toCreate.map((c) => ({ id: c.itemId, source: "import" as const, createdBy: author })),
-    );
-    await insertFaqVersions(
-      tx,
-      organizationId,
-      toCreate.map((c) => ({
-        id: c.versionId,
-        itemId: c.itemId,
-        number: 1,
-        state: "draft" as const,
-        fields: {
-          question: c.item.question,
-          questionKey: c.key,
-          answer: c.item.answer,
-          category: c.item.category,
-          keywords: [...c.item.keywords],
-          sensitive: c.item.sensitive,
-        },
-        createdBy: author,
-      })),
-    );
-
-    await writeAuditEvent(
-      tx,
-      {
-        organizationId,
-        entityType: "faq_import",
-        entityId: null,
-        action: "faq.items_imported",
-        reason: faqCallerReason(caller),
-        before: null,
-        after: {
-          created: outcome.created,
-          skipped: outcome.skipped,
-          rejected: outcome.rejected,
-          item_ids: toCreate.map((c) => c.itemId),
-        },
+  const done = await createDraftItems(organizationId, caller, {
+    source: "import",
+    load: async () => accepted,
+    event: (batch) => ({
+      entityType: "faq_import",
+      entityId: null,
+      action: "faq.items_imported",
+      after: {
+        created: batch.created,
+        skipped: batch.skipped,
+        rejected,
+        item_ids: batch.itemIds,
       },
-      caller.author,
-    );
-    return outcome;
+    }),
   });
+
+  // The outcomes of the accepted lines, in order, back among the rejected ones.
+  let next = 0;
+  const lines: FaqImportLine[] = candidates.map((c) => {
+    if (c.outcome === "rejected") {
+      return { line: c.line, outcome: "rejected", item_id: null, error: c.error };
+    }
+    const o = done.outcomes[next++]!;
+    return { line: c.line, outcome: o.outcome, item_id: o.itemId, error: null };
+  });
+  return { created: done.created, skipped: done.skipped, rejected, lines };
 }

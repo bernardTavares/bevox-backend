@@ -253,7 +253,8 @@ function sample(
       .replace(":request_id", newId())
       .replace(":question_id", newId())
       .replace(":run_id", newId())
-      .replace(":finding_id", newId()),
+      .replace(":finding_id", newId())
+      .replace(":set_id", newId()),
   );
   if (!route.write) return { url, body: undefined };
   // A request that calls a model: its own fields, and no reason.
@@ -283,6 +284,8 @@ function sample(
   // So do applying the rewrite a finding proposes, and taking its merge.
   if (route.path === "/audit/findings/:finding_id/apply") body = {};
   if (route.path === "/audit/findings/:finding_id/merge") body = {};
+  // Applying a starter set takes the reason only.
+  if (route.path === "/starter-sets/:set_id/apply") body = {};
   return { url, body: { ...body, reason: REASON } };
 }
 
@@ -325,9 +328,9 @@ describe("writes", () => {
   it("the observer gets 403 on every write", async () => {
     const org = await seedOrganization();
     const writes = routes.filter((r) => r.write);
-    // Thirty-four routes: twelve reads and twenty-two writes.
-    expect(routes).toHaveLength(34);
-    expect(writes).toHaveLength(22);
+    // Thirty-seven routes: fourteen reads and twenty-three writes.
+    expect(routes).toHaveLength(37);
+    expect(writes).toHaveLength(23);
     for (const route of writes) {
       const { url, body } = sample(route, org);
       const res = await call(route.method, url, "observer", body);

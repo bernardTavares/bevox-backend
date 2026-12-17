@@ -29,6 +29,9 @@ import {
  * And the auditor: how many reports an organization may ask for in one day,
  * how many messages it may send the auditor, and how long a report waits for
  * its result.
+ *
+ * And the "FAQ ready" reading: the least pass rate of the measured test
+ * questions, in percent.
  */
 
 const base = {
@@ -506,5 +509,24 @@ describe("env schema — FAQ auditor", () => {
     const cfg = load({ FAQ_AI_AUDIT_TIMEOUT_SECONDS: "1800" });
     expect(cfg.FAQ_AI_AUDIT_TIMEOUT_SECONDS).toBe(1800);
     expect(cfg.FAQ_AI_REQUEST_TIMEOUT_SECONDS).toBe(120);
+  });
+});
+
+describe("env schema — FAQ readiness", () => {
+  const name = "FAQ_READINESS_MIN_PASS_RATE";
+
+  it("the least pass rate is 80 by default, and an empty value counts as absent", () => {
+    expect(load({})[name]).toBe(80);
+    expect(load({ [name]: "" })[name]).toBe(80);
+    expect(load({ [name]: " " })[name]).toBe(80);
+  });
+
+  it("goes from 1 to 100, whole", () => {
+    expect(load({ [name]: "1" })[name]).toBe(1);
+    expect(load({ [name]: "100" })[name]).toBe(100);
+    expect(load({ [name]: "65" })[name]).toBe(65);
+    for (const value of ["0", "101", "-1", "80.5", "many"]) {
+      expect(issuePaths({ [name]: value }), value).toContain(name);
+    }
   });
 });

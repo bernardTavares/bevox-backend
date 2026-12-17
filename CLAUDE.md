@@ -430,12 +430,15 @@ uma cópia de busca dos itens publicados, mantida em dia por duas filas
 (ver "Cópia de busca" abaixo). Tabelas: `faq_items`, `faq_item_versions`,
 `faq_unanswered`, `faq_ai_requests`, as quatro da avaliação
 (`faq_evaluation_questions`, `faq_evaluation_runs`,
-`faq_evaluation_results`, `faq_evaluation_state`) e as três do auditor
-(`faq_audit_runs`, `faq_audit_findings`, `faq_audit_messages`), todas em
-`db/schema/faq.ts` (migrations `0029_faq_core.sql`,
-`0030_faq_item_revision.sql`, `0031_faq_index_and_unanswered.sql`,
-`0032_faq_ai_requests.sql`, `0033_faq_evaluation.sql` e
-`0034_faq_auditor.sql`).
+`faq_evaluation_results`, `faq_evaluation_state`), as três do auditor
+(`faq_audit_runs`, `faq_audit_findings`, `faq_audit_messages`) e as três
+dos conjuntos iniciais, que são da plataforma e não de uma organização
+(`faq_starter_sets`, `faq_starter_set_items`,
+`faq_starter_set_changes`), todas em `db/schema/faq.ts` (migrations
+`0029_faq_core.sql`, `0030_faq_item_revision.sql`,
+`0031_faq_index_and_unanswered.sql`, `0032_faq_ai_requests.sql`,
+`0033_faq_evaluation.sql`, `0034_faq_auditor.sql` e
+`0035_faq_starter_sets.sql`).
 
 - **Item e versões:** o item guarda a origem (`form`, `import`, `usage`,
   `preset`), a autoria, o arquivamento e a revisão. O texto fica nas
@@ -460,10 +463,12 @@ uma cópia de busca dos itens publicados, mantida em dia por duas filas
   para revisão, devolver para rascunho, descartar a alteração e importar
   pedem `operator`; publicar, arquivar e desarquivar pedem `admin`, e
   também gerir a avaliação (`manage_evaluation`: acrescentar e mudar
-  pergunta de teste, pedir a geração e pedir uma rodada) e o auditor
+  pergunta de teste, pedir a geração e pedir uma rodada), o auditor
   (`manage_audit`: pedir um relatório, ignorar, aplicar e mesclar um
-  achado, e a conversa, inclusive lê-la). O serviço confere de novo o que
-  a rota já conferiu.
+  achado, e a conversa, inclusive lê-la) e os conjuntos iniciais
+  (`manage_starter`: ver os conjuntos ativos e aplicar um). A leitura
+  "FAQ pronta" pede `operator`, como toda leitura. O serviço confere de
+  novo o que a rota já conferiu.
 - **Rotas:** declaradas uma vez em `route-table.ts` (`FAQ_ROUTES`) e
   montadas duas vezes, por `routes.ts` (organização) e `staff.routes.ts`
   (staff). Rota nova entra na tabela, nunca num montador só. Detalhe na
@@ -676,7 +681,8 @@ pedido continua em `ai-requests.ts`, onde todo pedido de IA é aberto.
   está em uso e o último resultado. Teto de
   `FAQ_EVALUATION_MAX_QUESTIONS` em uso (409
   `FAQ_EVALUATION_QUESTION_LIMIT`); `FAQ_EVALUATION_MIN_QUESTIONS` é o
-  mínimo de um conjunto completo, e só serve para o resumo e o gerador.
+  mínimo de um conjunto completo, e só serve para o resumo, o gerador e
+  a leitura "FAQ pronta".
 - **Mudar o texto, o que se espera, o item ou o texto esperado** apaga o
   último resultado da pergunta e a tira das rodadas ainda na fila: o que
   a rodada medir da pergunta antiga não vira resultado da nova. Ligar e
@@ -880,3 +886,108 @@ pedido continua em `ai-requests.ts`.
 - **Ordem de implantação:** o harness com o contrato 1.6.0 sobe antes.
   Com um harness anterior, relatórios e mensagens ficam sem quem atenda
   e vencem no prazo.
+
+### Conjuntos iniciais e "FAQ pronta"
+
+Um **conjunto inicial** é uma lista de perguntas e respostas prontas para
+um tipo de negócio (o nicho), num idioma, mantida pelo staff da Bevox,
+que uma organização copia para a própria FAQ como rascunhos. É da
+plataforma, não de uma organização. A leitura **"FAQ pronta"** diz se a
+FAQ de uma organização está pronta para a IA responder clientes a partir
+dela, em seis critérios. Código em `src/modules/faq/`:
+`starter-sets-policy.ts` (as regras de um conjunto, sem banco),
+`starter-sets.ts` (o que o staff faz com os conjuntos),
+`starter-sets.staff.routes.ts` e `starter-sets.schemas.ts` (as rotas de
+staff da plataforma), `starter-sets-organization.ts` (a lista e a
+aplicação numa organização), `starter-sets.repository.ts`,
+`draft-batch.ts` (o miolo da importação, que aplicar também usa) e
+`readiness-policy.ts` (os critérios, sem banco).
+
+- **Conjunto** (`faq_starter_sets`): nome e nicho (1 a 120 caracteres),
+  idioma (uma etiqueta como `pt-BR`, conferida como a de uma
+  organização), descrição (até 1000), `active` e a revisão. Os itens
+  ficam em `faq_starter_set_items`, por posição, com os campos de um
+  item: pergunta, resposta, categoria, palavras-gatilho e a marca de
+  assunto sensível.
+- **Rotas de staff da plataforma** (`/api/v1/staff/faq-starter-sets`,
+  fora dos dois montadores da FAQ): os três papéis listam (filtros
+  `active` e `niche`, por nome, uma página de cada vez) e leem um
+  conjunto com os itens; só `bevox_admin` cria e muda, com `reason` num
+  corpo estrito. Até `FAQ_IMPORT_MAX_ITEMS` itens (500 por padrão), cada
+  um julgado pelas regras de uma linha da importação. Um item recusado
+  (com a posição, o campo e a regra) ou uma pergunta repetida no
+  conjunto (a mesma pergunta normalizada, com as posições de cada
+  repetição) recusa o pedido inteiro, e nada é gravado. A mudança leva
+  `base_revision` (409 `FAQ_VERSION_CONFLICT` com `current_revision`);
+  `items` troca a lista inteira; a mudança que não muda nada não grava
+  nada. Não há exclusão: um conjunto é desligado (`active: false`). As
+  duas escritas aceitam corpo de até 4 MiB, o limite da importação.
+  Nenhuma recusa leva texto de item.
+- **Registro das mudanças** (`faq_starter_set_changes`): toda criação
+  (`created`) e mudança (`updated`) grava, na mesma transação, quem,
+  quando, o motivo e o conjunto com os itens antes e depois, como
+  `alert_rule_changes`. Não vai para `audit_events`: a trilha de
+  auditoria é por organização, e o conjunto é da plataforma.
+- **A lista de uma organização** (`GET /starter-sets`): os conjuntos
+  ativos, sem os itens, com `item_count` e `suggested` (o nicho do
+  conjunto é o da organização, aparado e sem diferença de maiúsculas;
+  organização sem nicho não tem sugestão). Os sugeridos primeiro, depois
+  por nome, sem página: a plataforma guarda poucos conjuntos.
+- **Aplicar** (`POST /starter-sets/:set_id/apply`, corpo sem campo):
+  copia os itens de um conjunto ativo como rascunhos de origem `preset`,
+  na ordem das posições, pelo miolo da importação (`createDraftItems`),
+  numa transação sob a trava da FAQ da organização. O conjunto é lido
+  dentro dela, com a linha travada contra mudança até o fim
+  (`FOR SHARE`), para que a revisão e os itens sejam do mesmo momento.
+  - Pergunta que a organização já tem viva (a chave de uma versão
+    `draft`, `in_review` ou `published` de item não arquivado), ou
+    repetida, é pulada (`skipped_duplicate`). Por isso aplicar duas
+    vezes não cria nada na segunda.
+  - O teto (`FAQ_MAX_ITEMS_PER_ORGANIZATION`) recusa a aplicação inteira
+    com 409 `FAQ_ITEM_LIMIT`; nada é contado quando não há o que criar.
+  - Conjunto desconhecido ou desligado: o mesmo 404. Qualquer conjunto
+    ativo se aplica a qualquer organização, de qualquer nicho.
+  - A resposta traz `created`, `skipped` e uma linha por item, na ordem
+    das posições (`position`, `outcome`, `item_id`).
+  - O que a organização recebe é uma cópia: mudar o conjunto depois não
+    muda nada dela, e aplicar não muda o conjunto. Nada é publicado.
+- **O miolo da importação** saiu de `import.ts` para `draft-batch.ts`,
+  com a origem, os candidatos e o evento de auditoria como parâmetros. A
+  importação se comporta como antes.
+- **"FAQ pronta"** (`GET /readiness`; a regra é `readinessOf`, função
+  pura): seis critérios, sempre nesta ordem, cada um com `passed`,
+  `value` (o que foi contado) e `required`; `ready` quando todos passam.
+
+  | Critério | Passa quando | `value` | `required` |
+  |---|---|---|---|
+  | `has_content` | há pelo menos um item publicado, não arquivado | os publicados | 1 |
+  | `synchronized` | a cópia de busca está ligada, todo publicado está na cópia na versão publicada e nenhum item, arquivado ou não, está `pending` ou `failed` | os itens fora de passo, cada um uma vez | 0 |
+  | `no_high_contradiction` | nenhum achado aberto de contradição com gravidade `high` | esses achados | 0 |
+  | `question_set_complete` | as perguntas de teste em uso chegam a `FAQ_EVALUATION_MIN_QUESTIONS` | as perguntas em uso | o mínimo |
+  | `evaluation_current` | os últimos resultados são do que está publicado agora e toda pergunta em uso tem um | as perguntas em uso sem último resultado | 0 |
+  | `pass_rate` | algo foi medido e a taxa de acerto chega ao corte | a taxa, arredondada para baixo; nula sem medida | `FAQ_READINESS_MIN_PASS_RATE` |
+
+- **`FAQ_READINESS_MIN_PASS_RATE`** (1 a 100, padrão 80): o corte, em
+  por cento das perguntas medidas. A taxa é um número inteiro
+  arredondado para baixo, então o valor que alcança o corte é o que
+  passa: 79,6 aparece como 79 e não alcança 80; 4 de 5 é exatamente 80.
+- **O que a leitura não é:** é só uma leitura. Quatro consultas (as duas
+  contagens do resumo, as contradições altas abertas e os publicados que
+  a cópia não tem na versão publicada), sem trava, sem escrita e sem
+  evento de auditoria. Não avança nenhum passo do onboarding nem muda o
+  que a IA faz. Com `FAQ_INDEX_ENABLED=false`, `synchronized` nunca
+  passa, e o valor são os publicados. Estar a IA ligada ou não
+  (`FAQ_AI_ENABLED`) não muda nada: os critérios da avaliação leem o que
+  está gravado.
+- **Staff:** a lista é lida pelos três papéis, apesar do mínimo `admin`,
+  porque não tem nada da organização (`staffObserverReads` na tabela);
+  aplicar é de `bevox_admin` e `bevox_support`, com `reason`; a leitura
+  "FAQ pronta", os três papéis.
+- **Auditoria:** `faq.starter_set_applied` (`entity_type`
+  `faq_starter_set`, id do conjunto), um evento por aplicação e só
+  quando algo foi criado, com o id e a revisão do conjunto, as contagens
+  e os itens criados; o do staff leva o motivo. Criar e mudar um
+  conjunto não geram evento: o registro das mudanças é o registro.
+- **Ordem de implantação:** nada muda no harness (nenhum contrato nem
+  pedido novo). A migration `0035` cria as três tabelas antes de o
+  código subir, como as outras.

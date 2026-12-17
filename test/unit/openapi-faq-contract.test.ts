@@ -44,6 +44,9 @@
  *    write), a message sent with no reason from the staff and its refusals,
  *    a message with its state, its author, its items and its finding, and
  *    the page;
+ *  - the starter sets and the readiness reading: the three routes on both
+ *    sides, applying a set with no field from the organization and the
+ *    reason from the staff, an entry of the list, and the six criteria;
  *  - compile time: the zod wire formats of src/modules/faq/schemas.ts and the
  *    contract's components describe the same types.
  *
@@ -101,6 +104,11 @@ import type {
   FaqListSort,
   FaqValidationState,
 } from "@/modules/faq/policy.js";
+import {
+  FAQ_READINESS_KEYS,
+  type FaqReadiness,
+  type FaqReadinessKey,
+} from "@/modules/faq/readiness-policy.js";
 import { FAQ_ROUTES, FAQ_STAFF_ROUTES, type FaqRoute } from "@/modules/faq/route-table.js";
 import type {
   FaqAiGenerateQuestionsResultSchema,
@@ -159,8 +167,14 @@ import type {
   FaqItemSummarySchema,
   faqListQuerySchema,
   faqPublishSchema,
+  FaqReadinessCriterionSchema,
+  FaqReadinessSchema,
   FaqResyncAllResultSchema,
   faqResyncSchema,
+  FaqStarterSetApplyResultSchema,
+  faqStarterSetApplySchema,
+  FaqStarterSetEntrySchema,
+  FaqStarterSetListSchema,
   FaqSummarySchema,
   FaqValidationFindingSchema,
   FaqVersionEvaluationSchema,
@@ -250,9 +264,9 @@ const sides = [
 ] as const;
 
 describe("openapi contract — FAQ routes", () => {
-  it("has the thirty-four routes to check, and the one only the staff has", () => {
-    expect(FAQ_ROUTES).toHaveLength(34);
-    expect(FAQ_ROUTES.filter((r) => r.write)).toHaveLength(22);
+  it("has the thirty-seven routes to check, and the one only the staff has", () => {
+    expect(FAQ_ROUTES).toHaveLength(37);
+    expect(FAQ_ROUTES.filter((r) => r.write)).toHaveLength(23);
     expect(FAQ_STAFF_ROUTES.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /resync-all"]);
     expect(FAQ_ROUTES.filter(isAiPost)).toHaveLength(2);
     // The six that answer 202: the two of a person who edits, the generation,
@@ -277,8 +291,8 @@ describe("openapi contract — FAQ routes", () => {
     expect(FAQ_ROUTES.filter((r) => successOf(r) === "201").map((r) => r.path)).toEqual(CREATIONS);
   });
 
-  it("is contract 1.22.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.22\.0$/m);
+  it("is contract 1.23.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.23\.0$/m);
   });
 
   it("declares nothing under the organization prefix that only the staff has", () => {
@@ -466,6 +480,14 @@ describe("openapi contract — FAQ routes", () => {
       "FaqAuditMessage",
       "FaqAuditMessageItem",
       "FaqAuditMessagePage",
+      "FaqStarterSetEntry",
+      "FaqStarterSetList",
+      "FaqStarterSetApplyRequest",
+      "FaqStaffStarterSetApplyRequest",
+      "FaqStarterSetApplyLine",
+      "FaqStarterSetApplyResult",
+      "FaqReadinessCriterion",
+      "FaqReadiness",
     ]) {
       expect(yaml, name).toMatch(new RegExp(`^ {4}${name}:\\s*$`, "m"));
     }
@@ -1856,6 +1878,81 @@ describe("openapi contract — FAQ routes", () => {
     expect(page).toContain('$ref: "#/components/schemas/FaqAuditMessage"');
   });
 
+  it("the starter sets: the list and applying one, on both sides, with their answers", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const list = operationBlock(`${prefix}/starter-sets`, "GET") ?? "";
+      expect(answerBlock(list, "200"), prefix).toContain(
+        '$ref: "#/components/schemas/FaqStarterSetList"',
+      );
+      expect(list, prefix).not.toMatch(/name: page/);
+      const apply = operationBlock(`${prefix}/starter-sets/{set_id}/apply`, "POST") ?? "";
+      expect(apply, prefix).toContain('$ref: "#/components/parameters/FaqStarterSetId"');
+      expect(answerBlock(apply, "200"), prefix).toContain(
+        '$ref: "#/components/schemas/FaqStarterSetApplyResult"',
+      );
+      for (const status of ["404", "409"]) {
+        expect(apply, `${prefix} ${status}`).toMatch(new RegExp(`^ {8}"${status}":`, "m"));
+      }
+      expect(apply, prefix).toContain("FAQ_ITEM_LIMIT");
+      expect(apply, prefix).toContain("faq.starter_set_applied");
+    }
+    // The staff role that only reads reads the list; applying is of the two that write.
+    const staffList = operationBlock(`${STAFF_PREFIX}/starter-sets`, "GET") ?? "";
+    expect(staffList).toContain("Who may call: any staff role.");
+    const staffApply = operationBlock(`${STAFF_PREFIX}/starter-sets/{set_id}/apply`, "POST") ?? "";
+    expect(staffApply).toContain("bevox_observer answers 403");
+    const parameter = componentBlock("FaqStarterSetId");
+    expect(parameter).toContain("name: set_id");
+    expect(parameter).toContain("format: uuid");
+  });
+
+  it("applying a starter set: no field for the organization, and the body may be absent; the staff's is the reason", () => {
+    const organization =
+      operationBlock(`${ORGANIZATION_PREFIX}/starter-sets/{set_id}/apply`, "POST") ?? "";
+    expect(organization).toMatch(/^ {6}requestBody:\n {8}required: false$/m);
+    expect(bodyBlock(organization)).toContain(
+      '$ref: "#/components/schemas/FaqStarterSetApplyRequest"',
+    );
+    const staff = operationBlock(`${STAFF_PREFIX}/starter-sets/{set_id}/apply`, "POST") ?? "";
+    expect(staff).toMatch(/^ {6}requestBody:\n {8}required: true$/m);
+    expect(bodyBlock(staff)).toContain(
+      '$ref: "#/components/schemas/FaqStaffStarterSetApplyRequest"',
+    );
+    const body = componentBlock("FaqStarterSetApplyRequest");
+    expect(body).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(body).not.toMatch(/^ {6}properties:/m);
+    const staffBody = componentBlock("FaqStaffStarterSetApplyRequest");
+    expect(staffBody).toMatch(/^ {6}required: \[reason\]$/m);
+    expect(staffBody.match(/^ {8}[a-z_]+:$/gm)).toEqual(["        reason:"]);
+  });
+
+  it("an entry of the list says whether it is suggested, and shows no item", () => {
+    const entry = componentBlock("FaqStarterSetEntry");
+    expect(entry).toMatch(
+      /^ {6}required: \[id, name, niche, language, description, item_count, suggested\]$/m,
+    );
+    expect(entry).not.toMatch(/^ {8}items:/m);
+    expect(entry).toMatch(/^ {6}additionalProperties: false$/m);
+  });
+
+  it("the readiness reading: on both sides, six criteria with a key of the six", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const reading = operationBlock(`${prefix}/readiness`, "GET") ?? "";
+      expect(answerBlock(reading, "200"), prefix).toContain(
+        '$ref: "#/components/schemas/FaqReadiness"',
+      );
+    }
+    const readiness = componentBlock("FaqReadiness");
+    expect(readiness).toMatch(/^ {6}required: \[ready, criteria\]$/m);
+    expect(readiness).toMatch(/^ {10}minItems: 6$/m);
+    expect(readiness).toMatch(/^ {10}maxItems: 6$/m);
+    const criterion = componentBlock("FaqReadinessCriterion");
+    expect(criterion).toMatch(/^ {6}required: \[key, passed, value, required\]$/m);
+    expect(criterion.match(/^ {12}- [a-z_]+$/gm)?.map((line) => line.trim().slice(2))).toEqual([
+      ...FAQ_READINESS_KEYS,
+    ]);
+  });
+
   it("documents knowledge_gaps as an optional field of the /complete callback", () => {
     const start = yamlLines.findIndex((line) => line === "    ExecutionCompleteCallback:");
     const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
@@ -2007,6 +2104,23 @@ describe("openapi contract — FAQ routes", () => {
     expect(types).toContain('role: "user" | "assistant";');
     expect(types).toContain('finding: components["schemas"]["FaqAuditFinding"] | null;');
     expect(types).toContain('items: components["schemas"]["FaqAuditMessageItem"][];');
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      expect(types).toContain(`"${prefix}/starter-sets"`);
+      expect(types).toContain(`"${prefix}/starter-sets/{set_id}/apply"`);
+      expect(types).toContain(`"${prefix}/readiness"`);
+    }
+    for (const name of [
+      "FaqStarterSetEntry",
+      "FaqStarterSetList",
+      "FaqStarterSetApplyRequest",
+      "FaqStaffStarterSetApplyRequest",
+      "FaqStarterSetApplyLine",
+      "FaqStarterSetApplyResult",
+      "FaqReadinessCriterion",
+      "FaqReadiness",
+    ]) {
+      expect(types, name).toContain(`${name}: `);
+    }
   });
 });
 
@@ -2147,6 +2261,25 @@ type OrganizationMessageQuery = NonNullable<
 type StaffMessageQuery = NonNullable<
   paths["/api/v1/staff/organizations/{organization_id}/faq/audit/messages"]["get"]["parameters"]["query"]
 >;
+
+/** The starter sets and the readiness reading, under each prefix. */
+type OrganizationStarterSetList =
+  paths["/api/v1/organizations/{organization_id}/faq/starter-sets"]["get"]["responses"]["200"]["content"]["application/json"];
+type StaffStarterSetList =
+  paths["/api/v1/staff/organizations/{organization_id}/faq/starter-sets"]["get"]["responses"]["200"]["content"]["application/json"];
+type OrganizationApplyStarterBody = NonNullable<
+  paths["/api/v1/organizations/{organization_id}/faq/starter-sets/{set_id}/apply"]["post"]["requestBody"]
+>["content"]["application/json"];
+type StaffApplyStarterBody =
+  paths["/api/v1/staff/organizations/{organization_id}/faq/starter-sets/{set_id}/apply"]["post"]["requestBody"]["content"]["application/json"];
+type OrganizationApplyStarterAnswer =
+  paths["/api/v1/organizations/{organization_id}/faq/starter-sets/{set_id}/apply"]["post"]["responses"]["200"]["content"]["application/json"];
+type StaffApplyStarterAnswer =
+  paths["/api/v1/staff/organizations/{organization_id}/faq/starter-sets/{set_id}/apply"]["post"]["responses"]["200"]["content"]["application/json"];
+type OrganizationReadiness =
+  paths["/api/v1/organizations/{organization_id}/faq/readiness"]["get"]["responses"]["200"]["content"]["application/json"];
+type StaffReadiness =
+  paths["/api/v1/staff/organizations/{organization_id}/faq/readiness"]["get"]["responses"]["200"]["content"]["application/json"];
 
 // Whole formats: a field added, removed, renamed, retyped or made nullable on
 // one side only breaks the build.
@@ -2409,4 +2542,27 @@ export type FaqContractAssertions = [
   Expect<Same<Api["FaqAuditMessageItem"]["status"], Api["FaqItemSummary"]["status"]>>,
   // An item of a message is shown as an item the publication of a merge archives is.
   Expect<Same<Api["FaqAuditMessageItem"], Api["FaqVersionMergeItem"]>>,
+
+  // The starter sets: the list, applying one and what it did.
+  Expect<Same<Api["FaqStarterSetEntry"], z.infer<typeof FaqStarterSetEntrySchema>>>,
+  Expect<Same<Api["FaqStarterSetList"], z.infer<typeof FaqStarterSetListSchema>>>,
+  Expect<Same<Api["FaqStarterSetApplyResult"], z.infer<typeof FaqStarterSetApplyResultSchema>>>,
+  Expect<Same<Api["FaqStarterSetApplyLine"], Api["FaqStarterSetApplyResult"]["lines"][number]>>,
+  Expect<Same<OrganizationStarterSetList, Api["FaqStarterSetList"]>>,
+  Expect<Same<StaffStarterSetList, Api["FaqStarterSetList"]>>,
+  Expect<Same<OrganizationApplyStarterAnswer, Api["FaqStarterSetApplyResult"]>>,
+  Expect<Same<StaffApplyStarterAnswer, Api["FaqStarterSetApplyResult"]>>,
+  // Applying: a body with no field for the organization; the reason for the staff.
+  Expect<Same<Api["FaqStarterSetApplyRequest"], z.input<typeof faqStarterSetApplySchema>>>,
+  Expect<Same<Api["FaqStarterSetApplyRequest"], Record<string, never>>>,
+  Expect<Same<Api["FaqStaffStarterSetApplyRequest"], z.input<typeof staffReasonSchema>>>,
+  Expect<Same<OrganizationApplyStarterBody, Api["FaqStarterSetApplyRequest"]>>,
+  Expect<Same<StaffApplyStarterBody, Api["FaqStaffStarterSetApplyRequest"]>>,
+  // The readiness reading, as an answer shows it and as the rules compute it.
+  Expect<Same<Api["FaqReadiness"], z.infer<typeof FaqReadinessSchema>>>,
+  Expect<Same<Api["FaqReadinessCriterion"], z.infer<typeof FaqReadinessCriterionSchema>>>,
+  Expect<Same<Api["FaqReadinessCriterion"]["key"], FaqReadinessKey>>,
+  Expect<Same<Api["FaqReadiness"], FaqReadiness>>,
+  Expect<Same<OrganizationReadiness, Api["FaqReadiness"]>>,
+  Expect<Same<StaffReadiness, Api["FaqReadiness"]>>,
 ];

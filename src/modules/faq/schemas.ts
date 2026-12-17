@@ -53,6 +53,8 @@
  *    review: no field.
  *  - `faqAuditMessageSchema`: a message to the auditor, its text and the
  *    items it is about, at most ten and none twice.
+ *  - `faqStarterSetApplySchema`: the body of the request that applies a
+ *    starter set: no field.
  *
  * Every text is trimmed before it is measured and stored, and a text that is
  * empty after trimming is refused.
@@ -87,7 +89,12 @@ import type {
   FaqEvaluationRunRow,
 } from "./evaluation.repository.js";
 import type { FaqImportLine } from "./import.js";
+import type {
+  FaqStarterSetApplyOutcome,
+  FaqStarterSetEntry as FaqStarterSetEntryView,
+} from "./starter-sets-organization.js";
 import { headVersionId, itemStatus, type FaqItemState } from "./policy.js";
+import type { FaqReadiness } from "./readiness-policy.js";
 import type {
   FaqAiRequestRow,
   FaqItemSummaryRow,
@@ -154,6 +161,15 @@ const AUDIT_FINDING_STATES = ["open", "ignored", "applied", "outdated"] as const
 const AUDIT_FINDING_ORIGINS = ["report", "chat"] as const;
 const AUDIT_FIX_KINDS = ["rewrite", "merge"] as const;
 const AUDIT_MESSAGE_ROLES = ["user", "assistant"] as const;
+// The criteria of the "FAQ ready" reading, in their order (`readiness-policy.ts`).
+const READINESS_KEYS = [
+  "has_content",
+  "synchronized",
+  "no_high_contradiction",
+  "question_set_complete",
+  "evaluation_current",
+  "pass_rate",
+] as const;
 
 /** The lowest and the highest percentage `confidence_below` takes. */
 export const FAQ_CONFIDENCE_BELOW_MIN = 1;
@@ -498,6 +514,13 @@ export const faqAuditMessageSchema = z.strictObject({
     .optional(),
 });
 export type FaqAuditMessageRequest = z.infer<typeof faqAuditMessageSchema>;
+
+/**
+ * The body of the request that applies a starter set: no field. The set is
+ * the one of the path.
+ */
+export const faqStarterSetApplySchema = z.strictObject({});
+export type FaqStarterSetApplyRequest = z.infer<typeof faqStarterSetApplySchema>;
 
 /**
  * Parses `value`, or throws `INVALID_INPUT` naming the first field at fault
@@ -942,6 +965,56 @@ export const FaqResyncAllResultSchema = z.strictObject({
   reconciled: z.boolean(),
 });
 export type FaqResyncAllResult = z.infer<typeof FaqResyncAllResultSchema>;
+
+/** One active starter set as an organization sees it: no items. */
+export const FaqStarterSetEntrySchema = z.strictObject({
+  id: z.string().uuid(),
+  name: z.string(),
+  niche: z.string(),
+  language: z.string(),
+  description: z.string(),
+  item_count: z.number().int().min(0),
+  /** The set's niche is the organization's, trimmed and ignoring case. */
+  suggested: z.boolean(),
+});
+export type FaqStarterSetEntry = z.infer<typeof FaqStarterSetEntrySchema>;
+
+/** The active starter sets, the suggested first, then by name. */
+export const FaqStarterSetListSchema = z.strictObject({
+  sets: z.array(FaqStarterSetEntrySchema),
+});
+export type FaqStarterSetList = z.infer<typeof FaqStarterSetListSchema>;
+
+/** What applying a starter set did, item by item in position order. */
+export const FaqStarterSetApplyResultSchema = z.strictObject({
+  created: z.number().int().min(0),
+  skipped: z.number().int().min(0),
+  lines: z.array(
+    z.strictObject({
+      position: z.number().int().min(1),
+      outcome: z.enum(["created", "skipped_duplicate"]),
+      item_id: z.string().uuid().nullable(),
+    }),
+  ),
+});
+export type FaqStarterSetApplyResult = z.infer<typeof FaqStarterSetApplyResultSchema>;
+
+/** One criterion of the "FAQ ready" reading. */
+export const FaqReadinessCriterionSchema = z.strictObject({
+  key: z.enum(READINESS_KEYS),
+  passed: z.boolean(),
+  /** Null only for the pass rate with nothing measured. */
+  value: z.number().int().min(0).nullable(),
+  required: z.number().int().min(0),
+});
+export type FaqReadinessCriterionShown = z.infer<typeof FaqReadinessCriterionSchema>;
+
+/** Whether the FAQ is ready: every criterion passes. The six criteria, in their order. */
+export const FaqReadinessSchema = z.strictObject({
+  ready: z.boolean(),
+  criteria: z.array(FaqReadinessCriterionSchema),
+});
+export type FaqReadinessShown = z.infer<typeof FaqReadinessSchema>;
 
 /** What a request consumed of the model; the cost is an estimate, in millionths of a dollar. */
 export const FaqAiUsageSchema = z.strictObject({
@@ -1920,5 +1993,57 @@ export function toFaqResyncAllResult(result: {
     FaqResyncAllResultSchema,
     { requested: result.requested, reconciled: result.reconciled },
     "resync result",
+  );
+}
+
+export function toFaqStarterSetList(sets: readonly FaqStarterSetEntryView[]): FaqStarterSetList {
+  return parseOrFault(
+    FaqStarterSetListSchema,
+    {
+      sets: sets.map((set) => ({
+        id: set.id,
+        name: set.name,
+        niche: set.niche,
+        language: set.language,
+        description: set.description,
+        item_count: set.item_count,
+        suggested: set.suggested,
+      })),
+    },
+    "starter set list",
+  );
+}
+
+export function toFaqStarterSetApplyResult(
+  result: FaqStarterSetApplyOutcome,
+): FaqStarterSetApplyResult {
+  return parseOrFault(
+    FaqStarterSetApplyResultSchema,
+    {
+      created: result.created,
+      skipped: result.skipped,
+      lines: result.lines.map((l) => ({
+        position: l.position,
+        outcome: l.outcome,
+        item_id: l.item_id,
+      })),
+    },
+    "starter set apply result",
+  );
+}
+
+export function toFaqReadiness(reading: FaqReadiness): FaqReadinessShown {
+  return parseOrFault(
+    FaqReadinessSchema,
+    {
+      ready: reading.ready,
+      criteria: reading.criteria.map((c) => ({
+        key: c.key,
+        passed: c.passed,
+        value: c.value,
+        required: c.required,
+      })),
+    },
+    "readiness",
   );
 }

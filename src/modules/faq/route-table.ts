@@ -41,6 +41,9 @@
  * | POST  /audit/findings/:finding_id/merge  | manage_audit      | 200 the finding, item   |
  * | GET   /audit/messages                    | manage_audit      | 200 page of messages    |
  * | POST  /audit/messages                    | manage_audit      | 202 the message         |
+ * | GET   /starter-sets                      | manage_starter    | 200 the active sets     |
+ * | POST  /starter-sets/:set_id/apply        | manage_starter    | 200 each item's outcome |
+ * | GET   /readiness                         | read              | 200 the six criteria    |
  *
  * `GET /items` takes the filters and the order of the page (`sort`: `updated`
  * or `asked`) from the query. The candidate questions that came from use are
@@ -116,6 +119,19 @@
  * people wrote. It is the one read of the table that asks for more than the
  * role that reads the FAQ, and each mount honours that in its own guard.
  *
+ * The starter sets (`starter-sets-organization.ts`): the platform's lists of
+ * ready questions, kept by the staff. `GET /starter-sets` lists the active
+ * ones, the ones of the organization's niche first, with no page: the list
+ * is small. `POST /starter-sets/:set_id/apply` copies one into the FAQ as
+ * drafts; it writes the organization's content, so a staff member gives a
+ * reason for it, and its body has no field of its own. Both ask for whoever
+ * decides what the FAQ starts from; the list holds nothing of the
+ * organization, so on the staff side it is read as any other read
+ * (`staffObserverReads`).
+ *
+ * `GET /readiness` reads whether the FAQ is ready, six criteria from counts
+ * (`readiness-policy.ts`): a read of whoever reads the FAQ.
+ *
  * `FAQ_STAFF_ROUTES` holds what only the staff mount has, in the same form:
  *
  * | Method and path                       | Answer                              |
@@ -178,6 +194,7 @@ import {
   faqListQuerySchema,
   faqPublishSchema,
   faqResyncSchema,
+  faqStarterSetApplySchema,
   toFaqAiRequest,
   toFaqAuditFinding,
   toFaqAuditFindingAction,
@@ -196,7 +213,10 @@ import {
   toFaqImportResult,
   toFaqItem,
   toFaqItemPage,
+  toFaqReadiness,
   toFaqResyncAllResult,
+  toFaqStarterSetApplyResult,
+  toFaqStarterSetList,
   toFaqSummary,
   toFaqVersionList,
 } from "./schemas.js";
@@ -206,10 +226,12 @@ import {
   listCategories,
   listItems,
   listVersions,
+  readiness,
   saveItem,
   summarize,
   transitionItem,
 } from "./service.js";
+import { applyStarterSet, listStarterSetsForOrganization } from "./starter-sets-organization.js";
 
 export interface FaqRouteContext {
   organizationId: string;
@@ -232,6 +254,12 @@ export interface FaqRoute {
    * Absent on a read, and on every write that does ask for one.
    */
   staffReason?: false;
+  /**
+   * For the staff mount, on a read whose minimum is `admin`: the staff role
+   * that only reads may read it too, because it holds nothing of the
+   * organization (the list of starter sets). Absent everywhere else.
+   */
+  staffObserverReads?: true;
   /** Only where the default body limit is too small. */
   bodyLimit?: number;
   handle(ctx: FaqRouteContext): Promise<{ status: 200 | 201 | 202; body: unknown }>;
@@ -249,6 +277,7 @@ const itemParamsSchema = z.object({ item_id: z.string().uuid() });
 const requestParamsSchema = z.object({ request_id: z.string().uuid() });
 const questionParamsSchema = z.object({ question_id: z.string().uuid() });
 const findingParamsSchema = z.object({ finding_id: z.string().uuid() });
+const setParamsSchema = z.object({ set_id: z.string().uuid() });
 
 function itemIdOf(params: Record<string, string>): string {
   return itemParamsSchema.parse(params).item_id;
@@ -264,6 +293,10 @@ function questionIdOf(params: Record<string, string>): string {
 
 function findingIdOf(params: Record<string, string>): string {
   return findingParamsSchema.parse(params).finding_id;
+}
+
+function setIdOf(params: Record<string, string>): string {
+  return setParamsSchema.parse(params).set_id;
 }
 
 function ok(body: unknown): { status: 200; body: unknown } {
@@ -686,6 +719,43 @@ export const FAQ_ROUTES: readonly FaqRoute[] = Object.freeze([
     async handle({ organizationId, body, caller }) {
       const input = faqAuditMessageSchema.parse(body);
       return accepted(toFaqAuditMessage(await requestAuditMessage(organizationId, input, caller)));
+    },
+  },
+  {
+    // The active starter sets, the ones of the organization's niche first.
+    // No page: the platform keeps few sets. The staff role that only reads
+    // reads it too: it holds nothing of the organization.
+    method: "GET",
+    path: "/starter-sets",
+    minimum: FAQ_MINIMUM.manage_starter,
+    write: false,
+    staffObserverReads: true,
+    async handle({ organizationId, caller }) {
+      return ok(toFaqStarterSetList(await listStarterSetsForOrganization(organizationId, caller)));
+    },
+  },
+  {
+    // Copies a starter set into the FAQ as drafts. The body has no field (it
+    // may be absent); a staff member gives a reason, as for any write of
+    // the organization's content.
+    method: "POST",
+    path: "/starter-sets/:set_id/apply",
+    minimum: FAQ_MINIMUM.manage_starter,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const setId = setIdOf(params);
+      faqStarterSetApplySchema.parse(body ?? {});
+      return ok(toFaqStarterSetApplyResult(await applyStarterSet(organizationId, setId, caller)));
+    },
+  },
+  {
+    // Whether the FAQ is ready: six criteria, read from counts. Writes nothing.
+    method: "GET",
+    path: "/readiness",
+    minimum: FAQ_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, caller }) {
+      return ok(toFaqReadiness(await readiness(organizationId, caller)));
     },
   },
 ] satisfies FaqRoute[]);

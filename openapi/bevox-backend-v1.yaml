@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.22.0
+  version: 1.23.0
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -265,6 +265,14 @@ components:
       in: path
       required: true
       description: The id of a finding of the FAQ auditor (UUID).
+      schema:
+        type: string
+        format: uuid
+    FaqStarterSetId:
+      name: set_id
+      in: path
+      required: true
+      description: The id of a starter set of the FAQ (UUID).
       schema:
         type: string
         format: uuid
@@ -1208,6 +1216,177 @@ components:
           minLength: 1
           maxLength: 500
           description: Why. Trimmed; blank is refused. Recorded with the change.
+    StaffFaqStarterSetItem:
+      type: object
+      description: One question of a starter set, as an organization would copy it.
+      required: [position, question, answer, category, keywords, sensitive]
+      properties:
+        position:
+          type: integer
+          minimum: 1
+          description: From 1, in the set's order.
+        question: { type: string }
+        answer: { type: [string, "null"] }
+        category: { type: [string, "null"] }
+        keywords:
+          type: array
+          items: { type: string }
+        sensitive: { type: boolean }
+    StaffFaqStarterSetSummary:
+      type: object
+      description: |
+        A starter set of the FAQ without its items: a list of ready questions
+        and answers for a kind of business, kept by Bevox's staff. It belongs
+        to the platform, not to an organization.
+      required:
+        - id
+        - name
+        - niche
+        - language
+        - description
+        - active
+        - revision
+        - item_count
+        - created_at
+        - updated_at
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        niche:
+          type: string
+          description: The kind of business, free text, as an organization's niche.
+        language:
+          type: string
+          description: A language tag, such as `pt-BR`.
+        description:
+          type: string
+          description: Empty when there is none.
+        active:
+          type: boolean
+          description: Whether the set is offered. A set is turned off, never deleted.
+        revision:
+          type: integer
+          minimum: 1
+          description: Goes up by one on every change; a change sends it back as `base_revision`.
+        item_count: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    StaffFaqStarterSet:
+      type: object
+      description: A starter set of the FAQ with its items, by position.
+      required:
+        - id
+        - name
+        - niche
+        - language
+        - description
+        - active
+        - revision
+        - item_count
+        - created_at
+        - updated_at
+        - items
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        niche: { type: string }
+        language: { type: string }
+        description: { type: string }
+        active: { type: boolean }
+        revision: { type: integer, minimum: 1 }
+        item_count: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        items:
+          type: array
+          description: By position.
+          items:
+            $ref: "#/components/schemas/StaffFaqStarterSetItem"
+    StaffFaqStarterSetPage:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          description: By name.
+          items:
+            $ref: "#/components/schemas/StaffFaqStarterSetSummary"
+        pagination:
+          $ref: "#/components/schemas/StaffPagination"
+    StaffFaqStarterSetCreateRequest:
+      type: object
+      description: |
+        A new starter set, with the staff member's reason. Texts are trimmed
+        before they are measured and stored. Each item is judged as one
+        creation of a FAQ item (`FaqItemCreate`) and keeps the order given
+        (`position` 1, 2, 3...). The whole request is refused (400
+        `INVALID_INPUT`) for more items than the import's limit (500 by
+        default; `details.limit`), for an item that does not fit
+        (`details.rejected`, with the position and the rule of each), and
+        for a question repeated in the set, compared trimmed, with inner
+        spaces collapsed and ignoring case (`details.repeated_positions`, the
+        positions of each repeated question). No refusal carries a text.
+      required: [reason, name, niche, language, items]
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded in the set's change log.
+        name: { type: string, minLength: 1, maxLength: 120 }
+        niche: { type: string, minLength: 1, maxLength: 120 }
+        language:
+          type: string
+          minLength: 2
+          maxLength: 12
+          description: A well-formed language tag, such as `pt-BR`, checked as an organization's locale.
+        description:
+          type: string
+          maxLength: 1000
+          description: Empty when left out.
+        active:
+          type: boolean
+          description: True when left out.
+        items:
+          type: array
+          description: The questions, in order; may be empty.
+          items:
+            $ref: "#/components/schemas/FaqItemCreate"
+    StaffFaqStarterSetUpdateRequest:
+      type: object
+      description: |
+        A change to a starter set: the reason, the revision the caller read
+        and at least one field. `items` replaces the whole list, judged as in
+        a creation. Fields with the values the set already has are no change:
+        a request that changes nothing writes nothing and answers the set as
+        it is, with its revision.
+      required: [reason, base_revision]
+      additionalProperties: false
+      minProperties: 3
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded in the set's change log.
+        base_revision: { type: integer, minimum: 1 }
+        name: { type: string, minLength: 1, maxLength: 120 }
+        niche: { type: string, minLength: 1, maxLength: 120 }
+        language:
+          type: string
+          minLength: 2
+          maxLength: 12
+          description: A well-formed language tag, such as `pt-BR`.
+        description: { type: string, maxLength: 1000 }
+        active:
+          type: boolean
+          description: "`false` turns the set off: there is no deletion."
+        items:
+          type: array
+          description: The whole new list of questions, in order; may be empty.
+          items:
+            $ref: "#/components/schemas/FaqItemCreate"
     StaffOrganizationPartner:
       type: object
       description: The partner an organization belongs to.
@@ -3050,6 +3229,136 @@ components:
               error:
                 type: [string, "null"]
                 description: Why the line was rejected, the field and the rule; null otherwise.
+    FaqStarterSetEntry:
+      type: object
+      description: |
+        One active starter set as an organization sees it, without its items.
+      required: [id, name, niche, language, description, item_count, suggested]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        niche: { type: string }
+        language: { type: string, description: A language tag, such as pt-BR. }
+        description: { type: string }
+        item_count: { type: integer, minimum: 0 }
+        suggested:
+          type: boolean
+          description: |
+            The set's niche is the organization's, compared trimmed and ignoring case.
+    FaqStarterSetList:
+      type: object
+      description: |
+        The active starter sets, the suggested first, then by name. No page: the platform
+        keeps few sets.
+      required: [sets]
+      additionalProperties: false
+      properties:
+        sets:
+          type: array
+          items:
+            $ref: "#/components/schemas/FaqStarterSetEntry"
+    FaqStarterSetApplyRequest:
+      type: object
+      description: |
+        The body of the request that applies a starter set: no field. The
+        body may be `{}` or absent (an absent body comes without a JSON
+        content type). The set is the one of the path.
+      additionalProperties: false
+    FaqStaffStarterSetApplyRequest:
+      type: object
+      description: |
+        `FaqStarterSetApplyRequest`, with the staff member's reason: the body
+        of the request that applies a starter set, on the staff routes.
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with the change.
+    FaqStarterSetApplyLine:
+      type: object
+      description: What became of one item of the set.
+      required: [position, outcome, item_id]
+      additionalProperties: false
+      properties:
+        position:
+          type: integer
+          minimum: 1
+          description: The item's position in the set.
+        outcome:
+          type: string
+          enum: [created, skipped_duplicate]
+          description: |
+            `skipped_duplicate`: the organization already has the question live, or it repeats
+            an earlier item.
+        item_id:
+          type: [string, "null"]
+          format: uuid
+          description: The draft created; null otherwise.
+    FaqStarterSetApplyResult:
+      type: object
+      description: What applying a starter set did, item by item, in position order.
+      required: [created, skipped, lines]
+      additionalProperties: false
+      properties:
+        created: { type: integer, minimum: 0 }
+        skipped: { type: integer, minimum: 0 }
+        lines:
+          type: array
+          items:
+            $ref: "#/components/schemas/FaqStarterSetApplyLine"
+    FaqReadinessCriterion:
+      type: object
+      description: |
+        One criterion of the "FAQ ready" reading: whether it passes, what was counted and what
+        is required.
+        `has_content`: published items (not archived), at least 1.
+        `synchronized`: items not in step with the search copy, each once (published and not
+        indexed at their published version, pending, failed), 0; with the synchronization
+        turned off it never passes, and the value is the published items.
+        `no_high_contradiction`: open findings of type `contradiction` with severity `high`, 0.
+        `question_set_complete`: test questions in use, at least `FAQ_EVALUATION_MIN_QUESTIONS`.
+        `evaluation_current`: test questions in use with no last result, 0; it passes only when
+        the last results are also of what is published now.
+        `pass_rate`: the share of the measured questions that passed, in whole percent rounded
+        down (null with nothing measured), at least `FAQ_READINESS_MIN_PASS_RATE`.
+      required: [key, passed, value, required]
+      additionalProperties: false
+      properties:
+        key:
+          type: string
+          enum:
+            - has_content
+            - synchronized
+            - no_high_contradiction
+            - question_set_complete
+            - evaluation_current
+            - pass_rate
+        passed: { type: boolean }
+        value:
+          type: [integer, "null"]
+          minimum: 0
+          description: What was counted; null only for `pass_rate` with nothing measured.
+        required: { type: integer, minimum: 0 }
+    FaqReadiness:
+      type: object
+      description: |
+        Whether the FAQ is ready: `ready` is true when every criterion passes. The six
+        criteria, always in this order: `has_content`, `synchronized`,
+        `no_high_contradiction`, `question_set_complete`, `evaluation_current`, `pass_rate`.
+      required: [ready, criteria]
+      additionalProperties: false
+      properties:
+        ready: { type: boolean }
+        criteria:
+          type: array
+          minItems: 6
+          maxItems: 6
+          items:
+            $ref: "#/components/schemas/FaqReadinessCriterion"
     FaqBulkRequest:
       type: object
       description: |
@@ -5419,6 +5728,156 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/staff/faq-starter-sets:
+    get:
+      tags: [staff-ops]
+      summary: List the FAQ starter sets (paginated)
+      description: |
+        The starter sets of the platform, by name, each with how many items it
+        has and without the items. Any staff role.
+      security:
+        - staffBearer: []
+      parameters:
+        - name: active
+          in: query
+          required: false
+          description: Without it, offered and turned off.
+          schema:
+            type: string
+            enum: ["true", "false"]
+        - name: niche
+          in: query
+          required: false
+          description: The exact niche, compared trimmed and ignoring case.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 120
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+        - name: per_page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: A page of starter sets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffFaqStarterSetPage"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [staff-ops]
+      summary: Create a FAQ starter set (bevox_admin)
+      description: |
+        Creates a starter set with its items. The set, its items and one
+        `created` row of the set's change log (who, the reason, the set and
+        its items after) are written in one transaction; nothing is written
+        when the body is refused. This route takes a body of up to 4 MiB.
+      security:
+        - staffBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StaffFaqStarterSetCreateRequest"
+      responses:
+        "201":
+          description: The set as it was created, with its items
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffFaqStarterSet"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "413":
+          description: The body is over this route's limit of 4 MiB (`INVALID_INPUT`); nothing is written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/faq-starter-sets/{set_id}:
+    parameters:
+      - name: set_id
+        in: path
+        required: true
+        description: Not a UUID is 400.
+        schema:
+          type: string
+          format: uuid
+    get:
+      tags: [staff-ops]
+      summary: Read one FAQ starter set
+      description: The set with its items, by position. Any staff role.
+      security:
+        - staffBearer: []
+      responses:
+        "200":
+          description: The set with its items
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffFaqStarterSet"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [staff-ops]
+      summary: Change a FAQ starter set (bevox_admin)
+      description: |
+        Changes the fields sent; `items` replaces the whole list. The set
+        (its revision goes up by one), its items and one `updated` row of the
+        set's change log (who, the reason, the set and its items before and
+        after) are written in one transaction. A request that changes nothing
+        writes nothing. There is no deletion: `active: false` turns a set
+        off. This route takes a body of up to 4 MiB.
+      security:
+        - staffBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StaffFaqStarterSetUpdateRequest"
+      responses:
+        "200":
+          description: The set as it is now, with its items
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffFaqStarterSet"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            FAQ_VERSION_CONFLICT: `base_revision` is not the set's revision
+            (`details.current_revision`); nothing is written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: The body is over this route's limit of 4 MiB (`INVALID_INPUT`); nothing is written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/v1/staff/organizations:
     get:
@@ -11050,6 +11509,171 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/v1/organizations/{organization_id}/faq/starter-sets:
+    get:
+      tags: [faq]
+      summary: List the starter sets for the FAQ
+      description: |
+        The active starter sets of the platform: lists of ready questions and answers for a
+        kind of business, kept by the staff, that the organization can copy into its FAQ. Each
+        set comes with how many items it has, without them, and `suggested` when its niche is
+        the organization's (trimmed, ignoring case). The suggested first, then by name. No
+        page: the platform keeps few sets. Inactive sets are not listed.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      responses:
+        "200":
+          description: The active sets, the suggested first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqStarterSetList"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/starter-sets/{set_id}/apply:
+    post:
+      tags: [faq]
+      summary: Apply a starter set to the FAQ
+      description: |
+        Copies the items of an active starter set into the FAQ as drafts (source `preset`,
+        version 1 in `draft`), in their position order, in one transaction: each item with
+        its question, answer, category, keywords and the sensitive mark. A question the
+        organization already has live (a draft, in review or published, of an item not
+        archived), or one repeated in the set, is skipped. Applying the same set twice creates
+        nothing the second time. The drafts are a copy: changing the set later changes none of
+        them, and applying changes nothing of the set. Sets are the platform's: any active set
+        applies to any organization. Recorded once, when anything was created, as
+        `faq.starter_set_applied` (entity `faq_starter_set`, the set's id), with the set's
+        revision, the counts and the items created.
+        The body has no field.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqStarterSetId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStarterSetApplyRequest"
+      responses:
+        "200":
+          description: The counts and the outcome of every item, in position order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqStarterSetApplyResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The set does not exist or is not active (the same answer), or (partner key) the
+            organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_ITEM_LIMIT: the items not archived plus the new ones would pass the
+            organization's limit; nothing is created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/faq/readiness:
+    get:
+      tags: [faq]
+      summary: Read whether the FAQ is ready
+      description: |
+        Whether the FAQ is ready for the AI to answer from it: six criteria, each with whether
+        it passes, what was counted and what is required, and `ready` when all pass. It reads
+        counts only: it writes nothing and takes no lock. With the synchronization of the
+        search copy turned off, `synchronized` does not pass. Whether the AI is turned on
+        changes nothing: the criteria of the evaluation read what is stored.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `operator` or above, the person only when it was given the `faq`
+        module; and the partner with its key, which reaches every FAQ route. With the partner
+        key, the organization must be one of the partner's and not deleted (404 otherwise, the
+        same for another partner's, one with no partner and one that does not exist), and the
+        request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      responses:
+        "200":
+          description: The reading
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqReadiness"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `operator`, or a partner's person was not given the `faq`
+            module, or another organization is in the path (`FORBIDDEN`); or the organization is
+            disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
   /api/v1/staff/organizations/{organization_id}/faq/items:
     get:
       tags: [faq]
@@ -13197,6 +13821,133 @@ paths:
           description: |
             FAQ_AI_DISABLED: the requests that call a language model are turned off on this
             server
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/starter-sets:
+    get:
+      tags: [faq]
+      summary: List the starter sets for an organization's FAQ
+      description: |
+        The active starter sets of the platform: lists of ready questions and answers for a
+        kind of business, kept by the staff, that the organization can copy into its FAQ. Each
+        set comes with how many items it has, without them, and `suggested` when its niche is
+        the organization's (trimmed, ignoring case). The suggested first, then by name. No
+        page: the platform keeps few sets. Inactive sets are not listed.
+        Who may call: any staff role. The list holds nothing of the organization, so the staff
+        role that only reads reads it too. An organization that does not exist or is deleted
+        answers 404; a disabled organization is read as any other.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      responses:
+        "200":
+          description: The active sets, the suggested first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqStarterSetList"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/starter-sets/{set_id}/apply:
+    post:
+      tags: [faq]
+      summary: Apply a starter set to an organization's FAQ (bevox_admin, bevox_support)
+      description: |
+        Copies the items of an active starter set into the FAQ as drafts (source `preset`,
+        version 1 in `draft`), in their position order, in one transaction: each item with
+        its question, answer, category, keywords and the sensitive mark. A question the
+        organization already has live (a draft, in review or published, of an item not
+        archived), or one repeated in the set, is skipped. Applying the same set twice creates
+        nothing the second time. The drafts are a copy: changing the set later changes none of
+        them, and applying changes nothing of the set. Sets are the platform's: any active set
+        applies to any organization. Recorded once, when anything was created, as
+        `faq.starter_set_applied` (entity `faq_starter_set`, the set's id), with the set's
+        revision, the counts and the items created.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`. The
+        body carries `reason` and nothing else; the reason is required and recorded with the
+        change in the organization's audit trail, with the action prefixed `staff.` and the
+        staff account. An organization that does not exist or is deleted answers 404; a
+        disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/FaqStarterSetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaqStaffStarterSetApplyRequest"
+      responses:
+        "200":
+          description: The counts and the outcome of every item, in position order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqStarterSetApplyResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the set does not exist or is not
+            active (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            FAQ_ITEM_LIMIT: the items not archived plus the new ones would pass the
+            organization's limit; nothing is created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/faq/readiness:
+    get:
+      tags: [faq]
+      summary: Read whether an organization's FAQ is ready
+      description: |
+        Whether the FAQ is ready for the AI to answer from it: six criteria, each with whether
+        it passes, what was counted and what is required, and `ready` when all pass. It reads
+        counts only: it writes nothing and takes no lock. With the synchronization of the
+        search copy turned off, `synchronized` does not pass. Whether the AI is turned on
+        changes nothing: the criteria of the evaluation read what is stored.
+        Who may call: any staff role. An organization that does not exist or is deleted answers
+        404; a disabled organization is read as any other.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      responses:
+        "200":
+          description: The reading
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaqReadiness"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
           content:
             application/json:
               schema:

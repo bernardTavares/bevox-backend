@@ -44,6 +44,15 @@ import type {
   StaffAlertTestResultSchema,
 } from "@/modules/alerts/schemas.js";
 import type { StaffMe } from "@/modules/auth/schemas.js";
+import type { faqItemCreateSchema } from "@/modules/faq/schemas.js";
+import type {
+  faqStarterSetCreateSchema,
+  faqStarterSetUpdateSchema,
+  StaffFaqStarterSetItemSchema,
+  StaffFaqStarterSetPageSchema,
+  StaffFaqStarterSetSchema,
+  StaffFaqStarterSetSummarySchema,
+} from "@/modules/faq/starter-sets.schemas.js";
 import type { components } from "@/types/api.js";
 
 const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
@@ -58,6 +67,7 @@ const ROUTE_FILES = [
   "src/modules/alerts/routes.ts",
   "src/modules/organizations/staff.routes.ts",
   "src/modules/partners/staff.routes.ts",
+  "src/modules/faq/starter-sets.staff.routes.ts",
 ];
 const STAFF_PREFIX = "/api/v1/staff";
 
@@ -98,8 +108,8 @@ describe("openapi contract — staff routes", () => {
 
   it("finds the staff routes in the code", () => {
     // 14 reads, 7 actions, 1 event stream, 6 in the auth module, 4 in the alerts module,
-    // 7 of organizations and 13 of partners.
-    expect(routes.length).toBeGreaterThanOrEqual(52);
+    // 7 of organizations, 13 of partners and 4 of the FAQ starter sets.
+    expect(routes.length).toBeGreaterThanOrEqual(56);
     expect(routes).toContainEqual({ method: "get", path: `${STAFF_PREFIX}/organizations` });
     expect(routes).toContainEqual({
       method: "post",
@@ -108,6 +118,16 @@ describe("openapi contract — staff routes", () => {
     expect(routes).toContainEqual({ method: "get", path: `${STAFF_PREFIX}/harness-health` });
     expect(routes).toContainEqual({ method: "get", path: `${STAFF_PREFIX}/alerts` });
     expect(routes).toContainEqual({ method: "patch", path: `${STAFF_PREFIX}/alert-rules/{id}` });
+    expect(routes).toContainEqual({ method: "get", path: `${STAFF_PREFIX}/faq-starter-sets` });
+    expect(routes).toContainEqual({ method: "post", path: `${STAFF_PREFIX}/faq-starter-sets` });
+    expect(routes).toContainEqual({
+      method: "get",
+      path: `${STAFF_PREFIX}/faq-starter-sets/{set_id}`,
+    });
+    expect(routes).toContainEqual({
+      method: "patch",
+      path: `${STAFF_PREFIX}/faq-starter-sets/{set_id}`,
+    });
   });
 
   it("declares every staff route of the code, with its method", () => {
@@ -185,6 +205,12 @@ describe("openapi contract — staff routes", () => {
       "StaffPartnerCredentialIssued",
       "StaffPartnerChange",
       "StaffPartnerChangePage",
+      "StaffFaqStarterSet",
+      "StaffFaqStarterSetSummary",
+      "StaffFaqStarterSetPage",
+      "StaffFaqStarterSetItem",
+      "StaffFaqStarterSetCreateRequest",
+      "StaffFaqStarterSetUpdateRequest",
     ]) {
       expect(yaml, name).toMatch(new RegExp(`^ {4}${name}:\\s*$`, "m"));
     }
@@ -203,6 +229,28 @@ describe("openapi contract — staff routes", () => {
     expect(types).toContain('"/api/v1/staff/alerts"');
     expect(types).toContain('"/api/v1/staff/alert-rules/{id}/test"');
     expect(types).toContain("StaffAlertRule");
+    expect(types).toContain('"/api/v1/staff/faq-starter-sets/{set_id}"');
+    expect(types).toContain("StaffFaqStarterSet");
+  });
+
+  it("declares the starter set routes with their refusals and the import's body limit", () => {
+    const list = pathBlock(`${STAFF_PREFIX}/faq-starter-sets`) ?? "";
+    const one = pathBlock(`${STAFF_PREFIX}/faq-starter-sets/{set_id}`) ?? "";
+    expect(list).toMatch(/^ {4}get:/m);
+    expect(list).toMatch(/^ {4}post:/m);
+    expect(one).toMatch(/^ {4}get:/m);
+    expect(one).toMatch(/^ {4}patch:/m);
+    expect(list).toContain('$ref: "#/components/schemas/StaffFaqStarterSetPage"');
+    expect(list).toContain('$ref: "#/components/schemas/StaffFaqStarterSetCreateRequest"');
+    expect(one).toContain('$ref: "#/components/schemas/StaffFaqStarterSetUpdateRequest"');
+    for (const status of ["201", "400", "401", "403", "413"]) {
+      expect(list, status).toMatch(new RegExp(`^ {8}"${status}":`, "m"));
+    }
+    for (const status of ["200", "400", "401", "403", "404", "409", "413"]) {
+      expect(one, status).toMatch(new RegExp(`^ {8}"${status}":`, "m"));
+    }
+    expect(one).toContain("FAQ_VERSION_CONFLICT");
+    expect(one).toContain("current_revision");
   });
 
   it("declares the harness health read with no parameters, 503 included", () => {
@@ -316,4 +364,34 @@ export type StaffReadAssertions = [
   Expect<Same<Api["StaffAlertTestResult"], z.infer<typeof StaffAlertTestResultSchema>>>,
   // The request body of PATCH /alert-rules/{id}.
   Expect<Same<Api["StaffAlertRuleUpdate"], z.input<typeof alertRuleUpdateBodySchema>>>,
+  Expect<Same<Api["StaffFaqStarterSetItem"], z.infer<typeof StaffFaqStarterSetItemSchema>>>,
+  Expect<Same<Api["StaffFaqStarterSetSummary"], z.infer<typeof StaffFaqStarterSetSummarySchema>>>,
+  Expect<Same<Api["StaffFaqStarterSet"], z.infer<typeof StaffFaqStarterSetSchema>>>,
+  Expect<Same<Api["StaffFaqStarterSetPage"], z.infer<typeof StaffFaqStarterSetPageSchema>>>,
+  // The request bodies of POST and PATCH /faq-starter-sets: every field but the
+  // items as Zod reads them, and each item as one creation of a FAQ item.
+  Expect<
+    Same<
+      Omit<Api["StaffFaqStarterSetCreateRequest"], "items">,
+      Omit<z.input<typeof faqStarterSetCreateSchema>, "items">
+    >
+  >,
+  Expect<
+    Same<
+      Omit<Api["StaffFaqStarterSetUpdateRequest"], "items">,
+      Omit<z.input<typeof faqStarterSetUpdateSchema>, "items">
+    >
+  >,
+  Expect<
+    Same<
+      Api["StaffFaqStarterSetCreateRequest"]["items"][number],
+      z.input<typeof faqItemCreateSchema>
+    >
+  >,
+  Expect<
+    Same<
+      NonNullable<Api["StaffFaqStarterSetUpdateRequest"]["items"]>[number],
+      z.input<typeof faqItemCreateSchema>
+    >
+  >,
 ];

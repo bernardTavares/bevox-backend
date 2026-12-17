@@ -1451,6 +1451,32 @@ export async function summarizeFaq(
   };
 }
 
+/**
+ * How many items of the organization are published, not archived, and not
+ * held by the search copy at their published version, leaving out the ones
+ * whose index state is `pending` or `failed` (the summary counts those): an
+ * item never sent (`not_indexed`), or one the copy holds at another version.
+ * With the summary's two counts it gives each item not in step once
+ * (`readiness-policy.ts`). One statement.
+ */
+export async function countFaqPublishedNotIndexed(
+  db: FaqDbOrTx,
+  organizationId: string,
+): Promise<number> {
+  const res = await db.execute(
+    sql`SELECT count(*)::int AS n
+          FROM faq_items i
+          JOIN faq_item_versions pub
+            ON pub.item_id = i.id AND pub.organization_id = i.organization_id
+           AND pub.state = 'published'
+         WHERE i.organization_id = ${organizationId}
+           AND i.archived_at IS NULL
+           AND i.index_state NOT IN ('pending', 'failed')
+           AND NOT (i.index_state = 'indexed' AND i.indexed_version_id IS NOT DISTINCT FROM pub.id)`,
+  );
+  return Number((res.rows[0] as { n: number } | undefined)?.n ?? 0);
+}
+
 // ----- The search copy -----
 //
 // These writes are bookkeeping about the copy the harness keeps, not content
