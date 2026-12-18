@@ -102,7 +102,12 @@ export const EmbedAccessSchema = z.object({
     role: z.enum(EMBED_ROLES),
   }),
   partner: z.object({ id: z.string(), public_id: z.string() }),
+  // The person's effective access: its stored access crossed with what the
+  // partner asked. `person.role` is the effective role.
   modules: z.array(z.string()),
+  // The hidden parts of those modules, by name (`faq.import`, ...): a part's
+  // name says its module. Modules by name, parts in the catalog's order.
+  hidden: z.array(z.string()),
 });
 export type EmbedAccess = z.infer<typeof EmbedAccessSchema>;
 
@@ -113,6 +118,7 @@ export interface EmbedAccessValue {
   person: { id: string; external_id: string; name: string; role: EmbedRole };
   partner: { id: string; public_id: string };
   modules: readonly string[];
+  hidden: readonly string[];
 }
 
 export function toEmbedAccess(value: EmbedAccessValue): EmbedAccess {
@@ -130,6 +136,7 @@ export function toEmbedAccess(value: EmbedAccessValue): EmbedAccess {
     },
     partner: { id: value.partner.id, public_id: value.partner.public_id },
     modules: [...value.modules],
+    hidden: [...value.hidden],
   });
   // The error carries no value: the token must not reach a log.
   if (!result.success) throw errors.internal("embed: unexpected access shape");

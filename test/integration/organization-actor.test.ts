@@ -193,7 +193,7 @@ async function seedOrganization(name: string): Promise<string> {
  */
 async function embedTokenForOrgA(): Promise<string> {
   const partner = await svc.createPartner("Example Partner", CLI);
-  await svc.issueCredential(partner.id, "test key", CLI);
+  const issued = await svc.issueCredential(partner.id, "test key", CLI);
   await svc.addOrigin(partner.id, ORIGIN, CLI);
   await svc.linkOrganization(partner.id, orgA, CLI);
   const body = schemas.embedGrantRequestSchema.parse({
@@ -201,7 +201,11 @@ async function embedTokenForOrgA(): Promise<string> {
     person: { external_id: "u_123", name: "Test Person", role: "operator" },
     modules: ["diagnostic", "agenda"],
   });
-  const grant = await grants.createGrant({ id: partner.id }, body, new Date());
+  const grant = await grants.createGrant(
+    { id: partner.id, credential_prefix: issued.prefix },
+    body,
+    new Date(),
+  );
   const res = await app.inject({
     method: "POST",
     url: URL_REDEEM,

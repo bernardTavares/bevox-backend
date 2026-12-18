@@ -14,7 +14,8 @@
  *    creates nothing; a deletion disables the memberships and deletes
  *    nothing;
  *  - an embed grant links its person to a membership: a new person, an
- *    existing person by e-mail, a membership already there left as it is;
+ *    existing person by e-mail, an active membership already there left as
+ *    it is, a disabled one refused with 404;
  *  - the payments bridge: the login's membership id;
  *  - FAQ authorship by a login: the membership's id.
  *
@@ -707,15 +708,30 @@ describe("an embed grant links its person to a membership", () => {
     const p = await partnerOwning(orgA);
     await grant(p, orgA, { external_id: "ext-again", name: "Test Person", role: "operator" });
     const first = await linkOf("ext-again");
-    await pool.query(`UPDATE memberships SET status = 'disabled' WHERE id = $1`, [
-      first.membership_id,
-    ]);
     await grant(p, orgA, { external_id: "ext-again", name: "Test Person", role: "owner" });
     expect(await linkOf("ext-again")).toMatchObject({
       membership_id: first.membership_id,
       role: "operator",
-      status: "disabled",
+      status: "active",
     });
+  });
+
+  it("a person the partner sent before, whose membership is disabled since: 404, no grant", async () => {
+    const p = await partnerOwning(orgA);
+    await grant(p, orgA, { external_id: "ext-cut", name: "Test Person", role: "operator" });
+    const first = await linkOf("ext-cut");
+    await pool.query(`UPDATE memberships SET status = 'disabled' WHERE id = $1`, [
+      first.membership_id,
+    ]);
+    const res = await call("POST", "/api/v1/partner/embed-grants", bearer(p.key), {
+      organization_id: orgA,
+      person: { external_id: "ext-cut", name: "Test Person", role: "owner" },
+      modules: ["faq"],
+      delivery: "direct",
+    });
+    expect(res.statusCode, res.body).toBe(404);
+    expect(await count("embed_grants")).toBe(1);
+    expect(await linkOf("ext-cut")).toMatchObject({ role: "operator", status: "disabled" });
   });
 });
 

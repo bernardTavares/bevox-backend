@@ -289,37 +289,75 @@ export interface ActivatedMembership {
   invitation_id: string | null;
 }
 
+/** How an activation is recorded, and which invitation rows it accepts. */
+interface ActivationOptions {
+  /** Who changed the membership's status. */
+  author: TeamAuthorRef;
+  /** When; null takes the database clock. */
+  at: Date | null;
+  /**
+   * `latest_sent`: the latest `sent` invitation of each membership (a login
+   * came in through it). `all_open`: every open one (`sent`, `not_sent`,
+   * `failed`): the person came in another way, and none of them is waiting
+   * any more.
+   */
+  invitations: "latest_sent" | "all_open";
+}
+
+const SYSTEM_ACTIVATION: ActivationOptions = {
+  author: { type: "system", id: null },
+  at: null,
+  invitations: "latest_sent",
+};
+
 /**
  * Turns the `invited` memberships that `where` selects (a condition on
- * `memberships`, aliased `m`) into `active`, changed by `system` now, and the
- * latest `sent` invitation of each into `accepted`, in one statement.
+ * `memberships`, aliased `m`) into `active`, changed by the author at the
+ * time of `options`, and their invitations that `options` names into
+ * `accepted`, in one statement. Each activated membership comes back with
+ * the latest invitation accepted with it (or null).
  */
-async function activateInvited(db: TeamDbOrTx, where: SQL): Promise<ActivatedMembership[]> {
+async function activateInvited(
+  db: TeamDbOrTx,
+  where: SQL,
+  options: ActivationOptions = SYSTEM_ACTIVATION,
+): Promise<ActivatedMembership[]> {
+  const at = options.at === null ? sql`now()` : sql`${options.at.toISOString()}::timestamptz`;
+  const chosen =
+    options.invitations === "latest_sent"
+      ? sql`SELECT DISTINCT ON (mi.membership_id) mi.id
+              FROM membership_invitations mi
+              JOIN activated a ON a.id = mi.membership_id
+             WHERE mi.status = 'sent'
+             ORDER BY mi.membership_id, mi.created_at DESC, mi.id DESC`
+      : sql`SELECT mi.id
+              FROM membership_invitations mi
+              JOIN activated a ON a.id = mi.membership_id
+             WHERE mi.status IN ('sent','not_sent','failed')`;
   const res = await db.execute(
     sql`WITH activated AS (
           UPDATE memberships m
              SET status = 'active',
-                 status_changed_at = now(),
-                 status_changed_by_type = 'system',
-                 status_changed_by_id = NULL,
-                 updated_at = now()
+                 status_changed_at = ${at},
+                 status_changed_by_type = ${options.author.type},
+                 status_changed_by_id = ${options.author.id},
+                 updated_at = ${at}
            WHERE m.status = 'invited' AND ${where}
        RETURNING m.id, m.organization_id
-        ), latest AS (
-          SELECT DISTINCT ON (mi.membership_id) mi.id
-            FROM membership_invitations mi
-            JOIN activated a ON a.id = mi.membership_id
-           WHERE mi.status = 'sent'
-           ORDER BY mi.membership_id, mi.created_at DESC, mi.id DESC
+        ), chosen AS (
+          ${chosen}
         ), accepted AS (
           UPDATE membership_invitations
-             SET status = 'accepted', updated_at = now()
-           WHERE id IN (SELECT id FROM latest)
-       RETURNING id, membership_id
+             SET status = 'accepted', updated_at = ${at}
+           WHERE id IN (SELECT id FROM chosen)
+       RETURNING id, membership_id, created_at
         )
-        SELECT a.id AS membership_id, a.organization_id, acc.id AS invitation_id
+        SELECT a.id AS membership_id, a.organization_id,
+               (SELECT acc.id FROM accepted acc
+                 WHERE acc.membership_id = a.id
+                 ORDER BY acc.created_at DESC, acc.id DESC
+                 LIMIT 1) AS invitation_id
           FROM activated a
-          LEFT JOIN accepted acc ON acc.membership_id = a.id
          ORDER BY a.id`,
   );
   return (res.rows as Array<Record<string, unknown>>).map((r) => ({
@@ -430,6 +468,30 @@ export async function acceptInvitedMembership(
     if (activated) await onActivated(tx, activated);
     return activated;
   });
+}
+
+/**
+ * A partner presents the person of an `invited` membership of
+ * `organizationId` (an embed grant): the presentation counts as the
+ * acceptance. The membership becomes `active`, changed by the partner at
+ * `at`, and every open invitation row of it (`sent`, `not_sent`, `failed`)
+ * `accepted`. Runs in the caller's transaction. Null when the membership is
+ * not `invited` (nothing changed).
+ */
+export async function acceptInvitedMembershipByPartner(
+  db: TeamDbOrTx,
+  input: { organizationId: string; membershipId: string; partnerId: string; at: Date },
+): Promise<ActivatedMembership | null> {
+  const rows = await activateInvited(
+    db,
+    sql`m.id = ${input.membershipId} AND m.organization_id = ${input.organizationId}`,
+    {
+      author: { type: "partner", id: input.partnerId },
+      at: input.at,
+      invitations: "all_open",
+    },
+  );
+  return rows[0] ?? null;
 }
 
 // ---------------------------------------------------------------------------

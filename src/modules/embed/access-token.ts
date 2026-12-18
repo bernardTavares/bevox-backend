@@ -4,7 +4,10 @@
  *
  * A JWT HS256 signed with `EMBED_JWT_SECRET` (its own secret, not the staff
  * one), audience `bevox-embed`, `sub` = the person (`partner_people.id`), and
- * the claims `partner_id`, `organization_id`, `role` and `modules`. It lives
+ * the claims `partner_id`, `organization_id`, `role`, `modules` and `hidden`.
+ * A redeem signs the person's effective access (`grants.ts`): the role,
+ * the modules and the hidden parts (a flat list of part names, such as
+ * `faq.import`: a part's name says its module). It lives
  * `EMBED_ACCESS_TTL_SECONDS` from the `now` it was signed at.
  *
  * Verification pins the algorithm (HS256) and the audience, requires `exp`
@@ -35,6 +38,11 @@ export interface EmbedAccessClaims {
   organization_id: string;
   role: EmbedRole;
   modules: string[];
+  /**
+   * The hidden parts of the modules, by name. Optional: a token signed
+   * without it (before the claim existed) is still read, without it.
+   */
+  hidden?: string[];
 }
 
 function secretKey(): Uint8Array | null {
@@ -77,6 +85,7 @@ export async function signEmbedAccessToken(
     organization_id: claims.organization_id,
     role: claims.role,
     modules: [...claims.modules],
+    ...(claims.hidden === undefined ? {} : { hidden: [...claims.hidden] }),
   })
     .setProtectedHeader({ alg: "HS256", typ: "JWT" })
     .setSubject(claims.person_id)
@@ -115,8 +124,16 @@ export async function verifyEmbedAccessToken(
     throw refuse();
   }
 
-  const { sub, partner_id, organization_id, role, modules } = payload;
+  const { sub, partner_id, organization_id, role, modules, hidden } = payload;
   if (!isText(sub) || !isText(partner_id) || !isText(organization_id)) throw refuse();
   if (!isRole(role) || !isTextList(modules)) throw refuse();
-  return { person_id: sub, partner_id, organization_id, role, modules: [...modules] };
+  if (hidden !== undefined && !isTextList(hidden)) throw refuse();
+  return {
+    person_id: sub,
+    partner_id,
+    organization_id,
+    role,
+    modules: [...modules],
+    ...(hidden === undefined ? {} : { hidden: [...hidden] }),
+  };
 }
