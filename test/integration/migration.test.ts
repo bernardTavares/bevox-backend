@@ -6914,3 +6914,140 @@ describe("0038 and 0039 drop users and professionals.user_id, and require a part
     }
   });
 });
+
+describe("0040 team: membership invitations", () => {
+  const CHECK_VIOLATION = "23514";
+  const NOT_NULL_VIOLATION = "23502";
+  const FOREIGN_KEY_VIOLATION = "23503";
+  const TIMESTAMP = "timestamp with time zone";
+  const UNKNOWN = "01890a5d-ac96-774b-bcce-b302099a0fff";
+
+  async function newOrganizationFor0040(): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+       VALUES (uuid_generate_v7(),'Org Invite','Org Invite','clinic','America/Sao_Paulo','BRL','pt-BR')
+       RETURNING id`,
+    );
+    return rows[0]!.id;
+  }
+
+  interface InvitationFields {
+    membershipId?: string | null;
+    organizationId?: string | null;
+    status?: string | null;
+    errorCode?: string | null;
+    invitedByType?: string | null;
+  }
+
+  async function newInvitation(fields: InvitationFields = {}): Promise<string> {
+    const organizationId =
+      fields.organizationId === undefined ? await newOrganizationFor0040() : fields.organizationId;
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO membership_invitations
+         (id, membership_id, organization_id, status, error_code, invited_by_type)
+       VALUES (uuid_generate_v7(), $1, $2, $3, $4, $5)
+       RETURNING id`,
+      [
+        fields.membershipId === undefined ? UNKNOWN : fields.membershipId,
+        organizationId,
+        fields.status === undefined ? "sent" : fields.status,
+        fields.errorCode ?? null,
+        fields.invitedByType === undefined ? "system" : fields.invitedByType,
+      ],
+    );
+    return rows[0]!.id;
+  }
+
+  it("creates membership_invitations with its columns", async () => {
+    const { rows } = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT column_name, data_type, is_nullable, column_default
+         FROM information_schema.columns
+        WHERE table_name = 'membership_invitations'
+        ORDER BY column_name`,
+    );
+    const columns = Object.fromEntries(
+      rows.map((r) => [
+        r.column_name,
+        { type: r.data_type, nullable: r.is_nullable === "YES", fallback: r.column_default },
+      ]),
+    );
+    expect(columns).toEqual({
+      id: { type: "uuid", nullable: false, fallback: null },
+      membership_id: { type: "uuid", nullable: false, fallback: null },
+      organization_id: { type: "uuid", nullable: false, fallback: null },
+      clerk_invitation_id: { type: "text", nullable: true, fallback: null },
+      status: { type: "text", nullable: false, fallback: null },
+      error_code: { type: "text", nullable: true, fallback: null },
+      invited_by_type: { type: "text", nullable: false, fallback: null },
+      invited_by_id: { type: "uuid", nullable: true, fallback: null },
+      created_at: { type: TIMESTAMP, nullable: false, fallback: "now()" },
+      updated_at: { type: TIMESTAMP, nullable: false, fallback: "now()" },
+    });
+  });
+
+  it("takes the five statuses and the five author types, and nothing else", async () => {
+    for (const status of ["sent", "not_sent", "revoked", "accepted", "failed"]) {
+      await expect(newInvitation({ status })).resolves.toBeTruthy();
+    }
+    await expect(newInvitation({ status: "pending" })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+    });
+    for (const invitedByType of ["user", "partner", "partner_person", "staff", "system"]) {
+      await expect(newInvitation({ invitedByType })).resolves.toBeTruthy();
+    }
+    await expect(newInvitation({ invitedByType: "cli" })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+    });
+    await expect(newInvitation({ status: null })).rejects.toMatchObject({
+      code: NOT_NULL_VIOLATION,
+    });
+  });
+
+  it("an error code is short: 1 to 40 characters", async () => {
+    await expect(newInvitation({ status: "failed", errorCode: "http_5xx" })).resolves.toBeTruthy();
+    await expect(newInvitation({ errorCode: "" })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+    });
+    await expect(newInvitation({ errorCode: "x".repeat(41) })).rejects.toMatchObject({
+      code: CHECK_VIOLATION,
+    });
+  });
+
+  it("the membership has no foreign key: the row outlives a cancelled membership", async () => {
+    // UNKNOWN is no membership at all.
+    await expect(newInvitation({ membershipId: UNKNOWN })).resolves.toBeTruthy();
+    await expect(newInvitation({ membershipId: null })).rejects.toMatchObject({
+      code: NOT_NULL_VIOLATION,
+    });
+  });
+
+  it("points at its organization, which takes its invitations with it", async () => {
+    await expect(newInvitation({ organizationId: UNKNOWN })).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+    });
+    const organizationId = await newOrganizationFor0040();
+    const id = await newInvitation({ organizationId });
+    await pool.query(`DELETE FROM organizations WHERE id = $1`, [organizationId]);
+    const { rows } = await pool.query(`SELECT 1 FROM membership_invitations WHERE id = $1`, [id]);
+    expect(rows).toEqual([]);
+  });
+
+  it("has the index of a membership's invitations and the index of the organization", async () => {
+    const { rows } = await pool.query<{ indexname: string; indexdef: string }>(
+      `SELECT indexname, indexdef FROM pg_indexes
+        WHERE tablename = 'membership_invitations' ORDER BY indexname`,
+    );
+    expect(rows.map((r) => r.indexname)).toEqual([
+      "membership_invitations_membership_idx",
+      "membership_invitations_org_idx",
+      "membership_invitations_pkey",
+    ]);
+    expect(rows[0]!.indexdef).toMatch(/\(membership_id, created_at\)/);
+    expect(rows[1]!.indexdef).toMatch(/\(organization_id\)/);
+  });
+});

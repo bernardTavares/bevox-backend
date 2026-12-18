@@ -39,6 +39,13 @@ const { findUserMock, personMock } = vi.hoisted(() => ({
     >(),
 }));
 
+// No login is linked and no invitation accepted here (team/login-link.ts):
+// the login guard decides with the membership read.
+vi.mock("@/modules/team/login-link.js", () => ({
+  linkLoginAtFirstUse: async () => "not_configured",
+  acceptInvitationAtLogin: async () => false,
+}));
+
 vi.mock("@/modules/team/repository.js", () => ({
   findMembershipByClerkUser: (organizationId: string, clerkUserId: string) =>
     findUserMock(organizationId, clerkUserId),

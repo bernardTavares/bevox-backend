@@ -4,14 +4,17 @@
  * (`src/modules/organizations/lifecycle.ts`), and shows one.
  *
  *   pnpm organizations create --name <name> --niche <niche> --timezone <tz> \
- *       --currency <code> --locale <tag> [--partner <partner> [--external-id <id>]]
+ *       --currency <code> --locale <tag> [--partner <partner> [--external-id <id>]] \
+ *       [--owner-name <name> --owner-email <e-mail>]
  *   pnpm organizations suspend --org <organization uuid> [--reason <text>]
  *   pnpm organizations show --org <organization uuid>
  *   (the full list: `pnpm organizations` with no arguments)
  *
  * Every change is written with the command line as its author, and the
  * reason given with `--reason` (`command line` without it), in the
- * organization's audit trail.
+ * organization's audit trail. With an owner, that person is invited as the
+ * organization's owner once it is created (`pnpm team show --org <uuid>` shows
+ * the invitation's status); a repeated creation invites nobody.
  *
  * Exit codes: 0 success; 1 failure (not found, conflict, invalid value,
  * database); 2 usage error. A usage error opens no database connection.
@@ -89,6 +92,7 @@ async function run(command: OrganizationsCommand): Promise<number> {
           ...(command.legalName !== undefined ? { legalName: command.legalName } : {}),
           ...(partnerId !== undefined ? { partnerId } : {}),
           ...(command.externalId !== undefined ? { externalId: command.externalId } : {}),
+          ...(command.owner !== undefined ? { owner: command.owner } : {}),
         },
         CLI,
         command.reason,

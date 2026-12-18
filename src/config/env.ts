@@ -126,6 +126,20 @@ const baseSchema = z.object({
         .filter((v) => v.length > 0);
       return parties.length === 0 ? undefined : parties;
     }),
+  // Clerk's Backend API (src/modules/team/clerk-client.ts): invitations to an
+  // organization's team, and the read of a login's verified e-mail when it is
+  // linked to its person. Not required: without the secret key an invitation
+  // is recorded as not sent and no login is linked at first use. The key is a
+  // secret: never logged, never in an error, a response or a row.
+  CLERK_SECRET_KEY: optionalString,
+  // Configurable so that tests and local runs can point at a fake Clerk.
+  CLERK_API_BASE_URL: z.preprocess(
+    (v) => (typeof v === "string" && v.trim().length === 0 ? undefined : v),
+    z.url({ protocol: /^https?$/ }).default("https://api.clerk.com"),
+  ),
+  // Where the invitation's link lands (Clerk's `redirect_url`); the page must
+  // run the sign-up. Unset: Clerk's own sign-up page.
+  CLERK_INVITE_REDIRECT_URL: optionalHttpUrl,
 
   // Staff auth — autenticação de staff Bevox (HS256, painel staff — ADR-013).
   STAFF_JWT_SECRET: optionalString,

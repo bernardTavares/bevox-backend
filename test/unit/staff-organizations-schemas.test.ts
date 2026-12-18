@@ -108,6 +108,20 @@ describe("staffOrganizationCreateSchema", () => {
     expect(creates({ ...valid(), partnerId: PARTNER_ID })).toBe(false);
   });
 
+  it("accepts an owner (a name and an e-mail), trimmed, and refuses a malformed one", () => {
+    const owner = { name: " Example Owner ", email: " owner@example.com " };
+    expect(staffOrganizationCreateSchema.parse({ ...valid(), owner }).owner).toEqual({
+      name: "Example Owner",
+      email: "owner@example.com",
+    });
+    expect(creates({ ...valid(), owner: { name: "Example Owner" } })).toBe(false);
+    expect(creates({ ...valid(), owner: { name: "Example Owner", email: "nope" } })).toBe(false);
+    expect(creates({ ...valid(), owner: { name: "", email: "owner@example.com" } })).toBe(false);
+    expect(
+      creates({ ...valid(), owner: { name: "Example Owner", email: "owner@example.com", x: 1 } }),
+    ).toBe(false);
+  });
+
   it("refuses an external id without a partner, and a partner id that is not a UUID", () => {
     expect(creates({ ...valid(), external_id: "ext-001" })).toBe(false);
     expect(creates({ ...valid(), partner_id: "ptn_example0001" })).toBe(false);

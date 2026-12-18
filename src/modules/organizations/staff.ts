@@ -69,7 +69,8 @@ export async function listStaffOrganizations(
 
 /**
  * Creates an organization, or returns the one the partner already has with
- * this `external_id` (`created: false`, unchanged).
+ * this `external_id` (`created: false`, unchanged). The owner given is
+ * invited on a creation only.
  */
 export async function createStaffOrganization(
   body: StaffOrganizationCreateRequest,
@@ -86,6 +87,7 @@ export async function createStaffOrganization(
       legalName: body.legal_name,
       partnerId: body.partner_id,
       externalId: body.external_id,
+      ...(body.owner !== undefined ? { owner: body.owner } : {}),
     },
     author,
     body.reason,

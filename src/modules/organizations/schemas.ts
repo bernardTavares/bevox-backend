@@ -5,6 +5,7 @@
 
 import { z } from "zod";
 
+import { organizationOwnerSchema } from "@/modules/team/invitation-schemas.js";
 import { errors } from "@/shared/errors.js";
 import { isCurrencyCode, isLocaleTag, isTimeZone } from "@/shared/locale-data.js";
 
@@ -58,12 +59,16 @@ export const organizationCreateFields = {
   legalName: legalNameField,
   // The partner's own identifier for the organization.
   externalId: z.string().trim().min(1).max(200),
+  // The person invited as the organization's owner once it is created.
+  owner: organizationOwnerSchema,
 };
 
 /**
  * The creation of an organization (`createOrganization`). Every field the
  * table needs is required: nothing has a hidden default. The business name
  * takes the name when it is not given; the partner's identifier is trimmed.
+ * The optional owner (a name and an e-mail) is invited once the organization
+ * is created.
  */
 export const organizationCreateSchema = z
   .object({
@@ -76,6 +81,7 @@ export const organizationCreateSchema = z
     legalName: organizationCreateFields.legalName.optional(),
     partnerId: z.string().uuid().optional(),
     externalId: organizationCreateFields.externalId.optional(),
+    owner: organizationCreateFields.owner.optional(),
   })
   .strict();
 

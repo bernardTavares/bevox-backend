@@ -210,10 +210,11 @@ export async function setMemberAdjustments(
 }
 
 /**
- * Deletes every grant, partner's person, membership and person, in the order
- * their foreign keys need. The platform profiles stay.
+ * Deletes every invitation, grant, partner's person, membership and person,
+ * in the order their foreign keys need. The platform profiles stay.
  */
 export async function clearTeam(pool: pg.Pool): Promise<void> {
+  await pool.query(`DELETE FROM membership_invitations`);
   await pool.query(`DELETE FROM embed_grants`);
   await pool.query(`DELETE FROM partner_people`);
   await pool.query(`DELETE FROM memberships`);

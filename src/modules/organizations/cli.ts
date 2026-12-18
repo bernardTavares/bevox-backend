@@ -26,6 +26,8 @@ export type OrganizationsCommand =
       partner: string | undefined;
       /** The partner's own identifier for it. */
       externalId: string | undefined;
+      /** A person to invite as its owner. */
+      owner: { name: string; email: string } | undefined;
       reason: string;
     }
   | { kind: "suspend" | "disable" | "reactivate"; organizationId: string; reason: string }
@@ -39,7 +41,8 @@ export const ORGANIZATIONS_USAGE = [
   "Usage:",
   "  pnpm organizations create --name <name> --niche <niche> --timezone <tz> --currency <code>",
   "      --locale <tag> [--business-name <name>] [--legal-name <name>]",
-  "      [--partner <partner> [--external-id <id>]] [--reason <text>]",
+  "      [--partner <partner> [--external-id <id>]] [--owner-name <name> --owner-email <e-mail>]",
+  "      [--reason <text>]",
   "  pnpm organizations suspend --org <organization uuid> [--reason <text>]",
   "  pnpm organizations disable --org <organization uuid> [--reason <text>]",
   "  pnpm organizations reactivate --org <organization uuid> [--reason <text>]",
@@ -47,8 +50,10 @@ export const ORGANIZATIONS_USAGE = [
   "",
   "<partner> is the partner's id (a UUID) or its public id (ptn_ and 20 characters).",
   "--external-id is the partner's own identifier for the organization; it needs --partner.",
+  "--owner-name and --owner-email (both or neither) invite that person as the owner",
+  "once the organization is created.",
   "create run again with the same partner and external id returns the organization",
-  "it already created.",
+  "it already created, and invites nobody.",
   `Every change is recorded in the organization's audit trail; without --reason the reason is "${CLI_DEFAULT_REASON}".`,
   "Exit codes: 0 success, 1 failure, 2 usage error.",
 ].join("\n");
@@ -63,6 +68,8 @@ type Flag =
   | "legal-name"
   | "partner"
   | "external-id"
+  | "owner-name"
+  | "owner-email"
   | "reason"
   | "org";
 
@@ -72,7 +79,15 @@ const STATUS_FLAGS = { required: ["org"] as Flag[], optional: ["reason"] as Flag
 const SUBCOMMANDS: Record<OrganizationsCommand["kind"], { required: Flag[]; optional: Flag[] }> = {
   create: {
     required: ["name", "niche", "timezone", "currency", "locale"],
-    optional: ["business-name", "legal-name", "partner", "external-id", "reason"],
+    optional: [
+      "business-name",
+      "legal-name",
+      "partner",
+      "external-id",
+      "owner-name",
+      "owner-email",
+      "reason",
+    ],
   },
   suspend: STATUS_FLAGS,
   disable: STATUS_FLAGS,
@@ -108,6 +123,9 @@ export function parseOrganizationsCommand(argv: string[]): ParsedOrganizationsCo
   if (values["external-id"] !== undefined && values.partner === undefined) {
     return fail(`${sub}: --external-id needs --partner`);
   }
+  if ((values["owner-name"] === undefined) !== (values["owner-email"] === undefined)) {
+    return fail(`${sub}: --owner-name and --owner-email go together`);
+  }
 
   const reason = values.reason ?? CLI_DEFAULT_REASON;
   const organizationId = values.org as string;
@@ -126,6 +144,10 @@ export function parseOrganizationsCommand(argv: string[]): ParsedOrganizationsCo
           legalName: values["legal-name"],
           partner: values.partner,
           externalId: values["external-id"],
+          owner:
+            values["owner-name"] !== undefined && values["owner-email"] !== undefined
+              ? { name: values["owner-name"], email: values["owner-email"] }
+              : undefined,
           reason,
         },
       };

@@ -55,7 +55,30 @@ describe("checkCreateOrganizationInput", () => {
       locale: "pt-BR",
       partnerId: null,
       externalId: null,
+      owner: null,
     });
+  });
+
+  it("keeps an owner, trimmed; its e-mail is never in a refusal", () => {
+    expect(
+      checkCreateOrganizationInput(
+        { ...VALID, owner: { name: " Test Owner ", email: " owner@example.com " } },
+        STAFF,
+      ),
+    ).toMatchObject({ owner: { name: "Test Owner", email: "owner@example.com" } });
+
+    for (const owner of [
+      { name: "Test Owner", email: "not-an-address" },
+      { name: "", email: "owner@example.com" },
+      { name: "Test Owner" },
+      { name: "Test Owner", email: "owner@example.com", role: "admin" },
+    ]) {
+      const err = refusal({ ...VALID, owner } as Record<string, unknown>);
+      expect(err.code, JSON.stringify(owner)).toBe("INVALID_INPUT");
+      expect(err.details?.field).toBe("owner");
+      const message = (err as unknown as Error).message;
+      expect(JSON.stringify({ ...err, message })).not.toContain("not-an-address");
+    }
   });
 
   it("keeps a business name, a legal name, the partner and the trimmed identifier", () => {

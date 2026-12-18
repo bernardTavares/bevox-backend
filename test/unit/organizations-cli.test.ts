@@ -86,6 +86,23 @@ describe("parseOrganizationsCommand: each subcommand", () => {
     expect(ok([...CREATE, "--partner", PARTNER_ID])).toMatchObject({ partner: PARTNER_ID });
   });
 
+  it("create with an owner to invite", () => {
+    expect(
+      ok([...CREATE, "--owner-name", "Example Owner", "--owner-email", "owner@example.com"]),
+    ).toMatchObject({ owner: { name: "Example Owner", email: "owner@example.com" } });
+    expect(ok(CREATE)).toMatchObject({ owner: undefined });
+  });
+
+  it("--owner-name and --owner-email go together", () => {
+    expect(usage([...CREATE, "--owner-name", "Example Owner"])).toContain(
+      "--owner-name and --owner-email go together",
+    );
+    expect(usage([...CREATE, "--owner-email", "owner@example.com"])).toContain(
+      "--owner-name and --owner-email go together",
+    );
+    expect(usage(["show", "--org", ORG, "--owner-name", "Example Owner"])).toContain("Usage:");
+  });
+
   it.each(["suspend", "disable", "reactivate"] as const)("%s", (kind) => {
     expect(ok([kind, "--org", ORG])).toEqual({
       kind,

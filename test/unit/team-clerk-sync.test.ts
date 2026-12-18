@@ -1,29 +1,39 @@
 /**
  * Unit — what the login's identity provider tells the team through its
- * webhook (`applyClerkUserEvent`, src/modules/team/clerk-sync.ts): a created
- * or updated login updates its person's name and e-mail and creates nothing;
- * a deleted login disables the person's memberships and deletes nothing; a
- * login with no person is ignored. The repository is injected; no log line
- * carries a name or an e-mail.
+ * webhook (`applyClerkUserEvent`, src/modules/team/clerk-sync.ts):
+ *
+ *  - a created or updated login updates its person's name and its verified
+ *    primary e-mail (not the first address, not an unverified one);
+ *  - a login with no person is linked to the person of its verified primary
+ *    e-mail (the linking function is injected); an unverified one links
+ *    nothing; a person is never created;
+ *  - a deleted login disables the person's memberships and deletes nothing;
+ *    the same account re-created links again, and what was disabled is not
+ *    activated (the linking function activates only invited memberships);
+ *  - no log line carries a name or an e-mail.
  */
 import type { FastifyBaseLogger } from "fastify";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   applyClerkUserEvent,
-  clerkUserEmail,
   clerkUserName,
+  clerkUserVerifiedEmail,
   type ClerkSyncDeps,
 } from "@/modules/team/clerk-sync.js";
+import type { LinkResult } from "@/modules/team/invitations.repository.js";
 
 const CLERK = "user_test_example";
 const NAME_FIRST = "Testfirst";
 const NAME_LAST = "Testlast";
 const EMAIL = "person@example.com";
+const OTHER_EMAIL = "secondary@example.com";
+const PERSON_ID = "00000000-0000-7000-8000-0000000000a1";
 
 const updatePerson = vi.fn<ClerkSyncDeps["updatePerson"]>();
 const disablePerson = vi.fn<ClerkSyncDeps["disablePerson"]>();
-const deps: ClerkSyncDeps = { updatePerson, disablePerson };
+const link = vi.fn<ClerkSyncDeps["link"]>();
+const deps: ClerkSyncDeps = { updatePerson, disablePerson, link };
 
 const lines: unknown[][] = [];
 const log = {
@@ -32,12 +42,35 @@ const log = {
   error: (...args: unknown[]) => lines.push(args),
 } as unknown as FastifyBaseLogger;
 
-function userData(over: Record<string, unknown> = {}): Record<string, unknown> {
+/** A Clerk user whose primary address is the second one, verified unless said. */
+function userData(
+  over: Record<string, unknown> = {},
+  primaryStatus = "verified",
+): Record<string, unknown> {
   return {
     id: CLERK,
     first_name: NAME_FIRST,
     last_name: NAME_LAST,
-    email_addresses: [{ email_address: EMAIL }],
+    primary_email_address_id: "idn_primary",
+    email_addresses: [
+      { id: "idn_other", email_address: OTHER_EMAIL, verification: { status: "verified" } },
+      { id: "idn_primary", email_address: EMAIL, verification: { status: primaryStatus } },
+    ],
+    ...over,
+  };
+}
+
+function linkResult(over: Partial<LinkResult> = {}): LinkResult {
+  return {
+    outcome: "linked",
+    person_id: PERSON_ID,
+    activated: [
+      {
+        membership_id: "00000000-0000-7000-8000-0000000000b1",
+        organization_id: "00000000-0000-7000-8000-0000000000c1",
+        invitation_id: null,
+      },
+    ],
     ...over,
   };
 }
@@ -48,17 +81,19 @@ function expectNoPersonalData(): void {
   expect(text).not.toContain(NAME_FIRST);
   expect(text).not.toContain(NAME_LAST);
   expect(text).not.toContain(EMAIL);
+  expect(text).not.toContain(OTHER_EMAIL);
 }
 
 beforeEach(() => {
   updatePerson.mockReset();
   disablePerson.mockReset();
+  link.mockReset();
   lines.length = 0;
 });
 
-describe("user.created and user.updated", () => {
+describe("user.created and user.updated, a login with a person", () => {
   for (const type of ["user.created", "user.updated"]) {
-    it(`${type} updates the person's name and e-mail by its login`, async () => {
+    it(`${type} updates the person's name and verified primary e-mail by its login`, async () => {
       updatePerson.mockResolvedValue("updated");
 
       const outcome = await applyClerkUserEvent({ type, data: userData() }, log, deps);
@@ -69,23 +104,23 @@ describe("user.created and user.updated", () => {
         name: `${NAME_FIRST} ${NAME_LAST}`,
         email: EMAIL,
       });
+      expect(link).not.toHaveBeenCalled();
       expect(disablePerson).not.toHaveBeenCalled();
     });
   }
 
-  it("a login with no person is ignored and logged with the event type only", async () => {
-    updatePerson.mockResolvedValue("no_person");
-
-    const outcome = await applyClerkUserEvent(
-      { type: "user.created", data: userData() },
+  it("an unverified primary e-mail is not written: the stored one stays", async () => {
+    updatePerson.mockResolvedValue("updated");
+    await applyClerkUserEvent(
+      { type: "user.updated", data: userData({}, "unverified") },
       log,
       deps,
     );
-
-    expect(outcome).toBe("no_person");
-    expect(lines).toHaveLength(1);
-    expect(lines[0]![0]).toEqual({ event_type: "user.created" });
-    expectNoPersonalData();
+    expect(updatePerson).toHaveBeenCalledWith({
+      clerkUserId: CLERK,
+      name: `${NAME_FIRST} ${NAME_LAST}`,
+      email: null,
+    });
   });
 
   it("an e-mail another person has is reported without the e-mail", async () => {
@@ -99,6 +134,7 @@ describe("user.created and user.updated", () => {
 
     expect(outcome).toBe("email_taken");
     expect(lines[0]![0]).toEqual({ event_type: "user.updated" });
+    expect(link).not.toHaveBeenCalled();
     expectNoPersonalData();
   });
 
@@ -116,6 +152,111 @@ describe("user.created and user.updated", () => {
   });
 });
 
+describe("user.created and user.updated, a login with no person", () => {
+  it("a verified primary e-mail links the login to the person of that e-mail", async () => {
+    updatePerson.mockResolvedValue("no_person");
+    link.mockResolvedValue(linkResult());
+
+    const outcome = await applyClerkUserEvent(
+      { type: "user.created", data: userData() },
+      log,
+      deps,
+    );
+
+    expect(outcome).toBe("linked");
+    expect(link).toHaveBeenCalledWith(CLERK, EMAIL);
+    expect(lines.at(-1)![0]).toEqual({
+      event_type: "user.created",
+      person_id: PERSON_ID,
+      memberships_activated: 1,
+    });
+    expectNoPersonalData();
+  });
+
+  it("an unverified primary e-mail links nothing", async () => {
+    updatePerson.mockResolvedValue("no_person");
+
+    const outcome = await applyClerkUserEvent(
+      { type: "user.created", data: userData({}, "unverified") },
+      log,
+      deps,
+    );
+
+    expect(outcome).toBe("not_verified");
+    expect(link).not.toHaveBeenCalled();
+    expectNoPersonalData();
+  });
+
+  it("a verified address that is not the primary one links nothing", async () => {
+    updatePerson.mockResolvedValue("no_person");
+    const outcome = await applyClerkUserEvent(
+      { type: "user.updated", data: userData({ primary_email_address_id: "idn_missing" }) },
+      log,
+      deps,
+    );
+    expect(outcome).toBe("not_verified");
+    expect(link).not.toHaveBeenCalled();
+  });
+
+  it("no person with the e-mail: ignored, and no person is created", async () => {
+    updatePerson.mockResolvedValue("no_person");
+    link.mockResolvedValue(linkResult({ outcome: "no_person", person_id: null, activated: [] }));
+
+    const outcome = await applyClerkUserEvent(
+      { type: "user.created", data: userData() },
+      log,
+      deps,
+    );
+
+    expect(outcome).toBe("no_person");
+    expect(lines.at(-1)![0]).toEqual({ event_type: "user.created" });
+    expectNoPersonalData();
+  });
+
+  it("the person of the e-mail has another login: not linked, logged by outcome only", async () => {
+    updatePerson.mockResolvedValue("no_person");
+    link.mockResolvedValue(linkResult({ outcome: "person_has_other_login", activated: [] }));
+
+    const outcome = await applyClerkUserEvent(
+      { type: "user.created", data: userData() },
+      log,
+      deps,
+    );
+
+    expect(outcome).toBe("not_linked");
+    expect(lines.at(-1)![0]).toEqual({
+      event_type: "user.created",
+      outcome: "person_has_other_login",
+    });
+    expectNoPersonalData();
+  });
+
+  it("a re-created account (deleted, then created with the same e-mail) links again", async () => {
+    disablePerson.mockResolvedValue({ person: true, disabled: 2 });
+    expect(
+      await applyClerkUserEvent({ type: "user.deleted", data: { id: CLERK } }, log, deps),
+    ).toBe("disabled");
+
+    // The new account has another login id; its person has no login now.
+    updatePerson.mockResolvedValue("no_person");
+    // The linking activates only invited memberships: the two disabled stay.
+    link.mockResolvedValue(linkResult({ activated: [] }));
+    const outcome = await applyClerkUserEvent(
+      { type: "user.created", data: userData({ id: "user_test_recreated" }) },
+      log,
+      deps,
+    );
+
+    expect(outcome).toBe("linked");
+    expect(link).toHaveBeenCalledWith("user_test_recreated", EMAIL);
+    expect(lines.at(-1)![0]).toEqual({
+      event_type: "user.created",
+      person_id: PERSON_ID,
+      memberships_activated: 0,
+    });
+  });
+});
+
 describe("user.deleted", () => {
   it("disables the person's memberships and deletes nothing", async () => {
     disablePerson.mockResolvedValue({ person: true, disabled: 2 });
@@ -129,6 +270,7 @@ describe("user.deleted", () => {
     expect(outcome).toBe("disabled");
     expect(disablePerson).toHaveBeenCalledWith(CLERK);
     expect(updatePerson).not.toHaveBeenCalled();
+    expect(link).not.toHaveBeenCalled();
     expect(lines[0]![0]).toEqual({ event_type: "user.deleted", memberships_disabled: 2 });
   });
 
@@ -147,6 +289,7 @@ describe("other events", () => {
     ).toBe("ignored_event");
     expect(updatePerson).not.toHaveBeenCalled();
     expect(disablePerson).not.toHaveBeenCalled();
+    expect(link).not.toHaveBeenCalled();
   });
 
   it("a user event without an id does nothing", async () => {
@@ -157,16 +300,28 @@ describe("other events", () => {
   });
 });
 
-describe("clerkUserName and clerkUserEmail", () => {
+describe("clerkUserName and clerkUserVerifiedEmail", () => {
   it("the name is the first and last names, trimmed, at most 200 characters", () => {
     expect(clerkUserName({ first_name: " Ana ", last_name: "" })).toBe("Ana");
     expect(clerkUserName({ first_name: "a".repeat(250) })).toHaveLength(200);
     expect(clerkUserName({})).toBeNull();
   });
 
-  it("the e-mail is the first address, trimmed, or null", () => {
-    expect(clerkUserEmail({ email_addresses: [{ email_address: ` ${EMAIL} ` }] })).toBe(EMAIL);
-    expect(clerkUserEmail({ email_addresses: [{ email_address: "  " }] })).toBeNull();
-    expect(clerkUserEmail({ email_addresses: "x" })).toBeNull();
+  it("the e-mail is the primary address, trimmed, when verified; null otherwise", () => {
+    const withPrimary = (address: string, status: string) => ({
+      id: CLERK,
+      primary_email_address_id: "idn_1",
+      email_addresses: [{ id: "idn_1", email_address: address, verification: { status } }],
+    });
+    expect(clerkUserVerifiedEmail(withPrimary(` ${EMAIL} `, "verified"))).toBe(EMAIL);
+    expect(clerkUserVerifiedEmail(withPrimary(EMAIL, "unverified"))).toBeNull();
+    expect(clerkUserVerifiedEmail(withPrimary("  ", "verified"))).toBeNull();
+    expect(clerkUserVerifiedEmail({ id: CLERK, email_addresses: "x" })).toBeNull();
+    expect(
+      clerkUserVerifiedEmail({
+        id: CLERK,
+        email_addresses: [{ id: "idn_1", email_address: EMAIL, verification: null }],
+      }),
+    ).toBeNull();
   });
 });

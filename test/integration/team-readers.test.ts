@@ -264,6 +264,16 @@ function webhook(type: string, data: Record<string, unknown>): Promise<LightMyRe
   });
 }
 
+/** A Clerk user's e-mail fields: one address, the primary one, verified. */
+function verifiedPrimary(address: string): Record<string, unknown> {
+  return {
+    primary_email_address_id: "idn_test_primary",
+    email_addresses: [
+      { id: "idn_test_primary", email_address: address, verification: { status: "verified" } },
+    ],
+  };
+}
+
 async function count(table: string): Promise<number> {
   const res = await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${table}`);
   return res.rows[0]!.n;
@@ -514,7 +524,7 @@ describe("the identity provider's webhook", () => {
       id: TEST_LOGIN_CLERK_USER,
       first_name: "New",
       last_name: "Name",
-      email_addresses: [{ email_address: "new@example.com" }],
+      ...verifiedPrimary("new@example.com"),
     });
     expect(res.statusCode, res.body).toBe(200);
 
@@ -529,7 +539,7 @@ describe("the identity provider's webhook", () => {
       id: "user_test_unknown",
       first_name: "Nobody",
       last_name: "Known",
-      email_addresses: [{ email_address: "nobody@example.com" }],
+      ...verifiedPrimary("nobody@example.com"),
     });
     expect(res.statusCode, res.body).toBe(200);
     expect(await count("people")).toBe(0);
@@ -551,7 +561,7 @@ describe("the identity provider's webhook", () => {
     const res = await webhook("user.updated", {
       id: TEST_LOGIN_CLERK_USER,
       first_name: "Renamed",
-      email_addresses: [{ email_address: "TAKEN@example.com" }],
+      ...verifiedPrimary("TAKEN@example.com"),
     });
     expect(res.statusCode, res.body).toBe(200);
     const { rows } = await pool.query(`SELECT name, email FROM people WHERE id = $1`, [a.personId]);

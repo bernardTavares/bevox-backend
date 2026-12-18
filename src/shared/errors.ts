@@ -33,6 +33,7 @@ export const ERROR_CODES = [
   "FAQ_EVALUATION_QUESTION_EXISTS",
   "FAQ_EVALUATION_QUESTION_LIMIT",
   "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
+  "TEAM_INVALID_STATE",
   "INTERNAL",
 ] as const;
 
@@ -65,6 +66,7 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   FAQ_EVALUATION_QUESTION_EXISTS: 409,
   FAQ_EVALUATION_QUESTION_LIMIT: 409,
   FAQ_EVALUATION_CONFIRMATION_REQUIRED: 409,
+  TEAM_INVALID_STATE: 409,
   INTERNAL: 500,
 };
 
@@ -240,6 +242,24 @@ export const errors = {
     }),
 
   /** The FAQ item's status does not allow this action. */
+  /**
+   * A membership is not in the state the team action needs: `already_member`
+   * (an invitation for a person who is already active or disabled there),
+   * `not_invited` (a resend or a cancel of a membership that is not
+   * `invited`), `no_email` (a resend for a person without an e-mail),
+   * `in_use` (a cancel of a membership a partner's person points at). Ids
+   * only in the details: never a name or an e-mail.
+   */
+  teamInvalidState: (
+    reason: "already_member" | "not_invited" | "no_email" | "in_use",
+    details: Record<string, unknown> = {},
+  ) =>
+    new AppError({
+      code: "TEAM_INVALID_STATE",
+      message: `The membership's state does not allow this (${reason})`,
+      details: { reason, ...details },
+    }),
+
   faqInvalidState: (itemId: string, action: string, status: string) =>
     new AppError({
       code: "FAQ_INVALID_STATE",

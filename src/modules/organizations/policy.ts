@@ -27,6 +27,8 @@ export interface CreateOrganizationInput {
   partnerId?: string;
   /** The partner's own identifier for it. Required when a partner creates. */
   externalId?: string;
+  /** A person to invite as its owner (the platform profile `owner`) once it is created. */
+  owner?: { name: string; email: string };
 }
 
 /** A creation's input once checked: every column the insert writes. */
@@ -40,6 +42,11 @@ export interface CheckedCreateOrganizationInput {
   locale: string;
   partnerId: string | null;
   externalId: string | null;
+}
+
+/** A creation's input once checked, with the owner to invite (null when none). */
+export interface CheckedCreation extends CheckedCreateOrganizationInput {
+  owner: { name: string; email: string } | null;
 }
 
 export type OrganizationStatusTarget = "active" | "suspended" | "disabled";
@@ -58,7 +65,7 @@ export const ORGANIZATION_STATUS_TARGETS: readonly OrganizationStatusTarget[] = 
 export function checkCreateOrganizationInput(
   input: CreateOrganizationInput,
   author: OrganizationAuthor,
-): CheckedCreateOrganizationInput {
+): CheckedCreation {
   const parsed = organizationCreateSchema.safeParse(input);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
@@ -88,6 +95,7 @@ export function checkCreateOrganizationInput(
     locale: v.locale,
     partnerId: v.partnerId ?? null,
     externalId: v.externalId ?? null,
+    owner: v.owner ?? null,
   };
 }
 

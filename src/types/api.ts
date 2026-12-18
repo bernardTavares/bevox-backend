@@ -3362,6 +3362,15 @@ export interface paths {
          * Webhook Clerk (verificação Svix)
          * @description Body raw verificado via assinatura Svix (`svix-id`,
          *     `svix-timestamp`, `svix-signature`). Assinatura inválida = rejeição.
+         *
+         *     A delivery is applied once: a repeated `svix-id` (Clerk retries with
+         *     the same one) answers 200 and does nothing, for 24 hours.
+         *     `user.created` and `user.updated` read the user's primary e-mail and
+         *     only when it is verified: the person of the login gets its name and
+         *     that e-mail; a login without a person is linked to the person of
+         *     that e-mail (one without a login), whose invited memberships become
+         *     active. `user.deleted` disables the person's memberships and clears
+         *     its login.
          */
         post: {
             parameters: {
@@ -14139,6 +14148,7 @@ export interface components {
                  * @example FAQ_EVALUATION_QUESTION_EXISTS
                  * @example FAQ_EVALUATION_QUESTION_LIMIT
                  * @example FAQ_EVALUATION_CONFIRMATION_REQUIRED
+                 * @example TEAM_INVALID_STATE
                  */
                 code: string;
                 message: string;
@@ -14871,9 +14881,29 @@ export interface components {
             pagination: components["schemas"]["StaffPagination"];
         };
         /**
+         * @description A person invited as the owner of the organization being created: the
+         *     person of this e-mail (ignoring case) is found or created, gets an
+         *     `invited` membership with the platform profile `owner`, and is sent
+         *     an invitation to sign up through the identity provider. The
+         *     membership becomes active when the person first comes in with a
+         *     login whose primary e-mail is verified and is this one. A repeated
+         *     creation (the same partner `external_id`) invites nobody. The answer
+         *     of the creation does not carry the owner.
+         */
+        OrganizationOwner: {
+            /** @description Trimmed. */
+            name: string;
+            /**
+             * Format: email
+             * @description Trimmed. Never echoed in an answer.
+             */
+            email: string;
+        };
+        /**
          * @description A new active organization. With `partner_id`, it belongs to that
          *     partner (staff is not limited by the partner's ceiling); an
          *     `external_id` needs a `partner_id` and makes the creation repeatable.
+         *     With `owner`, that person is invited as the owner.
          */
         StaffOrganizationCreateRequest: {
             /** @description Not blank. */
@@ -14893,6 +14923,7 @@ export interface components {
             partner_id?: string;
             /** @description Trimmed. Only with `partner_id`; unique among the partner's organizations. */
             external_id?: string;
+            owner?: components["schemas"]["OrganizationOwner"];
             /** @description Why. Trimmed; recorded in the organization's audit trail. */
             reason: string;
         };
@@ -15122,9 +15153,10 @@ export interface components {
         };
         /**
          * @description A new organization of the calling partner. Always the caller's: the
-         *     owner is not in the body. `external_id` is the partner's own
+         *     partner is not in the body. `external_id` is the partner's own
          *     identifier for it and makes the creation repeatable; it cannot change
-         *     afterwards.
+         *     afterwards. With `owner`, that person is invited as the owner of a new
+         *     organization (not on a repeat).
          */
         PartnerOrganizationCreateRequest: {
             /** @description Trimmed. Unique among the partner's organizations. */
@@ -15142,6 +15174,7 @@ export interface components {
             /** @description Not blank. The name when absent. */
             business_name?: string;
             legal_name?: string;
+            owner?: components["schemas"]["OrganizationOwner"];
         };
         /**
          * @description An organization as its partner reads it: with the partner's

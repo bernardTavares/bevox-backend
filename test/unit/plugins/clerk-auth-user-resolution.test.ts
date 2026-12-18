@@ -38,6 +38,18 @@ vi.mock("@/modules/team/repository.js", () => ({
     findMembershipMock(organizationId, clerkUserId),
 }));
 
+const { linkMock, acceptMock } = vi.hoisted(() => ({
+  linkMock: vi.fn<(clerkUserId: string) => Promise<string>>(),
+  acceptMock:
+    vi.fn<(organizationId: string, membershipId: string, personId: string) => Promise<boolean>>(),
+}));
+
+vi.mock("@/modules/team/login-link.js", () => ({
+  linkLoginAtFirstUse: (clerkUserId: string) => linkMock(clerkUserId),
+  acceptInvitationAtLogin: (organizationId: string, membershipId: string, personId: string) =>
+    acceptMock(organizationId, membershipId, personId),
+}));
+
 const ORG = "00000000-0000-7000-8000-000000000abc";
 const OTHER_ORG = "00000000-0000-7000-8000-000000000abd";
 // The membership's id: the login's author id in the organization.
@@ -64,6 +76,10 @@ let app: FastifyInstance | null = null;
 beforeEach(() => {
   findMembershipMock.mockReset();
   findMembershipMock.mockResolvedValue(membership());
+  linkMock.mockReset();
+  linkMock.mockResolvedValue("not_configured");
+  acceptMock.mockReset();
+  acceptMock.mockResolvedValue(false);
   vi.stubEnv("TEST_AUTH_BYPASS_ENABLED", "true");
 });
 
@@ -145,6 +161,61 @@ describe("clerk-auth: the login's membership in the path's organization", () => 
       expect(errorOf(res).details).toBeUndefined();
     });
   }
+
+  it("no membership: linking at first use is tried once, and nothing linked is refused", async () => {
+    findMembershipMock.mockResolvedValue(null);
+    linkMock.mockResolvedValue("not_verified");
+    await build();
+    const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_new_login" });
+    expect(res.statusCode).toBe(403);
+    expect(errorOf(res).message).toBe(REFUSAL);
+    expect(linkMock).toHaveBeenCalledExactlyOnceWith("test_new_login");
+    expect(findMembershipMock).toHaveBeenCalledOnce();
+  });
+
+  it("no membership: a login linked at first use is read again and let in", async () => {
+    findMembershipMock.mockResolvedValueOnce(null).mockResolvedValueOnce(membership());
+    linkMock.mockResolvedValue("linked");
+    await build();
+    const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_new_login" });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(findMembershipMock).toHaveBeenCalledTimes(2);
+    expect((res.json() as { user: { id: string } }).user.id).toBe(MEMBERSHIP_ID);
+  });
+
+  it("a membership there skips the linking", async () => {
+    await build();
+    await get(pathUrl(ORG), { "x-test-clerk-user": "test_clerk_user" });
+    findMembershipMock.mockResolvedValue(membership({ status: "disabled" }));
+    await get(pathUrl(ORG), { "x-test-clerk-user": "test_clerk_user" });
+    expect(linkMock).not.toHaveBeenCalled();
+    expect(acceptMock).not.toHaveBeenCalled();
+  });
+
+  it("an invited membership whose invitation is accepted by coming in is let in, active", async () => {
+    findMembershipMock.mockResolvedValue(membership({ status: "invited" }));
+    acceptMock.mockResolvedValue(true);
+    await build();
+    const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_clerk_user" });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(acceptMock).toHaveBeenCalledExactlyOnceWith(
+      ORG,
+      MEMBERSHIP_ID,
+      "00000000-0000-7000-8000-000000000aaa",
+    );
+    expect((res.json() as { access: { status: string } }).access.status).toBe("active");
+  });
+
+  it("an invited membership of another organization is not accepted here", async () => {
+    findMembershipMock.mockResolvedValue(
+      membership({ status: "invited", organization_id: OTHER_ORG }),
+    );
+    acceptMock.mockResolvedValue(true);
+    await build();
+    const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_clerk_user" });
+    expect(res.statusCode).toBe(403);
+    expect(acceptMock).not.toHaveBeenCalled();
+  });
 
   it("the path wins over a different claim, and the membership there decides", async () => {
     findMembershipMock.mockImplementation(async (organizationId) =>

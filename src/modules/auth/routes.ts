@@ -7,8 +7,10 @@
  *  - GET  /api/v1/staff/me                             (profile of the token's account)
  *  - POST /api/v1/staff/impersonation/:organization_id/start
  *  - POST /api/v1/staff/impersonation/:organization_id/end
- *  - POST /api/v1/webhooks/clerk                       (svix-verified; updates or
- *                                                        disables a person of the team)
+ *  - POST /api/v1/webhooks/clerk                       (svix-verified, de-duplicated
+ *                                                        by `svix-id`; updates, links
+ *                                                        or disables a person of the
+ *                                                        team)
  *
  * Validação Zod em TODA entrada. Cripto 100% reusada de
  * `@/plugins/staff-auth.js` (helpers exportados). Tenant = organization_id
@@ -25,6 +27,7 @@ import { Webhook } from "svix";
 import type { FastifyInstance, FastifyPluginAsync, FastifyRequest } from "fastify";
 
 import { env } from "@/config/env.js";
+import { getRedis } from "@/lib/redis.js";
 import { applyClerkUserEvent } from "@/modules/team/clerk-sync.js";
 import { errors } from "@/shared/errors.js";
 
@@ -45,6 +48,10 @@ import {
   refreshStaffSession,
   startImpersonation,
 } from "./service.js";
+
+/** A webhook delivery's `svix-id` is remembered this long (Redis `SET NX`). */
+const CLERK_WEBHOOK_DEDUPE_SECONDS = 24 * 60 * 60;
+const CLERK_WEBHOOK_DEDUPE_PREFIX = "clerk:webhook:svix:";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -178,9 +185,28 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
     }
 
     const event = clerkWebhookEventSchema.parse(verified);
-    // Updates or disables the person of the login; creates nothing
+
+    // Clerk delivers at least once, with the same `svix-id` on every retry: a
+    // delivery already taken answers 200 and does nothing. The key is taken
+    // only after the signature check, and given back when the event fails,
+    // so that Clerk's retry is applied.
+    const dedupeKey = `${CLERK_WEBHOOK_DEDUPE_PREFIX}${headers["svix-id"]}`;
+    const first = await getRedis().set(dedupeKey, "1", "EX", CLERK_WEBHOOK_DEDUPE_SECONDS, "NX");
+    if (first === null) {
+      req.log.info({ event_type: event.type }, "clerk webhook: repeated delivery dropped");
+      return reply.status(200).send({ ok: true });
+    }
+
+    // Updates, links or disables the person of the login; creates no person
     // (`src/modules/team/clerk-sync.ts`).
-    await applyClerkUserEvent(event, req.log);
+    try {
+      await applyClerkUserEvent(event, req.log);
+    } catch (err) {
+      await getRedis()
+        .del(dedupeKey)
+        .catch(() => undefined);
+      throw err;
+    }
 
     return reply.status(200).send({ ok: true });
   });

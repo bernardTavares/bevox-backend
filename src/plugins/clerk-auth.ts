@@ -26,8 +26,16 @@
  * organization, no membership, one of another organization, `invited` or
  * `disabled`: the same 403 (`errors.noActiveAccess("login")`, the one the
  * role guard gives), never saying which. A failed read is a server error,
- * never a pass and never a 403. One read per request; what it read is kept
- * as `req.loginAccess` for the role guard.
+ * never a pass and never a 403. One read per request for an active member;
+ * what it read is kept as `req.loginAccess` for the role guard.
+ *
+ * Before refusing, two things can give the login its membership
+ * (`src/modules/team/login-link.ts`): a login with no person yet is linked
+ * to the person of its verified primary e-mail at Clerk, which activates that
+ * person's invited memberships (then the membership is read again); and a
+ * login whose own membership here is `invited` with an open invitation
+ * accepts it by coming in. An `invited` membership without an open
+ * invitation, and a `disabled` one, are refused as before.
  *
  * `req.user` is then that membership, `{ id, organization_id, role, email,
  * name }`: `id` is the membership's id, the login's author id in that
@@ -50,6 +58,7 @@ import type {
 } from "fastify";
 
 import { env } from "@/config/env.js";
+import { acceptInvitationAtLogin, linkLoginAtFirstUse } from "@/modules/team/login-link.js";
 import { findMembershipByClerkUser } from "@/modules/team/repository.js";
 import { errors } from "@/shared/errors.js";
 
@@ -172,7 +181,26 @@ async function admitToOrganization(req: FastifyRequest, auth: ClerkAuth): Promis
   }
   // A failed read throws here and goes through untouched: a server error,
   // never a pass and never a 403.
-  const membership = await findMembershipByClerkUser(organizationId, auth.clerk_user_id);
+  let membership = await findMembershipByClerkUser(organizationId, auth.clerk_user_id);
+  // No membership: maybe the login has no person yet. Linking by the login's
+  // verified e-mail at Clerk (team/login-link.ts) may give it one, with its
+  // invited memberships active; then the membership is read again.
+  if (!membership) {
+    const outcome = await linkLoginAtFirstUse(auth.clerk_user_id, req.log);
+    if (outcome === "linked") {
+      membership = await findMembershipByClerkUser(organizationId, auth.clerk_user_id);
+    }
+  }
+  // The login's own person invited here, with an open invitation: coming in
+  // accepts it.
+  if (
+    membership &&
+    membership.organization_id === organizationId &&
+    membership.status === "invited" &&
+    (await acceptInvitationAtLogin(organizationId, membership.membership_id, membership.person_id))
+  ) {
+    membership = { ...membership, status: "active" };
+  }
   if (
     !membership ||
     membership.organization_id !== organizationId ||
