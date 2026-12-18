@@ -79,22 +79,25 @@ fastify.post('/customers', {
 | Rota | Quem chama | Credencial | Resposta |
 |---|---|---|---|
 | `POST /api/v1/partner/embed-grants` | servidor do parceiro | chave do parceiro (`requirePartner()`, esquema `partnerKey`) | 201 `{ code, expires_at }` |
-| `POST /api/v1/embed/grants/redeem` | servidor de embutido da plataforma, nunca um parceiro nem o navegador | segredo de serviço (`requireEmbedService()`, esquema `embedService`) | 200 `{ access_token, expires_at, organization, person, partner, modules }` |
+| `POST /api/v1/embed/grants/redeem` | servidor de embutido da plataforma, nunca um parceiro nem o navegador | segredo de serviço (`requireEmbedService()`, esquema `embedService`) | 200 `{ access_token, expires_at, organization, person, partner, modules, hidden }` |
 | `GET /api/v1/embed/partners/{public_id}/origins` | servidor de embutido da plataforma | segredo de serviço | 200 `{ origins }` |
 
 - Ordem dos guardas da rota do parceiro, sem trocar: recurso ligado (`embedEnabled()`, senão 501); limite por endereço de rede (`PARTNER_IP_RATE_LIMIT_PER_MINUTE`, 300 por minuto), antes da chave, para frear quem tenta adivinhar; a chave; limite por credencial (`PARTNER_RATE_LIMIT_PER_MINUTE`). Depois o corpo (400) e a organização (404). Nas rotas de serviço: recurso ligado (501), depois o segredo (401).
 - Recusas que não dizem o motivo, de propósito. Não acrescentar detalhe a elas, nem em `details`, nem em log:
   - chave ausente, malformada, desconhecida, revogada ou de parceiro desligado: o mesmo 401 com a mesma mensagem (`PARTNER_AUTH_REFUSAL`). Prefixo desconhecido ainda compara um hash, para custar o mesmo tempo;
   - segredo de serviço ausente, errado ou não configurado: o mesmo 401 (`EMBED_SERVICE_REFUSAL`);
-  - organização que não existe, é de outro parceiro ou está desligada (`disabled`): o mesmo 404. Suspensa (`suspended`) é aceita: as pessoas continuam trabalhando;
-  - troca: código desconhecido, vencido ou já usado, origem que não cabe no modo de entrega, parceiro desligado, organização que deixou de ser do parceiro ou está desligada: o mesmo 400 `EMBED_GRANT_INVALID`, sem `details`. Um código recusado depois de reivindicado fica gasto;
+  - organização que não existe, é de outro parceiro ou está desligada (`disabled`), e pessoa cujo vínculo ali está `disabled`: o mesmo 404, sem nada gravado. Suspensa (`suspended`) é aceita: as pessoas continuam trabalhando. Vínculo `invited` não é recusa: vira `active`, mudado pelo parceiro (o convite foi aceito, evento `team.invitation_accepted`). Módulo pedido que o catálogo não conhece é tirado, não recusado;
+  - troca: código desconhecido, vencido ou já usado, origem que não cabe no modo de entrega, parceiro desligado, organização que deixou de ser do parceiro ou está desligada, vínculo da pessoa ausente ou não `active`: o mesmo 400 `EMBED_GRANT_INVALID`, sem `details`. Um código recusado depois de reivindicado fica gasto;
   - origens de um parceiro desconhecido, fora do formato ou desligado: lista vazia, nunca 404;
   - token de acesso vencido, adulterado ou malformado: o mesmo 401 (`EMBED_ACCESS_REFUSAL`).
+- A troca assina o acesso efetivo da pessoa: o vínculo guardado (perfil e ajustes) cruzado com o papel pedido por último (`partner_people.role`) e os módulos do pedido de acesso (`effectiveAccess` com `partnerRequest`). O token e a resposta levam esse papel (`person.role`), esses módulos e `hidden`, a lista plana das partes escondidas desses módulos (`faq.import`, ...). `hidden` é obrigatório em `EmbedAccess`; um token assinado sem ele continua lido. Baixar o acesso vale no pedido seguinte (o guarda de papel cruza de novo); subir vale na próxima entrada embutida.
 - A chave só aparece na linha de comando que a emite, o código só na resposta do pedido, o token só na resposta da troca. Nenhum log leva nenhum deles, nem o prefixo da chave.
 
 ## Ator de organização (`requireOrganizationActor()`)
 
 - Aceita três tipos de autor e preenche `req.orgActor`: o login da Bevox (`bevox_user`), o token de acesso embutido (`partner_person`) e a chave do parceiro (`partner`). Vem antes de `requireOrganizationScope()`, que lê a organização de `req.orgActor` primeiro.
+- **O login** passa pelo miolo de `requireClerkAuth()` (`authenticateClerkLogin`): a organização é a do caminho (`:organization_id`), nunca a `organization_id` do token, que é opcional e, quando difere do caminho, não é recusa. O login só passa com vínculo `active` nessa organização; sem vínculo, de outra organização, `invited` ou `disabled` é o mesmo 403 (`errors.noActiveAccess`), sem dizer qual, e a leitura que falha é erro de servidor. `req.user` é esse vínculo e `actor_id` é o id dele, nunca nulo. Nas cinco rotas sem organização no caminho (`GET /api/v1/customers/:id/profile`, `GET` e `POST …/customers/:id/facts`, `GET …/customers/:id/export`, `GET /api/v1/realtime`) a organização é a `organization_id` do token, com o mesmo vínculo conferido; sem ela, 403. Antes de recusar, o login sem pessoa pode ser ligado pelo e-mail verificado no Clerk, e o vínculo `invited` com convite aberto vira `active` (`CLAUDE.md` §16). Vale igual em `requireClerkAuth()`: toda rota de organização confere o vínculo do login.
+- **A pessoa de um parceiro:** o guarda lê, em toda rota, a linha de `partner_people` do sujeito do token e o vínculo dela; sem linha, sem vínculo ou vínculo não `active` é o mesmo 403 do guarda de papel, mesmo nas rotas sem ele (os dados da organização, o tempo real). O que leu fica no pedido (`req.partnerPersonAccess`) para o guarda de papel.
 - **A chave do parceiro** é reconhecida pelo prefixo do valor (um JWT nunca começa assim), conferida pelo mesmo miolo de `requirePartner()` (`authenticatePartner`), e passa pelo limite por credencial. A organização do caminho tem de ser do parceiro: senão 404, a mesma resposta para alheia, sem parceiro, `deleted` e inexistente. Numa rota sem `:organization_id` a chave é recusada com 401. O autor `partner` não tem papel de organização.
 - **Entra rota por rota.** Hoje: os dados da organização (`GET` e `PATCH /api/v1/organizations/:organization_id`), os ajustes (`GET` e `PATCH …/settings`), o onboarding (`GET …/onboarding`, `POST …/onboarding/advance`) e `GET /api/v1/realtime`. Nas rotas de escrita e nas de ajustes e onboarding entram o login e a chave; a pessoa embutida fica só com a leitura dos dados e com o tempo real (403 no resto). Toda outra rota de organização continua com `requireClerkAuth()`, porque várias leem o id de login de quem chama para registrar quem agiu.
 - As escritas passam o autor ao serviço (`authorOf(req)`), que grava a trilha de auditoria. A resposta dos dados da organização não leva `partner_id`, `external_id` nem os campos de quem mudou o estado (`toOrganizationView`).
@@ -103,7 +106,8 @@ fastify.post('/customers', {
 
 ## Organizações do parceiro (`/api/v1/partner/organizations`)
 
-- Rotas em `src/modules/partners/organizations.routes.ts`; corpos e respostas em `organizations.schemas.ts` (corpo estrito), declarados no OpenAPI (`PartnerOrganization*`, `OrganizationStatusChangeRequest`). Não dependem do embutido estar ligado.
+- Rotas em `src/modules/partners/organizations.routes.ts`; corpos e respostas em `organizations.schemas.ts` (corpo estrito), declarados no OpenAPI (`PartnerOrganization*`, `OrganizationStatusChangeRequest`, `OrganizationOwner`). Não dependem do embutido estar ligado.
+- A criação aceita o dono opcional, `owner` (`name`, `email`, estrito): a pessoa é convidada com o perfil da plataforma `owner` (vínculo `invited`, convite pelo Clerk depois do commit; `CLAUDE.md` §14 e §16). O pedido repetido (o mesmo `external_id`, `created: false`) não convida ninguém. A resposta não leva o dono nem o estado do convite.
 
 | Rota | Resposta |
 |---|---|
@@ -119,6 +123,7 @@ fastify.post('/customers', {
 ## Staff: organizações e parceiros (`/api/v1/staff/organizations`, `/api/v1/staff/partners`)
 
 - Rotas em `src/modules/organizations/staff.routes.ts` e `src/modules/partners/staff.routes.ts`. Toda escrita leva `{ reason }` no corpo e monta o autor a partir do token (`req.staff`), nunca do corpo.
+- `POST /api/v1/staff/organizations` aceita o dono opcional, `owner` (`name`, `email`, estrito, `OrganizationOwner` no OpenAPI): convidado com o perfil da plataforma `owner`, como na porta do parceiro e em `pnpm organizations create --owner-name --owner-email`. Só numa criação; a resposta não muda.
 - Papéis: os três leem; `bevox_support` suspende e reativa organização (reativar só a partir de suspensa: quem decide é o serviço, 403 `ORGANIZATION_STATUS_FORBIDDEN`); todo o resto é de `bevox_admin`.
 - `POST /api/v1/staff/partners/:partner_id/credentials` é a única resposta do backend que leva uma chave: uma vez, com `cache-control: no-store`. Nenhuma outra rota, linha de tabela, registro de histórico ou log a leva; só o prefixo.
 - Credencial e endereço são indicados pelo id e conferidos contra o parceiro do caminho: de outro parceiro é 404.
@@ -138,12 +143,12 @@ fastify.post('/customers', {
 - `app.requireOrganizationRole({ minimum, module })` (`src/plugins/organization-role.ts`) vem depois de `requireOrganizationActor()` e de `requireOrganizationScope()`, e antes de `requireIdempotency()`. Preenche `req.orgRole`.
 - De onde vem o papel de cada autor:
   - chave do parceiro: passa em todo mínimo (`req.orgRole = "partner"`);
-  - pessoa de um parceiro: a linha de `partner_people` do sujeito do token (do parceiro e da organização do token) e o vínculo dela (`memberships`, com o perfil de acesso e os ajustes), lidos a cada pedido, numa leitura só. Sem linha, sem vínculo ou vínculo não `active`: 403, a mesma recusa do login. Senão, o acesso é o efetivo do vínculo cruzado com o que o token pede (`effectiveAccess` com `partnerRequest`, `src/modules/team/access.ts`): o papel é o menor dos dois e os módulos são os que os dois têm, então o parceiro só consegue pedir menos do que está guardado. O módulo da rota tem de estar nesse acesso (senão 403, com `details.module`, mesmo que o token o peça); depois o papel tem de alcançar o mínimo;
-  - login da Bevox: o vínculo do login (a pessoa cujo `clerk_user_id` é o do login) na organização do pedido, lido a cada pedido: o papel efetivo guardado e o estado. O papel do token de login não é o da organização e não é usado. Sem vínculo, de outra organização ou não `active`: 403.
+  - pessoa de um parceiro: a linha de `partner_people` do sujeito do token (do parceiro e da organização do token) e o vínculo dela (`memberships`, com o perfil de acesso e os ajustes), lidos a cada pedido, numa leitura só (a do guarda do ator, `req.partnerPersonAccess`, reusada quando é da organização do ator). Sem linha, sem vínculo ou vínculo não `active`: 403, a mesma recusa do login. Senão, o acesso é o efetivo do vínculo cruzado com o que o token pede (`effectiveAccess` com `partnerRequest`, `src/modules/team/access.ts`): o papel é o menor dos dois e os módulos são os que os dois têm, então o parceiro só consegue pedir menos do que está guardado. O módulo da rota tem de estar nesse acesso (senão 403, com `details.module`, mesmo que o token o peça); depois o papel tem de alcançar o mínimo;
+  - login da Bevox: o vínculo do login (a pessoa cujo `clerk_user_id` é o do login) na organização do caminho, lido a cada pedido pelo guarda do login (`req.loginAccess`, reusado aqui quando é da organização do ator): o papel efetivo guardado e o estado. O papel do token de login não é o da organização e não é usado. Sem vínculo, de outra organização ou não `active`: 403 (o guarda do login já recusa antes).
 - Abaixo do mínimo: 403 `FORBIDDEN`, com `details.required_role`.
 - Sem cache: mudar o papel, os ajustes ou o estado de um vínculo vale no pedido seguinte. Leitura que falha não é recusa: o erro passa como está (erro de servidor, nunca permissão).
 - A ordem é `professional_viewer < operator < admin < owner` (`roleAtLeast`, em `src/shared/organization-roles.ts`, que o guarda reexporta). Não escrever outra ordenação de papéis.
-- Só as rotas da FAQ usam o guarda. As rotas antigas não conferem papel.
+- Só as rotas da FAQ usam o guarda. As rotas antigas não conferem papel, mas toda rota de organização confere o vínculo `active` do login e da pessoa de um parceiro (seção "Ator de organização"): sem ele, o mesmo 403, com ou sem este guarda.
 
 ## FAQ (`/api/v1/organizations/:organization_id/faq`, `/api/v1/staff/organizations/:organization_id/faq`)
 
