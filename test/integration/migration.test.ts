@@ -22,6 +22,8 @@ import pg from "pg";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
+
 // PG16 + pg_uuidv7 empacotado (gen_uuid_v7()). uuid-ossp e pg_trgm vêm do
 // contrib padrão do Postgres, presentes nesta imagem.
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
@@ -32,7 +34,10 @@ const PG_PASSWORD = "bevox_test_password";
 const EXPECTED_TABLES = [
   "organizations",
   "organization_settings",
-  "users",
+  // `users` was dropped by migration 0039: its people are in these three.
+  "people",
+  "access_profiles",
+  "memberships",
   "professionals",
   "services",
   "professional_services",
@@ -5714,6 +5719,1198 @@ describe("0035 FAQ starter sets: the sets of the platform, their items and their
     } finally {
       rmSync(before, { recursive: true, force: true });
       await starterPool.end();
+    }
+  });
+});
+
+describe("0036 team: people, access profiles and memberships", () => {
+  const TEAM_TAG = "0036_team_people_memberships";
+  const TEAM_DB = "bevox_team_people_memberships_test";
+  const CHECK_VIOLATION = "23514";
+  const NOT_NULL_VIOLATION = "23502";
+  const FOREIGN_KEY_VIOLATION = "23503";
+  const UNIQUE_VIOLATION = "23505";
+  const INVALID_TEXT = "22P02";
+  const TIMESTAMP = "timestamp with time zone";
+  const UNKNOWN = "01890a5d-ac96-774b-bcce-b302099a0fff";
+
+  type Column = { type: string; nullable: boolean; fallback: string | null };
+  const nullable = (type: string): Column => ({ type, nullable: true, fallback: null });
+  const required = (type: string, fallback: string | null = null): Column => ({
+    type,
+    nullable: false,
+    fallback,
+  });
+
+  /** The columns of a table; an enum column shows the name of its type. */
+  async function columnsOf(table: string): Promise<Record<string, Column>> {
+    const { rows } = await pool.query<{
+      column_name: string;
+      type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT column_name,
+              CASE WHEN data_type = 'USER-DEFINED' THEN udt_name ELSE data_type END AS type,
+              is_nullable, column_default
+         FROM information_schema.columns
+        WHERE table_name = $1`,
+      [table],
+    );
+    return Object.fromEntries(
+      rows.map((r) => [
+        r.column_name,
+        { type: r.type, nullable: r.is_nullable === "YES", fallback: r.column_default },
+      ]),
+    );
+  }
+
+  async function foreignKeysOf(table: string) {
+    const { rows } = await pool.query<{ column: string; target: string; on_delete: string }>(
+      `SELECT kcu.column_name AS column, ccu.table_name AS target, rc.delete_rule AS on_delete
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name
+         JOIN information_schema.constraint_column_usage ccu
+           ON ccu.constraint_name = tc.constraint_name
+         JOIN information_schema.referential_constraints rc
+           ON rc.constraint_name = tc.constraint_name
+        WHERE tc.table_name = $1 AND tc.constraint_type = 'FOREIGN KEY'
+        ORDER BY kcu.column_name`,
+      [table],
+    );
+    return rows;
+  }
+
+  async function indexDef(name: string) {
+    const { rows } = await pool.query<{ indexdef: string; indisunique: boolean }>(
+      `SELECT i.indexdef, x.indisunique
+         FROM pg_indexes i
+         JOIN pg_class c ON c.relname = i.indexname
+         JOIN pg_index x ON x.indexrelid = c.oid
+        WHERE i.indexname = $1`,
+      [name],
+    );
+    expect(rows, `index ${name}`).toHaveLength(1);
+    return rows[0]!;
+  }
+
+  async function indexNamesOf(table: string): Promise<string[]> {
+    const { rows } = await pool.query<{ indexname: string }>(
+      `SELECT indexname FROM pg_indexes WHERE tablename = $1`,
+      [table],
+    );
+    return rows.map((r) => r.indexname).sort();
+  }
+
+  async function checksOf(table: string): Promise<string[]> {
+    const { rows } = await pool.query<{ conname: string }>(
+      `SELECT c.conname
+         FROM pg_constraint c
+         JOIN pg_class t ON t.oid = c.conrelid
+        WHERE t.relname = $1 AND c.contype = 'c'`,
+      [table],
+    );
+    return rows.map((r) => r.conname).sort();
+  }
+
+  let sequence = 0;
+  /** A value no other row of this block has. */
+  function unique(prefix: string): string {
+    sequence += 1;
+    return `${prefix}-${sequence}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  async function newOrganization(): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+       VALUES (uuid_generate_v7(),'Org Team','Org Team','clinic','America/Sao_Paulo','BRL','pt-BR')
+       RETURNING id`,
+    );
+    return rows[0]!.id;
+  }
+
+  async function newPartner(): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO partners (id, public_id, name)
+       VALUES (uuid_generate_v7(), 'ptn_' || substr(md5(random()::text), 1, 20), 'Test Partner')
+       RETURNING id`,
+    );
+    return rows[0]!.id;
+  }
+
+  interface PersonFields {
+    name?: string | null;
+    email?: string | null;
+    phone?: string | null;
+    clerkUserId?: string | null;
+  }
+
+  /** An invented person; a field set to null is left null on purpose. */
+  async function newPerson(fields: PersonFields = {}): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO people (id, name, email, phone, clerk_user_id)
+       VALUES (uuid_generate_v7(), $1, $2, $3, $4)
+       RETURNING id`,
+      [
+        fields.name === undefined ? "Ana Example" : fields.name,
+        fields.email ?? null,
+        fields.phone ?? null,
+        fields.clerkUserId ?? null,
+      ],
+    );
+    return rows[0]!.id;
+  }
+
+  interface ProfileFields {
+    organizationId?: string | null;
+    key?: string | null;
+    name?: string | null;
+    role?: string | null;
+    modules?: unknown;
+    revision?: number | null;
+  }
+
+  /**
+   * An access profile: by default one of the platform, with a key of its
+   * own. A field set to null is left null on purpose.
+   */
+  async function newProfile(fields: ProfileFields = {}): Promise<string> {
+    const organizationId = fields.organizationId ?? null;
+    const key =
+      fields.key !== undefined ? fields.key : organizationId === null ? unique("profile") : null;
+    const modules = fields.modules === undefined ? [] : fields.modules;
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO access_profiles (id, organization_id, key, name, role, modules, revision)
+       VALUES (uuid_generate_v7(), $1, $2, $3, $4::user_role, $5::jsonb, COALESCE($6, 1))
+       RETURNING id`,
+      [
+        organizationId,
+        key,
+        fields.name === undefined ? "Front desk" : fields.name,
+        fields.role === undefined ? "operator" : fields.role,
+        modules === null ? null : JSON.stringify(modules),
+        fields.revision ?? null,
+      ],
+    );
+    return rows[0]!.id;
+  }
+
+  interface MembershipFields {
+    id?: string | null;
+    personId?: string;
+    organizationId?: string;
+    profileId?: string;
+    adjustments?: unknown;
+    role?: string | null;
+    businessFunction?: string | null;
+    status?: string;
+    statusChangedByType?: string | null;
+  }
+
+  /**
+   * A membership, with a new person, organization and platform profile
+   * unless given. The id is given by the caller: the table generates none.
+   */
+  async function newMembership(fields: MembershipFields = {}): Promise<{
+    id: string;
+    personId: string;
+    organizationId: string;
+    profileId: string;
+  }> {
+    const personId = fields.personId ?? (await newPerson());
+    const organizationId = fields.organizationId ?? (await newOrganization());
+    const profileId = fields.profileId ?? (await newProfile());
+    const columns = ["id", "person_id", "organization_id", "profile_id", "role"];
+    const values: unknown[] = [
+      fields.id === undefined
+        ? (await pool.query<{ id: string }>(`SELECT uuid_generate_v7() AS id`)).rows[0]!.id
+        : fields.id,
+      personId,
+      organizationId,
+      profileId,
+      fields.role === undefined ? "operator" : fields.role,
+    ];
+    if (fields.adjustments !== undefined) {
+      columns.push("adjustments");
+      // null is a SQL null, not the JSON value null.
+      values.push(fields.adjustments === null ? null : JSON.stringify(fields.adjustments));
+    }
+    if (fields.businessFunction !== undefined) {
+      columns.push("business_function");
+      values.push(fields.businessFunction);
+    }
+    if (fields.status !== undefined) {
+      columns.push("status");
+      values.push(fields.status);
+    }
+    if (fields.statusChangedByType !== undefined) {
+      columns.push("status_changed_by_type");
+      values.push(fields.statusChangedByType);
+    }
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO memberships (${columns.join(", ")})
+       VALUES (${values.map((_, i) => `$${i + 1}`).join(", ")})
+       RETURNING id`,
+      values,
+    );
+    return { id: rows[0]!.id, personId, organizationId, profileId };
+  }
+
+  it("creates the three tables", async () => {
+    const { rows } = await pool.query<{ table_name: string }>(
+      `SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public'
+          AND table_name IN ('people', 'access_profiles', 'memberships')
+        ORDER BY table_name`,
+    );
+    expect(rows.map((r) => r.table_name)).toEqual(["access_profiles", "memberships", "people"]);
+  });
+
+  // ----- people -----
+
+  it("people has its columns, and no organization", async () => {
+    expect(await columnsOf("people")).toEqual({
+      id: required("uuid"),
+      name: required("text"),
+      email: nullable("text"),
+      phone: nullable("text"),
+      clerk_user_id: nullable("text"),
+      created_at: required(TIMESTAMP, "now()"),
+      updated_at: required(TIMESTAMP, "now()"),
+    });
+    expect(await foreignKeysOf("people")).toEqual([]);
+  });
+
+  it("a person needs a name of 1 to 200 characters", async () => {
+    expect(await checksOf("people")).toEqual(["people_name_check"]);
+    await expect(newPerson({ name: null })).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+    for (const name of ["", "n".repeat(201)]) {
+      await expect(newPerson({ name }), `${name.length} characters`).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "people_name_check",
+      });
+    }
+    await newPerson({ name: "n".repeat(200) });
+    await newPerson({ name: "N" });
+  });
+
+  it("one person per e-mail on the platform, ignoring case; people without one are free", async () => {
+    const email = `${unique("ana")}@example.com`;
+    await newPerson({ email });
+    await expect(newPerson({ email: email.toUpperCase() })).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+      constraint: "people_email_uniq",
+    });
+    await expect(newPerson({ email })).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+      constraint: "people_email_uniq",
+    });
+    await newPerson({ email: `other.${email}` });
+    await newPerson({ email: null });
+    await newPerson({ email: null });
+  });
+
+  it("one person per login; people without one are free", async () => {
+    const login = unique("user_login");
+    await newPerson({ clerkUserId: login });
+    await expect(newPerson({ clerkUserId: login })).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+      constraint: "people_clerk_user_id_uniq",
+    });
+    // Unlike the e-mail, the login's id is compared as it is.
+    await newPerson({ clerkUserId: login.toUpperCase() });
+    await newPerson({ clerkUserId: null });
+    await newPerson({ clerkUserId: null });
+  });
+
+  it("people has the two partial unique indexes, the e-mail on lower(email)", async () => {
+    const email = await indexDef("people_email_uniq");
+    expect(email.indisunique).toBe(true);
+    expect(email.indexdef).toMatch(/\(lower\(email\)\) WHERE \(email IS NOT NULL\)/);
+    const login = await indexDef("people_clerk_user_id_uniq");
+    expect(login.indisunique).toBe(true);
+    expect(login.indexdef).toMatch(/\(clerk_user_id\) WHERE \(clerk_user_id IS NOT NULL\)/);
+    expect(await indexNamesOf("people")).toEqual([
+      "people_clerk_user_id_uniq",
+      "people_email_uniq",
+      "people_pkey",
+    ]);
+  });
+
+  // ----- access_profiles -----
+
+  it("access_profiles has its columns, at revision 1 by default", async () => {
+    expect(await columnsOf("access_profiles")).toEqual({
+      id: required("uuid"),
+      organization_id: nullable("uuid"),
+      key: nullable("text"),
+      name: required("text"),
+      role: required("user_role"),
+      modules: required("jsonb"),
+      revision: required("integer", "1"),
+      created_at: required(TIMESTAMP, "now()"),
+      updated_at: required(TIMESTAMP, "now()"),
+    });
+    const id = await newProfile({ modules: [{ module: "faq", hidden: ["faq.audit"] }] });
+    const { rows } = await pool.query(
+      `SELECT revision, modules, organization_id FROM access_profiles WHERE id = $1`,
+      [id],
+    );
+    expect(rows).toEqual([
+      { revision: 1, modules: [{ module: "faq", hidden: ["faq.audit"] }], organization_id: null },
+    ]);
+  });
+
+  it("a profile belongs to its organization, which cannot be deleted while it has one", async () => {
+    expect(await foreignKeysOf("access_profiles")).toEqual([
+      { column: "organization_id", target: "organizations", on_delete: "RESTRICT" },
+    ]);
+    await expect(newProfile({ organizationId: UNKNOWN })).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+    });
+    const org = await newOrganization();
+    await newProfile({ organizationId: org });
+    await expect(
+      pool.query(`DELETE FROM organizations WHERE id = $1`, [org]),
+    ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+  });
+
+  it("a profile needs its name, role and modules", async () => {
+    for (const fields of [{ name: null }, { role: null }, { modules: null }] as ProfileFields[]) {
+      await expect(newProfile(fields), JSON.stringify(fields)).rejects.toMatchObject({
+        code: NOT_NULL_VIOLATION,
+      });
+    }
+    await expect(newProfile({ role: "member" })).rejects.toMatchObject({ code: INVALID_TEXT });
+  });
+
+  it("a platform profile has a key and an organization's has none; the limits of the key, name, modules and revision", async () => {
+    expect(await checksOf("access_profiles")).toEqual([
+      "access_profiles_key_check",
+      "access_profiles_modules_check",
+      "access_profiles_name_check",
+      "access_profiles_revision_check",
+      "access_profiles_scope_check",
+    ]);
+    const org = await newOrganization();
+    const broken: Array<[ProfileFields, string]> = [
+      [{ key: null }, "access_profiles_scope_check"],
+      [{ organizationId: org, key: unique("org-key") }, "access_profiles_scope_check"],
+      [{ key: "" }, "access_profiles_key_check"],
+      [{ key: "k".repeat(81) }, "access_profiles_key_check"],
+      [{ name: "" }, "access_profiles_name_check"],
+      [{ name: "n".repeat(81) }, "access_profiles_name_check"],
+      [{ modules: { faq: [] } }, "access_profiles_modules_check"],
+      [{ modules: "faq" }, "access_profiles_modules_check"],
+      [{ revision: 0 }, "access_profiles_revision_check"],
+    ];
+    for (const [fields, constraint] of broken) {
+      await expect(newProfile(fields), JSON.stringify(fields).slice(0, 60)).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint,
+      });
+    }
+    await newProfile({ key: unique("k").padEnd(80, "k"), name: "n".repeat(80) });
+    await newProfile({ organizationId: org, name: "n".repeat(80) });
+  });
+
+  it("one platform profile per key", async () => {
+    const key = unique("platform");
+    await newProfile({ key, name: "Owner" });
+    await expect(newProfile({ key, name: "Another owner" })).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+      constraint: "access_profiles_key_uniq",
+    });
+    // Platform profiles may share a name: their key is what tells them apart.
+    await newProfile({ name: "Owner" });
+  });
+
+  it("one profile per name in an organization, ignoring case; again in another organization", async () => {
+    const org = await newOrganization();
+    await newProfile({ organizationId: org, name: "Front desk" });
+    await expect(newProfile({ organizationId: org, name: "FRONT DESK" })).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+      constraint: "access_profiles_org_name_uniq",
+    });
+    await newProfile({ organizationId: org, name: "Front desk, mornings" });
+    await newProfile({ organizationId: await newOrganization(), name: "Front desk" });
+    await newProfile({ name: "Front desk" });
+  });
+
+  it("access_profiles has the two partial unique indexes, the name on lower(name)", async () => {
+    const key = await indexDef("access_profiles_key_uniq");
+    expect(key.indisunique).toBe(true);
+    expect(key.indexdef).toMatch(/\(key\) WHERE \(key IS NOT NULL\)/);
+    const name = await indexDef("access_profiles_org_name_uniq");
+    expect(name.indisunique).toBe(true);
+    expect(name.indexdef).toMatch(
+      /\(organization_id, lower\(name\)\) WHERE \(organization_id IS NOT NULL\)/,
+    );
+    expect(await indexNamesOf("access_profiles")).toEqual([
+      "access_profiles_key_uniq",
+      "access_profiles_org_name_uniq",
+      "access_profiles_pkey",
+    ]);
+  });
+
+  // ----- memberships -----
+
+  it("memberships has its columns: no default id, empty adjustments, invited", async () => {
+    expect(await columnsOf("memberships")).toEqual({
+      id: required("uuid"),
+      person_id: required("uuid"),
+      organization_id: required("uuid"),
+      profile_id: required("uuid"),
+      adjustments: required("jsonb", "'{}'::jsonb"),
+      role: required("user_role"),
+      business_function: nullable("text"),
+      status: required("user_status", "'invited'::user_status"),
+      status_changed_at: nullable(TIMESTAMP),
+      status_changed_by_type: nullable("text"),
+      status_changed_by_id: nullable("uuid"),
+      created_at: required(TIMESTAMP, "now()"),
+      updated_at: required(TIMESTAMP, "now()"),
+    });
+    const { id } = await newMembership();
+    const { rows } = await pool.query(
+      `SELECT adjustments, status, business_function, status_changed_at FROM memberships
+        WHERE id = $1`,
+      [id],
+    );
+    expect(rows).toEqual([
+      { adjustments: {}, status: "invited", business_function: null, status_changed_at: null },
+    ]);
+  });
+
+  it("a membership keeps the id it is given, and needs one", async () => {
+    const { rows } = await pool.query<{ id: string }>(`SELECT uuid_generate_v7() AS id`);
+    const given = rows[0]!.id;
+    expect((await newMembership({ id: given })).id).toBe(given);
+    await expect(newMembership({ id: null })).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
+  });
+
+  it("a membership needs its effective role, and a role and a status that exist", async () => {
+    await expect(newMembership({ role: null })).rejects.toMatchObject({
+      code: NOT_NULL_VIOLATION,
+    });
+    await expect(newMembership({ role: "member" })).rejects.toMatchObject({ code: INVALID_TEXT });
+    await expect(newMembership({ status: "archived" })).rejects.toMatchObject({
+      code: INVALID_TEXT,
+    });
+    for (const status of ["active", "invited", "disabled"]) {
+      await newMembership({ status });
+    }
+  });
+
+  it("the adjustments are an object, the business function 1 to 80 characters, the author type one of the FAQ's", async () => {
+    expect(await checksOf("memberships")).toEqual([
+      "memberships_adjustments_check",
+      "memberships_business_function_check",
+      "memberships_status_changed_by_type_check",
+    ]);
+    const broken: Array<[MembershipFields, string]> = [
+      [{ adjustments: [] }, "memberships_adjustments_check"],
+      [{ adjustments: "admin" }, "memberships_adjustments_check"],
+      [{ businessFunction: "" }, "memberships_business_function_check"],
+      [{ businessFunction: "b".repeat(81) }, "memberships_business_function_check"],
+      [{ statusChangedByType: "robot" }, "memberships_status_changed_by_type_check"],
+    ];
+    for (const [fields, constraint] of broken) {
+      await expect(newMembership(fields), constraint).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint,
+      });
+    }
+    await expect(newMembership({ adjustments: null })).rejects.toMatchObject({
+      code: NOT_NULL_VIOLATION,
+    });
+    await newMembership({
+      adjustments: { role: "admin", add_modules: ["faq"], hide: ["faq.audit"] },
+      businessFunction: "b".repeat(80),
+    });
+    for (const type of ["user", "partner", "partner_person", "staff", "system"]) {
+      await newMembership({ statusChangedByType: type });
+    }
+  });
+
+  it("one membership per person and organization; the same person in another organization", async () => {
+    const first = await newMembership();
+    await expect(
+      newMembership({ personId: first.personId, organizationId: first.organizationId }),
+    ).rejects.toMatchObject({ code: UNIQUE_VIOLATION, constraint: "memberships_person_org_uniq" });
+    await newMembership({ personId: first.personId });
+    await newMembership({ organizationId: first.organizationId });
+  });
+
+  it("a membership points at its person, organization and profile", async () => {
+    expect(await foreignKeysOf("memberships")).toEqual([
+      { column: "organization_id", target: "organizations", on_delete: "CASCADE" },
+      { column: "person_id", target: "people", on_delete: "RESTRICT" },
+      { column: "profile_id", target: "access_profiles", on_delete: "RESTRICT" },
+    ]);
+    await expect(newMembership({ personId: UNKNOWN })).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+    });
+    await expect(newMembership({ organizationId: UNKNOWN })).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+    });
+    await expect(newMembership({ profileId: UNKNOWN })).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+    });
+  });
+
+  it("a person or a profile with a membership cannot be deleted", async () => {
+    const { personId, profileId } = await newMembership();
+    await expect(pool.query(`DELETE FROM people WHERE id = $1`, [personId])).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+    });
+    await expect(
+      pool.query(`DELETE FROM access_profiles WHERE id = $1`, [profileId]),
+    ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+  });
+
+  it("an organization takes its memberships with it, and leaves the person and the profile", async () => {
+    const { id, personId, organizationId, profileId } = await newMembership();
+    await pool.query(`DELETE FROM organizations WHERE id = $1`, [organizationId]);
+    const { rows } = await pool.query(
+      `SELECT (SELECT count(*)::int FROM memberships WHERE id = $1) AS memberships,
+              (SELECT count(*)::int FROM people WHERE id = $2) AS people,
+              (SELECT count(*)::int FROM access_profiles WHERE id = $3) AS profiles`,
+      [id, personId, profileId],
+    );
+    expect(rows).toEqual([{ memberships: 0, people: 1, profiles: 1 }]);
+  });
+
+  it("memberships has the unique index of person and organization, and the indexes of status and profile", async () => {
+    const personOrg = await indexDef("memberships_person_org_uniq");
+    expect(personOrg.indisunique).toBe(true);
+    expect(personOrg.indexdef).toMatch(/\(person_id, organization_id\)$/);
+    const orgStatus = await indexDef("memberships_org_status_idx");
+    expect(orgStatus.indisunique).toBe(false);
+    expect(orgStatus.indexdef).toMatch(/\(organization_id, status\)/);
+    const profile = await indexDef("memberships_profile_idx");
+    expect(profile.indisunique).toBe(false);
+    expect(profile.indexdef).toMatch(/\(profile_id\)/);
+    expect(await indexNamesOf("memberships")).toEqual([
+      "memberships_org_status_idx",
+      "memberships_person_org_uniq",
+      "memberships_pkey",
+      "memberships_profile_idx",
+    ]);
+  });
+
+  // ----- partner_people.membership_id and professionals.membership_id -----
+
+  it("partner_people.membership_id (required since 0038) points at a membership and has its index", async () => {
+    expect((await columnsOf("partner_people")).membership_id).toEqual(required("uuid"));
+    expect(await foreignKeysOf("partner_people")).toEqual([
+      { column: "membership_id", target: "memberships", on_delete: "RESTRICT" },
+      { column: "organization_id", target: "organizations", on_delete: "CASCADE" },
+      { column: "partner_id", target: "partners", on_delete: "NO ACTION" },
+    ]);
+    const idx = await indexDef("partner_people_membership_idx");
+    expect(idx.indisunique).toBe(false);
+    expect(idx.indexdef).toMatch(/\(membership_id\)/);
+  });
+
+  it("a membership with a partner's person cannot be deleted", async () => {
+    const membership = await newMembership();
+    const partner = await newPartner();
+    const insertPerson = (membershipId: string | null, externalId: string) =>
+      pool.query(
+        `INSERT INTO partner_people (id, partner_id, organization_id, external_id, name, role,
+                                     membership_id)
+         VALUES (uuid_generate_v7(), $1, $2, $3, 'Ana Example', 'operator', $4)`,
+        [partner, membership.organizationId, externalId, membershipId],
+      );
+    await expect(insertPerson(null, unique("ext"))).rejects.toMatchObject({
+      code: NOT_NULL_VIOLATION,
+    });
+    await expect(insertPerson(UNKNOWN, unique("ext"))).rejects.toMatchObject({
+      code: FOREIGN_KEY_VIOLATION,
+    });
+    await insertPerson(membership.id, unique("ext"));
+    await expect(
+      pool.query(`DELETE FROM memberships WHERE id = $1`, [membership.id]),
+    ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+  });
+
+  it("professionals.membership_id is nullable (user_id is gone since 0038), and goes back to null with the membership", async () => {
+    const columns = await columnsOf("professionals");
+    expect(columns.membership_id).toEqual(nullable("uuid"));
+    expect(columns.user_id).toBeUndefined();
+    expect(await foreignKeysOf("professionals")).toEqual([
+      { column: "membership_id", target: "memberships", on_delete: "SET NULL" },
+      { column: "organization_id", target: "organizations", on_delete: "CASCADE" },
+    ]);
+    const idx = await indexDef("professionals_membership_idx");
+    expect(idx.indisunique).toBe(false);
+    expect(idx.indexdef).toMatch(/\(membership_id\)/);
+
+    const membership = await newMembership();
+    await expect(
+      pool.query(
+        `INSERT INTO professionals (id, organization_id, name, role_type, membership_id)
+         VALUES (uuid_generate_v7(), $1, 'Bruno Example', 'provider', $2)`,
+        [membership.organizationId, UNKNOWN],
+      ),
+    ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO professionals (id, organization_id, name, role_type, membership_id)
+       VALUES (uuid_generate_v7(), $1, 'Bruno Example', 'provider', $2)
+       RETURNING id`,
+      [membership.organizationId, membership.id],
+    );
+    await pool.query(`DELETE FROM memberships WHERE id = $1`, [membership.id]);
+    const after = await pool.query(`SELECT membership_id FROM professionals WHERE id = $1`, [
+      rows[0]!.id,
+    ]);
+    expect(after.rows).toEqual([{ membership_id: null }]);
+  });
+
+  it("applies on a database that already holds users, professionals and a partner's people", async () => {
+    await pool.query(`CREATE DATABASE ${TEAM_DB}`);
+    const teamPool = new pg.Pool({ connectionString: databaseUrl(TEAM_DB), max: 2 });
+    const before = migrationsBefore(TEAM_TAG);
+    // Up to 0036 only: 0037 moves the data, and its own block covers that.
+    const through = migrationsBefore("0037_team_move_people");
+    try {
+      await migrate(drizzle(teamPool), { migrationsFolder: before });
+      const ids = (
+        await teamPool.query<Record<"org" | "owner" | "pro" | "partner" | "person", string>>(
+          `SELECT uuid_generate_v7() AS org, uuid_generate_v7() AS owner,
+                  uuid_generate_v7() AS pro, uuid_generate_v7() AS partner,
+                  uuid_generate_v7() AS person`,
+        )
+      ).rows[0]!;
+      await teamPool.query(
+        `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+         VALUES ($1,'Org Clinic','Org Clinic','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+        [ids.org],
+      );
+      await teamPool.query(
+        `INSERT INTO users (id, organization_id, name, email, role, clerk_user_id)
+         VALUES ($1, $2, 'Ana Example', 'ana@example.com', 'owner', 'user_test_owner')`,
+        [ids.owner, ids.org],
+      );
+      await teamPool.query(
+        `INSERT INTO professionals (id, organization_id, name, role_type, user_id)
+         VALUES ($1, $2, 'Ana Example', 'provider_operator', $3)`,
+        [ids.pro, ids.org, ids.owner],
+      );
+      await teamPool.query(
+        `INSERT INTO partners (id, public_id, name)
+         VALUES ($1, 'ptn_' || substr(md5(random()::text), 1, 20), 'Test Partner')`,
+        [ids.partner],
+      );
+      await teamPool.query(
+        `INSERT INTO partner_people (id, partner_id, organization_id, external_id, name, role)
+         VALUES ($1, $2, $3, 'ext-1', 'Bruno Example', 'operator')`,
+        [ids.person, ids.partner, ids.org],
+      );
+
+      await migrate(drizzle(teamPool), { migrationsFolder: through });
+
+      const { rows: pros } = await teamPool.query(
+        `SELECT user_id, membership_id FROM professionals WHERE id = $1`,
+        [ids.pro],
+      );
+      expect(pros).toEqual([{ user_id: ids.owner, membership_id: null }]);
+      const { rows: people } = await teamPool.query(
+        `SELECT role, membership_id FROM partner_people WHERE id = $1`,
+        [ids.person],
+      );
+      expect(people).toEqual([{ role: "operator", membership_id: null }]);
+      const { rows: users } = await teamPool.query(`SELECT role FROM users WHERE id = $1`, [
+        ids.owner,
+      ]);
+      expect(users).toEqual([{ role: "owner" }]);
+
+      // A membership brought from the user keeps the user's id.
+      const person = await teamPool.query<{ id: string }>(
+        `INSERT INTO people (id, name, email, clerk_user_id)
+         VALUES (uuid_generate_v7(), 'Ana Example', 'ana@example.com', 'user_test_owner')
+         RETURNING id`,
+      );
+      const profile = await teamPool.query<{ id: string }>(
+        `INSERT INTO access_profiles (id, key, name, role, modules)
+         VALUES (uuid_generate_v7(), 'owner', 'Owner', 'owner',
+                 '[{"module": "faq", "hidden": []}]'::jsonb)
+         RETURNING id`,
+      );
+      await teamPool.query(
+        `INSERT INTO memberships (id, person_id, organization_id, profile_id, role, status)
+         VALUES ($1, $2, $3, $4, 'owner', 'active')`,
+        [ids.owner, person.rows[0]!.id, ids.org, profile.rows[0]!.id],
+      );
+      await teamPool.query(`UPDATE professionals SET membership_id = $1 WHERE id = $2`, [
+        ids.owner,
+        ids.pro,
+      ]);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      rmSync(through, { recursive: true, force: true });
+      await teamPool.end();
+    }
+  });
+});
+
+describe("0037 moves users and partner people into people and memberships", () => {
+  const MOVE_TAG = "0037_team_move_people";
+  const MOVE_DB = "bevox_team_move_people_test";
+  const MOVE_SQL = "./db/migrations/0037_team_move_people.sql";
+
+  const PROFILE_OF_ROLE: Record<string, string> = {
+    owner: PLATFORM_PROFILES.find((p) => p.key === "owner")!.id,
+    admin: PLATFORM_PROFILES.find((p) => p.key === "admin")!.id,
+    operator: PLATFORM_PROFILES.find((p) => p.key === "reception")!.id,
+    professional_viewer: PLATFORM_PROFILES.find((p) => p.key === "professional")!.id,
+  };
+
+  it("brings every user, partner's person and professional into the team, keeping the users' ids, and runs twice without a change", async () => {
+    await pool.query(`CREATE DATABASE ${MOVE_DB}`);
+    const movePool = new pg.Pool({ connectionString: databaseUrl(MOVE_DB), max: 2 });
+    const before = migrationsBefore(MOVE_TAG);
+    const through = migrationsBefore("0038_team_drop_professional_user");
+    try {
+      await migrate(drizzle(movePool), { migrationsFolder: before });
+      const ids = (
+        await movePool.query<
+          Record<
+            | "orgA"
+            | "orgB"
+            | "anaA"
+            | "brunoA"
+            | "carlaA"
+            | "davi"
+            | "anaB"
+            | "partner"
+            | "ppSame"
+            | "ppOther"
+            | "ppNone"
+            | "ppNew"
+            | "pro"
+            | "proAlone"
+            | "item"
+            | "version"
+            | "audit",
+            string
+          >
+        >(
+          `SELECT uuid_generate_v7() AS "orgA", uuid_generate_v7() AS "orgB",
+                  uuid_generate_v7() AS "anaA", uuid_generate_v7() AS "brunoA",
+                  uuid_generate_v7() AS "carlaA", uuid_generate_v7() AS "davi",
+                  uuid_generate_v7() AS "anaB", uuid_generate_v7() AS "partner",
+                  uuid_generate_v7() AS "ppSame", uuid_generate_v7() AS "ppOther",
+                  uuid_generate_v7() AS "ppNone", uuid_generate_v7() AS "ppNew",
+                  uuid_generate_v7() AS "pro", uuid_generate_v7() AS "proAlone",
+                  uuid_generate_v7() AS "item", uuid_generate_v7() AS "version",
+                  uuid_generate_v7() AS "audit"`,
+        )
+      ).rows[0]!;
+
+      for (const org of [ids.orgA, ids.orgB]) {
+        await movePool.query(
+          `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+           VALUES ($1,'Org Move','Org Move','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+          [org],
+        );
+      }
+      // One user of each role; with and without an e-mail (a blank one counts
+      // as none); one disabled; the same e-mail, in another case, in the
+      // second organization, created later.
+      const users: Array<[string, string, string, string | null, string, string, string, string]> =
+        [
+          [
+            ids.anaA,
+            ids.orgA,
+            "Ana Example",
+            "ana@example.com",
+            "owner",
+            "active",
+            "user_test_ana_a",
+            "2026-01-01T10:00:00Z",
+          ],
+          [
+            ids.brunoA,
+            ids.orgA,
+            "Bruno Example",
+            null,
+            "admin",
+            "active",
+            "user_test_bruno",
+            "2026-01-02T10:00:00Z",
+          ],
+          [
+            ids.carlaA,
+            ids.orgA,
+            "Carla Example",
+            "carla@example.com",
+            "operator",
+            "disabled",
+            "user_test_carla",
+            "2026-01-03T10:00:00Z",
+          ],
+          [
+            ids.davi,
+            ids.orgA,
+            "Davi Example",
+            "   ",
+            "professional_viewer",
+            "invited",
+            "user_test_davi",
+            "2026-01-04T10:00:00Z",
+          ],
+          [
+            ids.anaB,
+            ids.orgB,
+            "Ana B. Example",
+            "ANA@example.com",
+            "professional_viewer",
+            "active",
+            "user_test_ana_b",
+            "2026-02-01T10:00:00Z",
+          ],
+        ];
+      for (const [id, org, name, email, role, status, clerk, createdAt] of users) {
+        await movePool.query(
+          `INSERT INTO users (id, organization_id, name, email, role, status, clerk_user_id,
+                              created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [id, org, name, email, role, status, clerk, createdAt],
+        );
+      }
+
+      await movePool.query(
+        `INSERT INTO partners (id, public_id, name)
+         VALUES ($1, 'ptn_' || substr(md5(random()::text), 1, 20), 'Test Partner')`,
+        [ids.partner],
+      );
+      // The same e-mail as a user of the same organization; the e-mail of a
+      // user of another organization; no e-mail; an e-mail no user has.
+      const partnerPeople: Array<[string, string, string, string, string | null, string]> = [
+        [ids.ppSame, ids.orgA, "ext-same", "Carla P. Example", " Carla@Example.com", "admin"],
+        [ids.ppOther, ids.orgB, "ext-other", "Carla Example", "carla@example.com", "operator"],
+        [ids.ppNone, ids.orgA, "ext-none", "Eva Example", null, "professional_viewer"],
+        [ids.ppNew, ids.orgB, "ext-new", "Fabio Example", "fabio@example.com", "admin"],
+      ];
+      for (const [id, org, externalId, name, email, role] of partnerPeople) {
+        await movePool.query(
+          `INSERT INTO partner_people (id, partner_id, organization_id, external_id, name, email,
+                                       role, first_seen_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, '2026-03-01T10:00:00Z')`,
+          [id, ids.partner, org, externalId, name, email, role],
+        );
+      }
+
+      await movePool.query(
+        `INSERT INTO professionals (id, organization_id, name, role_type, user_id)
+         VALUES ($1, $2, 'Ana Example', 'provider_operator', $3),
+                ($4, $2, 'Gil Example', 'provider', NULL)`,
+        [ids.pro, ids.orgA, ids.anaA, ids.proAlone],
+      );
+
+      // Authorship already stored: a FAQ item and version by Bruno, an audit
+      // event by Ana.
+      await movePool.query(
+        `INSERT INTO faq_items (id, organization_id, source, created_by_type, created_by_id)
+         VALUES ($1, $2, 'form', 'user', $3)`,
+        [ids.item, ids.orgA, ids.brunoA],
+      );
+      await movePool.query(
+        `INSERT INTO faq_item_versions
+           (id, item_id, organization_id, number, state, question, question_key, answer,
+            created_by_type, created_by_id)
+         VALUES ($1, $2, $3, 1, 'draft', 'What are your opening hours?',
+                 'what are your opening hours?', 'From 9 to 18.', 'user', $4)`,
+        [ids.version, ids.item, ids.orgA, ids.brunoA],
+      );
+      await movePool.query(
+        `INSERT INTO audit_events (id, organization_id, entity_type, entity_id, action,
+                                   actor_type, actor_id)
+         VALUES ($1, $2, 'faq_item', $3, 'faq.item_created', 'user', $4)`,
+        [ids.audit, ids.orgA, ids.item, ids.anaA],
+      );
+
+      // Through 0037 only: 0038 and 0039 drop what this block reads, and their
+      // own block covers that.
+      await migrate(drizzle(movePool), { migrationsFolder: through });
+
+      // The four platform profiles, as the code names them.
+      const { rows: profiles } = await movePool.query(
+        `SELECT id, key, name, role, modules, organization_id FROM access_profiles ORDER BY key`,
+      );
+      expect(profiles).toEqual(
+        [...PLATFORM_PROFILES]
+          .sort((a, b) => a.key.localeCompare(b.key))
+          .map((p) => ({
+            id: p.id,
+            key: p.key,
+            name: p.name,
+            role: p.role,
+            modules: p.modules,
+            organization_id: null,
+          })),
+      );
+
+      // One person per e-mail (Ana's two users are one person, named after
+      // the earliest; Carla is one person for a user and two partner rows;
+      // Fabio comes from a partner row) and one per user or partner row
+      // without one.
+      const { rows: people } = await movePool.query<{
+        id: string;
+        name: string;
+        email: string | null;
+        clerk_user_id: string | null;
+      }>(`SELECT id, name, email, clerk_user_id FROM people ORDER BY name`);
+      expect(
+        people.map(({ name, email, clerk_user_id }) => ({ name, email, clerk_user_id })),
+      ).toEqual([
+        { name: "Ana Example", email: "ana@example.com", clerk_user_id: "user_test_ana_a" },
+        { name: "Bruno Example", email: null, clerk_user_id: "user_test_bruno" },
+        { name: "Carla Example", email: "carla@example.com", clerk_user_id: "user_test_carla" },
+        { name: "Davi Example", email: null, clerk_user_id: "user_test_davi" },
+        { name: "Eva Example", email: null, clerk_user_id: null },
+        { name: "Fabio Example", email: "fabio@example.com", clerk_user_id: null },
+      ]);
+      const personNamed = (name: string) => people.find((p) => p.name === name)!.id;
+
+      // Each user is a membership with the user's id.
+      const { rows: memberships } = await movePool.query<{
+        id: string;
+        person_id: string;
+        organization_id: string;
+        profile_id: string;
+        role: string;
+        status: string;
+        adjustments: unknown;
+      }>(
+        `SELECT id, person_id, organization_id, profile_id, role, status, adjustments
+           FROM memberships`,
+      );
+      const membership = (id: string) => memberships.find((m) => m.id === id);
+      for (const [id, org, name, , role, status] of users) {
+        const person = name === "Ana B. Example" ? personNamed("Ana Example") : personNamed(name);
+        expect(membership(id), name).toEqual({
+          id,
+          person_id: person,
+          organization_id: org,
+          profile_id: PROFILE_OF_ROLE[role],
+          role,
+          status,
+          adjustments: {},
+        });
+      }
+
+      // The partner's people.
+      const { rows: links } = await movePool.query<{ id: string; membership_id: string | null }>(
+        `SELECT id, membership_id FROM partner_people`,
+      );
+      const linkOf = (id: string) => links.find((l) => l.id === id)!.membership_id;
+      // Same e-mail and organization as Carla's user: Carla's membership,
+      // which keeps its role and status.
+      expect(linkOf(ids.ppSame)).toBe(ids.carlaA);
+      // Carla's e-mail in another organization: a new membership of Carla's
+      // person there, with the row's role.
+      const other = membership(linkOf(ids.ppOther)!);
+      expect(other).toMatchObject({
+        person_id: personNamed("Carla Example"),
+        organization_id: ids.orgB,
+        profile_id: PROFILE_OF_ROLE.operator,
+        role: "operator",
+        status: "active",
+        adjustments: {},
+      });
+      expect(users.map((u) => u[0])).not.toContain(other!.id);
+      // No e-mail: a person and a membership of its own.
+      expect(membership(linkOf(ids.ppNone)!)).toMatchObject({
+        person_id: personNamed("Eva Example"),
+        organization_id: ids.orgA,
+        profile_id: PROFILE_OF_ROLE.professional_viewer,
+        role: "professional_viewer",
+        status: "active",
+      });
+      expect(membership(linkOf(ids.ppNew)!)).toMatchObject({
+        person_id: personNamed("Fabio Example"),
+        organization_id: ids.orgB,
+        profile_id: PROFILE_OF_ROLE.admin,
+        role: "admin",
+        status: "active",
+      });
+      // Five from users and three from partner rows.
+      expect(memberships).toHaveLength(8);
+
+      // The professional linked to Ana's user is linked to her membership.
+      const { rows: pros } = await movePool.query(
+        `SELECT id, user_id, membership_id FROM professionals ORDER BY name`,
+      );
+      expect(pros).toEqual([
+        { id: ids.pro, user_id: ids.anaA, membership_id: ids.anaA },
+        { id: ids.proAlone, user_id: null, membership_id: null },
+      ]);
+
+      // The authorship already stored points at a membership, unchanged.
+      const { rows: authors } = await movePool.query(
+        `SELECT (SELECT created_by_id FROM faq_items WHERE id = $1) AS item,
+                (SELECT created_by_id FROM faq_item_versions WHERE id = $2) AS version,
+                (SELECT actor_id FROM audit_events WHERE id = $3) AS audit`,
+        [ids.item, ids.version, ids.audit],
+      );
+      expect(authors).toEqual([{ item: ids.brunoA, version: ids.brunoA, audit: ids.anaA }]);
+      for (const author of [ids.brunoA, ids.anaA]) {
+        expect(membership(author), author).toBeDefined();
+      }
+
+      // users is still there, as it was.
+      const { rows: userCount } = await movePool.query(`SELECT count(*)::int AS n FROM users`);
+      expect(userCount).toEqual([{ n: 5 }]);
+
+      // Running the migration's statements a second time changes nothing.
+      const snapshot = async () => ({
+        people: (await movePool.query(`SELECT * FROM people ORDER BY id`)).rows,
+        profiles: (await movePool.query(`SELECT * FROM access_profiles ORDER BY id`)).rows,
+        memberships: (await movePool.query(`SELECT * FROM memberships ORDER BY id`)).rows,
+        partnerPeople: (
+          await movePool.query(`SELECT id, membership_id FROM partner_people ORDER BY id`)
+        ).rows,
+        professionals: (
+          await movePool.query(
+            `SELECT id, membership_id, updated_at FROM professionals ORDER BY id`,
+          )
+        ).rows,
+      });
+      const first = await snapshot();
+      const statements = readFileSync(MOVE_SQL, "utf8")
+        .split("--> statement-breakpoint")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      expect(statements.length).toBeGreaterThan(1);
+      for (const statement of statements) {
+        await movePool.query(statement);
+      }
+      expect(await snapshot()).toEqual(first);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      rmSync(through, { recursive: true, force: true });
+      await movePool.end();
+    }
+  });
+});
+
+describe("0038 and 0039 drop users and professionals.user_id, and require a partner's person's membership", () => {
+  const DROP_DB = "bevox_team_drop_users_test";
+
+  it("keeps the people, the memberships, the links and the authorship already stored", async () => {
+    await pool.query(`CREATE DATABASE ${DROP_DB}`);
+    const dropPool = new pg.Pool({ connectionString: databaseUrl(DROP_DB), max: 2 });
+    const before = migrationsBefore("0038_team_drop_professional_user");
+    try {
+      await migrate(drizzle(dropPool), { migrationsFolder: before });
+      const ids = (
+        await dropPool.query<
+          Record<"org" | "owner" | "partner" | "pp" | "pro" | "item" | "audit", string>
+        >(
+          `SELECT uuid_generate_v7() AS org, uuid_generate_v7() AS owner,
+                  uuid_generate_v7() AS partner, uuid_generate_v7() AS pp,
+                  uuid_generate_v7() AS pro, uuid_generate_v7() AS item,
+                  uuid_generate_v7() AS audit`,
+        )
+      ).rows[0]!;
+      await dropPool.query(
+        `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+         VALUES ($1,'Org Drop','Org Drop','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+        [ids.org],
+      );
+      // A user, a professional linked to it, a partner's person and what the
+      // user authored, as 0037 found them; 0037's statements run again to
+      // bring them into the team.
+      await dropPool.query(
+        `INSERT INTO users (id, organization_id, name, email, role, clerk_user_id)
+         VALUES ($1, $2, 'Ana Example', 'ana@example.com', 'owner', 'user_test_owner')`,
+        [ids.owner, ids.org],
+      );
+      await dropPool.query(
+        `INSERT INTO professionals (id, organization_id, name, role_type, user_id)
+         VALUES ($1, $2, 'Ana Example', 'provider_operator', $3)`,
+        [ids.pro, ids.org, ids.owner],
+      );
+      await dropPool.query(
+        `INSERT INTO partners (id, public_id, name)
+         VALUES ($1, 'ptn_' || substr(md5(random()::text), 1, 20), 'Test Partner')`,
+        [ids.partner],
+      );
+      await dropPool.query(
+        `INSERT INTO partner_people (id, partner_id, organization_id, external_id, name, role)
+         VALUES ($1, $2, $3, 'ext-1', 'Bruno Example', 'operator')`,
+        [ids.pp, ids.partner, ids.org],
+      );
+      await dropPool.query(
+        `INSERT INTO faq_items (id, organization_id, source, created_by_type, created_by_id)
+         VALUES ($1, $2, 'form', 'user', $3)`,
+        [ids.item, ids.org, ids.owner],
+      );
+      await dropPool.query(
+        `INSERT INTO audit_events (id, organization_id, entity_type, entity_id, action,
+                                   actor_type, actor_id)
+         VALUES ($1, $2, 'faq_item', $3, 'faq.item_created', 'user', $4)`,
+        [ids.audit, ids.org, ids.item, ids.owner],
+      );
+      const moveStatements = readFileSync("./db/migrations/0037_team_move_people.sql", "utf8")
+        .split("--> statement-breakpoint")
+        .map((statement) => statement.trim())
+        .filter((statement) => statement.length > 0);
+      for (const statement of moveStatements) await dropPool.query(statement);
+
+      const teamBefore = {
+        people: (await dropPool.query(`SELECT * FROM people ORDER BY id`)).rows,
+        memberships: (await dropPool.query(`SELECT * FROM memberships ORDER BY id`)).rows,
+        links: (await dropPool.query(`SELECT id, membership_id FROM partner_people ORDER BY id`))
+          .rows,
+      };
+
+      await migrate(drizzle(dropPool), { migrationsFolder: "./db/migrations" });
+
+      const { rows: tables } = await dropPool.query(
+        `SELECT table_name FROM information_schema.tables
+          WHERE table_schema = 'public' AND table_name = 'users'`,
+      );
+      expect(tables).toEqual([]);
+      const { rows: proColumns } = await dropPool.query(
+        `SELECT column_name FROM information_schema.columns
+          WHERE table_name = 'professionals' AND column_name IN ('user_id', 'membership_id')`,
+      );
+      expect(proColumns).toEqual([{ column_name: "membership_id" }]);
+      const { rows: required } = await dropPool.query(
+        `SELECT is_nullable FROM information_schema.columns
+          WHERE table_name = 'partner_people' AND column_name = 'membership_id'`,
+      );
+      expect(required).toEqual([{ is_nullable: "NO" }]);
+
+      // Nothing of the team changed; the professional keeps its membership.
+      expect({
+        people: (await dropPool.query(`SELECT * FROM people ORDER BY id`)).rows,
+        memberships: (await dropPool.query(`SELECT * FROM memberships ORDER BY id`)).rows,
+        links: (await dropPool.query(`SELECT id, membership_id FROM partner_people ORDER BY id`))
+          .rows,
+      }).toEqual(teamBefore);
+      expect(teamBefore.links.every((l) => l.membership_id !== null)).toBe(true);
+      const { rows: pros } = await dropPool.query(
+        `SELECT membership_id FROM professionals WHERE id = $1`,
+        [ids.pro],
+      );
+      expect(pros).toEqual([{ membership_id: ids.owner }]);
+
+      // The authorship already stored points at the user's membership.
+      const { rows: authors } = await dropPool.query(
+        `SELECT (SELECT created_by_id FROM faq_items WHERE id = $1) AS item,
+                (SELECT actor_id FROM audit_events WHERE id = $2) AS audit,
+                (SELECT count(*)::int FROM memberships WHERE id = $3) AS memberships`,
+        [ids.item, ids.audit, ids.owner],
+      );
+      expect(authors).toEqual([{ item: ids.owner, audit: ids.owner, memberships: 1 }]);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await dropPool.end();
     }
   });
 });

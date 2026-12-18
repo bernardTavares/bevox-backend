@@ -7,7 +7,8 @@
  *  - GET  /api/v1/staff/me                             (profile of the token's account)
  *  - POST /api/v1/staff/impersonation/:organization_id/start
  *  - POST /api/v1/staff/impersonation/:organization_id/end
- *  - POST /api/v1/webhooks/clerk                       (svix-verified)
+ *  - POST /api/v1/webhooks/clerk                       (svix-verified; updates or
+ *                                                        disables a person of the team)
  *
  * Validação Zod em TODA entrada. Cripto 100% reusada de
  * `@/plugins/staff-auth.js` (helpers exportados). Tenant = organization_id
@@ -24,6 +25,7 @@ import { Webhook } from "svix";
 import type { FastifyInstance, FastifyPluginAsync, FastifyRequest } from "fastify";
 
 import { env } from "@/config/env.js";
+import { applyClerkUserEvent } from "@/modules/team/clerk-sync.js";
 import { errors } from "@/shared/errors.js";
 
 import {
@@ -43,11 +45,6 @@ import {
   refreshStaffSession,
   startImpersonation,
 } from "./service.js";
-import {
-  deleteUserByClerkId,
-  findOrganizationByClerkOrg,
-  upsertUserFromClerk,
-} from "./repository.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -181,35 +178,9 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
     }
 
     const event = clerkWebhookEventSchema.parse(verified);
-    const data = event.data as Record<string, unknown>;
-    const clerkUserId = typeof data.id === "string" ? data.id : null;
-
-    if (event.type === "user.created" || event.type === "user.updated") {
-      if (clerkUserId) {
-        // Clerk org/claim → organization_id (ADR-013). Marco-1: resolve
-        // pelo mapping já-sincronizado; se não houver, é no-op idempotente.
-        const orgClaim =
-          typeof data.organization_id === "string" ? data.organization_id : clerkUserId;
-        const organizationId = await findOrganizationByClerkOrg(orgClaim);
-        if (organizationId) {
-          const first = typeof data.first_name === "string" ? data.first_name : "";
-          const last = typeof data.last_name === "string" ? data.last_name : "";
-          const emails = Array.isArray(data.email_addresses)
-            ? (data.email_addresses as Array<{ email_address?: string }>)
-            : [];
-          await upsertUserFromClerk({
-            clerkUserId,
-            organizationId,
-            name: `${first} ${last}`.trim() || clerkUserId,
-            email: emails[0]?.email_address ?? null,
-          });
-        }
-      }
-    } else if (event.type === "user.deleted") {
-      if (clerkUserId) {
-        await deleteUserByClerkId(clerkUserId);
-      }
-    }
+    // Updates or disables the person of the login; creates nothing
+    // (`src/modules/team/clerk-sync.ts`).
+    await applyClerkUserEvent(event, req.log);
 
     return reply.status(200).send({ ok: true });
   });

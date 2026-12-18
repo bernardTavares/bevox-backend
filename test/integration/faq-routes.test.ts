@@ -16,8 +16,8 @@
  *
  * With the three kinds of caller made the real way: a Bevox login through its
  * test seam (`x-test-clerk-organization`, honored only with
- * TEST_AUTH_BYPASS_ENABLED=true, as `test_clerk_user`, whose `users` row a
- * case inserts with the role under test); a partner's person, with an access
+ * TEST_AUTH_BYPASS_ENABLED=true, as `test_clerk_user`, whose membership a
+ * case seeds with the role under test); a partner's person, with an access
  * token obtained by a grant (with the partner key) and its redeem (with the
  * embed service secret); and a partner key, issued at run time through the
  * partners service. No key or token is written in this file; the embed
@@ -50,6 +50,8 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
 import type * as RouteTable from "@/modules/faq/route-table.js";
 import type * as Service from "@/modules/partners/service.js";
+
+import { clearTeam, seedMember } from "./helpers/team.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 // The author of the partner changes these tests make (recorded in its history).
@@ -197,10 +199,9 @@ afterEach(async () => {
   await pool.query(`DELETE FROM faq_item_versions`);
   await pool.query(`DELETE FROM faq_items`);
   await pool.query(`DELETE FROM audit_events`);
-  await pool.query(`DELETE FROM users`);
   await pool.query(`UPDATE organizations SET partner_id = NULL`);
   await pool.query(`DELETE FROM embed_grants`);
-  await pool.query(`DELETE FROM partner_people`);
+  await clearTeam(pool);
   await pool.query(`DELETE FROM partner_credentials`);
   await pool.query(`DELETE FROM partner_origins`);
   await pool.query(`DELETE FROM partner_changes`);
@@ -253,15 +254,13 @@ async function seedOrganization(name = "Example Organization"): Promise<string> 
   return id;
 }
 
-/** The `users` row of the test login, with the role under test; returns its id. */
+/**
+ * The test login's membership in the organization, with the role under test;
+ * returns its id, the login's author id there.
+ */
 async function seedLogin(organizationId: string, role: string): Promise<string> {
-  const id = newId();
-  await pool.query(
-    `INSERT INTO users (id, organization_id, name, role, status, clerk_user_id)
-     VALUES ($1,$2,'Test User',$3,'active',$4)`,
-    [id, organizationId, role, LOGIN_CLERK_USER],
-  );
-  return id;
+  const member = await seedMember(pool, { organizationId, role, clerkUserId: LOGIN_CLERK_USER });
+  return member.membershipId;
 }
 
 interface PartnerSetup {

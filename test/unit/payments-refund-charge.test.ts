@@ -16,7 +16,7 @@ vi.mock("@/modules/payments/repository.js", () => ({
   getChargeById: vi.fn(),
   getRefundByIdempotencyKey: vi.fn(),
   sumNonFailedRefundsCents: vi.fn(),
-  getUserIdByClerkId: vi.fn(),
+  getMembershipIdByClerkId: vi.fn(),
   recordRefund: vi.fn(async () => undefined),
   insertChargeAudit: vi.fn(async () => undefined),
 }));
@@ -37,7 +37,7 @@ beforeEach(() => {
   vi.mocked(repo.getChargeById).mockResolvedValue(PAID_CHARGE as never);
   vi.mocked(repo.getRefundByIdempotencyKey).mockResolvedValue(null);
   vi.mocked(repo.sumNonFailedRefundsCents).mockResolvedValue(0);
-  vi.mocked(repo.getUserIdByClerkId).mockResolvedValue("user-uuid-1");
+  vi.mocked(repo.getMembershipIdByClerkId).mockResolvedValue("user-uuid-1");
 });
 
 describe("refundCharge over-refund guard (P3b, replay-safe)", () => {
@@ -73,7 +73,7 @@ describe("refundCharge over-refund guard (P3b, replay-safe)", () => {
       { clerkUserId: "clerk_approver" },
     );
     expect(r.provider_refund_id).toBe("re_test_1");
-    expect(repo.getUserIdByClerkId).toHaveBeenCalledWith("org-1", "clerk_approver");
+    expect(repo.getMembershipIdByClerkId).toHaveBeenCalledWith("org-1", "clerk_approver");
     expect(repo.recordRefund).toHaveBeenCalledWith(
       expect.objectContaining({ idempotencyKey: "idem-2" }),
     );
@@ -89,7 +89,7 @@ describe("refundCharge over-refund guard (P3b, replay-safe)", () => {
 
   it("sem actor (REST legado) → actorId undefined, sem approved_by", async () => {
     await refundCharge("org-1", "chg-1", { amount: 40, reason_code: "x" }, "idem-3", "user");
-    expect(repo.getUserIdByClerkId).not.toHaveBeenCalled();
+    expect(repo.getMembershipIdByClerkId).not.toHaveBeenCalled();
     const call = vi.mocked(repo.insertChargeAudit).mock.calls[0]![0];
     expect(call.actorId).toBeUndefined();
     expect(call.afterJson).not.toHaveProperty("approved_by_clerk_user_id");

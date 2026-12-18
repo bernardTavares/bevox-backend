@@ -13,16 +13,15 @@
  * `organization_id` é a identidade canônica de tenant — lido SEMPRE do
  * claim do principal autenticado, NUNCA do body.
  *
- * Local-user resolution seam (POC, finding
- * `clerk-auth-no-local-user-resolution`): após verificar o JWT, o
- * preHandler tenta resolver a row local em `users` pelo
- * `clerk_user_id` e popula `req.user` com
- * `{ id, organization_id, role, email, name }` (ou null se o usuário
- * ainda não foi provisionado por webhook). `req.auth` permanece
- * intocado — é o envelope canônico do principal. Esta resolução é
- * PURAMENTE ADITIVA: nenhuma rota enforce RBAC com `req.user` neste
- * PR. Follow-up: sanitizar `role` ao enum `user_role` e prover
- * `requireRole(roles)` middleware.
+ * Local user: after the JWT is verified, the login's membership in the
+ * organization of its token (`req.auth.organization_id`) is read from the
+ * team (`findLocalUser`, the person whose `clerk_user_id` is the login's) and
+ * set as `req.user` = `{ id, organization_id, role, email, name }`: `id` is
+ * the membership's id, the login's author id in that organization; `role`
+ * the membership's effective role; `name` and `email` the person's. Null
+ * when the login has no membership there. `req.auth` is left as it is: it
+ * is the principal's envelope. Nothing refuses a request for a missing
+ * membership here; the organization role guard reads the membership itself.
  *
  * Decora `request.auth` e `request.user`. Expõe `app.requireClerkAuth()`
  * (preHandler 401). Its core, `authenticateClerkLogin`, is also the login
@@ -40,7 +39,7 @@ import type {
 } from "fastify";
 
 import { env } from "@/config/env.js";
-import { findUserByClerkUserId, type LocalUserRow } from "@/modules/auth/repository.js";
+import { findLocalUser, type LocalUserRow } from "@/modules/team/repository.js";
 import { errors } from "@/shared/errors.js";
 
 interface ClerkAuth {
@@ -63,6 +62,8 @@ function isTestAuthBypassEnabled(): boolean {
   const v = raw.trim().toLowerCase();
   return v === "true" || v === "1" || v === "yes";
 }
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let jwks: ReturnType<typeof createRemoteJWKSet> | null = null;
 
@@ -114,23 +115,27 @@ export async function verifyClerkJwt(token: string): Promise<ClerkAuth> {
 }
 
 /**
- * Resolve a local users row from the verified Clerk principal.
+ * The login's membership in the organization of its token, as `req.user`.
  *
  * Fail-open by design: a DB error MUST NOT 500 a request that already
- * carries a valid Clerk JWT. The seam is purely additive metadata for
- * future RBAC; rotas hoje seguem operando com `req.auth` apenas. Logged
- * via the request logger so a real outage is observable but non-fatal.
+ * carries a valid Clerk JWT. Logged via the request logger (the error's
+ * message only, never a name or an e-mail) so a real outage is observable
+ * but non-fatal.
  *
  * Returns null when:
- *   - no row exists for the `clerk_user_id` (webhook lag / not provisioned);
+ *   - the token's organization is not a UUID (no membership can match, and
+ *     the database is not asked);
+ *   - the login has no membership in that organization;
  *   - the DB query throws (treated as "not resolvable right now").
  */
 async function resolveLocalUser(
   log: FastifyBaseLogger,
+  organizationId: string,
   clerkUserId: string,
 ): Promise<LocalUserRow | null> {
+  if (!UUID.test(organizationId)) return null;
   try {
-    return await findUserByClerkUserId(clerkUserId);
+    return await findLocalUser(organizationId, clerkUserId);
   } catch (err) {
     log.warn(
       { err: err instanceof Error ? err.message : String(err) },
@@ -165,10 +170,10 @@ export async function authenticateClerkLogin(req: FastifyRequest): Promise<void>
         organization_id: v,
         role: "member",
       };
-      // Additive local-user resolution under the test seam too so
-      // integration tests can stage a `users` row and assert
-      // `req.user` without spinning up JWKS.
-      req.user = await resolveLocalUser(req.log, req.auth.clerk_user_id);
+      // The local user under the test seam too, so integration tests can
+      // stage a person and a membership and assert `req.user` without
+      // spinning up JWKS.
+      req.user = await resolveLocalUser(req.log, v, req.auth.clerk_user_id);
       return;
     }
   }
@@ -182,8 +187,8 @@ export async function authenticateClerkLogin(req: FastifyRequest): Promise<void>
     throw errors.unauthenticated("Empty Bearer token");
   }
   req.auth = await verifyClerkJwt(token);
-  // Additive: resolve local user row (null if not provisioned).
-  req.user = await resolveLocalUser(req.log, req.auth.clerk_user_id);
+  // The login's membership in the token's organization (null if none).
+  req.user = await resolveLocalUser(req.log, req.auth.organization_id, req.auth.clerk_user_id);
 }
 
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {

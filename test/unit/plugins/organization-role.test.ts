@@ -2,9 +2,10 @@
  * Unit test — the organization role guard (`app.requireOrganizationRole()`)
  * and the order of roles (`roleAtLeast`).
  *
- * No database: the login's access is read through a test function
- * (`readLoginAccess`), and the auth repository is mocked so that the plugin's
- * default lookup can be observed. Most cases set `req.orgActor` (and
+ * No database: the login's membership and a partner's person's stored access
+ * are read through test functions (`readLoginAccess`,
+ * `readPartnerPersonAccess`), and the team repository is mocked so that the
+ * plugin's default lookups can be observed. Most cases set `req.orgActor` (and
  * `req.auth`) with a stub preHandler in front of the guard, so each kind of
  * actor is tested on its own; one case runs the real actor and scope guards
  * through the login's test seam.
@@ -16,22 +17,39 @@ import { __resetEnvCacheForTests } from "@/config/env.js";
 import clerkAuth from "@/plugins/clerk-auth.js";
 import errorHandlerPlugin from "@/plugins/error-handler.js";
 import organizationActor, { type OrgActor } from "@/plugins/organization-actor.js";
+import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
+import type { AccessAdjustments } from "@/modules/team/access.js";
 import organizationRole, {
   ORGANIZATION_ROLES,
   roleAtLeast,
   type LoginAccess,
   type OrganizationRole,
   type OrganizationRoleOptions,
+  type PartnerPersonAccess,
 } from "@/plugins/organization-role.js";
 import organizationScope from "@/plugins/organization-scope.js";
 
-const { defaultLookupMock } = vi.hoisted(() => ({
-  defaultLookupMock: vi.fn<(clerkUserId: string) => Promise<LoginAccess | null>>(),
+type LoginLookup = (organizationId: string, clerkUserId: string) => Promise<LoginAccess | null>;
+type PersonLookup = (
+  organizationId: string,
+  partnerPersonId: string,
+  partnerId: string,
+) => Promise<PartnerPersonAccess | null>;
+
+const { defaultLookupMock, defaultPersonLookupMock } = vi.hoisted(() => ({
+  defaultLookupMock: vi.fn<(organizationId: string, clerkUserId: string) => Promise<unknown>>(),
+  defaultPersonLookupMock:
+    vi.fn<
+      (organizationId: string, partnerPersonId: string, partnerId: string) => Promise<unknown>
+    >(),
 }));
 
-vi.mock("@/modules/auth/repository.js", () => ({
-  findUserByClerkUserId: async () => null,
-  findLoginAccessByClerkUserId: (clerkUserId: string) => defaultLookupMock(clerkUserId),
+vi.mock("@/modules/team/repository.js", () => ({
+  findLocalUser: async () => null,
+  findMembershipByClerkUser: (organizationId: string, clerkUserId: string) =>
+    defaultLookupMock(organizationId, clerkUserId),
+  findPartnerPersonAccess: (organizationId: string, partnerPersonId: string, partnerId: string) =>
+    defaultPersonLookupMock(organizationId, partnerPersonId, partnerId),
 }));
 
 const ORG = "01890000-0000-7000-8000-000000000001";
@@ -42,6 +60,7 @@ const USER_ID = "01890000-0000-7000-8000-0000000000c1";
 const CLERK_USER = "test_clerk_user_example";
 
 const URL = `/api/v1/organizations/${ORG}/role-check`;
+const ADMIN_URL = `/api/v1/organizations/${ORG}/admin-check`;
 
 /** What the stub preHandler puts on the request before the guard runs. */
 let actor: OrgActor | undefined;
@@ -49,15 +68,34 @@ let auth: { clerk_user_id: string; organization_id: string; role: string } | und
 
 let app: FastifyInstance | null = null;
 
-const lookup = vi.fn<(clerkUserId: string) => Promise<LoginAccess | null>>();
+const lookup = vi.fn<LoginLookup>();
+const personLookup = vi.fn<PersonLookup>();
+
+/** The stored access of a partner's person: a platform profile, adjustments, a status. */
+function stored(
+  profileKey: "owner" | "admin" | "reception" | "professional",
+  over: { status?: PartnerPersonAccess["status"]; adjustments?: AccessAdjustments } = {},
+): PartnerPersonAccess {
+  const profile = PLATFORM_PROFILES.find((p) => p.key === profileKey)!;
+  return {
+    membership_id: "01890000-0000-7000-8000-0000000000d1",
+    status: over.status ?? "active",
+    profile: { role: profile.role, modules: profile.modules.map((m) => ({ ...m })) },
+    adjustments: over.adjustments ?? {},
+  };
+}
 
 beforeEach(() => {
   actor = undefined;
   auth = undefined;
   lookup.mockReset();
   lookup.mockResolvedValue(null);
+  personLookup.mockReset();
+  personLookup.mockResolvedValue(stored("owner"));
   defaultLookupMock.mockReset();
   defaultLookupMock.mockResolvedValue(null);
+  defaultPersonLookupMock.mockReset();
+  defaultPersonLookupMock.mockResolvedValue(null);
   vi.stubEnv("NODE_ENV", "test");
   vi.stubEnv("DATABASE_URL", "postgres://u:p@localhost:5432/bevox_test");
   vi.stubEnv("REDIS_URL", "redis://localhost:6379");
@@ -76,7 +114,10 @@ afterEach(async () => {
 });
 
 async function build(
-  opts: OrganizationRoleOptions = { readLoginAccess: lookup },
+  opts: OrganizationRoleOptions = {
+    readLoginAccess: lookup,
+    readPartnerPersonAccess: personLookup,
+  },
 ): Promise<FastifyInstance> {
   app = Fastify({ logger: false });
   await app.register(errorHandlerPlugin);
@@ -93,6 +134,19 @@ async function build(
           if (auth) req.auth = auth;
         },
         app.requireOrganizationRole({ minimum: "operator", module: "faq" }),
+      ],
+    },
+    async (req) => ({ role: req.orgRole ?? null }),
+  );
+  app.get(
+    "/api/v1/organizations/:organization_id/admin-check",
+    {
+      preHandler: [
+        async (req) => {
+          if (actor) req.orgActor = actor;
+          if (auth) req.auth = auth;
+        },
+        app.requireOrganizationRole({ minimum: "admin", module: "faq" }),
       ],
     },
     async (req) => ({ role: req.orgRole ?? null }),
@@ -185,7 +239,10 @@ describe("requireOrganizationRole — no actor", () => {
     app = Fastify({ logger: false });
     await app.register(clerkAuth);
     await app.register(organizationActor);
-    await app.register(organizationRole, { readLoginAccess: lookup });
+    await app.register(organizationRole, {
+      readLoginAccess: lookup,
+      readPartnerPersonAccess: personLookup,
+    });
     await app.ready();
     const a = app;
     expect(() =>
@@ -209,22 +266,25 @@ describe("requireOrganizationRole — a partner key", () => {
     expect(res.statusCode, res.body).toBe(200);
     expect(res.json()).toEqual({ role: "partner" });
     expect(lookup).not.toHaveBeenCalled();
+    expect(personLookup).not.toHaveBeenCalled();
   });
 });
 
 describe("requireOrganizationRole — a partner's person", () => {
   for (const role of ["operator", "admin", "owner"] as const) {
-    it(`passes with the module and the role ${role}, with the token's role`, async () => {
+    it(`passes with the module and the role ${role}, the token's role under an owner's access`, async () => {
       asPerson(role);
       await build();
       const res = await get();
       expect(res.statusCode, res.body).toBe(200);
       expect(res.json()).toEqual({ role });
       expect(lookup).not.toHaveBeenCalled();
+      expect(personLookup).toHaveBeenCalledTimes(1);
+      expect(personLookup).toHaveBeenCalledWith(ORG, PERSON_ID, PARTNER_ID);
     });
   }
 
-  it("403 without the module, naming it", async () => {
+  it("403 without the module in the token, naming it", async () => {
     asPerson("owner", ["agenda"]);
     await build();
     const res = await get();
@@ -249,13 +309,23 @@ describe("requireOrganizationRole — a partner's person", () => {
     expect(errorOf(res).details).toEqual({ module: "faq" });
   });
 
-  it("403 when the role is below the minimum, naming the role required", async () => {
+  it("a role too low for the module loses the module: 403 naming the module", async () => {
+    // The FAQ's minimum role is operator: a professional_viewer never has it.
     asPerson("professional_viewer");
     await build();
     const res = await get();
     expect(res.statusCode).toBe(403);
     expect(errorOf(res).code).toBe("FORBIDDEN");
-    expect(errorOf(res).details).toEqual({ required_role: "operator" });
+    expect(errorOf(res).details).toEqual({ module: "faq" });
+  });
+
+  it("403 when the role is below the minimum, naming the role required", async () => {
+    asPerson("operator");
+    await build();
+    const res = await get(ADMIN_URL);
+    expect(res.statusCode).toBe(403);
+    expect(errorOf(res).code).toBe("FORBIDDEN");
+    expect(errorOf(res).details).toEqual({ required_role: "admin" });
   });
 
   it("403 for a role the guard does not know", async () => {
@@ -264,6 +334,88 @@ describe("requireOrganizationRole — a partner's person", () => {
     const res = await get();
     expect(res.statusCode).toBe(403);
     expect(errorOf(res).details).toEqual({ required_role: "operator" });
+  });
+
+  it("403 when the person has no stored access (no row or no membership)", async () => {
+    asPerson("owner");
+    personLookup.mockResolvedValue(null);
+    await build();
+    const res = await get();
+    expect(res.statusCode).toBe(403);
+    expect(errorOf(res).code).toBe("FORBIDDEN");
+    expect(errorOf(res).details).toBeUndefined();
+  });
+
+  for (const status of ["invited", "disabled"] as const) {
+    it(`403 when the membership is ${status}, whatever the token asks`, async () => {
+      asPerson("owner");
+      personLookup.mockResolvedValue(stored("owner", { status }));
+      await build();
+      const res = await get();
+      expect(res.statusCode).toBe(403);
+      expect(errorOf(res).code).toBe("FORBIDDEN");
+      expect(errorOf(res).details).toBeUndefined();
+    });
+  }
+
+  it("403 naming the module when the stored access lost it, though the token still asks for it", async () => {
+    asPerson("owner", ["faq", "diagnostic"]);
+    personLookup.mockResolvedValue(stored("owner", { adjustments: { remove_modules: ["faq"] } }));
+    await build();
+    const res = await get();
+    expect(res.statusCode).toBe(403);
+    expect(errorOf(res).details).toEqual({ module: "faq" });
+  });
+
+  it("a token asking a higher role than stored gets the stored one", async () => {
+    // Stored: reception (operator). Asked: owner.
+    asPerson("owner");
+    personLookup.mockResolvedValue(stored("reception"));
+    await build();
+    const ok = await get();
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect(ok.json()).toEqual({ role: "operator" });
+
+    const refused = await get(ADMIN_URL);
+    expect(refused.statusCode).toBe(403);
+    expect(errorOf(refused).details).toEqual({ required_role: "admin" });
+  });
+
+  it("a token asking a lower role than stored gets the one asked", async () => {
+    asPerson("operator");
+    personLookup.mockResolvedValue(stored("owner"));
+    await build();
+    const res = await get(ADMIN_URL);
+    expect(res.statusCode).toBe(403);
+    expect(errorOf(res).details).toEqual({ required_role: "admin" });
+  });
+
+  it("the stored adjustments count: a role raised by the membership's adjustments", async () => {
+    asPerson("owner");
+    personLookup.mockResolvedValue(stored("reception", { adjustments: { role: "admin" } }));
+    await build();
+    const res = await get(ADMIN_URL);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ role: "admin" });
+  });
+
+  it("a failed read is a server error, never a permission", async () => {
+    asPerson("owner");
+    personLookup.mockRejectedValue(new Error("example database failure"));
+    await build();
+    const res = await get();
+    expect(res.statusCode).toBe(500);
+    expect(errorOf(res).code).not.toBe("FORBIDDEN");
+  });
+
+  it("by default reads through the team repository", async () => {
+    asPerson("admin");
+    defaultPersonLookupMock.mockResolvedValue(stored("admin"));
+    await build({});
+    const res = await get();
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ role: "admin" });
+    expect(defaultPersonLookupMock).toHaveBeenCalledWith(ORG, PERSON_ID, PARTNER_ID);
   });
 });
 
@@ -277,7 +429,8 @@ describe("requireOrganizationRole — a Bevox login", () => {
       expect(res.statusCode, res.body).toBe(200);
       expect(res.json()).toEqual({ role });
       expect(lookup).toHaveBeenCalledTimes(1);
-      expect(lookup).toHaveBeenCalledWith(CLERK_USER);
+      expect(lookup).toHaveBeenCalledWith(ORG, CLERK_USER);
+      expect(personLookup).not.toHaveBeenCalled();
     });
   }
 
@@ -299,7 +452,7 @@ describe("requireOrganizationRole — a Bevox login", () => {
     expect(res.statusCode).toBe(403);
   });
 
-  it("403 when the login has no row", async () => {
+  it("403 when the login has no membership in the organization", async () => {
     asLogin();
     lookup.mockResolvedValue(null);
     await build();
@@ -308,7 +461,7 @@ describe("requireOrganizationRole — a Bevox login", () => {
     expect(errorOf(res).code).toBe("FORBIDDEN");
   });
 
-  it("403 when the row belongs to another organization, whatever its role", async () => {
+  it("403 when the membership read belongs to another organization, whatever its role", async () => {
     asLogin();
     lookup.mockResolvedValue(access("owner", { organization_id: OTHER_ORG }));
     await build();
@@ -318,7 +471,7 @@ describe("requireOrganizationRole — a Bevox login", () => {
   });
 
   for (const status of ["invited", "disabled"] as const) {
-    it(`403 when the row's status is ${status}, whatever its role`, async () => {
+    it(`403 when the membership's status is ${status}, whatever its role`, async () => {
       asLogin();
       lookup.mockResolvedValue(access("owner", { status }));
       await build();
@@ -345,19 +498,19 @@ describe("requireOrganizationRole — a Bevox login", () => {
     expect(errorOf(res).code).not.toBe("FORBIDDEN");
   });
 
-  it("by default reads through the auth repository", async () => {
+  it("by default reads through the team repository", async () => {
     asLogin();
     defaultLookupMock.mockResolvedValue(access("admin"));
     await build({});
     const res = await get();
     expect(res.statusCode, res.body).toBe(200);
     expect(res.json()).toEqual({ role: "admin" });
-    expect(defaultLookupMock).toHaveBeenCalledWith(CLERK_USER);
+    expect(defaultLookupMock).toHaveBeenCalledWith(ORG, CLERK_USER);
   });
 });
 
 describe("requireOrganizationRole — after the real actor and scope guards", () => {
-  it("a login through the test seam: the row's role decides", async () => {
+  it("a login through the test seam: the membership's role decides", async () => {
     vi.stubEnv("TEST_AUTH_BYPASS_ENABLED", "true");
     await build();
     const url = `/api/v1/organizations/${ORG}/real-check`;
@@ -367,7 +520,7 @@ describe("requireOrganizationRole — after the real actor and scope guards", ()
     const ok = await get(url, headers);
     expect(ok.statusCode, ok.body).toBe(200);
     expect(ok.json()).toEqual({ role: "admin" });
-    expect(lookup).toHaveBeenCalledWith("test_clerk_user");
+    expect(lookup).toHaveBeenCalledWith(ORG, "test_clerk_user");
 
     lookup.mockResolvedValue(access("operator"));
     const low = await get(url, headers);

@@ -13,29 +13,40 @@
  *      organization, and the actor guard already checked that the
  *      organization is the partner's. It passes, with `req.orgRole` set to
  *      "partner"; a route that must refuse a partner checks that itself.
- *   2. A person presented by a partner (`partner_person`): the role and the
- *      modules come from the embed access token, which the partner chose and
- *      the backend signed. The route's module must be among the token's
- *      modules (403, `details: { module }`), then the role must reach the
- *      minimum (403, `details: { required_role }`).
+ *   2. A person presented by a partner (`partner_person`): the token says what
+ *      the partner asks for the person (a role and modules), and the
+ *      organization's own record says what the person may have: the
+ *      `partner_people` row of the token's subject, of the token's partner and
+ *      organization, and its membership. One read per request, without a
+ *      cache. No row, no membership or a membership not `active`: 403, the
+ *      same refusal a login gets. Otherwise the access is the membership's
+ *      effective access crossed with the token's request (`effectiveAccess`
+ *      with `partnerRequest`): the partner can only ask for less than what is
+ *      stored. The route's module must be among that access's modules (403,
+ *      `details: { module }`), then its role must reach the minimum (403,
+ *      `details: { required_role }`).
  *   3. A Bevox login (`bevox_user`): the role is read from the organization's
- *      own record of the login, the `users` row found by
- *      `req.auth.clerk_user_id`, never from the login token. The token's role
- *      is the identity provider's claim (it defaults to "member") and says
- *      nothing the organization decided. The row must exist, belong to the
- *      organization of the request and be `active`, and its role must reach
- *      the minimum; otherwise 403 (`details: { required_role }` only for the
- *      role). The row is read on every request, without a cache, so a role
- *      or status change counts at once. A failed read is not a refusal: its
- *      error goes through as it is (a server error, never a permission).
+ *      own record of the login, its membership in the organization of the
+ *      request (the person whose login is `req.auth.clerk_user_id`), never
+ *      from the login token. The token's role is the identity provider's
+ *      claim (it defaults to "member") and says nothing the organization
+ *      decided. The membership must exist, belong to the organization of the
+ *      request and be `active`, and its role (the stored effective role) must
+ *      reach the minimum; otherwise 403 (`details: { required_role }` only for
+ *      the role).
+ *
+ * Both reads happen on every request, without a cache, so a role or status
+ * change counts at once. A failed read is not a refusal: its error goes
+ * through as it is (a server error, never a permission).
  *
  * Without `req.orgActor` (the actor guard did not run) the answer is 401.
  * Staff never comes through here: staff routes have their own guard.
  *
  * No route used a role check before this guard, and no older route uses it:
- * routes take it one by one. The login's lookup is an option so that unit
- * tests run without a database; the server registers the plugin with the
- * default (`findLoginAccessByClerkUserId`).
+ * routes take it one by one. Both lookups are options so that unit tests run
+ * without a database; the server registers the plugin with the defaults
+ * (`findMembershipByClerkUser` and `findPartnerPersonAccess`, the team
+ * repository).
  */
 
 import fp from "fastify-plugin";
@@ -46,22 +57,22 @@ import type {
   preHandlerHookHandler,
 } from "fastify";
 
-import { findLoginAccessByClerkUserId } from "@/modules/auth/repository.js";
+import { effectiveAccess } from "@/modules/team/access.js";
+import {
+  findMembershipByClerkUser,
+  findPartnerPersonAccess,
+  type PartnerPersonAccess,
+} from "@/modules/team/repository.js";
 import { errors } from "@/shared/errors.js";
+import {
+  isOrganizationRole,
+  ORGANIZATION_ROLES,
+  type OrganizationRole,
+  roleAtLeast,
+} from "@/shared/organization-roles.js";
 
-/** The organization roles, from the least to the most. */
-export const ORGANIZATION_ROLES = ["professional_viewer", "operator", "admin", "owner"] as const;
-export type OrganizationRole = (typeof ORGANIZATION_ROLES)[number];
-
-function isOrganizationRole(role: string): role is OrganizationRole {
-  return (ORGANIZATION_ROLES as readonly string[]).includes(role);
-}
-
-/** Whether `role` is `minimum` or above. An unknown role is below every minimum. */
-export function roleAtLeast(role: string, minimum: OrganizationRole): boolean {
-  if (!isOrganizationRole(role)) return false;
-  return ORGANIZATION_ROLES.indexOf(role) >= ORGANIZATION_ROLES.indexOf(minimum);
-}
+export { ORGANIZATION_ROLES, roleAtLeast, type OrganizationRole };
+export type { PartnerPersonAccess };
 
 export interface OrganizationRoleRequirement {
   minimum: OrganizationRole;
@@ -69,16 +80,36 @@ export interface OrganizationRoleRequirement {
   module: string;
 }
 
-/** What the login path reads about the caller. */
+/** What the login path reads about the caller: its membership in the organization. */
 export interface LoginAccess {
   organization_id: string;
   role: OrganizationRole;
   status: "active" | "invited" | "disabled";
 }
 
+/** Reads a login's membership in an organization. */
+export type ReadLoginAccess = (
+  organizationId: string,
+  clerkUserId: string,
+) => Promise<LoginAccess | null>;
+
+/** Reads the stored access of a partner's person (`partner_people.id`) in an organization. */
+export type ReadPartnerPersonAccess = (
+  organizationId: string,
+  partnerPersonId: string,
+  partnerId: string,
+) => Promise<PartnerPersonAccess | null>;
+
 export interface OrganizationRoleOptions {
-  /** Reads a login's organization, role and status. Default: the auth repository. */
-  readLoginAccess?: (clerkUserId: string) => Promise<LoginAccess | null>;
+  /** Default: `findMembershipByClerkUser` (the team repository). */
+  readLoginAccess?: ReadLoginAccess;
+  /** Default: `findPartnerPersonAccess` (the team repository). */
+  readPartnerPersonAccess?: ReadPartnerPersonAccess;
+}
+
+interface Readers {
+  readLoginAccess: ReadLoginAccess;
+  readPartnerPersonAccess: ReadPartnerPersonAccess;
 }
 
 declare module "fastify" {
@@ -97,11 +128,19 @@ function belowMinimum(minimum: OrganizationRole) {
   });
 }
 
+function noActiveAccess(what: string) {
+  return errors.forbidden(`The ${what} has no active access to this organization`);
+}
+
+function moduleNotGiven(module: string) {
+  return errors.forbidden("This module was not given to this person", { module });
+}
+
 /** The caller's role when it is enough for the requirement; throws otherwise. */
 async function checkRole(
   req: FastifyRequest,
   requirement: OrganizationRoleRequirement,
-  readLoginAccess: (clerkUserId: string) => Promise<LoginAccess | null>,
+  readers: Readers,
 ): Promise<OrganizationRole | "partner"> {
   const actor = req.orgActor;
   if (!actor) throw errors.unauthenticated("Authentication required");
@@ -111,15 +150,35 @@ async function checkRole(
       return "partner";
 
     case "partner_person": {
-      if (!(actor.modules ?? []).includes(requirement.module)) {
-        throw errors.forbidden("This module was not given to this person", {
-          module: requirement.module,
-        });
-      }
-      if (!isOrganizationRole(actor.role) || !roleAtLeast(actor.role, requirement.minimum)) {
+      // The embed token always names its person and partner; checked to keep
+      // the type honest.
+      if (!actor.actor_id || !actor.partner_id) throw noActiveAccess("person");
+      // A failed read throws here and goes through untouched.
+      const stored = await readers.readPartnerPersonAccess(
+        actor.organization_id,
+        actor.actor_id,
+        actor.partner_id,
+      );
+      if (!stored || stored.status !== "active") throw noActiveAccess("person");
+      const requested = actor.modules ?? [];
+      // The token's role is checked when the token is verified; a role the
+      // guard does not know is below every minimum, after the module.
+      if (!isOrganizationRole(actor.role)) {
+        if (!requested.includes(requirement.module)) throw moduleNotGiven(requirement.module);
         throw belowMinimum(requirement.minimum);
       }
-      return actor.role;
+      const access = effectiveAccess({
+        profile: stored.profile,
+        adjustments: stored.adjustments,
+        partnerRequest: { role: actor.role, modules: requested },
+      });
+      if (!access.modules.some((entry) => entry.module === requirement.module)) {
+        throw moduleNotGiven(requirement.module);
+      }
+      if (!roleAtLeast(access.role, requirement.minimum)) {
+        throw belowMinimum(requirement.minimum);
+      }
+      return access.role;
     }
 
     case "bevox_user": {
@@ -127,13 +186,13 @@ async function checkRole(
       // The login path always sets `req.auth`; checked to keep the type honest.
       if (!clerkUserId) throw errors.unauthenticated("Authentication required");
       // A failed read throws here and goes through untouched.
-      const access = await readLoginAccess(clerkUserId);
+      const access = await readers.readLoginAccess(actor.organization_id, clerkUserId);
       if (
         !access ||
         access.organization_id !== actor.organization_id ||
         access.status !== "active"
       ) {
-        throw errors.forbidden("The login has no active access to this organization");
+        throw noActiveAccess("login");
       }
       if (!roleAtLeast(access.role, requirement.minimum)) {
         throw belowMinimum(requirement.minimum);
@@ -147,7 +206,10 @@ const plugin: FastifyPluginAsync<OrganizationRoleOptions> = async (
   app: FastifyInstance,
   opts: OrganizationRoleOptions,
 ) => {
-  const readLoginAccess = opts.readLoginAccess ?? findLoginAccessByClerkUserId;
+  const readers: Readers = {
+    readLoginAccess: opts.readLoginAccess ?? findMembershipByClerkUser,
+    readPartnerPersonAccess: opts.readPartnerPersonAccess ?? findPartnerPersonAccess,
+  };
 
   app.decorateRequest("orgRole", undefined);
 
@@ -163,7 +225,7 @@ const plugin: FastifyPluginAsync<OrganizationRoleOptions> = async (
         throw errors.internal("An organization role requirement needs a module");
       }
       return async (req) => {
-        req.orgRole = await checkRole(req, requirement, readLoginAccess);
+        req.orgRole = await checkRole(req, requirement, readers);
       };
     },
   );

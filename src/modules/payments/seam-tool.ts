@@ -40,7 +40,7 @@ const refundChargeIdSchema = z.string().uuid();
 /**
  * Handler da action seam `create-refund` (ADR-018 §11; mirror handleCreateCharge).
  * Valida charge_id + {amount, reason_code} ANTES de IO → falha = error honesto.
- * NÃO resolve clerk→users.id (refundCharge resolve). NÃO lança (executeProposals isola).
+ * NÃO resolve clerk→membership id (refundCharge resolve). NÃO lança (executeProposals isola).
  */
 export async function handleCreateRefund(
   organizationId: string,

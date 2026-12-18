@@ -319,7 +319,8 @@ plataforma. O escopo continua sendo a organização (regra
   uso.
 - **Caminho de um acesso embutido** (`src/modules/embed/`):
   1. o servidor do parceiro chama `POST /api/v1/partner/embed-grants` com
-     a chave, para uma pessoa de uma organização sua; a pessoa é criada ou
+     a chave, para uma pessoa de uma organização sua; a pessoa ganha um
+     vínculo na organização quando ainda não tem (seção 16), é criada ou
      atualizada em `partner_people` e volta um código de uso único, de vida
      curta (`EMBED_CODE_TTL_SECONDS`);
   2. o servidor de embutido da própria plataforma troca o código, uma vez,
@@ -337,8 +338,12 @@ plataforma. O escopo continua sendo a organização (regra
 - **Ator de organização** (`src/plugins/organization-actor.ts`):
   `requireOrganizationActor()` aceita o login da Bevox (o mesmo miolo de
   `requireClerkAuth()`, `authenticateClerkLogin`) ou o token de acesso
-  embutido, e preenche `req.orgActor`. Para a pessoa de um parceiro,
-  `req.auth` e `req.user` não são preenchidos.
+  embutido, e preenche `req.orgActor`. Para o login, `req.user` é o
+  vínculo dele na organização do token (o `id` é o do vínculo, o autor do
+  login ali; o papel é o efetivo do vínculo; nome e e-mail são da pessoa),
+  ou nulo quando não há vínculo; `actor_id` é o mesmo id. Para a pessoa de
+  um parceiro, `req.auth` e `req.user` não são preenchidos, e `actor_id` é
+  o `partner_people.id`.
 - **O guarda entra rota por rota.** Hoje nas rotas de dados, ajustes e
   onboarding da organização (seção 14) e em `GET /api/v1/realtime`.
   As demais rotas de organização continuam com `requireClerkAuth()`:
@@ -347,11 +352,18 @@ plataforma. O escopo continua sendo a organização (regra
   deixa de ler `req.auth` no handler e no que ele chama, passa a usar
   `req.orgActor` (`actor_id` é o que a auditoria grava) e acrescenta a
   conferência de papel que a rota precisar.
-- **Papel e módulos:** o token leva o papel na organização e os módulos
-  que o parceiro liberou para a pessoa. As rotas com
-  `requireOrganizationRole()` conferem os dois (hoje, as da FAQ, seção
-  15). Nas demais rotas o backend não confere papel nem módulo: quem
-  limita as rotas por módulo é o servidor de embutido.
+- **Papel e módulos:** o token leva o papel e os módulos que o parceiro
+  **pede** para a pessoa. O que a pessoa pode ter está guardado no vínculo
+  dela (`partner_people.membership_id`, seção 16): o perfil de acesso e
+  os ajustes. As rotas com `requireOrganizationRole()` (hoje, as da FAQ,
+  seção 15) cruzam os dois a cada pedido, numa leitura do banco: o papel
+  é o menor dos dois e os módulos são os que os dois têm, de modo que o
+  parceiro só consegue pedir menos do que está guardado. Módulo que a
+  pessoa não tem mais é 403 com `details.module`, mesmo que o token o
+  peça. `partner_people.role` guarda o último papel pedido, só para
+  informação; o token sai com ele. Nas demais rotas o backend não confere
+  papel nem módulo: quem limita as rotas por módulo é o servidor de
+  embutido.
 - **Segredos:** a chave do parceiro, o código, o token de acesso e os dois
   segredos do embutido nunca vão para log, mensagem de erro, linha de
   banco (só o SHA-256 da chave e do código) nem resposta, fora a única que
@@ -468,7 +480,11 @@ dos conjuntos iniciais, que são da plataforma e não de uma organização
   achado, e a conversa, inclusive lê-la) e os conjuntos iniciais
   (`manage_starter`: ver os conjuntos ativos e aplicar um). A leitura
   "FAQ pronta" pede `operator`, como toda leitura. O serviço confere de
-  novo o que a rota já conferiu.
+  novo o que a rota já conferiu. O papel de quem chama vem do guarda de
+  papel: para o login, o vínculo dele na organização (papel efetivo e
+  estado `active`), lido a cada pedido; para a pessoa de um parceiro, o
+  acesso guardado no vínculo dela cruzado com o que o token pede, com o
+  módulo `faq` entre os módulos (seções 13 e 16).
 - **Rotas:** declaradas uma vez em `route-table.ts` (`FAQ_ROUTES`) e
   montadas duas vezes, por `routes.ts` (organização) e `staff.routes.ts`
   (staff). Rota nova entra na tabela, nunca num montador só. Detalhe na
@@ -991,3 +1007,125 @@ aplicação numa organização), `starter-sets.repository.ts`,
 - **Ordem de implantação:** nada muda no harness (nenhum contrato nem
   pedido novo). A migration `0035` cria as três tabelas antes de o
   código subir, como as outras.
+
+## 16. Time da organização
+
+O time de uma organização são as pessoas que trabalham nela, cada uma com
+o que pode ver. Três tabelas em `db/schema/team.ts` (migrations
+`0036_team_people_memberships.sql` a `0039_team_drop_users.sql`) tomaram
+o lugar de `users`, que não existe mais. Código em `src/modules/team/`
+(`repository.ts`, `access.ts`, `platform-profiles.ts`, `clerk-sync.ts`) e
+em `src/shared/module-catalog.ts`.
+
+- **Pessoa** (`people`): um ser humano na plataforma, seja qual for a
+  organização. Nome (1 a 200 caracteres), e-mail e telefone opcionais e o
+  id do login no provedor de identidade (`clerk_user_id`, ADR-013) quando
+  há um. Não tem organização. Uma pessoa por e-mail na plataforma, sem
+  diferença de maiúsculas, e uma por login (dois índices únicos parciais).
+- **Vínculo** (`memberships`): uma pessoa numa organização, no máximo um
+  por pessoa e organização. Leva o perfil de acesso que segue, os ajustes
+  próprios sobre ele (`adjustments`), o papel efetivo (`role`, guardado
+  para o guarda ler uma coluna e recalculado pela aplicação a cada
+  escrita), a função no negócio (`business_function`, texto livre, 1 a 80
+  caracteres) e o estado: `invited`, `active` ou `disabled`, com quem
+  mudou por último e quando (`status_changed_*`, com a convenção de autor
+  da FAQ: `user`, `partner`, `partner_person`, `staff`, `system`). O id
+  nunca é gerado pela tabela. A organização leva os vínculos junto quando
+  sai; pessoa ou perfil com vínculo não podem ser apagados.
+- **Perfil de acesso** (`access_profiles`): um papel, os módulos que a
+  pessoa vê e, em cada um, as partes escondidas. É da plataforma (sem
+  organização, com uma chave estável) ou de uma organização (sem chave,
+  com nome único nela, sem diferença de maiúsculas). `revision` sobe a
+  cada escrita, como em `faq_items`. Os quatro perfis da plataforma têm
+  ids fixos, os mesmos no código e na migration `0037`
+  (`PLATFORM_PROFILES` em `platform-profiles.ts`; um teste de unidade
+  prende os três juntos):
+
+  | Chave | Nome | Papel | Módulos |
+  |---|---|---|---|
+  | `owner` | Dono | `owner` | `diagnostic`, `faq` |
+  | `admin` | Admin | `admin` | `diagnostic`, `faq` |
+  | `reception` | Recepção | `operator` | `diagnostic`, `faq` sem `faq.import`, `faq.evaluation`, `faq.audit`, `faq.audit.chat` e `faq.starter` |
+  | `professional` | Profissional | `professional_viewer` | `diagnostic` |
+
+  O perfil da plataforma de cada papel está em
+  `PLATFORM_PROFILE_KEY_BY_ROLE` (`operator` segue `reception`,
+  `professional_viewer` segue `professional`). Nunca inventar outro id
+  para um perfil da plataforma.
+- **O catálogo de módulos** (`MODULE_CATALOG`): os módulos do console, as
+  partes de cada um que podem ser escondidas e o menor papel que vê cada
+  um. Hoje `diagnostic` (`diagnostic.details`, `diagnostic.notify`; a
+  partir de `professional_viewer`) e `faq` (`faq.keywords`, `faq.import`,
+  `faq.suggest`, `faq.validate`, `faq.evaluation`, `faq.audit`,
+  `faq.audit.chat`, `faq.starter`; a partir de `operator`). Espelha as
+  definições do console à mão: módulo ou parte nova entra dos dois lados.
+  `profileModulesSchema` confere os módulos de um perfil contra o
+  catálogo; uma parte tem nome exato (`faq.audit.chat` é uma parte, não
+  filha de `faq.audit`).
+- **Acesso efetivo** (`effectiveAccess`, função pura em `access.ts`),
+  nesta ordem: o perfil (papel e módulos); os ajustes (`role` troca o
+  papel, `remove_modules` tira, `add_modules` põe sem nada escondido,
+  `hide` esconde partes e `show` mostra de novo); cada módulo fica só se
+  o papel alcança o mínimo dele; com o pedido de um parceiro, o papel é o
+  menor dos dois, os módulos são os que os dois têm e o mínimo é conferido
+  de novo. As partes escondidas não mudam com o pedido do parceiro. A
+  saída tem ordem fixa: a mesma entrada dá sempre a mesma saída.
+  `validateAdjustments` é o esquema dos ajustes, conferido antes de
+  gravar.
+- **O login:** é a pessoa cujo `clerk_user_id` é o do login, e o lugar
+  dela numa organização é o vínculo ali. **O id desse vínculo é o autor
+  do login**: o `*_by_id` de tipo `user` da FAQ e o `actor_id` de
+  `audit_events`. Os tipos de autor não mudaram. `req.user` é o vínculo
+  na organização do token (`findLocalUser`), nulo sem vínculo.
+  `GET …/users` responde os mesmos campos, um por vínculo, o mais antigo
+  primeiro, com o id do vínculo. A ponte de pagamentos
+  (`getMembershipIdByClerkId`) devolve o id do vínculo ou nulo. O guarda
+  de papel lê o vínculo a cada pedido: sem vínculo, de outra organização
+  ou não `active` é 403; o papel efetivo guardado tem de alcançar o
+  mínimo da rota.
+- **A passagem dos dados e o id herdado** (`0037_team_move_people.sql`,
+  migration de dados escrita à mão, sem mudança de esquema): grava os
+  quatro perfis da plataforma; cada e-mail entre os `users` vira uma
+  pessoa e cada usuário sem e-mail, uma pessoa sua; **cada usuário vira
+  um vínculo com o id do próprio usuário**, com o perfil da plataforma do
+  seu papel, e o papel, o estado e a data dele. Por isso a autoria já
+  guardada aponta para um vínculo sem reescrita. Cada pessoa de parceiro
+  é ligada ao vínculo da sua pessoa na sua organização (criado quando
+  falta), e cada profissional ligado a um usuário, ao vínculo de mesmo id.
+  Todo passo só acrescenta o que falta ou preenche o que está nulo: rodar
+  de novo não muda nada. Depois, `0038` tira `professionals.user_id` e
+  torna `partner_people.membership_id` obrigatório, e `0039` apaga
+  `users`. O teste de migration cobre a passagem num banco com dados.
+- **O webhook do Clerk** (`POST /api/v1/webhooks/clerk`, `clerk-sync.ts`):
+  `user.created` e `user.updated` atualizam o nome e o e-mail da pessoa
+  daquele login e não criam nada (pessoa e vínculo vêm de um convite, não
+  do provedor de identidade); login sem pessoa é ignorado; e-mail de
+  outra pessoa não é gravado e o guardado fica; valor vazio mantém o
+  guardado. `user.deleted` desativa todo vínculo da pessoa (`disabled`,
+  pelo autor `system`) e tira o login dela: nada é apagado, e o que a
+  pessoa escreveu continua apontando para os vínculos dela. A linha de log
+  leva o tipo do evento, o desfecho e contagens: nunca nome, e-mail nem
+  telefone.
+- **A porta do parceiro:** `partner_people.membership_id` é obrigatório,
+  e o vínculo de uma pessoa de parceiro não pode ser apagado. Um pedido
+  de acesso embutido (`createGrant`, `src/modules/embed/grants.ts`) aceita
+  o mesmo corpo e responde o mesmo, e agora garante o vínculo, na mesma
+  transação: a pessoa que o parceiro já mandou fica com o vínculo a que
+  está ligada; a nova é ligada ao vínculo da pessoa do seu e-mail (sem
+  diferença de maiúsculas; a pessoa é criada quando falta, e sem e-mail é
+  sempre uma pessoa sua), criado quando ela não tem um ali: o perfil da
+  plataforma do papel pedido, esse papel, `active`, mudado pelo parceiro.
+  **Um vínculo que já existe fica como está** (perfil, ajustes, papel,
+  estado): o token leva o que o parceiro pede, e o guarda de papel o cruza
+  com o que está guardado (seção 13). Uma leitura do banco por pedido da
+  pessoa de um parceiro.
+- **O que ainda não existe:** convite (nada cria vínculo `invited` hoje),
+  a API do time (ler e mudar pessoas, vínculos, perfis e ajustes por
+  rota), a tela do time no console e o login de uma pessoa em mais de uma
+  organização: o token do Clerk ainda leva uma organização só, e o login
+  alcança só o vínculo dessa. Até lá, o perfil e os ajustes de um vínculo
+  só mudam direto no banco.
+- **Dados pessoais:** nome, e-mail e telefone ficam em `people` (e, para a
+  pessoa de um parceiro, também em `partner_people`), sem política de
+  retenção. Nenhuma função do repositório do time loga, e nenhum erro
+  dele leva nome, e-mail ou telefone.

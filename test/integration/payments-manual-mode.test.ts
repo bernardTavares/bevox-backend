@@ -6,7 +6,7 @@
  *   (a) full charge → status 'pending', payment_method, provider_charge_id
  *       NULL, amount_platform_fee NULL, payment_account_id = a conta manual;
  *       audit_events com action='charge.created_manual', actor_type='user',
- *       actor_id = o users.id (uuid) RESOLVIDO a partir do clerk_user_id, e
+ *       actor_id = the membership id (uuid) resolved from the clerk_user_id, e
  *       after_json.actor_clerk_user_id = o clerk id original;
  *   (b) charge_type='package' sem service_package_id → guard do service lança
  *       invalidInput (mesmo passando o input diretamente, bypass da rota);
@@ -19,7 +19,7 @@
  *
  * NOTA: audit_events.actor_id é coluna `uuid`; o ator na rota é o
  * clerk_user_id (id Clerk `user_...`, NÃO uuid). createManualCharge resolve
- * clerk_user_id → users.id (getUserIdByClerkId) e grava o uuid em actor_id;
+ * clerk_user_id → membership id (getMembershipIdByClerkId) e grava o uuid em actor_id;
  * o clerk id original sobrevive em after_json.actor_clerk_user_id.
  */
 
@@ -37,6 +37,8 @@ import type {
   refundChargeManually as RefundChargeManually,
 } from "@/modules/payments/service.js";
 import type { uuidv7 as Uuidv7 } from "@/shared/uuid.js";
+
+import { seedMember } from "./helpers/team.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
@@ -60,9 +62,9 @@ let orgWithManual: string; // org com conta manual configurada
 let orgNoManual: string; // org SEM conta manual
 let customerId: string;
 let manualAccountId: string;
-let seededUserId: string; // users.id (uuid) esperado em audit_events.actor_id
+let seededUserId: string; // membership id (uuid) esperado em audit_events.actor_id
 // Ator na rota = clerk_user_id (id Clerk, NÃO uuid) — prova que a resolução
-// clerk_user_id → users.id funciona.
+// clerk_user_id → membership id funciona.
 const clerkUserId = "user_test_1";
 
 async function seedOrg(name: string): Promise<string> {
@@ -98,15 +100,15 @@ async function seedManualAccount(orgId: string): Promise<string> {
   return id;
 }
 
-/** Seed um users row org-scoped; retorna o users.id (uuid) gerado. */
+/** Seeds the login's membership in the organization; returns its id (uuid). */
 async function seedUser(orgId: string, clerk: string): Promise<string> {
-  const id = uuidv7();
-  await pool.query(
-    `INSERT INTO users (id, organization_id, name, role, clerk_user_id)
-     VALUES ($1,$2,$3,'owner',$4)`,
-    [id, orgId, "Owner Manual", clerk],
-  );
-  return id;
+  const member = await seedMember(pool, {
+    organizationId: orgId,
+    role: "owner",
+    name: "Owner Manual",
+    clerkUserId: clerk,
+  });
+  return member.membershipId;
 }
 
 /** Seed um service_package ativo org-scoped; retorna o service_packages.id. */
@@ -290,7 +292,7 @@ describe("createManualCharge (M5-P4 Manual Payment Mode)", () => {
     );
     expect(audit.rows.length).toBe(1);
     expect(audit.rows[0]!.actor_type).toBe("user");
-    // actor_id = users.id (uuid) RESOLVIDO do clerk_user_id (não o clerk id).
+    // actor_id = membership id (uuid) RESOLVIDO do clerk_user_id (não o clerk id).
     expect(audit.rows[0]!.actor_id).toBe(seededUserId);
     // O clerk id original sobrevive no after_json.
     expect(audit.rows[0]!.actor_clerk_user_id).toBe(clerkUserId);
@@ -403,7 +405,7 @@ describe("markChargePaidManually (M5-P4 Task 7)", () => {
     );
     expect(audit.rows.length).toBe(1);
     expect(audit.rows[0]!.actor_type).toBe("user");
-    // actor_id = users.id (uuid) RESOLVIDO do clerk_user_id.
+    // actor_id = membership id (uuid) RESOLVIDO do clerk_user_id.
     expect(audit.rows[0]!.actor_id).toBe(seededUserId);
     expect(audit.rows[0]!.reason_text).toBe("recebido em caixa");
   });

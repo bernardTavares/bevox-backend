@@ -75,8 +75,9 @@ export interface OrgActor {
   /** The organization role. Empty for a partner: it is not a person of the organization. */
   role: string;
   /**
-   * `users.id`, `partner_people.id` or `partners.id`: what an audit row
-   * stores. Null for a login with no local user yet.
+   * The login's membership id in the organization, `partner_people.id` or
+   * `partners.id`: what an audit row stores. Null for a login with no
+   * membership in the organization.
    */
   actor_id: string | null;
   /** partner_person and partner only. */

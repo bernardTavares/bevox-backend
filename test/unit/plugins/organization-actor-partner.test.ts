@@ -16,7 +16,7 @@ import Fastify, { type FastifyInstance, type LightMyRequestResponse } from "fast
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __resetEnvCacheForTests } from "@/config/env.js";
-import type { LocalUserRow } from "@/modules/auth/repository.js";
+import type { LocalUserRow } from "@/modules/team/repository.js";
 import { signEmbedAccessToken } from "@/modules/embed/access-token.js";
 import { issuePartnerKey, type IssuedKey } from "@/modules/partners/keys.js";
 import type { PartnerCredentialLookupRow } from "@/modules/partners/repository.js";
@@ -31,7 +31,8 @@ const { findUserMock, redisMock, buckets } = vi.hoisted(() => {
   const buckets = new Map<string, number[]>();
   return {
     buckets,
-    findUserMock: vi.fn<(clerkUserId: string) => Promise<LocalUserRow | null>>(),
+    findUserMock:
+      vi.fn<(organizationId: string, clerkUserId: string) => Promise<LocalUserRow | null>>(),
     // The rate limiter's Lua script, in memory: a count per key and window.
     redisMock: {
       defineCommand: () => undefined,
@@ -55,8 +56,9 @@ const { findUserMock, redisMock, buckets } = vi.hoisted(() => {
   };
 });
 
-vi.mock("@/modules/auth/repository.js", () => ({
-  findUserByClerkUserId: (clerkUserId: string) => findUserMock(clerkUserId),
+vi.mock("@/modules/team/repository.js", () => ({
+  findLocalUser: (organizationId: string, clerkUserId: string) =>
+    findUserMock(organizationId, clerkUserId),
 }));
 vi.mock("@/lib/redis.js", () => ({ getRedis: () => redisMock }));
 

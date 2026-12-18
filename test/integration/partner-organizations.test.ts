@@ -43,6 +43,8 @@ import type * as AccessToken from "@/modules/embed/access-token.js";
 import type * as Lifecycle from "@/modules/organizations/lifecycle.js";
 import type * as Service from "@/modules/partners/service.js";
 
+import { clearTeam, seedMember } from "./helpers/team.js";
+
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 // The author of the partner changes these tests make (recorded in its history).
 const CLI = { kind: "cli" } as const;
@@ -203,9 +205,7 @@ beforeAll(async () => {
 afterEach(async () => {
   await pool.query(`UPDATE organizations SET partner_id = NULL`);
   await pool.query(`DELETE FROM audit_events`);
-  await pool.query(`DELETE FROM users`);
-  await pool.query(`DELETE FROM embed_grants`);
-  await pool.query(`DELETE FROM partner_people`);
+  await clearTeam(pool);
   await pool.query(`DELETE FROM partner_credentials`);
   await pool.query(`DELETE FROM partner_origins`);
   await pool.query(`DELETE FROM partner_changes`);
@@ -841,12 +841,8 @@ describe("a Bevox login", () => {
   it("reads and edits as before; the edit is now in the audit trail as the user", async () => {
     const orgId = await seedPlatformOrganization("Login Org");
     await giveStatusHistory(orgId);
-    const userId = newId();
-    await pool.query(
-      `INSERT INTO users (id, organization_id, name, role, clerk_user_id)
-       VALUES ($1,$2,'Test User','owner','test_clerk_user')`,
-      [userId, orgId],
-    );
+    // The login's membership: its id is the login's author id.
+    const userId = (await seedMember(pool, { organizationId: orgId, role: "owner" })).membershipId;
 
     const read = await call("GET", orgUrl(orgId), login(orgId));
     expect(read.statusCode, read.body).toBe(200);

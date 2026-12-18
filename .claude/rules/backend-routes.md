@@ -138,10 +138,11 @@ fastify.post('/customers', {
 - `app.requireOrganizationRole({ minimum, module })` (`src/plugins/organization-role.ts`) vem depois de `requireOrganizationActor()` e de `requireOrganizationScope()`, e antes de `requireIdempotency()`. Preenche `req.orgRole`.
 - De onde vem o papel de cada autor:
   - chave do parceiro: passa em todo mínimo (`req.orgRole = "partner"`);
-  - pessoa de um parceiro: o papel do token de acesso, e o módulo da rota tem de estar em `modules` (senão 403, com `details.module`);
-  - login da Bevox: o cadastro em `users` (papel, organização e estado), lido a cada pedido. O papel do token de login não é o da organização e não é usado. Sem cadastro, de outra organização ou não ativo: 403.
+  - pessoa de um parceiro: a linha de `partner_people` do sujeito do token (do parceiro e da organização do token) e o vínculo dela (`memberships`, com o perfil de acesso e os ajustes), lidos a cada pedido, numa leitura só. Sem linha, sem vínculo ou vínculo não `active`: 403, a mesma recusa do login. Senão, o acesso é o efetivo do vínculo cruzado com o que o token pede (`effectiveAccess` com `partnerRequest`, `src/modules/team/access.ts`): o papel é o menor dos dois e os módulos são os que os dois têm, então o parceiro só consegue pedir menos do que está guardado. O módulo da rota tem de estar nesse acesso (senão 403, com `details.module`, mesmo que o token o peça); depois o papel tem de alcançar o mínimo;
+  - login da Bevox: o vínculo do login (a pessoa cujo `clerk_user_id` é o do login) na organização do pedido, lido a cada pedido: o papel efetivo guardado e o estado. O papel do token de login não é o da organização e não é usado. Sem vínculo, de outra organização ou não `active`: 403.
 - Abaixo do mínimo: 403 `FORBIDDEN`, com `details.required_role`.
-- A ordem é `professional_viewer < operator < admin < owner` (`roleAtLeast`). Não escrever outra ordenação de papéis.
+- Sem cache: mudar o papel, os ajustes ou o estado de um vínculo vale no pedido seguinte. Leitura que falha não é recusa: o erro passa como está (erro de servidor, nunca permissão).
+- A ordem é `professional_viewer < operator < admin < owner` (`roleAtLeast`, em `src/shared/organization-roles.ts`, que o guarda reexporta). Não escrever outra ordenação de papéis.
 - Só as rotas da FAQ usam o guarda. As rotas antigas não conferem papel.
 
 ## FAQ (`/api/v1/organizations/:organization_id/faq`, `/api/v1/staff/organizations/:organization_id/faq`)

@@ -38,7 +38,8 @@ Hook `PostToolUse-tenancy.sh` avisa fora desses dois paths.
 
 ## Parceiro acima da organização
 
-- Uma organização pode pertencer a um parceiro (`organizations.partner_id`, nulo; sem parceiro, a organização é da própria plataforma). O tenant continua sendo a organização: `partner_people` e `embed_grants` levam `organization_id` além de `partner_id`.
+- Uma organização pode pertencer a um parceiro (`organizations.partner_id`, nulo; sem parceiro, a organização é da própria plataforma). O tenant continua sendo a organização: `partner_people` e `embed_grants` levam `organization_id` além de `partner_id`, e o vínculo a que uma linha de `partner_people` aponta (`membership_id`) tem de ser da mesma organização: o guarda de papel só lê o vínculo quando ele é da organização da linha.
+- Time (`CLAUDE.md` §16): a pessoa (`people`) é da plataforma e não tem `organization_id`; o vínculo (`memberships`) é que leva a organização, e toda leitura de vínculo é escopada por ela (`src/modules/team/repository.ts`). Os perfis de acesso da plataforma têm `organization_id` nulo; os de uma organização, o dela.
 - De onde vem a organização de um pedido (`claimOrganizationId`, `src/plugins/organization-scope.ts`), nesta ordem: `req.orgActor.organization_id` (rotas com `requireOrganizationActor()`); o login (`req.auth.organization_id`); a impersonação do staff (`req.staff.impersonation_id`); o cabeçalho de teste `x-test-claim-organization`, só com `TEST_AUTH_BYPASS_ENABLED=true`. Nunca do corpo.
 - Um parceiro nunca alcança organização que não seja sua. "Não é sua" responde exatamente como "não existe": o mesmo 404 no pedido de acesso, o mesmo `EMBED_GRANT_INVALID` na troca. O token de acesso vale para uma organização só; outra no caminho dá 403.
 

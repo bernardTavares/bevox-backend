@@ -18,8 +18,8 @@
  *
  * The one caller is a Bevox login through its test seam
  * (`x-test-clerk-organization`, honored only with
- * TEST_AUTH_BYPASS_ENABLED=true, as `test_clerk_user`, whose `users` row a
- * case inserts with the role it needs). No key or token is written here.
+ * TEST_AUTH_BYPASS_ENABLED=true, as `test_clerk_user`, whose membership a
+ * case seeds with the role it needs). No key or token is written here.
  *
  * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
  * ephemeral ports and drives the server through `app.inject`. Each case makes
@@ -52,6 +52,8 @@ import type { KnowledgeRequest } from "@/integration/knowledge-messages.schema.j
 import type * as AiRequests from "@/modules/faq/ai-requests.js";
 import type * as IndexSync from "@/modules/faq/index-sync.js";
 import type * as IndexWorker from "@/modules/faq/index-worker.js";
+
+import { clearTeam, seedMember } from "./helpers/team.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
@@ -272,7 +274,7 @@ afterEach(async () => {
   await pool.query(`DELETE FROM faq_item_versions`);
   await pool.query(`DELETE FROM faq_items`);
   await pool.query(`DELETE FROM audit_events`);
-  await pool.query(`DELETE FROM users`);
+  await clearTeam(pool);
   // Also empties the knowledge queues.
   await flushRedis();
   setEnv();
@@ -332,13 +334,9 @@ async function seedOrganization(locale = "pt-BR"): Promise<string> {
   return id;
 }
 
-/** The `users` row of the test login, with the role a case needs. */
+/** The test login's membership in the organization, with the role a case needs. */
 async function seedLogin(organizationId: string, role: string): Promise<void> {
-  await pool.query(
-    `INSERT INTO users (id, organization_id, name, role, status, clerk_user_id)
-     VALUES ($1,$2,'Test User',$3,'active',$4)`,
-    [newId(), organizationId, role, LOGIN_CLERK_USER],
-  );
+  await seedMember(pool, { organizationId, role, clerkUserId: LOGIN_CLERK_USER });
 }
 
 /** A customer, a conversation and an execution of the organization: what a waiting-line row needs. */

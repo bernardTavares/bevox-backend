@@ -14,13 +14,14 @@
  * ephemeral ports and drives the server through `app.inject`. Partners and
  * keys are made through the partners service, with keys issued at run time:
  * no partner key is written in this file. Embed access tokens are signed at
- * run time with an obviously fake secret. Each case removes every user,
- * partner row, audit event and Redis key it may have made and restores the
- * environment.
+ * run time with an obviously fake secret, for a partner's person seeded with
+ * its membership. Each case removes every person, membership, partner row,
+ * audit event and Redis key it may have made and restores the environment.
  *
  * The Bevox login is reached through its test seam (`x-test-clerk-organization`,
  * honored only with TEST_AUTH_BYPASS_ENABLED=true), as `test_clerk_user`; the
- * `users` row a case inserts for that login decides its role.
+ * membership a case seeds for that login decides its role. A partner's
+ * person's access is its membership's, crossed with what its token asks.
  *
  * Run: pnpm vitest run --config vitest.integration.config.ts test/integration/organization-role.test.ts
  */
@@ -34,6 +35,14 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
 import type * as AccessToken from "@/modules/embed/access-token.js";
 import type * as Service from "@/modules/partners/service.js";
+
+import {
+  clearTeam,
+  type MemberStatus,
+  seedMember,
+  seedPartnerPerson,
+  setMemberAdjustments,
+} from "./helpers/team.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 // The author of the partner changes these tests make (recorded in its history).
@@ -134,9 +143,7 @@ beforeAll(async () => {
 afterEach(async () => {
   await pool.query(`UPDATE organizations SET partner_id = NULL`);
   await pool.query(`DELETE FROM audit_events`);
-  await pool.query(`DELETE FROM users`);
-  await pool.query(`DELETE FROM embed_grants`);
-  await pool.query(`DELETE FROM partner_people`);
+  await clearTeam(pool);
   await pool.query(`DELETE FROM partner_credentials`);
   await pool.query(`DELETE FROM partner_origins`);
   await pool.query(`DELETE FROM partner_changes`);
@@ -178,17 +185,13 @@ async function seedOrganization(name: string): Promise<string> {
   return id;
 }
 
-/** The `users` row of the test login: its organization, role and status. */
+/** The test login's membership: its organization, role and status. */
 async function seedLogin(
   organizationId: string,
   role: string,
-  status: "active" | "invited" | "disabled" = "active",
+  status: MemberStatus = "active",
 ): Promise<void> {
-  await pool.query(
-    `INSERT INTO users (id, organization_id, name, role, status, clerk_user_id)
-     VALUES ($1,$2,'Test User',$3,$4,$5)`,
-    [newId(), organizationId, role, status, LOGIN_CLERK_USER],
-  );
+  await seedMember(pool, { organizationId, role, status, clerkUserId: LOGIN_CLERK_USER });
 }
 
 interface PartnerSetup {
@@ -204,11 +207,34 @@ async function partnerOwning(organizationId: string): Promise<PartnerSetup> {
   return { partnerId: partner.id, key: issued.key };
 }
 
-/** An embed access token for a person of a partner in `orgA`. */
-async function personToken(role: string, modules: string[]): Promise<string> {
+interface PersonOptions {
+  /** The role of the person's membership. Default: the role the token asks. */
+  stored?: string;
+  status?: MemberStatus;
+  adjustments?: Record<string, unknown>;
+}
+
+/**
+ * An embed access token for a person of a partner in `orgA`, asking `role`
+ * and `modules`, for a `partner_people` row linked to a membership.
+ */
+async function personToken(
+  role: string,
+  modules: string[],
+  options: PersonOptions = {},
+): Promise<string> {
   const p = await partnerOwning(orgA);
+  const person = await seedPartnerPerson(pool, {
+    partnerId: p.partnerId,
+    organizationId: orgA,
+    role: options.stored ?? role,
+    status: options.status ?? "active",
+  });
+  if (options.adjustments) {
+    await setMemberAdjustments(pool, person.membershipId, options.adjustments);
+  }
   const { token } = await accessToken.signEmbedAccessToken({
-    person_id: newId(),
+    person_id: person.partnerPersonId,
     partner_id: p.partnerId,
     organization_id: orgA,
     role: role as AccessToken.EmbedAccessClaims["role"],
@@ -228,7 +254,7 @@ function errorOf(res: LightMyRequestResponse): ErrorBody["error"] {
   return (res.json() as ErrorBody).error;
 }
 
-// ----- A Bevox login: the role of its `users` row decides -----
+// ----- A Bevox login: the role of its membership decides -----
 
 describe("a Bevox login", () => {
   for (const role of ["operator", "admin", "owner"] as const) {
@@ -248,13 +274,13 @@ describe("a Bevox login", () => {
     expect(errorOf(res).details).toEqual({ required_role: "operator" });
   });
 
-  it("403 without a users row", async () => {
+  it("403 without a membership", async () => {
     const res = await check(orgA, login(orgA));
     expect(res.statusCode, res.body).toBe(403);
     expect(errorOf(res).code).toBe("FORBIDDEN");
   });
 
-  it("403 when the row belongs to another organization", async () => {
+  it("403 when the membership is in another organization", async () => {
     await seedLogin(orgB, "owner");
     const res = await check(orgA, login(orgA));
     expect(res.statusCode, res.body).toBe(403);
@@ -262,7 +288,7 @@ describe("a Bevox login", () => {
   });
 
   for (const status of ["invited", "disabled"] as const) {
-    it(`403 when the row's status is ${status}`, async () => {
+    it(`403 when the membership's status is ${status}`, async () => {
       await seedLogin(orgA, "owner", status);
       const res = await check(orgA, login(orgA));
       expect(res.statusCode, res.body).toBe(403);
@@ -271,7 +297,7 @@ describe("a Bevox login", () => {
   }
 });
 
-// ----- A partner's person: the token's role and modules decide -----
+// ----- A partner's person: its membership, crossed with the token -----
 
 describe("a partner's person", () => {
   it("passes with the module and the role operator", async () => {
@@ -281,11 +307,11 @@ describe("a partner's person", () => {
     expect(res.json()).toEqual({ role: "operator" });
   });
 
-  it("403 with the module and the role professional_viewer", async () => {
-    const token = await personToken("professional_viewer", ["faq"]);
+  it("403 naming the module for professional_viewer: the role does not reach the module", async () => {
+    const token = await personToken("professional_viewer", ["faq"], { stored: "owner" });
     const res = await check(orgA, bearer(token));
     expect(res.statusCode, res.body).toBe(403);
-    expect(errorOf(res).details).toEqual({ required_role: "operator" });
+    expect(errorOf(res).details).toEqual({ module: "faq" });
   });
 
   it("403 without the module", async () => {
@@ -293,6 +319,46 @@ describe("a partner's person", () => {
     const res = await check(orgA, bearer(token));
     expect(res.statusCode, res.body).toBe(403);
     expect(errorOf(res).details).toEqual({ module: "faq" });
+  });
+
+  it("a token asking a higher role than stored gets the stored one", async () => {
+    const token = await personToken("owner", ["faq"], { stored: "operator" });
+    const res = await check(orgA, bearer(token));
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ role: "operator" });
+  });
+
+  for (const status of ["invited", "disabled"] as const) {
+    it(`403 when the membership is ${status}`, async () => {
+      const token = await personToken("owner", ["faq"], { status });
+      const res = await check(orgA, bearer(token));
+      expect(res.statusCode, res.body).toBe(403);
+      expect(errorOf(res).code).toBe("FORBIDDEN");
+      expect(errorOf(res).details).toBeUndefined();
+    });
+  }
+
+  it("403 naming the module when the stored access lost it, though the token asks for it", async () => {
+    const token = await personToken("owner", ["faq"], {
+      adjustments: { remove_modules: ["faq"] },
+    });
+    const res = await check(orgA, bearer(token));
+    expect(res.statusCode, res.body).toBe(403);
+    expect(errorOf(res).details).toEqual({ module: "faq" });
+  });
+
+  it("403 for a token whose person is not there", async () => {
+    const p = await partnerOwning(orgA);
+    const { token } = await accessToken.signEmbedAccessToken({
+      person_id: newId(),
+      partner_id: p.partnerId,
+      organization_id: orgA,
+      role: "owner",
+      modules: ["faq"],
+    });
+    const res = await check(orgA, bearer(token));
+    expect(res.statusCode, res.body).toBe(403);
+    expect(errorOf(res).code).toBe("FORBIDDEN");
   });
 });
 
