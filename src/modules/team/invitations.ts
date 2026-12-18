@@ -1,0 +1,451 @@
+/**
+ * Invitations to an organization's team, through Clerk's application
+ * invitations (ADR-013; `clerk-client.ts`).
+ *
+ *  - **Invite** (`invite`): the person of the e-mail (ignoring case) is found
+ *    or created. A person already `active` or `disabled` in the organization
+ *    is refused (409 `TEAM_INVALID_STATE`, `already_member`); one already
+ *    `invited` there is a resend. Otherwise an `invited` membership is
+ *    created with the profile given (a platform key or a profile of the
+ *    organization) and the role of its effective access. Then the
+ *    invitation is sent and a row records it. Audit event
+ *    `team.member_invited`.
+ *  - **Resend** (`resend`): only for an `invited` membership (409
+ *    `not_invited` otherwise). The previous invitation Clerk took is revoked
+ *    there (a failure to revoke is recorded on its row and does not stop the
+ *    resend), and a new one is sent, with a new row. Audit event
+ *    `team.invitation_resent`.
+ *  - **Cancel** (`cancel`): only for an `invited` membership (409
+ *    `not_invited` otherwise). Its open rows become `revoked`, the membership
+ *    is deleted (it was never active), and the invitations Clerk took are
+ *    revoked there. Audit event `team.invitation_cancelled`.
+ *
+ * Every write to the database is one transaction; Clerk is called after the
+ * commit, and the row is then updated: `sent` with Clerk's id, or `failed`
+ * with a short code (`timeout`, `http_5xx`, `rate_limited`, `network`,
+ * `http_4xx`, `invalid_response`). Without `CLERK_SECRET_KEY` the row stays
+ * `not_sent`. In both cases the membership stays `invited` and the action
+ * succeeds; a resend tries again.
+ *
+ * Clerk gets the e-mail and, in `public_metadata`, only the membership id.
+ * No log line, error or audit event carries a name or an e-mail: ids, status
+ * and codes only.
+ */
+
+import type { FastifyBaseLogger } from "fastify";
+import { z } from "zod";
+
+import { env } from "@/config/env.js";
+import { getDb } from "@/db/client.js";
+import { contextLogger } from "@/shared/logger.js";
+import { effectiveAccess } from "@/modules/team/access.js";
+import { inviteeEmailField, inviteeNameField } from "@/modules/team/invitation-schemas.js";
+import {
+  type ClerkClient,
+  clerkClientFromEnv,
+  clerkFailureCode,
+} from "@/modules/team/clerk-client.js";
+import {
+  deleteMembership,
+  insertInvitation,
+  insertInvitedMembership,
+  type InvitationStatus,
+  latestSentInvitation,
+  lockMembership,
+  lockPersonMembership,
+  membershipHasPartnerPerson,
+  organizationExists,
+  resolveInviteProfile,
+  revokeOpenInvitations,
+  type TeamAuthorRef,
+  updateInvitation,
+} from "@/modules/team/invitations.repository.js";
+import { findOrCreatePersonByEmail, type TeamDbOrTx } from "@/modules/team/repository.js";
+import { type AuditAuthor, writeAuditEvent } from "@/shared/audit-trail.js";
+import { errors } from "@/shared/errors.js";
+import { uuidv7 } from "@/shared/uuid.js";
+
+const inviteInputSchema = z.strictObject({
+  name: inviteeNameField,
+  email: inviteeEmailField,
+  // A platform key (owner, admin, reception, professional) or a profile id.
+  profileKeyOrId: z.string().trim().min(1).max(80),
+  businessFunction: z.string().trim().min(1).max(80).optional(),
+});
+export type InviteInput = z.input<typeof inviteInputSchema>;
+
+/** Who invites: the audit trail's author. The command line is `cli`. */
+export type InviteAuthor = AuditAuthor;
+
+/** What Clerk the invitations go through; tests give their own. */
+export interface InvitationDeps {
+  /** Null: Clerk is not configured, and nothing is sent. */
+  clerk: ClerkClient | null;
+  redirectUrl: string | undefined;
+  now: () => Date;
+  log: Pick<FastifyBaseLogger, "info" | "warn">;
+}
+
+function defaultDeps(): InvitationDeps {
+  const cfg = env();
+  return {
+    clerk: clerkClientFromEnv(cfg),
+    redirectUrl: cfg.CLERK_INVITE_REDIRECT_URL,
+    now: () => new Date(),
+    log: contextLogger(),
+  };
+}
+
+/** The author as a team row stores it (the FAQ's convention; the command line is `system`). */
+export function teamAuthorRef(author: AuditAuthor): TeamAuthorRef {
+  switch (author.kind) {
+    case "user":
+      return { type: "user", id: author.userId };
+    case "partner":
+      return { type: "partner", id: author.partnerId };
+    case "partner_person":
+      return { type: "partner_person", id: author.personId };
+    case "staff":
+      return { type: "staff", id: author.staffId };
+    case "cli":
+    case "system":
+      return { type: "system", id: null };
+  }
+}
+
+/**
+ * An invitation recorded in the database and not sent yet: what the call to
+ * Clerk after the commit needs. Holds the e-mail: never logged.
+ */
+export interface PendingInvitation {
+  organizationId: string;
+  membershipId: string;
+  personId: string;
+  invitationId: string;
+  email: string;
+  /** Clerk's id of the invitation this one replaces, to revoke first. */
+  replaces: { rowId: string; clerkInvitationId: string } | null;
+  resent: boolean;
+}
+
+/** What an invitation ended as. */
+export interface InvitationResult {
+  membershipId: string;
+  personId: string;
+  invitationId: string;
+  status: Extract<InvitationStatus, "sent" | "not_sent" | "failed">;
+  errorCode: string | null;
+  resent: boolean;
+}
+
+/** The input checked; INVALID_INPUT names the field, never the value. */
+function checkInviteInput(input: InviteInput): z.output<typeof inviteInputSchema> {
+  const parsed = inviteInputSchema.safeParse(input);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const field = issue && issue.path.length > 0 ? String(issue.path[0]) : "input";
+    throw errors.invalidInput(`${field}: invalid`, { field });
+  }
+  return parsed.data;
+}
+
+/**
+ * The new invitation row of an `invited` membership, in the caller's
+ * transaction, with the previous invitation Clerk took (to revoke).
+ */
+async function recordResend(
+  tx: TeamDbOrTx,
+  organizationId: string,
+  membership: { id: string; person_id: string; email: string | null },
+  author: InviteAuthor,
+  at: Date,
+  reason: string | null,
+): Promise<PendingInvitation> {
+  if (membership.email === null) {
+    throw errors.teamInvalidState("no_email", { membership_id: membership.id });
+  }
+  const previous = await latestSentInvitation(tx, membership.id);
+  const invitationId = uuidv7();
+  await insertInvitation(tx, {
+    id: invitationId,
+    membershipId: membership.id,
+    organizationId,
+    status: "not_sent",
+    author: teamAuthorRef(author),
+    at,
+  });
+  await writeAuditEvent(
+    tx,
+    {
+      organizationId,
+      entityType: "membership",
+      entityId: membership.id,
+      action: "team.invitation_resent",
+      reason,
+      after: { person_id: membership.person_id, invitation_id: invitationId },
+    },
+    author,
+  );
+  return {
+    organizationId,
+    membershipId: membership.id,
+    personId: membership.person_id,
+    invitationId,
+    email: membership.email,
+    replaces:
+      previous && previous.clerk_invitation_id
+        ? { rowId: previous.id, clerkInvitationId: previous.clerk_invitation_id }
+        : null,
+    resent: true,
+  };
+}
+
+/**
+ * Records an invitation in the caller's transaction: the person, the
+ * `invited` membership (or the resend of the one there), the row and the
+ * audit event. Nothing is sent: `deliverInvitation` does it after the
+ * commit. The organization must exist (the caller checks it).
+ */
+export async function recordInvitation(
+  tx: TeamDbOrTx,
+  organizationId: string,
+  author: InviteAuthor,
+  input: InviteInput,
+  at: Date,
+  reason: string | null = null,
+): Promise<PendingInvitation> {
+  const v = checkInviteInput(input);
+  const profile = await resolveInviteProfile(tx, organizationId, v.profileKeyOrId);
+  if (!profile) throw errors.notFound("Access profile");
+
+  const personId = await findOrCreatePersonByEmail(tx, {
+    id: uuidv7(),
+    name: v.name,
+    email: v.email,
+    createdAt: at,
+  });
+
+  const existing = await lockPersonMembership(tx, organizationId, personId);
+  if (existing) {
+    if (existing.status !== "invited") {
+      throw errors.teamInvalidState("already_member", { membership_id: existing.id });
+    }
+    return recordResend(tx, organizationId, { ...existing, email: v.email }, author, at, reason);
+  }
+
+  const role = effectiveAccess({
+    profile: { role: profile.role, modules: [] },
+    adjustments: {},
+  }).role;
+  const membershipId = uuidv7();
+  await insertInvitedMembership(tx, {
+    id: membershipId,
+    personId,
+    organizationId,
+    profileId: profile.id,
+    role,
+    businessFunction: v.businessFunction ?? null,
+    author: teamAuthorRef(author),
+    at,
+  });
+  const invitationId = uuidv7();
+  await insertInvitation(tx, {
+    id: invitationId,
+    membershipId,
+    organizationId,
+    status: "not_sent",
+    author: teamAuthorRef(author),
+    at,
+  });
+  await writeAuditEvent(
+    tx,
+    {
+      organizationId,
+      entityType: "membership",
+      entityId: membershipId,
+      action: "team.member_invited",
+      reason,
+      after: {
+        person_id: personId,
+        profile_id: profile.id,
+        role,
+        status: "invited",
+        invitation_id: invitationId,
+      },
+    },
+    author,
+  );
+  return {
+    organizationId,
+    membershipId,
+    personId,
+    invitationId,
+    email: v.email,
+    replaces: null,
+    resent: false,
+  };
+}
+
+/**
+ * Sends a recorded invitation through Clerk, after the commit, and updates
+ * its row. A resend first revokes the invitation it replaces; a failure
+ * there is recorded on that row (`error_code`) and the resend goes on.
+ * Never throws for Clerk: a failure is the row's `failed` status and code.
+ */
+export async function deliverInvitation(
+  pending: PendingInvitation,
+  deps: InvitationDeps = defaultDeps(),
+): Promise<InvitationResult> {
+  const db = getDb();
+  const base = {
+    membershipId: pending.membershipId,
+    personId: pending.personId,
+    invitationId: pending.invitationId,
+    resent: pending.resent,
+  };
+  const ids = {
+    organization_id: pending.organizationId,
+    membership_id: pending.membershipId,
+    invitation_id: pending.invitationId,
+  };
+  if (deps.clerk === null) {
+    deps.log.info(ids, "team: Clerk is not configured; the invitation was not sent");
+    return { ...base, status: "not_sent", errorCode: null };
+  }
+
+  if (pending.replaces) {
+    try {
+      await deps.clerk.revokeInvitation(pending.replaces.clerkInvitationId);
+      await updateInvitation(db, pending.replaces.rowId, { status: "revoked" });
+    } catch (err) {
+      const code = clerkFailureCode(err);
+      await updateInvitation(db, pending.replaces.rowId, { status: "sent", errorCode: code });
+      deps.log.warn(
+        { ...ids, replaced_invitation_id: pending.replaces.rowId, code },
+        "team: the previous invitation could not be revoked at Clerk",
+      );
+    }
+  }
+
+  try {
+    const sent = await deps.clerk.createInvitation({
+      emailAddress: pending.email,
+      membershipId: pending.membershipId,
+      ...(deps.redirectUrl !== undefined ? { redirectUrl: deps.redirectUrl } : {}),
+    });
+    await updateInvitation(db, pending.invitationId, {
+      status: "sent",
+      clerkInvitationId: sent.id,
+    });
+    deps.log.info(ids, "team: the invitation was sent");
+    return { ...base, status: "sent", errorCode: null };
+  } catch (err) {
+    const code = clerkFailureCode(err);
+    await updateInvitation(db, pending.invitationId, { status: "failed", errorCode: code });
+    deps.log.warn({ ...ids, code }, "team: Clerk did not take the invitation");
+    return { ...base, status: "failed", errorCode: code };
+  }
+}
+
+/** Invites a person to the organization (or resends an `invited` one's invitation). */
+export async function invite(
+  organizationId: string,
+  author: InviteAuthor,
+  input: InviteInput,
+  deps: InvitationDeps = defaultDeps(),
+  reason: string | null = null,
+): Promise<InvitationResult> {
+  // Checked before the database is opened.
+  checkInviteInput(input);
+  const pending = await getDb().transaction(async (tx) => {
+    if (!(await organizationExists(tx, organizationId))) {
+      throw errors.notFound("Organization", organizationId);
+    }
+    return recordInvitation(tx, organizationId, author, input, deps.now(), reason);
+  });
+  return deliverInvitation(pending, deps);
+}
+
+/** Sends the invitation of an `invited` membership again. */
+export async function resend(
+  organizationId: string,
+  membershipId: string,
+  author: InviteAuthor,
+  deps: InvitationDeps = defaultDeps(),
+): Promise<InvitationResult> {
+  const pending = await getDb().transaction(async (tx) => {
+    const membership = await lockMembership(tx, organizationId, membershipId);
+    if (!membership) throw errors.notFound("Membership", membershipId);
+    if (membership.status !== "invited") {
+      throw errors.teamInvalidState("not_invited", { membership_id: membershipId });
+    }
+    return recordResend(tx, organizationId, membership, author, deps.now(), null);
+  });
+  return deliverInvitation(pending, deps);
+}
+
+/** What a cancel did at Clerk. */
+export interface CancelResult {
+  membershipId: string;
+  /** Invitations revoked at Clerk. */
+  revoked: number;
+  /** Invitations Clerk did not revoke, with the failure's code. */
+  failed: Array<{ invitationId: string; code: string }>;
+}
+
+/** Cancels the invitation of an `invited` membership: the membership goes. */
+export async function cancel(
+  organizationId: string,
+  membershipId: string,
+  author: InviteAuthor,
+  deps: InvitationDeps = defaultDeps(),
+): Promise<CancelResult> {
+  const toRevoke = await getDb().transaction(async (tx) => {
+    const membership = await lockMembership(tx, organizationId, membershipId);
+    if (!membership) throw errors.notFound("Membership", membershipId);
+    if (membership.status !== "invited") {
+      throw errors.teamInvalidState("not_invited", { membership_id: membershipId });
+    }
+    if (await membershipHasPartnerPerson(tx, membershipId)) {
+      throw errors.teamInvalidState("in_use", { membership_id: membershipId });
+    }
+    const rows = await revokeOpenInvitations(tx, membershipId);
+    await deleteMembership(tx, organizationId, membershipId);
+    await writeAuditEvent(
+      tx,
+      {
+        organizationId,
+        entityType: "membership",
+        entityId: membershipId,
+        action: "team.invitation_cancelled",
+        before: { person_id: membership.person_id, status: "invited" },
+      },
+      author,
+    );
+    return rows;
+  });
+
+  const result: CancelResult = { membershipId, revoked: 0, failed: [] };
+  if (deps.clerk === null) return result;
+  const db = getDb();
+  for (const row of toRevoke) {
+    try {
+      await deps.clerk.revokeInvitation(row.clerk_invitation_id);
+      result.revoked += 1;
+    } catch (err) {
+      const code = clerkFailureCode(err);
+      await updateInvitation(db, row.id, { status: "revoked", errorCode: code });
+      result.failed.push({ invitationId: row.id, code });
+      deps.log.warn(
+        {
+          organization_id: organizationId,
+          membership_id: membershipId,
+          invitation_id: row.id,
+          code,
+        },
+        "team: a cancelled invitation could not be revoked at Clerk",
+      );
+    }
+  }
+  return result;
+}

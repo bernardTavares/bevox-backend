@@ -163,7 +163,17 @@ describe("organization-scope guard — the organization's status", () => {
   /** Sets the principal the way each auth plugin would, for the claimed organization. */
   function setPrincipal(req: FastifyRequest, caller: Caller, organizationId: string): void {
     if (caller === "login") {
-      req.auth = { clerk_user_id: "user_test", organization_id: organizationId, role: "operator" };
+      // As the login guard leaves it: the token's claims, and the active
+      // membership it admitted the login with (its organization is the one
+      // the scope guard compares with the path).
+      req.auth = { clerk_user_id: "user_test", role: "operator" };
+      req.user = {
+        id: "00000000-0000-7000-8000-0000000000d1",
+        organization_id: organizationId,
+        role: "operator",
+        email: null,
+        name: "Test User",
+      };
     } else if (caller === "partner_person") {
       req.orgActor = {
         kind: "partner_person",
@@ -228,6 +238,25 @@ describe("organization-scope guard — the organization's status", () => {
     const { res, readStatus } = await call("login", "disabled", { claim: OTHER });
     expect(res.statusCode).toBe(403);
     expect((res.json() as { error: { code: string } }).error.code).toBe("FORBIDDEN");
+    expect(readStatus).not.toHaveBeenCalled();
+  });
+
+  it("a login without an admitted membership has no organization: 401, fail closed", async () => {
+    const readStatus = vi.fn(async (_organizationId: string) => "active");
+    const app = Fastify();
+    await app.register(organizationScope, { readStatus });
+    app.addHook("onRequest", async (req) => {
+      // A token claim alone is no longer an organization for the scope guard.
+      req.auth = { clerk_user_id: "user_test", organization_id: ORG, role: "operator" };
+    });
+    app.get(
+      "/api/v1/organizations/:organization_id/x",
+      { preHandler: [app.requireOrganizationScope()] },
+      async () => ({ ok: true }),
+    );
+    const res = await app.inject({ method: "GET", url: `/api/v1/organizations/${ORG}/x` });
+    await app.close();
+    expect(res.statusCode).toBe(401);
     expect(readStatus).not.toHaveBeenCalled();
   });
 

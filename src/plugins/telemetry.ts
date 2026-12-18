@@ -28,8 +28,10 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.addHook("preHandler", async (req) => {
     if (req.organizationId) {
       patchContext({ organizationId: req.organizationId });
-    } else if (req.auth?.organization_id) {
-      patchContext({ organizationId: req.auth.organization_id });
+    } else if (req.user?.organization_id) {
+      // A login's organization is the one it was admitted to, not its
+      // token's claim.
+      patchContext({ organizationId: req.user.organization_id });
     }
 
     if (req.auth?.clerk_user_id) {

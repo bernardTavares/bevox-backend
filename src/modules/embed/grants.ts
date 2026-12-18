@@ -17,7 +17,18 @@ import { getDb } from "@/db/client.js";
 import { errors } from "@/shared/errors.js";
 import { normalizeOrigin, PARTNER_PUBLIC_ID_FORMAT } from "@/modules/partners/keys.js";
 import { getPartnerByPublicId, listOrigins } from "@/modules/partners/repository.js";
-import { findOrCreateMembership, findOrCreatePersonByEmail } from "@/modules/team/repository.js";
+import { effectiveAccess } from "@/modules/team/access.js";
+import {
+  acceptInvitedMembershipByPartner,
+  lockMembership,
+} from "@/modules/team/invitations.repository.js";
+import {
+  findOrCreateMembership,
+  findOrCreatePersonByEmail,
+  findPartnerPersonAccess,
+} from "@/modules/team/repository.js";
+import { writeAuditEvent } from "@/shared/audit-trail.js";
+import { isModuleName } from "@/shared/module-catalog.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 import { signEmbedAccessToken } from "./access-token.js";
@@ -62,38 +73,87 @@ export function hashGrantCode(code: string): string {
   return createHash("sha256").update(code, "utf8").digest("hex");
 }
 
+/** The partner as it reaches `createGrant`: `req.partner`. */
+export interface GrantPartner {
+  id: string;
+  /** The key's public prefix: what the audit trail records of the key. */
+  credential_prefix: string;
+}
+
 /**
- * The membership a grant's person is linked to (step 2 of `createGrant`).
+ * The one refusal of a grant's organization and person: the same 404 for an
+ * organization that does not exist, is another partner's or is closed, and
+ * for a person whose membership there is disabled. It never says which.
+ */
+function refuseGrant(body: EmbedGrantRequest) {
+  return errors.notFound("Organization", body.organization_id);
+}
+
+/**
+ * The membership a grant's person is linked to (step 2 of `createGrant`),
+ * checked and, when it waits for an invitation, activated.
  */
 async function ensurePartnerPersonMembership(
   tx: EmbedDbOrTx,
-  partnerId: string,
+  partner: GrantPartner,
   organizationId: string,
   body: EmbedGrantRequest,
   now: Date,
 ): Promise<string> {
-  const linked = await findPartnerPersonMembership(tx, {
-    partnerId,
+  let membershipId = await findPartnerPersonMembership(tx, {
+    partnerId: partner.id,
     organizationId,
     externalId: body.person.external_id,
   });
-  if (linked !== null) return linked;
+  if (membershipId === null) {
+    const personId = await findOrCreatePersonByEmail(tx, {
+      id: uuidv7(),
+      name: body.person.name,
+      email: body.person.email ?? null,
+      createdAt: now,
+    });
+    const membership = await findOrCreateMembership(tx, {
+      id: uuidv7(),
+      personId,
+      organizationId,
+      role: body.person.role,
+      author: { type: "partner", id: partner.id },
+      createdAt: now,
+    });
+    // Created just now: active, nothing to check.
+    if (membership.created) return membership.id;
+    membershipId = membership.id;
+  }
 
-  const personId = await findOrCreatePersonByEmail(tx, {
-    id: uuidv7(),
-    name: body.person.name,
-    email: body.person.email ?? null,
-    createdAt: now,
-  });
-  const membership = await findOrCreateMembership(tx, {
-    id: uuidv7(),
-    personId,
-    organizationId,
-    role: body.person.role,
-    author: { type: "partner", id: partnerId },
-    createdAt: now,
-  });
-  return membership.id;
+  const membership = await lockMembership(tx, organizationId, membershipId);
+  if (membership === null || membership.status === "disabled") throw refuseGrant(body);
+  if (membership.status === "invited") {
+    const activated = await acceptInvitedMembershipByPartner(tx, {
+      organizationId,
+      membershipId,
+      partnerId: partner.id,
+      at: now,
+    });
+    if (activated) {
+      await writeAuditEvent(
+        tx,
+        {
+          organizationId,
+          entityType: "membership",
+          entityId: membershipId,
+          action: "team.invitation_accepted",
+          before: { status: "invited" },
+          after: {
+            status: "active",
+            person_id: membership.person_id,
+            invitation_id: activated.invitation_id,
+          },
+        },
+        { kind: "partner", partnerId: partner.id, credentialPrefix: partner.credential_prefix },
+      );
+    }
+  }
+  return membershipId;
 }
 
 /**
@@ -108,33 +168,43 @@ async function ensurePartnerPersonMembership(
  *     the person is created when there is none, and without an e-mail it is
  *     always a person of its own), created when that person has none there:
  *     the platform profile of the requested role, that role, `active`,
- *     changed by the partner. A membership already there is left exactly as
- *     it is (profile, adjustments, role, status): the token carries what the
- *     partner asks, and the role guard crosses it with what is stored, so the
- *     partner can only ask for less;
+ *     changed by the partner. A membership already there, whichever way it
+ *     was found, is locked and checked: `disabled` is the same 404 as an
+ *     unknown organization; `invited` becomes `active` (changed by the
+ *     partner: presenting the person counts as accepting the invitation),
+ *     its open invitations `accepted`, with the audit event
+ *     `team.invitation_accepted` by the partner; `active` is left as it is.
+ *     Profile, adjustments and role are never touched: the redeem crosses
+ *     them with what the partner asks, so the partner can only ask for less;
  *  3. the partner's person is created, or updated (name, email, role, last
- *     seen); the role written there is the one asked, for information;
- *  4. the grant is stored with the code's hash, the delivery, the modules and
- *     an expiry `EMBED_CODE_TTL_SECONDS` after `now`.
+ *     seen); the role written there is the one asked: the redeem uses it as
+ *     the partner's request;
+ *  4. the grant is stored with the code's hash, the delivery, the modules
+ *     the catalog knows (`MODULE_CATALOG`; the others are dropped, not
+ *     refused) and an expiry `EMBED_CODE_TTL_SECONDS` after `now`.
  * Steps 1 to 4 run in one transaction. Returns the code (the only time it is
  * seen) and its expiry.
  */
 export async function createGrant(
-  partner: { id: string },
+  partner: GrantPartner,
   body: EmbedGrantRequest,
   now: Date,
 ): Promise<PartnerEmbedGrant> {
   const ttlSeconds = env().EMBED_CODE_TTL_SECONDS;
   const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
   const code = newGrantCode();
+  // A module this backend does not know is dropped, not refused: the
+  // partner's host may already know modules that are not in this backend's
+  // catalog yet. The token never carries it.
+  const modules = body.modules.filter((name) => isModuleName(name));
 
   await getDb().transaction(async (tx) => {
     const organization = await findActivePartnerOrganization(tx, partner.id, body.organization_id);
-    if (!organization) throw errors.notFound("Organization", body.organization_id);
+    if (!organization) throw refuseGrant(body);
 
     const membershipId = await ensurePartnerPersonMembership(
       tx,
-      partner.id,
+      partner,
       organization.id,
       body,
       now,
@@ -157,7 +227,7 @@ export async function createGrant(
       partnerId: partner.id,
       organizationId: organization.id,
       personId: person.id,
-      modules: body.modules,
+      modules,
       delivery: body.delivery,
       codeHash: hashGrantCode(code),
       expiresAt,
@@ -192,10 +262,19 @@ async function originFits(
  *     (`frame`: one of the partner's origins after normalization; `direct`:
  *     no origin); the partner is active; the organization is still the
  *     partner's and open to embedded access (active or suspended);
- *  3. an access token is signed for the person, with the person's current
- *     role, the partner, the organization and the grant's modules.
- * Every refusal of 1 and 2 is the same `EMBED_GRANT_INVALID`. A refusal in 2
- * leaves the grant spent: the claim is not undone.
+ *  3. the person's membership is read, with its profile and adjustments: it
+ *     must be there and `active`;
+ *  4. an access token is signed for the person, the partner and the
+ *     organization, with the effective access: the stored access crossed
+ *     with the partner's request (`effectiveAccess` with `partnerRequest`:
+ *     the role last asked, kept on the partner's person, and the grant's
+ *     modules). The role is the lower of the two, the modules are the ones
+ *     both have, and `hidden` lists the parts of those modules the stored
+ *     access hides. The answer carries the same access.
+ * Every refusal of 1 to 3 is the same `EMBED_GRANT_INVALID`. A refusal after
+ * 1 leaves the grant spent: the claim is not undone. The role guard still
+ * reads the membership on every request with the token, so a change of the
+ * stored access applies at once.
  *
  * The grant records the origin it was redeemed with, normalized when it
  * normalizes, as sent otherwise.
@@ -229,13 +308,24 @@ export async function redeemGrant(
     throw errors.embedGrantInvalid();
   }
 
+  const stored = await findPartnerPersonAccess(organization.id, person.id, partner.id, db);
+  if (!stored || stored.status !== "active") throw errors.embedGrantInvalid();
+  const access = effectiveAccess({
+    profile: stored.profile,
+    adjustments: stored.adjustments,
+    partnerRequest: { role: person.role, modules: grant.modules },
+  });
+  const modules = access.modules.map((entry) => entry.module);
+  const hidden = access.modules.flatMap((entry) => entry.hidden);
+
   const { token, expiresAt } = await signEmbedAccessToken(
     {
       person_id: person.id,
       partner_id: partner.id,
       organization_id: organization.id,
-      role: person.role,
-      modules: grant.modules,
+      role: access.role,
+      modules,
+      hidden,
     },
     now,
   );
@@ -244,9 +334,10 @@ export async function redeemGrant(
     token,
     expiresAt,
     organization: { id: organization.id, name: organization.name },
-    person,
+    person: { ...person, role: access.role },
     partner: { id: partner.id, public_id: partner.public_id },
-    modules: grant.modules,
+    modules,
+    hidden,
   });
 }
 

@@ -28,6 +28,10 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   // (requireOrganizationActor); the organization comes from the actor. The
   // other organization routes switch guard together with the module that
   // needs them: several read the caller's login id to record who acted.
+  // No organization in the path: a login's organization is its token's
+  // `organization_id` claim, with an active membership there (403 without
+  // the claim); a partner's person's, its token's, with an active
+  // membership. A later change moves this route under a path organization.
   app.get(
     "/api/v1/realtime",
     { preHandler: [app.requireOrganizationActor(), app.requireOrganizationScope()] },

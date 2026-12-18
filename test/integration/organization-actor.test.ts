@@ -31,7 +31,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
@@ -41,7 +41,10 @@ import type * as Schemas from "@/modules/embed/schemas.js";
 import type * as Service from "@/modules/partners/service.js";
 import type * as Publish from "@/modules/realtime/publish.js";
 
-import { clearTeam } from "./helpers/team.js";
+import { clearTeam, seedMember } from "./helpers/team.js";
+
+/** A second login, a member of Org Alpha only. */
+const ALPHA_ONLY_LOGIN = "test_alpha_only_login";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 // The author of the partner changes these tests make (recorded in its history).
@@ -190,7 +193,7 @@ async function seedOrganization(name: string): Promise<string> {
  */
 async function embedTokenForOrgA(): Promise<string> {
   const partner = await svc.createPartner("Example Partner", CLI);
-  await svc.issueCredential(partner.id, "test key", CLI);
+  const issued = await svc.issueCredential(partner.id, "test key", CLI);
   await svc.addOrigin(partner.id, ORIGIN, CLI);
   await svc.linkOrganization(partner.id, orgA, CLI);
   const body = schemas.embedGrantRequestSchema.parse({
@@ -198,7 +201,11 @@ async function embedTokenForOrgA(): Promise<string> {
     person: { external_id: "u_123", name: "Test Person", role: "operator" },
     modules: ["diagnostic", "agenda"],
   });
-  const grant = await grants.createGrant({ id: partner.id }, body, new Date());
+  const grant = await grants.createGrant(
+    { id: partner.id, credential_prefix: issued.prefix },
+    body,
+    new Date(),
+  );
   const res = await app.inject({
     method: "POST",
     url: URL_REDEEM,
@@ -412,12 +419,26 @@ describe("an expired embed token", () => {
 // ----- A Bevox login, as before -----
 
 describe("the two switched routes and PATCH — a Bevox login, as before", () => {
+  // A login is let in only with an active membership in the organization:
+  // the test seam's login is a member of both, a second login of Org Alpha
+  // only. `clearTeam` removes them after each case.
+  beforeEach(async () => {
+    await seedMember(pool, { organizationId: orgA, role: "owner" });
+    await seedMember(pool, { organizationId: orgB, role: "owner" });
+    await seedMember(pool, { organizationId: orgA, role: "owner", clerkUserId: ALPHA_ONLY_LOGIN });
+  });
+
   it("organization read: 200 for its organization, 403 for another", async () => {
     const own = await get(urlOrganization(orgA), login(orgA));
     expect(own.statusCode, own.body).toBe(200);
     expect((own.json() as { id: string }).id).toBe(orgA);
 
-    const other = await get(urlOrganization(orgB), login(orgA));
+    // A member of Org Alpha only: the path's organization decides, whatever
+    // the token's claim says.
+    const other = await get(urlOrganization(orgB), {
+      ...login(orgA),
+      "x-test-clerk-user": ALPHA_ONLY_LOGIN,
+    });
     expect(other.statusCode, other.body).toBe(403);
     expect(errorCode(other)).toBe("FORBIDDEN");
   });

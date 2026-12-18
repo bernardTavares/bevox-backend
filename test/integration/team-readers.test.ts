@@ -3,8 +3,8 @@
  * and memberships), against a real Postgres, with the same answers:
  *
  *  - the team repository's reads, scoped by organization;
- *  - `req.user` of a Bevox login: its membership in the token's organization,
- *    the membership's id as the login's id;
+ *  - `req.user` of a Bevox login: its membership in the path's organization,
+ *    the membership's id as the login's id; no membership there is a 403;
  *  - `GET /api/v1/organizations/:organization_id/users`: one entry per
  *    membership, the oldest first;
  *  - the organization role guard, for a login (active, invited, disabled,
@@ -14,7 +14,8 @@
  *    creates nothing; a deletion disables the memberships and deletes
  *    nothing;
  *  - an embed grant links its person to a membership: a new person, an
- *    existing person by e-mail, a membership already there left as it is;
+ *    existing person by e-mail, an active membership already there left as
+ *    it is, a disabled one refused with 404;
  *  - the payments bridge: the login's membership id;
  *  - FAQ authorship by a login: the membership's id.
  *
@@ -264,6 +265,16 @@ function webhook(type: string, data: Record<string, unknown>): Promise<LightMyRe
   });
 }
 
+/** A Clerk user's e-mail fields: one address, the primary one, verified. */
+function verifiedPrimary(address: string): Record<string, unknown> {
+  return {
+    primary_email_address_id: "idn_test_primary",
+    email_addresses: [
+      { id: "idn_test_primary", email_address: address, verification: { status: "verified" } },
+    ],
+  };
+}
+
 async function count(table: string): Promise<number> {
   const res = await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${table}`);
   return res.rows[0]!.n;
@@ -325,7 +336,7 @@ describe("the team repository's reads", () => {
 // ----- req.user and the users list -----
 
 describe("a login's local user", () => {
-  it("is its membership in the token's organization, the membership's id as its id", async () => {
+  it("is its membership in the path's organization, the membership's id as its id", async () => {
     const a = await seedMember(pool, {
       organizationId: orgA,
       role: "admin",
@@ -349,9 +360,10 @@ describe("a login's local user", () => {
     const inB = await call("GET", whoamiUrl(orgB), login(orgB));
     expect((inB.json() as { user: { id: string } }).user.id).toBe(b.membershipId);
 
+    // No membership there: the login is refused, never let in without a user.
     const inC = await call("GET", whoamiUrl(orgC), login(orgC));
-    expect(inC.statusCode, inC.body).toBe(200);
-    expect(inC.json()).toEqual({ user: null });
+    expect(inC.statusCode, inC.body).toBe(403);
+    expect(errorOf(inC).code).toBe("FORBIDDEN");
   });
 });
 
@@ -513,7 +525,7 @@ describe("the identity provider's webhook", () => {
       id: TEST_LOGIN_CLERK_USER,
       first_name: "New",
       last_name: "Name",
-      email_addresses: [{ email_address: "new@example.com" }],
+      ...verifiedPrimary("new@example.com"),
     });
     expect(res.statusCode, res.body).toBe(200);
 
@@ -528,7 +540,7 @@ describe("the identity provider's webhook", () => {
       id: "user_test_unknown",
       first_name: "Nobody",
       last_name: "Known",
-      email_addresses: [{ email_address: "nobody@example.com" }],
+      ...verifiedPrimary("nobody@example.com"),
     });
     expect(res.statusCode, res.body).toBe(200);
     expect(await count("people")).toBe(0);
@@ -550,7 +562,7 @@ describe("the identity provider's webhook", () => {
     const res = await webhook("user.updated", {
       id: TEST_LOGIN_CLERK_USER,
       first_name: "Renamed",
-      email_addresses: [{ email_address: "TAKEN@example.com" }],
+      ...verifiedPrimary("TAKEN@example.com"),
     });
     expect(res.statusCode, res.body).toBe(200);
     const { rows } = await pool.query(`SELECT name, email FROM people WHERE id = $1`, [a.personId]);
@@ -696,15 +708,30 @@ describe("an embed grant links its person to a membership", () => {
     const p = await partnerOwning(orgA);
     await grant(p, orgA, { external_id: "ext-again", name: "Test Person", role: "operator" });
     const first = await linkOf("ext-again");
-    await pool.query(`UPDATE memberships SET status = 'disabled' WHERE id = $1`, [
-      first.membership_id,
-    ]);
     await grant(p, orgA, { external_id: "ext-again", name: "Test Person", role: "owner" });
     expect(await linkOf("ext-again")).toMatchObject({
       membership_id: first.membership_id,
       role: "operator",
-      status: "disabled",
+      status: "active",
     });
+  });
+
+  it("a person the partner sent before, whose membership is disabled since: 404, no grant", async () => {
+    const p = await partnerOwning(orgA);
+    await grant(p, orgA, { external_id: "ext-cut", name: "Test Person", role: "operator" });
+    const first = await linkOf("ext-cut");
+    await pool.query(`UPDATE memberships SET status = 'disabled' WHERE id = $1`, [
+      first.membership_id,
+    ]);
+    const res = await call("POST", "/api/v1/partner/embed-grants", bearer(p.key), {
+      organization_id: orgA,
+      person: { external_id: "ext-cut", name: "Test Person", role: "owner" },
+      modules: ["faq"],
+      delivery: "direct",
+    });
+    expect(res.statusCode, res.body).toBe(404);
+    expect(await count("embed_grants")).toBe(1);
+    expect(await linkOf("ext-cut")).toMatchObject({ role: "operator", status: "disabled" });
   });
 });
 

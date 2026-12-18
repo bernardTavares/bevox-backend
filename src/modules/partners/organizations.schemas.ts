@@ -3,8 +3,9 @@
  * (`/api/v1/partner/organizations`, `organizations.routes.ts`).
  *
  *  - `partnerOrganizationCreateSchema`: the body of a creation, strict (an
- *    unknown key, the owner included, is refused). Its fields are checked as
- *    `createOrganization` checks them (`organizationCreateFields`).
+ *    unknown key, the partner's id included, is refused). Its fields are
+ *    checked as `createOrganization` checks them (`organizationCreateFields`);
+ *    the optional `owner` (`name`, `email`) is invited as the owner.
  *  - `partnerOrganizationListQuerySchema`: the list's filters; the page
  *    parameters go through the staff lists' `paginationSchema`.
  *  - `organizationStatusChangeSchema`: the body of a suspension or a
@@ -42,6 +43,8 @@ export const partnerOrganizationCreateSchema = z.strictObject({
   locale: organizationCreateFields.locale,
   business_name: organizationCreateFields.businessName.optional(),
   legal_name: organizationCreateFields.legalName.optional(),
+  // A person invited as the owner once the organization is created.
+  owner: organizationCreateFields.owner.optional(),
 });
 export type PartnerOrganizationCreateRequest = z.infer<typeof partnerOrganizationCreateSchema>;
 

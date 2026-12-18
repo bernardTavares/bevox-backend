@@ -5,6 +5,11 @@
  *   POST /api/v1/embed/grants/redeem
  *   GET  /api/v1/embed/partners/{public_id}/origins
  *
+ * The token and the answer carry the person's effective access (its stored
+ * access crossed with what the partner asked); a person whose membership is
+ * not active cannot redeem. The access rules themselves are covered by
+ * team-partner-door.test.ts.
+ *
  * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
  * ephemeral ports and drives the real HTTP module through `app.inject`.
  * Partners, keys, origins and organization links are made through the
@@ -72,6 +77,7 @@ interface AccessBody {
   person: { id: string; external_id: string; name: string; role: string };
   partner: { id: string; public_id: string };
   modules: string[];
+  hidden: string[];
 }
 interface ErrorBody {
   error: { code: string; message: string; details?: Record<string, unknown>; request_id: string };
@@ -202,6 +208,7 @@ interface PartnerSetup {
   partnerId: string;
   publicId: string;
   key: string;
+  prefix: string;
 }
 
 /** A partner with one key and one origin (`https://app.example.com`), linked to the organizations. */
@@ -210,7 +217,12 @@ async function partnerWith(...organizationIds: string[]): Promise<PartnerSetup> 
   const issued = await svc.issueCredential(partner.id, "test key", CLI);
   await svc.addOrigin(partner.id, ORIGIN, CLI);
   for (const id of organizationIds) await svc.linkOrganization(partner.id, id, CLI);
-  return { partnerId: partner.id, publicId: partner.public_id, key: issued.key };
+  return {
+    partnerId: partner.id,
+    publicId: partner.public_id,
+    key: issued.key,
+    prefix: issued.prefix,
+  };
 }
 
 /** A grant of the partner for the test person, in `orgA` unless told otherwise. */
@@ -224,7 +236,11 @@ async function grantFor(
     modules: ["diagnostic", "agenda"],
     ...(opts.delivery ? { delivery: opts.delivery } : {}),
   });
-  const grant = await grants.createGrant({ id: p.partnerId }, body, opts.now ?? new Date());
+  const grant = await grants.createGrant(
+    { id: p.partnerId, credential_prefix: p.prefix },
+    body,
+    opts.now ?? new Date(),
+  );
   return grant.code;
 }
 
@@ -278,7 +294,7 @@ async function grantRow(): Promise<{
 // ----- Redeem -----
 
 describe("POST /api/v1/embed/grants/redeem — redeem", () => {
-  it("answers 200 with a token for the person, the display data and the expiry", async () => {
+  it("answers 200 with a token for the person's effective access, the display data and the expiry", async () => {
     const p = await partnerWith(orgA);
     const code = await grantFor(p);
     const before = Date.now();
@@ -293,7 +309,11 @@ describe("POST /api/v1/embed/grants/redeem — redeem", () => {
       organization: { id: orgA, name: "Org Alpha" },
       person: { id: row.person_id, external_id: "u_123", name: "Test Person", role: "operator" },
       partner: { id: p.partnerId, public_id: p.publicId },
-      modules: ["diagnostic", "agenda"],
+      // `agenda` is not in the catalog: dropped at the grant. The person's
+      // new membership follows the reception profile, which does not hide a
+      // part of `diagnostic`.
+      modules: ["diagnostic"],
+      hidden: [],
     });
 
     const claims = await accessToken.verifyEmbedAccessToken(body.access_token);
@@ -302,7 +322,8 @@ describe("POST /api/v1/embed/grants/redeem — redeem", () => {
       partner_id: p.partnerId,
       organization_id: orgA,
       role: "operator",
-      modules: ["diagnostic", "agenda"],
+      modules: ["diagnostic"],
+      hidden: [],
     });
 
     const ahead = Date.parse(body.expires_at) - before;
@@ -446,6 +467,19 @@ describe("POST /api/v1/embed/grants/redeem — refusals", () => {
     const code = await grantFor(p);
     await svc.unlinkOrganization(orgA, CLI);
     expectInvalid(await redeem({ code, origin: ORIGIN }), "unlinked organization");
+  });
+
+  it("refuses a code of a person whose membership was disabled since, and the code is spent", async () => {
+    const p = await partnerWith(orgA);
+    const code = await grantFor(p);
+    await pool.query(
+      `UPDATE memberships SET status = 'disabled'
+        WHERE id = (SELECT membership_id FROM partner_people WHERE external_id = 'u_123')`,
+    );
+    expectInvalid(await redeem({ code, origin: ORIGIN }), "disabled membership");
+    expect((await grantRow()).redeemed_at).toBeInstanceOf(Date);
+    await pool.query(`UPDATE memberships SET status = 'active'`);
+    expectInvalid(await redeem({ code, origin: ORIGIN }), "membership active again");
   });
 
   it("answers 400 INVALID_INPUT for an invalid body and spends nothing", async () => {

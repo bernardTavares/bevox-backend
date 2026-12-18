@@ -336,7 +336,8 @@ describe("POST /api/v1/partner/embed-grants — grant", () => {
     expect(grants).toHaveLength(1);
     expect(grants[0]!.code_hash).toBe(sha256(grant.code));
     expect(grants[0]!.delivery).toBe("frame");
-    expect(grants[0]!.modules).toEqual(["diagnostic", "agenda"]);
+    // `agenda` is not in the catalog: dropped, not refused.
+    expect(grants[0]!.modules).toEqual(["diagnostic"]);
     expect(grants[0]!.redeemed_at).toBeNull();
     expect(grants[0]!.redeemed_origin).toBeNull();
     expect(grants[0]!.expires_at.toISOString()).toBe(grant.expires_at);

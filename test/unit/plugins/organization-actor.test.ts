@@ -2,7 +2,8 @@
  * Unit test — the organization actor guard (`app.requireOrganizationActor()`)
  * and how the organization scope guard reads it.
  *
- * No database: the local user lookup of the login path is mocked. Every token
+ * No database: the login's membership and a partner's person's stored access
+ * (the team repository) are mocked. Every token
  * is made at run time with obviously fake secrets set through the
  * environment; no token is written in this file. Forged tokens (another
  * secret, a role outside the enum, RS256, `alg: none`) are built with `jose`
@@ -13,7 +14,7 @@ import { generateKeyPair, SignJWT, UnsecuredJWT } from "jose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __resetEnvCacheForTests } from "@/config/env.js";
-import type { LocalUserRow } from "@/modules/team/repository.js";
+import type { MembershipRow, PartnerPersonAccess } from "@/modules/team/repository.js";
 import {
   EMBED_ACCESS_REFUSAL,
   EMBED_AUDIENCE,
@@ -25,14 +26,31 @@ import errorHandlerPlugin from "@/plugins/error-handler.js";
 import organizationActor from "@/plugins/organization-actor.js";
 import organizationScope from "@/plugins/organization-scope.js";
 
-const { findUserMock } = vi.hoisted(() => ({
+const { findUserMock, personMock } = vi.hoisted(() => ({
   findUserMock:
-    vi.fn<(organizationId: string, clerkUserId: string) => Promise<LocalUserRow | null>>(),
+    vi.fn<(organizationId: string, clerkUserId: string) => Promise<MembershipRow | null>>(),
+  personMock:
+    vi.fn<
+      (
+        organizationId: string,
+        partnerPersonId: string,
+        partnerId: string,
+      ) => Promise<PartnerPersonAccess | null>
+    >(),
+}));
+
+// No login is linked and no invitation accepted here (team/login-link.ts):
+// the login guard decides with the membership read.
+vi.mock("@/modules/team/login-link.js", () => ({
+  linkLoginAtFirstUse: async () => "not_configured",
+  acceptInvitationAtLogin: async () => false,
 }));
 
 vi.mock("@/modules/team/repository.js", () => ({
-  findLocalUser: (organizationId: string, clerkUserId: string) =>
+  findMembershipByClerkUser: (organizationId: string, clerkUserId: string) =>
     findUserMock(organizationId, clerkUserId),
+  findPartnerPersonAccess: (organizationId: string, partnerPersonId: string, partnerId: string) =>
+    personMock(organizationId, partnerPersonId, partnerId),
 }));
 
 const JWT_SECRET = "test-embed-jwt-secret-not-a-real-one-000";
@@ -50,13 +68,44 @@ const CLAIMS: EmbedAccessClaims = {
   modules: ["diagnostic", "agenda"],
 };
 
-const LOCAL_USER: LocalUserRow = {
-  id: "01890000-0000-7000-8000-0000000000c1",
+const MEMBERSHIP_ID = "01890000-0000-7000-8000-0000000000c1";
+const LOGIN_REFUSAL = "The login has no active access to this organization";
+const PERSON_REFUSAL = "The person has no active access to this organization";
+
+/** The login's membership as the team repository reads it. */
+function membership(over: Partial<MembershipRow> = {}): MembershipRow {
+  return {
+    membership_id: MEMBERSHIP_ID,
+    person_id: "01890000-0000-7000-8000-0000000000e1",
+    organization_id: ORG,
+    role: "operator",
+    status: "active",
+    profile_id: "01890000-0000-7000-8000-0000000000f1",
+    adjustments: {},
+    name: "Test User",
+    email: "u@example.com",
+    ...over,
+  };
+}
+
+/** `req.user` for the membership above. */
+const LOCAL_USER = {
+  id: MEMBERSHIP_ID,
   organization_id: ORG,
   role: "operator",
   email: "u@example.com",
   name: "Test User",
 };
+
+/** A partner's person's stored access. */
+function personAccess(status: PartnerPersonAccess["status"] = "active"): PartnerPersonAccess {
+  return {
+    membership_id: "01890000-0000-7000-8000-0000000000d1",
+    status,
+    profile: { role: "operator", modules: [{ module: "faq", hidden: [] }] },
+    adjustments: {},
+  };
+}
 
 interface WhoAmI {
   actor: unknown;
@@ -82,6 +131,8 @@ function stubEnv(extra: Record<string, string> = {}): void {
 beforeEach(() => {
   findUserMock.mockReset();
   findUserMock.mockResolvedValue(null);
+  personMock.mockReset();
+  personMock.mockResolvedValue(personAccess());
   stubEnv();
 });
 
@@ -109,8 +160,16 @@ async function build(): Promise<FastifyInstance> {
   app.get("/login", { preHandler: [app.requireClerkAuth()] }, async (req) => ({
     auth: req.auth ?? null,
   }));
+  // An organization route with the actor guard and no role guard (like the
+  // organization's GET), and one without an organization in the path (like
+  // realtime).
   app.get(
     "/api/v1/organizations/:organization_id",
+    { preHandler: [app.requireOrganizationActor(), app.requireOrganizationScope()] },
+    async (req) => ({ organization_id: req.organizationId, actor: req.orgActor ?? null }),
+  );
+  app.get(
+    "/api/v1/realtime",
     { preHandler: [app.requireOrganizationActor(), app.requireOrganizationScope()] },
     async (req) => ({ organization_id: req.organizationId }),
   );
@@ -176,6 +235,45 @@ describe("requireOrganizationActor — a partner's person", () => {
       user: "unset",
     });
     expect(findUserMock).not.toHaveBeenCalled();
+    // The person's membership: one read, with the token's organization,
+    // person and partner.
+    expect(personMock).toHaveBeenCalledOnce();
+    expect(personMock).toHaveBeenCalledWith(ORG, CLAIMS.person_id, CLAIMS.partner_id);
+  });
+
+  for (const status of ["invited", "disabled"] as const) {
+    it(`refuses a person whose membership is ${status}, on the organization's GET and on realtime`, async () => {
+      personMock.mockResolvedValue(personAccess(status));
+      const a = await build();
+      for (const url of [`/api/v1/organizations/${ORG}`, "/api/v1/realtime"]) {
+        const res = await get(a, url, bearer(await validToken()));
+        expect(res.statusCode, url).toBe(403);
+        expect(errorOf(res), url).toEqual({ code: "FORBIDDEN", message: PERSON_REFUSAL });
+      }
+    });
+  }
+
+  it("refuses a person without a stored access (no row or no membership) with the same 403", async () => {
+    personMock.mockResolvedValue(null);
+    const a = await build();
+    const res = await get(a, `/api/v1/organizations/${ORG}`, bearer(await validToken()));
+    expect(res.statusCode).toBe(403);
+    expect(errorOf(res)).toEqual({ code: "FORBIDDEN", message: PERSON_REFUSAL });
+  });
+
+  it("a failed read of the person's membership is a server error, never a pass", async () => {
+    personMock.mockRejectedValue(new Error("example database failure"));
+    const a = await build();
+    const res = await get(a, `/api/v1/organizations/${ORG}`, bearer(await validToken()));
+    expect(res.statusCode).toBe(500);
+    expect(errorOf(res).code).not.toBe("FORBIDDEN");
+  });
+
+  it("an active person reaches realtime in the organization of its token", async () => {
+    const a = await build();
+    const res = await get(a, "/api/v1/realtime", bearer(await validToken()));
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ organization_id: ORG });
   });
 
   it("refuses with 401 an expired token, one of another secret and one with a role outside the enum", async () => {
@@ -247,9 +345,9 @@ describe("requireOrganizationActor — a partner's person", () => {
 });
 
 describe("requireOrganizationActor — a user with a Bevox login", () => {
-  it("through the test seam sets auth, user and orgActor as bevox_user with the local user's id", async () => {
+  it("through the test seam sets auth, user and orgActor as bevox_user with the membership's id", async () => {
     stubEnv({ TEST_AUTH_BYPASS_ENABLED: "true" });
-    findUserMock.mockResolvedValue(LOCAL_USER);
+    findUserMock.mockResolvedValue(membership());
     const a = await build();
     const res = await get(a, "/actor", { "x-test-clerk-organization": ORG });
     expect(res.statusCode, res.body).toBe(200);
@@ -266,16 +364,75 @@ describe("requireOrganizationActor — a user with a Bevox login", () => {
     expect(findUserMock).toHaveBeenCalledWith(ORG, "test_clerk_user");
   });
 
-  it("through the test seam sets actor_id to null when there is no local user", async () => {
+  it("through the test seam refuses a login with no membership (no more actor_id null)", async () => {
     stubEnv({ TEST_AUTH_BYPASS_ENABLED: "true" });
     const a = await build();
     const res = await get(a, "/actor", { "x-test-clerk-organization": ORG });
-    expect(res.statusCode, res.body).toBe(200);
-    expect(res.json()).toEqual<WhoAmI>({
-      actor: { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: null },
-      auth: { clerk_user_id: "test_clerk_user", organization_id: ORG, role: "member" },
-      user: null,
+    expect(res.statusCode, res.body).toBe(403);
+    expect(errorOf(res)).toEqual({ code: "FORBIDDEN", message: LOGIN_REFUSAL });
+  });
+
+  it("on an organization route without the role guard, only an active membership gets in", async () => {
+    stubEnv({ TEST_AUTH_BYPASS_ENABLED: "true" });
+    const a = await build();
+    const url = `/api/v1/organizations/${ORG}`;
+    const headers = { "x-test-clerk-user": "test_clerk_user" };
+
+    findUserMock.mockResolvedValue(membership());
+    const ok = await get(a, url, headers);
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect(ok.json()).toEqual({
+      organization_id: ORG,
+      actor: { kind: "bevox_user", organization_id: ORG, role: "member", actor_id: MEMBERSHIP_ID },
     });
+
+    for (const [label, row] of [
+      ["invited", membership({ status: "invited" })],
+      ["disabled", membership({ status: "disabled" })],
+      ["none", null],
+      ["another organization's", membership({ organization_id: OTHER_ORG })],
+    ] as const) {
+      findUserMock.mockResolvedValue(row);
+      const res = await get(a, url, headers);
+      expect(res.statusCode, label).toBe(403);
+      expect(errorOf(res), label).toEqual({ code: "FORBIDDEN", message: LOGIN_REFUSAL });
+    }
+  });
+
+  it("the actor's organization is the path's: a different claim does not refuse", async () => {
+    stubEnv({ TEST_AUTH_BYPASS_ENABLED: "true" });
+    findUserMock.mockImplementation(async (organizationId) =>
+      organizationId === OTHER_ORG ? membership({ organization_id: OTHER_ORG }) : null,
+    );
+    const a = await build();
+    const res = await get(a, `/api/v1/organizations/${OTHER_ORG}`, {
+      "x-test-clerk-organization": ORG,
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toMatchObject({
+      organization_id: OTHER_ORG,
+      actor: { kind: "bevox_user", organization_id: OTHER_ORG },
+    });
+    expect(findUserMock).toHaveBeenCalledWith(OTHER_ORG, "test_clerk_user");
+  });
+
+  it("on realtime, a login reaches the claim's organization with an active membership, and is refused without a claim", async () => {
+    stubEnv({ TEST_AUTH_BYPASS_ENABLED: "true" });
+    findUserMock.mockResolvedValue(membership());
+    const a = await build();
+    const ok = await get(a, "/api/v1/realtime", { "x-test-clerk-organization": ORG });
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect(ok.json()).toEqual({ organization_id: ORG });
+
+    findUserMock.mockClear();
+    const noClaim = await get(a, "/api/v1/realtime", { "x-test-clerk-user": "test_clerk_user" });
+    expect(noClaim.statusCode).toBe(403);
+    expect(errorOf(noClaim)).toEqual({ code: "FORBIDDEN", message: LOGIN_REFUSAL });
+    expect(findUserMock).not.toHaveBeenCalled();
+
+    findUserMock.mockResolvedValue(membership({ status: "disabled" }));
+    const disabled = await get(a, "/api/v1/realtime", { "x-test-clerk-organization": ORG });
+    expect(disabled.statusCode).toBe(403);
   });
 
   it("answers 401 with no token at all", async () => {
@@ -308,7 +465,7 @@ describe("requireOrganizationScope — reads the organization from orgActor", ()
     const a = await build();
     const res = await get(a, `/api/v1/organizations/${ORG}`, bearer(await validToken()));
     expect(res.statusCode, res.body).toBe(200);
-    expect(res.json()).toEqual({ organization_id: ORG });
+    expect(res.json()).toMatchObject({ organization_id: ORG });
   });
 
   it("refuses a partner's person in another organization with 403 FORBIDDEN", async () => {

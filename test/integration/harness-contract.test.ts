@@ -26,6 +26,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import type { Redis } from "ioredis";
 
+import { seedMember } from "./helpers/team.js";
+
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
 const PG_USER = "bevox";
@@ -204,6 +206,9 @@ beforeAll(async () => {
      VALUES ($1,'Org H','Org H LTDA','clinica','America/Sao_Paulo','BRL','pt-BR')`,
     [orgId],
   );
+  // The approver (the test seam's login) is let in only with an active
+  // membership in the organization.
+  await seedMember(pool, { organizationId: orgId, role: "owner" });
 
   // executions.conversation_id is a NOT NULL FK to conversations (active since
   // Marco 2), and conversations.customer_id a NOT NULL FK to customers. Seed

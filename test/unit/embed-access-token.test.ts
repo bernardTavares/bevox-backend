@@ -91,6 +91,43 @@ describe("signEmbedAccessToken / verifyEmbedAccessToken", () => {
     expect(claims).toEqual(CLAIMS);
   });
 
+  it("carries the hidden parts, as a flat list of part names, through a round trip", async () => {
+    const withHidden: EmbedAccessClaims = {
+      ...CLAIMS,
+      modules: ["diagnostic", "faq"],
+      hidden: ["faq.import", "faq.evaluation"],
+    };
+    const { token } = await signEmbedAccessToken(withHidden, NOW);
+    const body = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString("utf8")) as {
+      hidden: unknown;
+    };
+    expect(body.hidden).toEqual(["faq.import", "faq.evaluation"]);
+    await expect(verifyEmbedAccessToken(token, NOW)).resolves.toEqual(withHidden);
+  });
+
+  it("reads a token signed without `hidden`, and returns no `hidden`", async () => {
+    const claims = await verifyEmbedAccessToken(await forge(payload()), NOW);
+    expect(claims).not.toHaveProperty("hidden");
+  });
+
+  it("puts no name and no e-mail in the token", async () => {
+    const { token } = await signEmbedAccessToken({ ...CLAIMS, hidden: [] }, NOW);
+    const body = JSON.parse(
+      Buffer.from(token.split(".")[1]!, "base64url").toString("utf8"),
+    ) as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual([
+      "aud",
+      "exp",
+      "hidden",
+      "iat",
+      "modules",
+      "organization_id",
+      "partner_id",
+      "role",
+      "sub",
+    ]);
+  });
+
   it("puts the person in `sub` and the audience in `aud`", async () => {
     const { token } = await signEmbedAccessToken(CLAIMS, NOW);
     const body = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString("utf8")) as {
@@ -156,6 +193,8 @@ describe("signEmbedAccessToken / verifyEmbedAccessToken", () => {
     ["modules that is not an array", payload({ modules: "diagnostic" })],
     ["modules with a non-string item", payload({ modules: ["diagnostic", 1] })],
     ["no modules", payload({ modules: undefined })],
+    ["hidden that is not an array", payload({ hidden: "faq.import" })],
+    ["hidden with a non-string item", payload({ hidden: ["faq.import", 2] })],
   ])("refuses a token with %s", async (_label, claims) => {
     const token = await forge(claims);
     await expect(verifyEmbedAccessToken(token, NOW)).rejects.toMatchObject({

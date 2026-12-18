@@ -281,6 +281,13 @@
       "when": 1797550552104,
       "tag": "0039_team_drop_users",
       "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1797597584180,
+      "tag": "0040_team_invitations",
+      "breakpoints": true
     }
   ]
 }

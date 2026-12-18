@@ -43,7 +43,7 @@ import type * as AccessToken from "@/modules/embed/access-token.js";
 import type * as Lifecycle from "@/modules/organizations/lifecycle.js";
 import type * as Service from "@/modules/partners/service.js";
 
-import { clearTeam, seedMember } from "./helpers/team.js";
+import { clearTeam, seedMember, seedPartnerPerson } from "./helpers/team.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 // The author of the partner changes these tests make (recorded in its history).
@@ -811,8 +811,15 @@ describe("a partner's person (embed access token)", () => {
     const p = await newPartner();
     const org = await createVia(p, "ext-001");
     await giveStatusHistory(org.id);
+    // The person the token names must have an active membership there: the
+    // actor guard checks it on every route.
+    const person = await seedPartnerPerson(pool, {
+      partnerId: p.partnerId,
+      organizationId: org.id,
+      role: "operator",
+    });
     const { token } = await accessToken.signEmbedAccessToken({
-      person_id: newId(),
+      person_id: person.partnerPersonId,
       partner_id: p.partnerId,
       organization_id: org.id,
       role: "operator",

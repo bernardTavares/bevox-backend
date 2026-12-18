@@ -112,6 +112,34 @@ const baseSchema = z.object({
   // JWKS para validar tokens Clerk; webhook secret para verificar Svix.
   CLERK_JWKS_URL: optionalString,
   CLERK_WEBHOOK_SECRET: optionalString,
+  // Optional checks of a login token. When set, the token's `iss` must be
+  // exactly CLERK_ISSUER, and its `azp` must be present and one of
+  // CLERK_AUTHORIZED_PARTIES (comma-separated origins). Unset: not checked.
+  CLERK_ISSUER: optionalString,
+  CLERK_AUTHORIZED_PARTIES: z
+    .string()
+    .optional()
+    .transform((raw) => {
+      const parties = (raw ?? "")
+        .split(",")
+        .map((v) => v.trim())
+        .filter((v) => v.length > 0);
+      return parties.length === 0 ? undefined : parties;
+    }),
+  // Clerk's Backend API (src/modules/team/clerk-client.ts): invitations to an
+  // organization's team, and the read of a login's verified e-mail when it is
+  // linked to its person. Not required: without the secret key an invitation
+  // is recorded as not sent and no login is linked at first use. The key is a
+  // secret: never logged, never in an error, a response or a row.
+  CLERK_SECRET_KEY: optionalString,
+  // Configurable so that tests and local runs can point at a fake Clerk.
+  CLERK_API_BASE_URL: z.preprocess(
+    (v) => (typeof v === "string" && v.trim().length === 0 ? undefined : v),
+    z.url({ protocol: /^https?$/ }).default("https://api.clerk.com"),
+  ),
+  // Where the invitation's link lands (Clerk's `redirect_url`); the page must
+  // run the sign-up. Unset: Clerk's own sign-up page.
+  CLERK_INVITE_REDIRECT_URL: optionalHttpUrl,
 
   // Staff auth — autenticação de staff Bevox (HS256, painel staff — ADR-013).
   STAFF_JWT_SECRET: optionalString,
@@ -309,9 +337,10 @@ const baseSchema = z.object({
   RETRY_ABORTABLE: z.coerce.boolean().default(false),
 
   // Test-seam feature flag. When true, the Clerk auth + organization-scope
-  // plugins honor `x-test-clerk-organization` / `x-test-claim-organization`
-  // request headers to inject a synthetic principal (used by integration
-  // tests to exercise auth-guarded routes without a live JWKS endpoint).
+  // plugins honor `x-test-clerk-user` / `x-test-clerk-organization` /
+  // `x-test-claim-organization` request headers to inject a synthetic
+  // principal (used by integration tests to exercise auth-guarded routes
+  // without a live JWKS endpoint).
   // Default false — defense-in-depth: simply running the service with
   // NODE_ENV=test (e.g. an operator mistake) is NOT sufficient to enable
   // the seam, and the production refinement below additionally REJECTS

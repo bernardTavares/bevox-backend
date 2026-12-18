@@ -1,0 +1,542 @@
+/**
+ * Repository of the invitations to an organization's team
+ * (`membership_invitations`, `db/schema/team.ts`) and of the link between a
+ * login and its person. Parameterized SQL with explicit columns; no static
+ * `@db` import. Every read of a membership is scoped by its organization.
+ *
+ * No function here logs, and none puts a name or an e-mail in an error.
+ */
+
+import { sql, type SQL } from "drizzle-orm";
+
+import { getDb } from "@/db/client.js";
+import type { TeamDbOrTx } from "@/modules/team/repository.js";
+import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
+import { isOrganizationRole, type OrganizationRole } from "@/shared/organization-roles.js";
+
+type Db = ReturnType<typeof getDb>;
+
+/** An invitation's status. */
+export type InvitationStatus = "sent" | "not_sent" | "revoked" | "accepted" | "failed";
+
+/** How an author is stored on a team row (`*_by_type`, the FAQ's convention). */
+export type TeamAuthorType = "user" | "partner" | "partner_person" | "staff" | "system";
+export interface TeamAuthorRef {
+  type: TeamAuthorType;
+  id: string | null;
+}
+
+/** A profile a membership can follow: its id and role. */
+export interface InviteProfile {
+  id: string;
+  role: OrganizationRole;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The profile named by a platform key (`owner`, `admin`, `reception`,
+ * `professional`) or by an id: a platform profile or one of this
+ * organization. Null when it is none of these.
+ */
+export async function resolveInviteProfile(
+  db: TeamDbOrTx,
+  organizationId: string,
+  profileKeyOrId: string,
+): Promise<InviteProfile | null> {
+  const platform = PLATFORM_PROFILES.find((p) => p.key === profileKeyOrId);
+  if (platform) return { id: platform.id, role: platform.role };
+  if (!UUID.test(profileKeyOrId)) return null;
+  const res = await db.execute(
+    sql`SELECT id, role FROM access_profiles
+         WHERE id = ${profileKeyOrId}
+           AND (organization_id = ${organizationId} OR organization_id IS NULL)
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as { id: unknown; role: unknown } | undefined;
+  if (!row) return null;
+  const role = String(row.role);
+  if (!isOrganizationRole(role)) return null;
+  return { id: String(row.id), role };
+}
+
+/** Whether the organization exists and is not deleted. */
+export async function organizationExists(db: TeamDbOrTx, organizationId: string): Promise<boolean> {
+  if (!UUID.test(organizationId)) return false;
+  const res = await db.execute(
+    sql`SELECT 1 FROM organizations WHERE id = ${organizationId} AND status <> 'deleted' LIMIT 1`,
+  );
+  return res.rows.length > 0;
+}
+
+/**
+ * The organization of a membership, whatever it is; null when unknown. Only
+ * for the command line, which names a membership by its id alone.
+ */
+export async function organizationOfMembership(
+  membershipId: string,
+  db: TeamDbOrTx = getDb(),
+): Promise<string | null> {
+  if (!UUID.test(membershipId)) return null;
+  const res = await db.execute(
+    sql`SELECT organization_id FROM memberships WHERE id = ${membershipId} LIMIT 1`,
+  );
+  const row = res.rows[0] as { organization_id: unknown } | undefined;
+  return row ? String(row.organization_id) : null;
+}
+
+/** A membership locked for a team action, with its person's e-mail. */
+export interface LockedMembership {
+  id: string;
+  person_id: string;
+  status: "invited" | "active" | "disabled";
+  email: string | null;
+}
+
+function lockedOf(row: Record<string, unknown> | undefined): LockedMembership | null {
+  if (!row) return null;
+  return {
+    id: String(row["id"]),
+    person_id: String(row["person_id"]),
+    status: row["status"] as LockedMembership["status"],
+    email: row["email"] === null || row["email"] === undefined ? null : String(row["email"]),
+  };
+}
+
+/** The membership of `organizationId` with this id, locked; null when unknown or another organization's. */
+export async function lockMembership(
+  db: TeamDbOrTx,
+  organizationId: string,
+  membershipId: string,
+): Promise<LockedMembership | null> {
+  if (!UUID.test(membershipId)) return null;
+  const res = await db.execute(
+    sql`SELECT m.id, m.person_id, m.status, p.email
+          FROM memberships m
+          JOIN people p ON p.id = m.person_id
+         WHERE m.id = ${membershipId} AND m.organization_id = ${organizationId}
+         FOR UPDATE OF m`,
+  );
+  return lockedOf(res.rows[0] as Record<string, unknown> | undefined);
+}
+
+/** The membership of this person in `organizationId`, locked; null when there is none. */
+export async function lockPersonMembership(
+  db: TeamDbOrTx,
+  organizationId: string,
+  personId: string,
+): Promise<LockedMembership | null> {
+  const res = await db.execute(
+    sql`SELECT m.id, m.person_id, m.status, p.email
+          FROM memberships m
+          JOIN people p ON p.id = m.person_id
+         WHERE m.person_id = ${personId} AND m.organization_id = ${organizationId}
+         FOR UPDATE OF m`,
+  );
+  return lockedOf(res.rows[0] as Record<string, unknown> | undefined);
+}
+
+/** Inserts an `invited` membership with this profile and role, its status changed by the author. */
+export async function insertInvitedMembership(
+  db: TeamDbOrTx,
+  input: {
+    id: string;
+    personId: string;
+    organizationId: string;
+    profileId: string;
+    role: OrganizationRole;
+    businessFunction: string | null;
+    author: TeamAuthorRef;
+    at: Date;
+  },
+): Promise<void> {
+  const at = input.at.toISOString();
+  await db.execute(
+    sql`INSERT INTO memberships
+            (id, person_id, organization_id, profile_id, adjustments, role, business_function,
+             status, status_changed_at, status_changed_by_type, status_changed_by_id,
+             created_at, updated_at)
+        VALUES (${input.id}, ${input.personId}, ${input.organizationId}, ${input.profileId},
+                '{}'::jsonb, ${input.role}::user_role, ${input.businessFunction},
+                'invited'::user_status, ${at}::timestamptz, ${input.author.type},
+                ${input.author.id}, ${at}::timestamptz, ${at}::timestamptz)`,
+  );
+}
+
+/** The latest invitation of a membership that Clerk took (`sent`), or null. */
+export async function latestSentInvitation(
+  db: TeamDbOrTx,
+  membershipId: string,
+): Promise<{ id: string; clerk_invitation_id: string | null } | null> {
+  const res = await db.execute(
+    sql`SELECT id, clerk_invitation_id FROM membership_invitations
+         WHERE membership_id = ${membershipId} AND status = 'sent'
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as { id: unknown; clerk_invitation_id: unknown } | undefined;
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    clerk_invitation_id:
+      row.clerk_invitation_id === null || row.clerk_invitation_id === undefined
+        ? null
+        : String(row.clerk_invitation_id),
+  };
+}
+
+/** Inserts an invitation row. */
+export async function insertInvitation(
+  db: TeamDbOrTx,
+  input: {
+    id: string;
+    membershipId: string;
+    organizationId: string;
+    status: InvitationStatus;
+    author: TeamAuthorRef;
+    at: Date;
+  },
+): Promise<void> {
+  const at = input.at.toISOString();
+  await db.execute(
+    sql`INSERT INTO membership_invitations
+            (id, membership_id, organization_id, status, invited_by_type, invited_by_id,
+             created_at, updated_at)
+        VALUES (${input.id}, ${input.membershipId}, ${input.organizationId}, ${input.status},
+                ${input.author.type}, ${input.author.id}, ${at}::timestamptz, ${at}::timestamptz)`,
+  );
+}
+
+/** Records what Clerk did with an invitation row: its id when it took it, or the failure's code. */
+export async function updateInvitation(
+  db: TeamDbOrTx,
+  id: string,
+  change: { status: InvitationStatus; clerkInvitationId?: string; errorCode?: string | null },
+): Promise<void> {
+  await db.execute(
+    sql`UPDATE membership_invitations
+           SET status = ${change.status},
+               clerk_invitation_id = COALESCE(${change.clerkInvitationId ?? null}::text,
+                                              clerk_invitation_id),
+               error_code = ${change.errorCode ?? null},
+               updated_at = now()
+         WHERE id = ${id}`,
+  );
+}
+
+/**
+ * Marks every invitation row of a membership that is still open (`sent`,
+ * `not_sent`, `failed`) as `revoked`. Returns the rows that Clerk had taken,
+ * with Clerk's id, so the caller revokes them there.
+ */
+export async function revokeOpenInvitations(
+  db: TeamDbOrTx,
+  membershipId: string,
+): Promise<Array<{ id: string; clerk_invitation_id: string }>> {
+  const res = await db.execute(
+    sql`WITH still_open AS (
+          SELECT id, status, clerk_invitation_id FROM membership_invitations
+           WHERE membership_id = ${membershipId} AND status IN ('sent','not_sent','failed')
+           FOR UPDATE
+        ), revoked AS (
+          UPDATE membership_invitations mi
+             SET status = 'revoked', updated_at = now()
+            FROM still_open o
+           WHERE mi.id = o.id
+       RETURNING mi.id
+        )
+        SELECT o.id, o.clerk_invitation_id
+          FROM still_open o JOIN revoked r ON r.id = o.id
+         WHERE o.status = 'sent' AND o.clerk_invitation_id IS NOT NULL
+         ORDER BY o.id`,
+  );
+  return (res.rows as Array<{ id: unknown; clerk_invitation_id: unknown }>).map((r) => ({
+    id: String(r.id),
+    clerk_invitation_id: String(r.clerk_invitation_id),
+  }));
+}
+
+/** Whether a partner's person points at this membership (it cannot be deleted then). */
+export async function membershipHasPartnerPerson(
+  db: TeamDbOrTx,
+  membershipId: string,
+): Promise<boolean> {
+  const res = await db.execute(
+    sql`SELECT 1 FROM partner_people WHERE membership_id = ${membershipId} LIMIT 1`,
+  );
+  return res.rows.length > 0;
+}
+
+/** Deletes a membership of `organizationId`. */
+export async function deleteMembership(
+  db: TeamDbOrTx,
+  organizationId: string,
+  membershipId: string,
+): Promise<void> {
+  await db.execute(
+    sql`DELETE FROM memberships WHERE id = ${membershipId} AND organization_id = ${organizationId}`,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Activation: an invitation accepted
+// ---------------------------------------------------------------------------
+
+/** A membership that became active, and the invitation that was accepted with it (if any). */
+export interface ActivatedMembership {
+  membership_id: string;
+  organization_id: string;
+  invitation_id: string | null;
+}
+
+/** How an activation is recorded, and which invitation rows it accepts. */
+interface ActivationOptions {
+  /** Who changed the membership's status. */
+  author: TeamAuthorRef;
+  /** When; null takes the database clock. */
+  at: Date | null;
+  /**
+   * `latest_sent`: the latest `sent` invitation of each membership (a login
+   * came in through it). `all_open`: every open one (`sent`, `not_sent`,
+   * `failed`): the person came in another way, and none of them is waiting
+   * any more.
+   */
+  invitations: "latest_sent" | "all_open";
+}
+
+const SYSTEM_ACTIVATION: ActivationOptions = {
+  author: { type: "system", id: null },
+  at: null,
+  invitations: "latest_sent",
+};
+
+/**
+ * Turns the `invited` memberships that `where` selects (a condition on
+ * `memberships`, aliased `m`) into `active`, changed by the author at the
+ * time of `options`, and their invitations that `options` names into
+ * `accepted`, in one statement. Each activated membership comes back with
+ * the latest invitation accepted with it (or null).
+ */
+async function activateInvited(
+  db: TeamDbOrTx,
+  where: SQL,
+  options: ActivationOptions = SYSTEM_ACTIVATION,
+): Promise<ActivatedMembership[]> {
+  const at = options.at === null ? sql`now()` : sql`${options.at.toISOString()}::timestamptz`;
+  const chosen =
+    options.invitations === "latest_sent"
+      ? sql`SELECT DISTINCT ON (mi.membership_id) mi.id
+              FROM membership_invitations mi
+              JOIN activated a ON a.id = mi.membership_id
+             WHERE mi.status = 'sent'
+             ORDER BY mi.membership_id, mi.created_at DESC, mi.id DESC`
+      : sql`SELECT mi.id
+              FROM membership_invitations mi
+              JOIN activated a ON a.id = mi.membership_id
+             WHERE mi.status IN ('sent','not_sent','failed')`;
+  const res = await db.execute(
+    sql`WITH activated AS (
+          UPDATE memberships m
+             SET status = 'active',
+                 status_changed_at = ${at},
+                 status_changed_by_type = ${options.author.type},
+                 status_changed_by_id = ${options.author.id},
+                 updated_at = ${at}
+           WHERE m.status = 'invited' AND ${where}
+       RETURNING m.id, m.organization_id
+        ), chosen AS (
+          ${chosen}
+        ), accepted AS (
+          UPDATE membership_invitations
+             SET status = 'accepted', updated_at = ${at}
+           WHERE id IN (SELECT id FROM chosen)
+       RETURNING id, membership_id, created_at
+        )
+        SELECT a.id AS membership_id, a.organization_id,
+               (SELECT acc.id FROM accepted acc
+                 WHERE acc.membership_id = a.id
+                 ORDER BY acc.created_at DESC, acc.id DESC
+                 LIMIT 1) AS invitation_id
+          FROM activated a
+         ORDER BY a.id`,
+  );
+  return (res.rows as Array<Record<string, unknown>>).map((r) => ({
+    membership_id: String(r["membership_id"]),
+    organization_id: String(r["organization_id"]),
+    invitation_id:
+      r["invitation_id"] === null || r["invitation_id"] === undefined
+        ? null
+        : String(r["invitation_id"]),
+  }));
+}
+
+/** What linking a login to the person of its verified e-mail did. */
+export type LinkOutcome =
+  /** The login is now the person's; `activated` lists its memberships that became active. */
+  | "linked"
+  /** The person already had this login (another request linked it first). */
+  | "already_linked"
+  /** No person has this e-mail. */
+  | "no_person"
+  /** The person of this e-mail has another login. */
+  | "person_has_other_login"
+  /** Another person already has this login. */
+  | "login_taken";
+
+export interface LinkResult {
+  outcome: LinkOutcome;
+  person_id: string | null;
+  activated: ActivatedMembership[];
+}
+
+/**
+ * Links the login to the person with this e-mail (ignoring case), only when
+ * that person has no login and no other person has this one, and turns every
+ * `invited` membership of the person into `active` (by `system`), with the
+ * latest `sent` invitation of each `accepted`. One transaction. `disabled`
+ * memberships stay disabled. `onActivated` runs in the same transaction
+ * (the caller's audit events).
+ */
+export async function linkLoginToPersonByEmail(
+  input: { clerkUserId: string; email: string },
+  onActivated: (tx: TeamDbOrTx, result: LinkResult) => Promise<void> = async () => undefined,
+  db: Db = getDb(),
+): Promise<LinkResult> {
+  return db.transaction(async (tx) => {
+    const found = await tx.execute(
+      sql`SELECT id, clerk_user_id FROM people
+           WHERE lower(email) = lower(${input.email})
+           LIMIT 1
+           FOR UPDATE`,
+    );
+    const person = found.rows[0] as { id: unknown; clerk_user_id: unknown } | undefined;
+    if (!person) return { outcome: "no_person", person_id: null, activated: [] };
+    const personId = String(person.id);
+    if (person.clerk_user_id !== null && person.clerk_user_id !== undefined) {
+      const outcome =
+        String(person.clerk_user_id) === input.clerkUserId
+          ? "already_linked"
+          : "person_has_other_login";
+      return { outcome, person_id: personId, activated: [] };
+    }
+
+    const linked = await tx.execute(
+      sql`UPDATE people
+             SET clerk_user_id = ${input.clerkUserId}, updated_at = now()
+           WHERE id = ${personId}
+             AND clerk_user_id IS NULL
+             AND NOT EXISTS (SELECT 1 FROM people o WHERE o.clerk_user_id = ${input.clerkUserId})
+       RETURNING id`,
+    );
+    if (linked.rows.length === 0) {
+      return { outcome: "login_taken", person_id: personId, activated: [] };
+    }
+
+    const activated = await activateInvited(tx, sql`m.person_id = ${personId}`);
+    const result: LinkResult = { outcome: "linked", person_id: personId, activated };
+    await onActivated(tx, result);
+    return result;
+  });
+}
+
+/**
+ * The `invited` membership of a login's own person in `organizationId`
+ * becomes `active` (by `system`) when it has an open invitation (`sent`,
+ * `not_sent` or `failed`): the person accepted it by coming in with the
+ * login. Its latest `sent` invitation becomes `accepted`. Null when nothing
+ * was activated (no open invitation, or not `invited` any more). One
+ * transaction; `onActivated` runs in it.
+ */
+export async function acceptInvitedMembership(
+  input: { organizationId: string; membershipId: string },
+  onActivated: (tx: TeamDbOrTx, activated: ActivatedMembership) => Promise<void> = async () =>
+    undefined,
+  db: Db = getDb(),
+): Promise<ActivatedMembership | null> {
+  return db.transaction(async (tx) => {
+    const rows = await activateInvited(
+      tx,
+      sql`m.id = ${input.membershipId}
+          AND m.organization_id = ${input.organizationId}
+          AND EXISTS (
+            SELECT 1 FROM membership_invitations oi
+             WHERE oi.membership_id = m.id
+               AND oi.status IN ('sent','not_sent','failed')
+          )`,
+    );
+    const activated = rows[0] ?? null;
+    if (activated) await onActivated(tx, activated);
+    return activated;
+  });
+}
+
+/**
+ * A partner presents the person of an `invited` membership of
+ * `organizationId` (an embed grant): the presentation counts as the
+ * acceptance. The membership becomes `active`, changed by the partner at
+ * `at`, and every open invitation row of it (`sent`, `not_sent`, `failed`)
+ * `accepted`. Runs in the caller's transaction. Null when the membership is
+ * not `invited` (nothing changed).
+ */
+export async function acceptInvitedMembershipByPartner(
+  db: TeamDbOrTx,
+  input: { organizationId: string; membershipId: string; partnerId: string; at: Date },
+): Promise<ActivatedMembership | null> {
+  const rows = await activateInvited(
+    db,
+    sql`m.id = ${input.membershipId} AND m.organization_id = ${input.organizationId}`,
+    {
+      author: { type: "partner", id: input.partnerId },
+      at: input.at,
+      invitations: "all_open",
+    },
+  );
+  return rows[0] ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// The team of an organization, for the command line
+// ---------------------------------------------------------------------------
+
+/** A membership as the command line shows it. */
+export interface TeamListRow {
+  membership_id: string;
+  status: string;
+  role: string;
+  profile_key: string | null;
+  profile_name: string;
+  email: string | null;
+  invitation_status: string | null;
+}
+
+/** The memberships of an organization with their profile and latest invitation, the oldest first. */
+export async function listTeamWithInvitations(
+  organizationId: string,
+  db: TeamDbOrTx = getDb(),
+): Promise<TeamListRow[]> {
+  const res = await db.execute(
+    sql`SELECT m.id AS membership_id, m.status, m.role, ap.key AS profile_key,
+               ap.name AS profile_name, p.email,
+               (SELECT mi.status FROM membership_invitations mi
+                 WHERE mi.membership_id = m.id
+                 ORDER BY mi.created_at DESC, mi.id DESC
+                 LIMIT 1) AS invitation_status
+          FROM memberships m
+          JOIN people p ON p.id = m.person_id
+          JOIN access_profiles ap ON ap.id = m.profile_id
+         WHERE m.organization_id = ${organizationId}
+         ORDER BY m.created_at ASC, m.id ASC`,
+  );
+  return (res.rows as Array<Record<string, unknown>>).map((r) => ({
+    membership_id: String(r["membership_id"]),
+    status: String(r["status"]),
+    role: String(r["role"]),
+    profile_key: r["profile_key"] === null ? null : String(r["profile_key"]),
+    profile_name: String(r["profile_name"]),
+    email: r["email"] === null || r["email"] === undefined ? null : String(r["email"]),
+    invitation_status:
+      r["invitation_status"] === null || r["invitation_status"] === undefined
+        ? null
+        : String(r["invitation_status"]),
+  }));
+}

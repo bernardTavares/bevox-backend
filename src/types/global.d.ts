@@ -15,26 +15,42 @@
 import "fastify";
 import type { preHandlerHookHandler } from "fastify";
 
-import type { LocalUserRow } from "@/modules/team/repository.js";
+import type { LocalUserRow, PartnerPersonAccess } from "@/modules/team/repository.js";
 import type { OrgActor } from "@/plugins/organization-actor.js";
+import type { LoginAccess } from "@/plugins/organization-role.js";
 
 declare module "fastify" {
   interface FastifyRequest {
-    /** Clerk-authenticated product user (clerk-auth plugin). */
+    /**
+     * Clerk-authenticated product user (clerk-auth plugin): the token's
+     * claims. `organization_id` is the token's optional claim; it is not the
+     * organization of the request (the path's is), and only the routes
+     * without an organization in the path read it.
+     */
     auth?: {
       clerk_user_id: string;
-      organization_id: string;
+      organization_id?: string;
       role: string;
     };
     /**
-     * The login's membership in the organization of its token (clerk-auth
-     * plugin): `id` is the membership's id (the login's author id there),
-     * `role` its effective role, `name` and `email` the person's. `null`
-     * when the login has no membership there, or when the read failed
-     * (fail-open). `undefined` when the route did not run the login path.
-     * The organization role guard reads the membership itself.
+     * The login's `active` membership in the organization of the request
+     * (clerk-auth plugin): `id` is the membership's id (the login's author id
+     * there), `role` its effective role, `name` and `email` the person's.
+     * Always set once the login guard lets a request through: a login
+     * without an active membership there is refused. `undefined` when the
+     * route did not run the login path.
      */
     user?: LocalUserRow | null;
+    /**
+     * What the login guard read of the login's membership, kept so that the
+     * organization role guard does not read it again in the same request.
+     */
+    loginAccess?: LoginAccess;
+    /**
+     * What the actor guard read of a partner's person's membership (in the
+     * organization of its token), kept for the organization role guard.
+     */
+    partnerPersonAccess?: { organization_id: string; access: PartnerPersonAccess };
     /**
      * Who acts inside the organization (organization-actor plugin): a Bevox
      * login, a partner's person or a partner with its key. Set only on routes
@@ -68,7 +84,10 @@ declare module "fastify" {
   }
 
   interface FastifyInstance {
-    /** Clerk client-final auth preHandler (401 if missing/invalid). */
+    /**
+     * Clerk client-final auth preHandler (401 if missing/invalid; 403 without
+     * an active membership in the organization of the request).
+     */
     requireClerkAuth: () => preHandlerHookHandler;
     /**
      * A Bevox login, a partner's person with an embed access token, or a

@@ -7,7 +7,8 @@
  *    body of a status change is the reason alone, strict.
  *  - `staffOrganizationCreateSchema`: the body of a creation, strict. Its
  *    fields are checked as `createOrganization` checks them
- *    (`organizationCreateFields`); an `external_id` needs a `partner_id`.
+ *    (`organizationCreateFields`); an `external_id` needs a `partner_id`;
+ *    the optional `owner` (`name`, `email`) is invited as the owner.
  *  - `staffOrganizationPatchSchema`: the body of an edit, strict, with the
  *    reason and at least one field.
  *  - `staffOrganizationListQuerySchema`: the list's filters; the page
@@ -52,6 +53,8 @@ export const staffOrganizationCreateSchema = z
     partner_id: z.string().uuid().optional(),
     // The partner's own identifier for it: only with the partner.
     external_id: organizationCreateFields.externalId.optional(),
+    // A person invited as the owner once the organization is created.
+    owner: organizationCreateFields.owner.optional(),
     reason: staffReasonField,
   })
   .refine((body) => body.external_id === undefined || body.partner_id !== undefined, {

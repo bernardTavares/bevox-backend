@@ -180,7 +180,8 @@ describe("toEmbedAccess and toEmbedPartnerOrigins", () => {
     organization: { id: ORG_ID, name: "Example Org" },
     person: { id: "p1", external_id: "u_1", name: "Test Person", role: "admin" as const },
     partner: { id: "pa1", public_id: `ptn_${"t".repeat(20)}` },
-    modules: ["diagnostic"],
+    modules: ["diagnostic", "faq"],
+    hidden: ["faq.import"],
   };
 
   it("answers the declared keys only", () => {
@@ -191,7 +192,8 @@ describe("toEmbedAccess and toEmbedPartnerOrigins", () => {
       organization: { id: ORG_ID, name: "Example Org" },
       person: { id: "p1", external_id: "u_1", name: "Test Person", role: "admin" },
       partner: { id: "pa1", public_id: `ptn_${"t".repeat(20)}` },
-      modules: ["diagnostic"],
+      modules: ["diagnostic", "faq"],
+      hidden: ["faq.import"],
     });
     expect(toEmbedPartnerOrigins(["https://app.example.com"])).toEqual({
       origins: ["https://app.example.com"],
@@ -202,6 +204,10 @@ describe("toEmbedAccess and toEmbedPartnerOrigins", () => {
     expect(() => toEmbedAccess({ ...value, expiresAt: new Date(Number.NaN) })).toThrow(
       expect.objectContaining({ code: "INTERNAL" }),
     );
+  });
+
+  it("always answers `hidden`, empty when nothing is hidden", () => {
+    expect(toEmbedAccess({ ...value, hidden: [] }).hidden).toEqual([]);
   });
 });
 

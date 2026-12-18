@@ -9,9 +9,12 @@
  * `organization_id`/`organizations` é a identidade canônica de tenant.
  * O guard:
  *   1. Extrai o `organization_id` do principal autenticado:
- *      - Organization actor (a Bevox login or a partner's person):
- *        `request.orgActor.organization_id`, when set.
- *      - Clerk: `request.auth.organization_id`.
+ *      - Organization actor (a Bevox login, a partner's person or a
+ *        partner key): `request.orgActor.organization_id`, when set.
+ *      - Clerk: the organization the login guard admitted the login to
+ *        (`request.user.organization_id`, an active membership there): the
+ *        path's, or the token's claim on a route without one. The token's
+ *        claim alone is never compared with the path any more.
  *      - Staff impersonando: `request.staff.impersonation_id`.
  *      - (test seam) header `x-test-claim-organization`, honrado APENAS
  *        quando a feature flag `TEST_AUTH_BYPASS_ENABLED=true` está
@@ -68,8 +71,13 @@ function claimOrganizationId(req: FastifyRequest): string | undefined {
   //    partner's person, on the routes that use requireOrganizationActor().
   if (req.orgActor?.organization_id) return req.orgActor.organization_id;
 
-  // 1. Clerk-authenticated product user.
-  if (req.auth?.organization_id) return req.auth.organization_id;
+  // 1. A Bevox login on a route with `requireClerkAuth()`: the organization
+  //    the login guard admitted it to, with an active membership there (the
+  //    path's; the token's claim only on a route without one). The token's
+  //    claim itself is no longer a gate: when it differs from the path, the
+  //    path wins and the membership decides. No admitted membership: no
+  //    organization (fail closed).
+  if (req.auth) return req.user?.organization_id;
 
   // 2. Staff impersonation context (a staff principal acting inside a
   //    specific organization carries the org as impersonation_id).

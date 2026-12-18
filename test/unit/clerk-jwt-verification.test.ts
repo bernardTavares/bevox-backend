@@ -9,7 +9,9 @@
  *   - Forged token (signed with a DIFFERENT RSA key) → rejected.
  *   - Algorithm confusion (HS256 token offered to RS256 verifier) → rejected.
  *   - `alg: none` (unsigned token) → rejected.
- *   - Missing `organization_id` claim → rejected.
+ *   - Missing `organization_id` claim → accepted (the claim is optional).
+ *   - `iss` and `azp` checked only when CLERK_ISSUER and
+ *     CLERK_AUTHORIZED_PARTIES are set.
  *   - Missing `clerk_user_id` AND `sub` claim → rejected.
  *   - Expired token (`exp` in the past) → rejected.
  *   - Not-yet-valid token (`nbf` in the future, beyond clockTolerance) → rejected.
@@ -19,9 +21,11 @@
  *   - Integration test against a real Clerk dev tenant (issuer-bound JWKS).
  *   - Periodic RSA key rotation drill (JWKS cache invalidation).
  */
-import { describe, expect, it, beforeAll, vi } from "vitest";
+import { afterEach, describe, expect, it, beforeAll, vi } from "vitest";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import type * as joseTypes from "jose";
+
+import { __resetEnvCacheForTests } from "@/config/env.js";
 
 // Generate one trusted key pair (the "real" issuer key) and one untrusted
 // pair (the "attacker" key used to forge tokens). Both are RS256/2048.
@@ -182,7 +186,7 @@ describe("verifyClerkJwt — real RS256 verification path", () => {
     });
   });
 
-  it("rejects a valid signature missing the organization_id claim", async () => {
+  it("accepts a valid signature without the organization_id claim: the claim is optional", async () => {
     const verify = await importVerifier();
     const now = Math.floor(Date.now() / 1000);
     const token = await signRS256({
@@ -191,13 +195,12 @@ describe("verifyClerkJwt — real RS256 verification path", () => {
       iat: now,
       exp: now + 300,
     });
-    await expect(verify(token)).rejects.toMatchObject({
-      code: "UNAUTHENTICATED",
-      message: expect.stringMatching(/organization_id/i),
-    });
+    // Clerk's default session token has no organization: the organization of
+    // a request is the path's.
+    expect(await verify(token)).toEqual({ clerk_user_id: "user_abc", role: "admin" });
   });
 
-  it("rejects a token with an empty-string organization_id", async () => {
+  it("treats an empty-string organization_id as no claim", async () => {
     const verify = await importVerifier();
     const now = Math.floor(Date.now() / 1000);
     const token = await signRS256({
@@ -206,10 +209,9 @@ describe("verifyClerkJwt — real RS256 verification path", () => {
       iat: now,
       exp: now + 300,
     });
-    await expect(verify(token)).rejects.toMatchObject({
-      code: "UNAUTHENTICATED",
-      message: expect.stringMatching(/organization_id/i),
-    });
+    const auth = await verify(token);
+    expect(auth.organization_id).toBeUndefined();
+    expect(auth.clerk_user_id).toBe("user_abc");
   });
 
   it("rejects a valid signature missing BOTH clerk_user_id and sub", async () => {
@@ -282,6 +284,83 @@ describe("verifyClerkJwt — real RS256 verification path", () => {
       code: "UNAUTHENTICATED",
     });
     await expect(verify("only-one-segment")).rejects.toMatchObject({
+      code: "UNAUTHENTICATED",
+    });
+  });
+});
+
+describe("verifyClerkJwt — the optional issuer and authorized-party checks", () => {
+  const ISSUER = "https://issuer.example.test";
+  const OTHER_ISSUER = "https://other-issuer.example.test";
+  const PARTY = "https://console.example.test";
+  const OTHER_PARTY = "https://elsewhere.example.test";
+
+  function configure(vars: { CLERK_ISSUER?: string; CLERK_AUTHORIZED_PARTIES?: string }): void {
+    vi.stubEnv("CLERK_ISSUER", vars.CLERK_ISSUER ?? "");
+    vi.stubEnv("CLERK_AUTHORIZED_PARTIES", vars.CLERK_AUTHORIZED_PARTIES ?? "");
+    __resetEnvCacheForTests();
+  }
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    __resetEnvCacheForTests();
+  });
+
+  async function tokenWith(claims: Record<string, unknown>): Promise<string> {
+    const now = Math.floor(Date.now() / 1000);
+    return signRS256({ sub: "user_abc", iat: now, exp: now + 300, ...claims });
+  }
+
+  it("both unset: neither iss nor azp is checked", async () => {
+    configure({});
+    const verify = await importVerifier();
+    const auth = await verify(await tokenWith({ iss: OTHER_ISSUER, azp: OTHER_PARTY }));
+    expect(auth.clerk_user_id).toBe("user_abc");
+    expect(await verify(await tokenWith({}))).toMatchObject({ clerk_user_id: "user_abc" });
+  });
+
+  it("with CLERK_ISSUER: accepts the issuer, refuses another one and a token without iss", async () => {
+    configure({ CLERK_ISSUER: ISSUER });
+    const verify = await importVerifier();
+    expect(await verify(await tokenWith({ iss: ISSUER }))).toMatchObject({
+      clerk_user_id: "user_abc",
+    });
+    for (const claims of [{ iss: OTHER_ISSUER }, {}]) {
+      await expect(verify(await tokenWith(claims))).rejects.toMatchObject({
+        code: "UNAUTHENTICATED",
+      });
+    }
+  });
+
+  it("with CLERK_AUTHORIZED_PARTIES: azp must be present and one of them", async () => {
+    configure({ CLERK_AUTHORIZED_PARTIES: ` ${OTHER_PARTY} , ${PARTY} ` });
+    const verify = await importVerifier();
+    expect(await verify(await tokenWith({ azp: PARTY }))).toMatchObject({
+      clerk_user_id: "user_abc",
+    });
+    expect(await verify(await tokenWith({ azp: OTHER_PARTY }))).toMatchObject({
+      clerk_user_id: "user_abc",
+    });
+    for (const claims of [{ azp: "https://unknown.example.test" }, {}, { azp: "" }]) {
+      const refusal = verify(await tokenWith(claims));
+      await expect(refusal).rejects.toMatchObject({ code: "UNAUTHENTICATED" });
+      // The refusal never echoes the claim's value.
+      await expect(refusal).rejects.not.toMatchObject({
+        message: expect.stringContaining("unknown.example.test"),
+      });
+    }
+  });
+
+  it("with both set: both must match", async () => {
+    configure({ CLERK_ISSUER: ISSUER, CLERK_AUTHORIZED_PARTIES: PARTY });
+    const verify = await importVerifier();
+    expect(await verify(await tokenWith({ iss: ISSUER, azp: PARTY }))).toMatchObject({
+      clerk_user_id: "user_abc",
+    });
+    await expect(verify(await tokenWith({ iss: ISSUER }))).rejects.toMatchObject({
+      code: "UNAUTHENTICATED",
+    });
+    await expect(verify(await tokenWith({ iss: OTHER_ISSUER, azp: PARTY }))).rejects.toMatchObject({
       code: "UNAUTHENTICATED",
     });
   });

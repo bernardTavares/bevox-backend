@@ -63,6 +63,10 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
     return reply.status(200).send(await patch(organization_id, id, body));
   });
 
+  // The four routes below have no organization in the path: the login's
+  // organization is its token's `organization_id` claim, and the login guard
+  // still requires an active membership there (403 without the claim). A
+  // later change moves them under `/api/v1/organizations/:organization_id`.
   app.get("/api/v1/customers/:id/profile", read, async (req, reply) => {
     const { id } = customerIdParamSchema.parse(req.params);
     return reply.status(200).send(await profile(orgOf(req), id));
@@ -85,8 +89,8 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
    * POC (`no-dsr-export-endpoint`): retorna estrutura canônica do export
    * com `customer` + `facts` reais e `messages`/`audit_events` como arrays
    * vazios (placeholder até Marco-3 hidratar). Auth idêntica às demais
-   * rotas sem `:organization_id` na URL: requireClerkAuth +
-   * requireOrganizationScope deriva `organization_id` do principal.
+   * rotas sem `:organization_id` na URL: the organization is the login
+   * token's claim, with an active membership there (see above).
    *
    * Follow-ups (Marco-3):
    *   - query real de messages/conversations

@@ -4,34 +4,53 @@
  * Verifica o JWT Clerk via JWKS remoto:
  *   - `jose` `createRemoteJWKSet(new URL(CLERK_JWKS_URL))`.
  *   - Algoritmo: APENAS RS256 (proteção contra `alg:none`/HS256 confusion).
- *   - Claims → `request.auth = { clerk_user_id, organization_id, role }`.
+ *   - `iss` checked against CLERK_ISSUER when it is set; `azp` required and
+ *     checked against CLERK_AUTHORIZED_PARTIES when it is set. Neither set:
+ *     neither is checked.
+ *   - Claims → `request.auth = { clerk_user_id, organization_id?, role }`.
+ *     `organization_id` is an optional custom claim: Clerk's default session
+ *     token has none.
  *
  * Tenant identity = organizationId (canon _shared/ADR-021, accepted,
  * supersedes hub-ADR-003). The harness is organization_id-native
  * (ADR-019); the resolveOrganizationId bridge was collapsed (SP-3 Phase
- * 2). The legacy tenant token is retired — it appears nowhere.
- * `organization_id` é a identidade canônica de tenant — lido SEMPRE do
- * claim do principal autenticado, NUNCA do body.
+ * 2). The legacy tenant token is retired — it appears nowhere. Nunca do body.
  *
- * Local user: after the JWT is verified, the login's membership in the
- * organization of its token (`req.auth.organization_id`) is read from the
- * team (`findLocalUser`, the person whose `clerk_user_id` is the login's) and
- * set as `req.user` = `{ id, organization_id, role, email, name }`: `id` is
- * the membership's id, the login's author id in that organization; `role`
- * the membership's effective role; `name` and `email` the person's. Null
- * when the login has no membership there. `req.auth` is left as it is: it
- * is the principal's envelope. Nothing refuses a request for a missing
- * membership here; the organization role guard reads the membership itself.
+ * The organization of a login's request, and its membership there: once the
+ * login is known, the organization of the request is the path's
+ * (`:organization_id`); on a route without one, the token's
+ * `organization_id` claim. A token claim that differs from the path is not a
+ * refusal: the path wins and the membership decides. The login is let
+ * through only with an `active` membership in that organization (the
+ * membership of the person whose `clerk_user_id` is the login's). No
+ * organization, no membership, one of another organization, `invited` or
+ * `disabled`: the same 403 (`errors.noActiveAccess("login")`, the one the
+ * role guard gives), never saying which. A failed read is a server error,
+ * never a pass and never a 403. One read per request for an active member;
+ * what it read is kept as `req.loginAccess` for the role guard.
  *
- * Decora `request.auth` e `request.user`. Expõe `app.requireClerkAuth()`
- * (preHandler 401). Its core, `authenticateClerkLogin`, is also the login
- * path of `requireOrganizationActor()` (organization-actor plugin).
+ * Before refusing, two things can give the login its membership
+ * (`src/modules/team/login-link.ts`): a login with no person yet is linked
+ * to the person of its verified primary e-mail at Clerk, which activates that
+ * person's invited memberships (then the membership is read again); and a
+ * login whose own membership here is `invited` with an open invitation
+ * accepts it by coming in. An `invited` membership without an open
+ * invitation, and a `disabled` one, are refused as before.
+ *
+ * `req.user` is then that membership, `{ id, organization_id, role, email,
+ * name }`: `id` is the membership's id, the login's author id in that
+ * organization; `role` the membership's effective role; `name` and `email`
+ * the person's. `req.auth` is left as it is: it is the principal's envelope.
+ *
+ * Decora `request.auth` e `request.user`. Expõe `app.requireClerkAuth()`.
+ * Its core, `authenticateClerkLogin`, is also the login path of
+ * `requireOrganizationActor()` (organization-actor plugin), so every
+ * organization route checks a login's membership in this one place.
  */
 
 import fp from "fastify-plugin";
-import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
+import { createRemoteJWKSet, jwtVerify, type JWTPayload, type JWTVerifyOptions } from "jose";
 import type {
-  FastifyBaseLogger,
   FastifyInstance,
   FastifyPluginAsync,
   FastifyRequest,
@@ -39,14 +58,19 @@ import type {
 } from "fastify";
 
 import { env } from "@/config/env.js";
-import { findLocalUser, type LocalUserRow } from "@/modules/team/repository.js";
+import { acceptInvitationAtLogin, linkLoginAtFirstUse } from "@/modules/team/login-link.js";
+import { findMembershipByClerkUser } from "@/modules/team/repository.js";
 import { errors } from "@/shared/errors.js";
 
 interface ClerkAuth {
   clerk_user_id: string;
-  organization_id: string;
+  /** The token's optional claim; never the organization of a route with one in its path. */
+  organization_id?: string;
   role: string;
 }
+
+/** The login id of the test seam when `x-test-clerk-user` does not name one. */
+const TEST_SEAM_CLERK_USER = "test_clerk_user";
 
 /**
  * Reads the TEST_AUTH_BYPASS_ENABLED flag directly from process.env. This
@@ -87,12 +111,13 @@ function claimAsString(payload: JWTPayload, ...keys: string[]): string | undefin
 }
 
 export async function verifyClerkJwt(token: string): Promise<ClerkAuth> {
+  const cfg = env();
+  const options: JWTVerifyOptions = { algorithms: ["RS256"], clockTolerance: "5s" };
+  if (cfg.CLERK_ISSUER) options.issuer = cfg.CLERK_ISSUER;
+
   let payload: JWTPayload;
   try {
-    const verified = await jwtVerify(token, getJwks(), {
-      algorithms: ["RS256"],
-      clockTolerance: "5s",
-    });
+    const verified = await jwtVerify(token, getJwks(), options);
     payload = verified.payload;
   } catch (err) {
     throw errors.unauthenticated(
@@ -100,56 +125,109 @@ export async function verifyClerkJwt(token: string): Promise<ClerkAuth> {
     );
   }
 
+  // The authorized party: when the parties are configured, the token must
+  // name one of them. The value is never echoed back.
+  const parties = cfg.CLERK_AUTHORIZED_PARTIES;
+  if (parties) {
+    const azp = claimAsString(payload, "azp");
+    if (!azp || !parties.includes(azp)) {
+      throw errors.unauthenticated("Clerk JWT verification failed: unexpected authorized party");
+    }
+  }
+
   const clerkUserId = claimAsString(payload, "clerk_user_id", "sub");
   if (!clerkUserId) {
     throw errors.unauthenticated("Missing clerk_user_id/sub claim");
   }
-  // Canonical tenant identity. Read from the principal claim, never the body.
+  // Optional: the organization of a request is the path's. Only the routes
+  // without an organization in the path read this claim.
   const organizationId = claimAsString(payload, "organization_id");
-  if (!organizationId) {
-    throw errors.unauthenticated("Missing organization_id claim");
-  }
   const role = claimAsString(payload, "role") ?? "member";
 
-  return { clerk_user_id: clerkUserId, organization_id: organizationId, role };
+  return {
+    clerk_user_id: clerkUserId,
+    ...(organizationId === undefined ? {} : { organization_id: organizationId }),
+    role,
+  };
+}
+
+/** The first value of a request header, when it is a non-empty string. */
+function headerValue(req: FastifyRequest, name: string): string | undefined {
+  const h = req.headers[name];
+  const v = Array.isArray(h) ? h[0] : h;
+  return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
+function pathOrganizationId(req: FastifyRequest): string | undefined {
+  const params = req.params as Record<string, unknown> | undefined;
+  const value = params?.["organization_id"];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 /**
- * The login's membership in the organization of its token, as `req.user`.
- *
- * Fail-open by design: a DB error MUST NOT 500 a request that already
- * carries a valid Clerk JWT. Logged via the request logger (the error's
- * message only, never a name or an e-mail) so a real outage is observable
- * but non-fatal.
- *
- * Returns null when:
- *   - the token's organization is not a UUID (no membership can match, and
- *     the database is not asked);
- *   - the login has no membership in that organization;
- *   - the DB query throws (treated as "not resolvable right now").
+ * Lets the login into the organization of the request only with an active
+ * membership there, and sets `req.user` and `req.loginAccess`; throws the
+ * one 403 otherwise. The organization is the path's; on a route without one
+ * (the customer profile, facts and export routes, and realtime), the token's
+ * claim. When a token's claim differs from the path, the path wins and the
+ * membership decides: the claim is no longer a gate.
  */
-async function resolveLocalUser(
-  log: FastifyBaseLogger,
-  organizationId: string,
-  clerkUserId: string,
-): Promise<LocalUserRow | null> {
-  if (!UUID.test(organizationId)) return null;
-  try {
-    return await findLocalUser(organizationId, clerkUserId);
-  } catch (err) {
-    log.warn(
-      { err: err instanceof Error ? err.message : String(err) },
-      "clerk-auth: local user resolution failed; proceeding without req.user",
-    );
-    return null;
+async function admitToOrganization(req: FastifyRequest, auth: ClerkAuth): Promise<void> {
+  const organizationId = pathOrganizationId(req) ?? auth.organization_id;
+  // No organization, or one that is not a UUID (no membership can match it):
+  // refused without asking the database.
+  if (organizationId === undefined || !UUID.test(organizationId)) {
+    throw errors.noActiveAccess("login");
   }
+  // A failed read throws here and goes through untouched: a server error,
+  // never a pass and never a 403.
+  let membership = await findMembershipByClerkUser(organizationId, auth.clerk_user_id);
+  // No membership: maybe the login has no person yet. Linking by the login's
+  // verified e-mail at Clerk (team/login-link.ts) may give it one, with its
+  // invited memberships active; then the membership is read again.
+  if (!membership) {
+    const outcome = await linkLoginAtFirstUse(auth.clerk_user_id, req.log);
+    if (outcome === "linked") {
+      membership = await findMembershipByClerkUser(organizationId, auth.clerk_user_id);
+    }
+  }
+  // The login's own person invited here, with an open invitation: coming in
+  // accepts it.
+  if (
+    membership &&
+    membership.organization_id === organizationId &&
+    membership.status === "invited" &&
+    (await acceptInvitationAtLogin(organizationId, membership.membership_id, membership.person_id))
+  ) {
+    membership = { ...membership, status: "active" };
+  }
+  if (
+    !membership ||
+    membership.organization_id !== organizationId ||
+    membership.status !== "active"
+  ) {
+    throw errors.noActiveAccess("login");
+  }
+  req.user = {
+    id: membership.membership_id,
+    organization_id: membership.organization_id,
+    role: membership.role,
+    email: membership.email,
+    name: membership.name,
+  };
+  req.loginAccess = {
+    organization_id: membership.organization_id,
+    role: membership.role,
+    status: membership.status,
+  };
 }
 
 /**
  * The login guard's core, shared by `requireClerkAuth()` and
  * `requireOrganizationActor()` (organization-actor plugin): authenticates a
- * Bevox login and sets `req.auth` and `req.user`, or throws a 401. On
- * success `req.auth` is always set.
+ * Bevox login (401 otherwise), sets `req.auth`, then admits it to the
+ * organization of the request (403 without an active membership there) and
+ * sets `req.user` and `req.loginAccess`. On success all three are set.
  */
 export async function authenticateClerkLogin(req: FastifyRequest): Promise<void> {
   // Test seam — honored ONLY when the explicit feature flag
@@ -161,19 +239,22 @@ export async function authenticateClerkLogin(req: FastifyRequest): Promise<void>
   // REJECTS TEST_AUTH_BYPASS_ENABLED=true when NODE_ENV=production,
   // so a production deploy never reaches this branch even if the
   // env var is accidentally set.
+  //
+  // `x-test-clerk-user` names the login (default `test_clerk_user`), so a
+  // test can act as two logins; `x-test-clerk-organization` stands for the
+  // token's organization claim, which only the routes without an
+  // organization in the path read. Either header opens the seam. The
+  // membership is checked as for a real token.
   if (isTestAuthBypassEnabled()) {
-    const h = req.headers["x-test-clerk-organization"];
-    const v = Array.isArray(h) ? h[0] : h;
-    if (typeof v === "string" && v.length > 0) {
+    const user = headerValue(req, "x-test-clerk-user");
+    const organization = headerValue(req, "x-test-clerk-organization");
+    if (user !== undefined || organization !== undefined) {
       req.auth = {
-        clerk_user_id: "test_clerk_user",
-        organization_id: v,
+        clerk_user_id: user ?? TEST_SEAM_CLERK_USER,
+        ...(organization === undefined ? {} : { organization_id: organization }),
         role: "member",
       };
-      // The local user under the test seam too, so integration tests can
-      // stage a person and a membership and assert `req.user` without
-      // spinning up JWKS.
-      req.user = await resolveLocalUser(req.log, v, req.auth.clerk_user_id);
+      await admitToOrganization(req, req.auth);
       return;
     }
   }
@@ -187,13 +268,13 @@ export async function authenticateClerkLogin(req: FastifyRequest): Promise<void>
     throw errors.unauthenticated("Empty Bearer token");
   }
   req.auth = await verifyClerkJwt(token);
-  // The login's membership in the token's organization (null if none).
-  req.user = await resolveLocalUser(req.log, req.auth.organization_id, req.auth.clerk_user_id);
+  await admitToOrganization(req, req.auth);
 }
 
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.decorateRequest("auth", undefined);
   app.decorateRequest("user", undefined);
+  app.decorateRequest("loginAccess", undefined);
 
   app.decorate("requireClerkAuth", (): preHandlerHookHandler => {
     return async (req) => {

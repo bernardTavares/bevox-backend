@@ -9,6 +9,12 @@
  */
 
 import { getDb } from "@/db/client.js";
+import {
+  deliverInvitation,
+  type InvitationDeps,
+  type PendingInvitation,
+  recordInvitation,
+} from "@/modules/team/invitations.js";
 import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
@@ -69,11 +75,18 @@ function createdFields(row: OrganizationRow): Record<string, unknown> {
   };
 }
 
-/** A repeated creation answers with the organization the identifier already names. */
-function alreadyCreated(existing: OrganizationRow): {
+/** What the creation's transaction leaves: the organization, and the owner's invitation to send. */
+interface Creation {
   organization: OrganizationRow;
-  created: false;
-} {
+  created: boolean;
+  pending: PendingInvitation | null;
+}
+
+/**
+ * A repeated creation answers with the organization the identifier already
+ * names, and invites nobody.
+ */
+function alreadyCreated(existing: OrganizationRow): Creation {
   if (existing.status === "deleted") {
     // The unique index still holds the identifier of a deleted organization,
     // so a new one cannot take it.
@@ -81,7 +94,7 @@ function alreadyCreated(existing: OrganizationRow): {
       field: "externalId",
     });
   }
-  return { organization: existing, created: false };
+  return { organization: existing, created: false, pending: null };
 }
 
 /**
@@ -99,16 +112,22 @@ function alreadyCreated(existing: OrganizationRow): {
  * - A partner author may not go over `partners.max_organizations`
  *   (organizations not deleted): `PARTNER_ORGANIZATION_LIMIT`. Staff, users
  *   and the command line are not limited.
+ * - With an owner (a name and an e-mail), the owner is invited with the
+ *   platform profile `owner` (`src/modules/team/invitations.ts`): the person,
+ *   the `invited` membership and the invitation row in the same transaction,
+ *   the call to Clerk after the commit, then the row updated. A repeated
+ *   creation invites nobody. The answer does not change.
  */
 export async function createOrganization(
   input: CreateOrganizationInput,
   author: OrganizationAuthor,
   reason?: string,
+  invitationDeps?: InvitationDeps,
 ): Promise<{ organization: OrganizationRow; created: boolean }> {
-  const checked = checkCreateOrganizationInput(input, author);
+  const { owner, ...checked } = checkCreateOrganizationInput(input, author);
   const reasonText = typeof reason === "string" && reason.trim().length > 0 ? reason.trim() : null;
 
-  return getDb().transaction(async (tx) => {
+  const outcome = await getDb().transaction(async (tx): Promise<Creation> => {
     const { partnerId, externalId } = checked;
     if (partnerId !== null) {
       const partner = await lockPartnerForCreation(tx, partnerId);
@@ -147,8 +166,24 @@ export async function createOrganization(
       },
       author,
     );
-    return { organization, created: true };
+    // The owner: an invited membership with the platform profile `owner` and
+    // its invitation row, in this transaction; Clerk is called after it.
+    const pending =
+      owner === null
+        ? null
+        : await recordInvitation(
+            tx,
+            organization.id,
+            author,
+            { name: owner.name, email: owner.email, profileKeyOrId: "owner" },
+            new Date(),
+            reasonText,
+          );
+    return { organization, created: true, pending };
   });
+
+  if (outcome.pending) await deliverInvitation(outcome.pending, invitationDeps);
+  return { organization: outcome.organization, created: outcome.created };
 }
 
 /**

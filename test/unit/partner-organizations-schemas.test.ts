@@ -68,7 +68,15 @@ describe("partnerOrganizationCreateSchema", () => {
     expect(partnerOrganizationCreateSchema.parse(full)).toEqual(full);
   });
 
-  it("refuses an unknown key, the partner's id and the owner included", () => {
+  it("accepts an owner (a name and an e-mail) and refuses a malformed one", () => {
+    const owner = { name: "Example Owner", email: "owner@example.com" };
+    expect(partnerOrganizationCreateSchema.parse({ ...valid(), owner }).owner).toEqual(owner);
+    expect(accepts({ ...valid(), owner: { email: "owner@example.com" } })).toBe(false);
+    expect(accepts({ ...valid(), owner: { name: "Example Owner", email: "nope" } })).toBe(false);
+    expect(accepts({ ...valid(), owner: { ...owner, role: "admin" } })).toBe(false);
+  });
+
+  it("refuses an unknown key, the partner's id included", () => {
     expect(accepts({ ...valid(), extra: true })).toBe(false);
     expect(accepts({ ...valid(), partner_id: PARTNER_ID })).toBe(false);
     expect(accepts({ ...valid(), status: "active" })).toBe(false);

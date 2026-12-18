@@ -37,6 +37,8 @@
  *    `system`). A person has at most one membership per organization
  *    (`memberships_person_org_uniq`). The id is never generated here: a row
  *    brought from `users` keeps that row's id.
+ *  - `membership_invitations`: the invitations sent for `invited`
+ *    memberships (see the table below).
  *
  * Elsewhere, two columns point at a membership: `partner_people.membership_id`
  * (the membership of the person a partner presents, always there; a
@@ -204,9 +206,70 @@ export const memberships = pgTable(
   }),
 );
 
+/**
+ * `membership_invitations`: each invitation sent (or tried) for an `invited`
+ * membership, through the identity provider (Clerk's application
+ * invitations, ADR-013). One row per attempt: a resend adds a row.
+ *
+ *  - `status`: `sent` (Clerk took it; `clerk_invitation_id` is its id),
+ *    `not_sent` (Clerk is not configured), `failed` (Clerk did not take it;
+ *    `error_code` is a short code, never a message), `revoked` (cancelled or
+ *    replaced by a resend), `accepted` (the membership became active when its
+ *    person's login was linked).
+ *  - `membership_id` has no foreign key on purpose: cancelling an invitation
+ *    deletes its `invited` membership, and the row stays as the record of
+ *    what was sent.
+ *  - `invited_by_*`: who asked for it, with the author convention of the FAQ
+ *    (`user`, `partner`, `partner_person`, `staff`, `system`; the id has no
+ *    foreign key).
+ *
+ * No e-mail and no name here: the person is the membership's.
+ */
+export const membershipInvitations = pgTable(
+  "membership_invitations",
+  {
+    id: uuidv7PrimaryKey(),
+    membershipId: uuidFk("membership_id").notNull(),
+    organizationId: organizationIdFk()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    // Clerk's id of the invitation, once Clerk took it.
+    clerkInvitationId: text("clerk_invitation_id"),
+    // sent | not_sent | revoked | accepted | failed
+    status: text("status").notNull(),
+    // A short code of what went wrong (timeout, http_5xx, rate_limited, ...).
+    errorCode: text("error_code"),
+    // user | partner | partner_person | staff | system
+    invitedByType: text("invited_by_type").notNull(),
+    invitedById: uuidFk("invited_by_id"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => ({
+    statusCk: check(
+      "membership_invitations_status_check",
+      sql`${t.status} IN ('sent','not_sent','revoked','accepted','failed')`,
+    ),
+    errorCodeCk: check(
+      "membership_invitations_error_code_check",
+      sql`${t.errorCode} IS NULL OR char_length(${t.errorCode}) BETWEEN 1 AND 40`,
+    ),
+    invitedByCk: check(
+      "membership_invitations_invited_by_type_check",
+      sql`${t.invitedByType} IN ('user','partner','partner_person','staff','system')`,
+    ),
+    // The invitations of a membership, the latest first.
+    membershipIdx: index("membership_invitations_membership_idx").on(t.membershipId, t.createdAt),
+    // The index of the organization FK.
+    orgIdx: index("membership_invitations_org_idx").on(t.organizationId),
+  }),
+);
+
 export type Person = typeof people.$inferSelect;
 export type NewPerson = typeof people.$inferInsert;
 export type AccessProfile = typeof accessProfiles.$inferSelect;
 export type NewAccessProfile = typeof accessProfiles.$inferInsert;
 export type Membership = typeof memberships.$inferSelect;
 export type NewMembership = typeof memberships.$inferInsert;
+export type MembershipInvitation = typeof membershipInvitations.$inferSelect;
+export type NewMembershipInvitation = typeof membershipInvitations.$inferInsert;

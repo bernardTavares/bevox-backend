@@ -56,7 +56,8 @@ export async function getOwnOrganization(
 
 /**
  * Creates an organization for the partner, or returns the one it already has
- * with this `external_id` (`created: false`, unchanged).
+ * with this `external_id` (`created: false`, unchanged, and nobody invited).
+ * The owner given is invited on a creation only.
  */
 export async function createOwnOrganization(
   partner: PartnerCaller,
@@ -73,6 +74,7 @@ export async function createOwnOrganization(
       legalName: body.legal_name,
       partnerId: partner.id,
       externalId: body.external_id,
+      ...(body.owner !== undefined ? { owner: body.owner } : {}),
     },
     partnerAuthor(partner),
   );

@@ -320,14 +320,17 @@ plataforma. O escopo continua sendo a organização (regra
 - **Caminho de um acesso embutido** (`src/modules/embed/`):
   1. o servidor do parceiro chama `POST /api/v1/partner/embed-grants` com
      a chave, para uma pessoa de uma organização sua; a pessoa ganha um
-     vínculo na organização quando ainda não tem (seção 16), é criada ou
-     atualizada em `partner_people` e volta um código de uso único, de vida
-     curta (`EMBED_CODE_TTL_SECONDS`);
+     vínculo na organização quando ainda não tem, e o vínculo que já tem é
+     conferido: desligado é recusado, convidado vira ativo (seção 16); a
+     pessoa é criada ou atualizada em `partner_people` e volta um código
+     de uso único, de vida curta (`EMBED_CODE_TTL_SECONDS`);
   2. o servidor de embutido da própria plataforma troca o código, uma vez,
-     em `POST /api/v1/embed/grants/redeem`, com o segredo de serviço;
+     em `POST /api/v1/embed/grants/redeem`, com o segredo de serviço; o
+     vínculo da pessoa tem de estar `active` nesse momento;
   3. recebe um token de acesso de vida curta (JWT HS256, audiência
      `bevox-embed`, `EMBED_ACCESS_TTL_SECONDS`) com a pessoa, o parceiro,
-     a organização, o papel e os módulos;
+     a organização e o acesso efetivo dela: o papel, os módulos e as
+     partes escondidas (`hidden`);
   4. o token abre as rotas da organização que usam
      `requireOrganizationActor()`.
 - **Modos de entrega** (`delivery` no pedido): `frame` (padrão), tela
@@ -338,32 +341,43 @@ plataforma. O escopo continua sendo a organização (regra
 - **Ator de organização** (`src/plugins/organization-actor.ts`):
   `requireOrganizationActor()` aceita o login da Bevox (o mesmo miolo de
   `requireClerkAuth()`, `authenticateClerkLogin`) ou o token de acesso
-  embutido, e preenche `req.orgActor`. Para o login, `req.user` é o
-  vínculo dele na organização do token (o `id` é o do vínculo, o autor do
-  login ali; o papel é o efetivo do vínculo; nome e e-mail são da pessoa),
-  ou nulo quando não há vínculo; `actor_id` é o mesmo id. Para a pessoa de
-  um parceiro, `req.auth` e `req.user` não são preenchidos, e `actor_id` é
-  o `partner_people.id`.
+  embutido, e preenche `req.orgActor`. O login só passa com vínculo
+  `active` na organização do caminho (seção 16), e a organização do ator é
+  essa. `req.user` é esse vínculo (o `id` é o do vínculo, o autor do login
+  ali; o papel é o efetivo do vínculo; nome e e-mail são da pessoa), e
+  `actor_id` é o mesmo id, nunca nulo. Para a pessoa de um parceiro, o
+  guarda confere em toda rota que o vínculo dela está `active` (senão o
+  mesmo 403 do guarda de papel), `req.auth` e `req.user` não são
+  preenchidos, e `actor_id` é o `partner_people.id`.
 - **O guarda entra rota por rota.** Hoje nas rotas de dados, ajustes e
   onboarding da organização (seção 14) e em `GET /api/v1/realtime`.
   As demais rotas de organização continuam com `requireClerkAuth()`:
   várias leem o id de login de quem chama (`req.auth.clerk_user_id`) para
-  registrar quem agiu. Antes de trocar o guarda de uma rota, o módulo
-  deixa de ler `req.auth` no handler e no que ele chama, passa a usar
-  `req.orgActor` (`actor_id` é o que a auditoria grava) e acrescenta a
-  conferência de papel que a rota precisar.
-- **Papel e módulos:** o token leva o papel e os módulos que o parceiro
-  **pede** para a pessoa. O que a pessoa pode ter está guardado no vínculo
+  registrar quem agiu. Os dois guardas conferem o vínculo `active` do
+  login no mesmo miolo (seção 16). Antes de trocar o guarda de uma rota,
+  o módulo deixa de ler `req.auth` no handler e no que ele chama, passa a
+  usar `req.orgActor` (`actor_id` é o que a auditoria grava) e acrescenta
+  a conferência de papel que a rota precisar.
+- **Papel e módulos:** o que a pessoa pode ter está guardado no vínculo
   dela (`partner_people.membership_id`, seção 16): o perfil de acesso e
-  os ajustes. As rotas com `requireOrganizationRole()` (hoje, as da FAQ,
-  seção 15) cruzam os dois a cada pedido, numa leitura do banco: o papel
-  é o menor dos dois e os módulos são os que os dois têm, de modo que o
-  parceiro só consegue pedir menos do que está guardado. Módulo que a
+  os ajustes. O parceiro **pede** um papel (guardado em
+  `partner_people.role`, o último pedido) e módulos (guardados no pedido
+  de acesso, só os que o catálogo conhece). A troca cruza os dois
+  (`effectiveAccess` com o pedido do parceiro): o papel é o menor dos
+  dois, os módulos são os que os dois têm, e `hidden` lista as partes
+  escondidas desses módulos, por nome (`faq.import`; o nome da parte diz
+  o módulo). O token e a resposta da troca (`EmbedAccess`, com
+  `person.role` efetivo, `modules` e `hidden`) levam esse acesso efetivo,
+  de modo que o parceiro só consegue pedir menos do que está guardado.
+  As rotas com `requireOrganizationRole()` (hoje, as da FAQ, seção 15)
+  cruzam de novo a cada pedido, numa leitura do banco: módulo que a
   pessoa não tem mais é 403 com `details.module`, mesmo que o token o
-  peça. `partner_people.role` guarda o último papel pedido, só para
-  informação; o token sai com ele. Nas demais rotas o backend não confere
-  papel nem módulo: quem limita as rotas por módulo é o servidor de
-  embutido.
+  traga. Por isso **baixar** o acesso de alguém vale no pedido seguinte,
+  e **subir** vale na próxima entrada embutida (um token novo). Token
+  assinado antes de `hidden` existir continua lido, sem ele. Nas demais
+  rotas o backend não confere papel nem módulo: quem limita as rotas por
+  módulo é o servidor de embutido. O backend não esconde parte nenhuma:
+  só a entrega em `hidden`.
 - **Segredos:** a chave do parceiro, o código, o token de acesso e os dois
   segredos do embutido nunca vão para log, mensagem de erro, linha de
   banco (só o SHA-256 da chave e do código) nem resposta, fora a única que
@@ -395,6 +409,15 @@ na porta.
   organização, sem mudar nada. A criação com a chave respeita o teto do
   parceiro (`partners.max_organizations`, 409
   `PARTNER_ORGANIZATION_LIMIT`); staff e linha de comando não.
+- **O dono na criação** (opcional, nas três portas): `owner` (`name`,
+  `email`, corpo estrito) nas rotas de staff e do parceiro,
+  `--owner-name` e `--owner-email` (os dois ou nenhum) em
+  `pnpm organizations create`. A pessoa é convidada com o perfil da
+  plataforma `owner` (seção 16): a pessoa, o vínculo `invited` e a linha
+  do convite na mesma transação da criação, o Clerk chamado depois do
+  commit. O pedido repetido (o mesmo `external_id`) não convida ninguém.
+  A resposta não muda e não leva o dono; o estado do convite se vê em
+  `pnpm team show`.
 - **Estado** (`active`, `suspended`, `disabled`; `deleted` não é alvo nem
   origem). A leitura que decide é `getOrganizationStatus`, sem cache; a
   leitura da organização (`getOrganization`) fica 60 segundos no Redis e
@@ -1013,9 +1036,12 @@ aplicação numa organização), `starter-sets.repository.ts`,
 O time de uma organização são as pessoas que trabalham nela, cada uma com
 o que pode ver. Três tabelas em `db/schema/team.ts` (migrations
 `0036_team_people_memberships.sql` a `0039_team_drop_users.sql`) tomaram
-o lugar de `users`, que não existe mais. Código em `src/modules/team/`
-(`repository.ts`, `access.ts`, `platform-profiles.ts`, `clerk-sync.ts`) e
-em `src/shared/module-catalog.ts`.
+o lugar de `users`, que não existe mais; a quarta, `membership_invitations`
+(`0040_team_invitations.sql`), guarda os convites. Código em
+`src/modules/team/` (`repository.ts`, `access.ts`, `platform-profiles.ts`,
+`clerk-sync.ts`, `clerk-client.ts`, `invitations.ts`,
+`invitations.repository.ts`, `login-link.ts`, `cli.ts`) e em
+`src/shared/module-catalog.ts`.
 
 - **Pessoa** (`people`): um ser humano na plataforma, seja qual for a
   organização. Nome (1 a 200 caracteres), e-mail e telefone opcionais e o
@@ -1075,14 +1101,118 @@ em `src/shared/module-catalog.ts`.
 - **O login:** é a pessoa cujo `clerk_user_id` é o do login, e o lugar
   dela numa organização é o vínculo ali. **O id desse vínculo é o autor
   do login**: o `*_by_id` de tipo `user` da FAQ e o `actor_id` de
-  `audit_events`. Os tipos de autor não mudaram. `req.user` é o vínculo
-  na organização do token (`findLocalUser`), nulo sem vínculo.
-  `GET …/users` responde os mesmos campos, um por vínculo, o mais antigo
-  primeiro, com o id do vínculo. A ponte de pagamentos
-  (`getMembershipIdByClerkId`) devolve o id do vínculo ou nulo. O guarda
-  de papel lê o vínculo a cada pedido: sem vínculo, de outra organização
-  ou não `active` é 403; o papel efetivo guardado tem de alcançar o
-  mínimo da rota.
+  `audit_events`. Os tipos de autor não mudaram. `GET …/users` responde
+  os mesmos campos, um por vínculo, o mais antigo primeiro, com o id do
+  vínculo. A ponte de pagamentos (`getMembershipIdByClerkId`) devolve o
+  id do vínculo ou nulo.
+- **A organização do login é a do caminho, e o vínculo decide**
+  (`authenticateClerkLogin`, `src/plugins/clerk-auth.ts`, o miolo de
+  `requireClerkAuth()` e do login em `requireOrganizationActor()`): toda
+  rota de organização só deixa o login passar com vínculo `active` na
+  organização do caminho (`:organization_id`). Sem vínculo, de outra
+  organização, `invited` ou `disabled`: o mesmo 403 do guarda de papel
+  (`errors.noActiveAccess`), sem dizer qual. Leitura que falha é erro de
+  servidor, nunca passagem nem 403. Um só login alcança assim todas as
+  organizações em que tem vínculo ativo, com o mesmo token. A
+  `organization_id` do token do Clerk é **opcional** (o token padrão do
+  Clerk não a tem); quando difere do caminho não é recusa: o caminho
+  ganha e o vínculo decide. Só as cinco rotas sem organização no caminho
+  a leem: `GET /api/v1/customers/:id/profile`, `GET` e
+  `POST /api/v1/customers/:id/facts`, `GET /api/v1/customers/:id/export`
+  e `GET /api/v1/realtime`; ali a organização é a do token, com o mesmo
+  vínculo `active` conferido, e sem ela o login é recusado (403).
+  `req.user` é o vínculo ativo (nunca nulo depois do guarda); o que foi
+  lido fica no pedido (`req.loginAccess`) e o guarda de papel o reusa,
+  sem ler de novo. O guarda de papel ainda exige que o papel efetivo
+  guardado alcance o mínimo da rota. Conferências opcionais do token:
+  `CLERK_ISSUER` (o `iss` tem de ser esse) e `CLERK_AUTHORIZED_PARTIES`
+  (origens separadas por vírgula; o `azp` tem de existir e ser uma
+  delas); sem elas, nada muda. No modo de teste
+  (`TEST_AUTH_BYPASS_ENABLED`), `x-test-clerk-user` escolhe o login
+  (padrão `test_clerk_user`) e `x-test-clerk-organization` faz as vezes
+  da `organization_id` do token; o vínculo é conferido como num token de
+  verdade.
+- **Convites** (`invitations.ts`, pelos convites de aplicação do Clerk,
+  ADR-013): convidar acha ou cria a pessoa do e-mail (sem diferença de
+  maiúsculas) e cria um vínculo `invited` com o perfil dado (chave da
+  plataforma ou perfil da organização) e o papel efetivo dele; pessoa já
+  `active` ou `disabled` ali é 409 `TEAM_INVALID_STATE`
+  (`already_member`); já `invited` ali é um reenvio. Reenviar (só vínculo
+  `invited`, senão `not_invited`) revoga no Clerk o convite anterior e
+  manda outro; cancelar (só `invited`; `in_use` quando uma pessoa de
+  parceiro aponta para o vínculo) revoga os convites abertos, apaga o
+  vínculo, que nunca foi ativo, e revoga no Clerk. Cada envio ou
+  tentativa é uma linha de `membership_invitations` (o vínculo, sem chave
+  estrangeira de propósito: a linha fica depois de um cancelamento; o id
+  do convite no Clerk; quem pediu), com o estado: `sent` (o Clerk
+  aceitou), `not_sent` (sem `CLERK_SECRET_KEY`), `failed` (o Clerk não
+  aceitou; `error_code` é um código curto: `timeout`, `network`,
+  `rate_limited`, `http_4xx`, `http_5xx`, `invalid_response`), `revoked`
+  (cancelado ou trocado por um reenvio) e `accepted`. O banco é uma
+  transação; o Clerk é chamado depois do commit e a linha é atualizada.
+  Em todo caso o vínculo fica `invited` e a ação dá certo: o reenvio
+  tenta de novo. O Clerk recebe o e-mail e, em `public_metadata`, só o
+  id do vínculo. Auditoria: `team.member_invited`,
+  `team.invitation_resent`, `team.invitation_cancelled` e
+  `team.invitation_accepted`, só com ids.
+- **O dono na criação de uma organização** (seção 14): a mesma gravação
+  do convite, com o perfil da plataforma `owner`, na transação da
+  criação, nas três portas.
+- **Linha de comando** (`pnpm team`, `scripts/team.ts`; uso em
+  `TEAM_USAGE`, `cli.ts`): `invite --org --email --name [--profile]
+  [--function] [--reason]` (perfil padrão `professional`), `resend
+  --membership`, `cancel --membership`, `show --org` (cada vínculo com o
+  estado, o papel, o perfil, o último convite e o e-mail mascarado,
+  `a***@example.com`). Autor `system`. Convite `not_sent` ou `failed`
+  ainda é sucesso. Saída: 0 sucesso, 1 falha, 2 erro de uso.
+- **Ligar o login à pessoa** (`login-link.ts`): pelo e-mail **primário**
+  do usuário no Clerk (`primary_email_address_id`), só quando o Clerk o
+  verificou (`verification.status` `verified`), seja qual for o jeito de
+  entrar. O login passa a ser da pessoa desse e-mail só quando ela não
+  tem login e nenhuma outra tem este; todo vínculo `invited` dela vira
+  `active` (pelo autor `system`) e o último convite `sent` de cada um,
+  `accepted`, numa transação. Vínculo `disabled` fica desligado: uma
+  conta apagada e criada de novo com o mesmo e-mail volta para a mesma
+  pessoa e não recebe nada de volta. Dois caminhos:
+  - **na primeira entrada:** login de token válido sem vínculo na
+    organização e sem pessoa ainda: o backend pede o usuário ao Clerk
+    (`GET {CLERK_API_BASE_URL}/v1/users/{id}`) e liga, depois lê o
+    vínculo de novo. Consulta que não ligou fica lembrada por login por
+    60 segundos no Redis (`LOGIN_LOOKUP_CACHE_SECONDS`; mais com um 429
+    e `Retry-After`, até uma hora), para o login recusado não chamar o
+    Clerk a cada pedido. Sem `CLERK_SECRET_KEY`, nada é pedido nem
+    ligado;
+  - **pelo webhook** (abaixo).
+
+  A pessoa já ligada que tem um vínculo `invited` com convite aberto
+  (`sent`, `not_sent`, `failed`) noutra organização vira `active` ali no
+  pedido seguinte nela: entrar é aceitar. Vínculo `invited` sem convite
+  aberto continua recusado.
+- **O webhook do Clerk** (`POST /api/v1/webhooks/clerk`, `clerk-sync.ts`):
+  o Clerk entrega ao menos uma vez, com o mesmo `svix-id` a cada nova
+  tentativa: depois da assinatura conferida, a entrega repetida responde
+  200 e não faz nada (`SET NX` no Redis por 24 horas; a chave volta quando
+  o evento falha, para a nova tentativa ser aplicada). `user.created` e
+  `user.updated` leem o e-mail primário verificado: a pessoa daquele
+  login recebe o nome e esse e-mail (e-mail de outra pessoa não é gravado
+  e o guardado fica; sem e-mail primário verificado, o guardado fica);
+  login sem pessoa é ligado pelo e-mail verificado, como na primeira
+  entrada. O webhook nunca cria pessoa nem vínculo: eles vêm de um
+  convite, não do provedor de identidade. `user.deleted` desativa todo
+  vínculo da pessoa (`disabled`, pelo autor `system`) e tira o login
+  dela: nada é apagado, e o que a pessoa escreveu continua apontando para
+  os vínculos dela. A linha de log leva o tipo do evento, o desfecho e
+  contagens: nunca nome, e-mail nem telefone.
+- **Variáveis** (`.env.example`, nenhuma obrigatória):
+  `CLERK_SECRET_KEY` (a chave da API do Clerk: nunca em log, erro,
+  resposta nem linha; sem ela, convite `not_sent` e nenhuma ligação na
+  primeira entrada), `CLERK_API_BASE_URL` (padrão
+  `https://api.clerk.com`; aponta para um Clerk falso em teste),
+  `CLERK_INVITE_REDIRECT_URL` (onde o link do convite cai, enviado como
+  `redirect_url`; sem ela, a página do Clerk), `CLERK_ISSUER` e
+  `CLERK_AUTHORIZED_PARTIES` (acima). O cliente (`clerk-client.ts`) usa
+  `fetch` puro, sem SDK, com 10 s por chamada, e reduz toda falha a um
+  código curto: chave, URL e resposta nunca chegam a um erro.
 - **A passagem dos dados e o id herdado** (`0037_team_move_people.sql`,
   migration de dados escrita à mão, sem mudança de esquema): grava os
   quatro perfis da plataforma; cada e-mail entre os `users` vira uma
@@ -1096,35 +1226,33 @@ em `src/shared/module-catalog.ts`.
   de novo não muda nada. Depois, `0038` tira `professionals.user_id` e
   torna `partner_people.membership_id` obrigatório, e `0039` apaga
   `users`. O teste de migration cobre a passagem num banco com dados.
-- **O webhook do Clerk** (`POST /api/v1/webhooks/clerk`, `clerk-sync.ts`):
-  `user.created` e `user.updated` atualizam o nome e o e-mail da pessoa
-  daquele login e não criam nada (pessoa e vínculo vêm de um convite, não
-  do provedor de identidade); login sem pessoa é ignorado; e-mail de
-  outra pessoa não é gravado e o guardado fica; valor vazio mantém o
-  guardado. `user.deleted` desativa todo vínculo da pessoa (`disabled`,
-  pelo autor `system`) e tira o login dela: nada é apagado, e o que a
-  pessoa escreveu continua apontando para os vínculos dela. A linha de log
-  leva o tipo do evento, o desfecho e contagens: nunca nome, e-mail nem
-  telefone.
 - **A porta do parceiro:** `partner_people.membership_id` é obrigatório,
   e o vínculo de uma pessoa de parceiro não pode ser apagado. Um pedido
   de acesso embutido (`createGrant`, `src/modules/embed/grants.ts`) aceita
-  o mesmo corpo e responde o mesmo, e agora garante o vínculo, na mesma
-  transação: a pessoa que o parceiro já mandou fica com o vínculo a que
-  está ligada; a nova é ligada ao vínculo da pessoa do seu e-mail (sem
-  diferença de maiúsculas; a pessoa é criada quando falta, e sem e-mail é
-  sempre uma pessoa sua), criado quando ela não tem um ali: o perfil da
-  plataforma do papel pedido, esse papel, `active`, mudado pelo parceiro.
-  **Um vínculo que já existe fica como está** (perfil, ajustes, papel,
-  estado): o token leva o que o parceiro pede, e o guarda de papel o cruza
-  com o que está guardado (seção 13). Uma leitura do banco por pedido da
-  pessoa de um parceiro.
-- **O que ainda não existe:** convite (nada cria vínculo `invited` hoje),
-  a API do time (ler e mudar pessoas, vínculos, perfis e ajustes por
-  rota), a tela do time no console e o login de uma pessoa em mais de uma
-  organização: o token do Clerk ainda leva uma organização só, e o login
-  alcança só o vínculo dessa. Até lá, o perfil e os ajustes de um vínculo
-  só mudam direto no banco.
+  o mesmo corpo e responde o mesmo, e garante e confere o vínculo, na
+  mesma transação: a pessoa que o parceiro já mandou fica com o vínculo a
+  que está ligada; a nova é ligada ao vínculo da pessoa do seu e-mail
+  (sem diferença de maiúsculas; a pessoa é criada quando falta, e sem
+  e-mail é sempre uma pessoa sua), criado quando ela não tem um ali: o
+  perfil da plataforma do papel pedido, esse papel, `active`, mudado pelo
+  parceiro. **O vínculo que já existe obedece ao que está guardado**,
+  achado de um jeito ou de outro: `disabled` recebe o mesmo 404 de uma
+  organização desconhecida, sem nada gravado; `invited` vira `active`,
+  mudado pelo parceiro (apresentar a pessoa é aceitar o convite), com os
+  convites abertos `accepted` e o evento `team.invitation_accepted` pelo
+  parceiro; `active` fica como está. Perfil, ajustes e papel nunca mudam.
+  Módulo pedido que o catálogo não conhece é tirado, não recusado. A
+  troca lê o vínculo de novo: ausente ou não `active` é o mesmo
+  `EMBED_GRANT_INVALID`, e o código fica gasto; o token e a resposta
+  levam o acesso efetivo, com `hidden` (seção 13). O guarda do ator
+  confere o vínculo `active` da pessoa em toda rota, e o guarda de papel
+  reusa essa leitura: uma leitura do banco por pedido da pessoa de um
+  parceiro.
+- **O que ainda não existe:** a API do time (ler e mudar pessoas,
+  vínculos, convites, perfis e ajustes por rota; plano 3) e a tela do
+  time no console (plano 4). Até lá, convidar, reenviar e cancelar são
+  pela linha de comando (ou pelo dono na criação), e o perfil, os ajustes
+  e o estado de um vínculo só mudam direto no banco.
 - **Dados pessoais:** nome, e-mail e telefone ficam em `people` (e, para a
   pessoa de um parceiro, também em `partner_people`), sem política de
   retenção. Nenhuma função do repositório do time loga, e nenhum erro
