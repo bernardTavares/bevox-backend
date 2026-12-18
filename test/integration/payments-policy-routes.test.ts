@@ -11,6 +11,8 @@ import { GenericContainer, type StartedTestContainer, Wait } from "testcontainer
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 
+import { seedMember } from "./helpers/team.js";
+
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
 const PG_USER = "bevox";
@@ -24,6 +26,8 @@ let app: FastifyInstance;
 
 let orgWithAccount: string;
 let orgNoAccount: string;
+/** The test seam's login's membership in orgWithAccount: its author id there. */
+let withAccountMembershipId: string;
 
 async function seedOrg(name: string): Promise<string> {
   const { uuidv7 } = await import("@/shared/uuid.js");
@@ -82,6 +86,11 @@ beforeAll(async () => {
 
   orgWithAccount = await seedOrg("Org Policy With Account");
   orgNoAccount = await seedOrg("Org Policy No Account");
+  // The test seam's login is let in only with an active membership.
+  withAccountMembershipId = (
+    await seedMember(pool, { organizationId: orgWithAccount, role: "owner" })
+  ).membershipId;
+  await seedMember(pool, { organizationId: orgNoAccount, role: "owner" });
 }, 180_000);
 
 afterAll(async () => {
@@ -225,7 +234,8 @@ describe("PATCH payment-account/policy (M5-P3a)", () => {
     );
     expect(audit.rows.length).toBe(1);
     expect(audit.rows[0]!.after_json.actor_clerk_user_id).toBe("test_clerk_user");
-    expect(audit.rows[0]!.actor_id).toBeNull();
+    // The login now always has a membership: the audit's author is its id.
+    expect(audit.rows[0]!.actor_id).toBe(withAccountMembershipId);
     expect(audit.rows[0]!.after_json.after.platform_fee_percent).toBe(7);
     expect(audit.rows[0]!.after_json.after.no_show_consumes_session).toBe(true);
 

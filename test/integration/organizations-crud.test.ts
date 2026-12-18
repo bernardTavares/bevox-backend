@@ -3,7 +3,9 @@
  *
  * Cobre:
  *   - organization GET/PATCH + settings GET/PATCH;
- *   - cross-organization token → 403 (organization-scope guard);
+ *   - a login with a membership in another organization only → 403; a
+ *     token claim that differs from the path: the path wins and the
+ *     membership there decides;
  *   - POST professional idempotente (mesmo Idempotency-Key 2x → 1 linha,
  *     resposta cacheada).
  *
@@ -19,6 +21,11 @@ import pg from "pg";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
+
+import { seedMember } from "./helpers/team.js";
+
+/** A second login, a member of Org B only. */
+const ORG_B_LOGIN = "test_org_b_login";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
@@ -91,6 +98,9 @@ beforeAll(async () => {
 
   orgA = await seedOrg("Org A");
   orgB = await seedOrg("Org B");
+  // The test seam's login is a member of Org A; another login, of Org B only.
+  await seedMember(pool, { organizationId: orgA, role: "owner" });
+  await seedMember(pool, { organizationId: orgB, role: "owner", clerkUserId: ORG_B_LOGIN });
 }, 180_000);
 
 afterAll(async () => {
@@ -158,15 +168,26 @@ describe("organizations CRUD + organization-scope + idempotency", () => {
     expect(body.allow_same_day_booking).toBe(false);
   });
 
-  it("cross-organization token → 403 (organization-scope guard)", async () => {
-    // Principal authenticated as orgB, but path targets orgA.
+  it("a login with a membership in another organization only → 403", async () => {
+    // A member of orgB only (its token says orgB), and the path targets orgA.
+    const res = await app.inject({
+      method: "GET",
+      url: `/api/v1/organizations/${orgA}`,
+      headers: { ...authHeaders(orgB), "x-test-clerk-user": ORG_B_LOGIN },
+    });
+    expect(res.statusCode).toBe(403);
+    expect((res.json() as { error: { code: string } }).error.code).toBe("FORBIDDEN");
+  });
+
+  it("a token claim that differs from the path: the path wins and the membership decides", async () => {
+    // The claim says orgB, but the login is a member of orgA, the path's.
     const res = await app.inject({
       method: "GET",
       url: `/api/v1/organizations/${orgA}`,
       headers: authHeaders(orgB),
     });
-    expect(res.statusCode).toBe(403);
-    expect((res.json() as { error: { code: string } }).error.code).toBe("FORBIDDEN");
+    expect(res.statusCode, res.body).toBe(200);
+    expect((res.json() as { id: string }).id).toBe(orgA);
   });
 
   it("POST professional is idempotent (same Idempotency-Key → one row, cached response)", async () => {

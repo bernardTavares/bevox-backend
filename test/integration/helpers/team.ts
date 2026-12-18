@@ -5,10 +5,13 @@
  * every team row a file made (`clearTeam`).
  *
  * A Bevox login reaches the server in these tests through its test seam
- * (`x-test-clerk-organization`, honored only with
- * TEST_AUTH_BYPASS_ENABLED=true) as `TEST_LOGIN_CLERK_USER`; its role in an
- * organization is the one of its membership there. The membership's id is
- * the login's author id in that organization.
+ * (`x-test-clerk-user` and `x-test-clerk-organization`, honored only with
+ * TEST_AUTH_BYPASS_ENABLED=true) as `TEST_LOGIN_CLERK_USER` unless
+ * `x-test-clerk-user` names another login. Every organization route lets it
+ * in only with an active membership in the organization of the path (the
+ * organization header stands for the token's claim, read only by the routes
+ * without an organization in the path); its role there is the membership's.
+ * The membership's id is the login's author id in that organization.
  *
  * Every value is synthetic. The four platform profiles come from migration
  * 0037 and are never deleted here.

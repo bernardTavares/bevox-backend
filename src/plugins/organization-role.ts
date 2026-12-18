@@ -37,13 +37,19 @@
  *
  * Both reads happen on every request, without a cache, so a role or status
  * change counts at once. A failed read is not a refusal: its error goes
- * through as it is (a server error, never a permission).
+ * through as it is (a server error, never a permission). They happen once
+ * per request: the login guard (`authenticateClerkLogin`) and the actor
+ * guard already read the membership, and keep what they read on the request
+ * (`req.loginAccess`, `req.partnerPersonAccess`); this guard reuses it when
+ * it is for the actor's organization, and reads only when it is not there.
  *
  * Without `req.orgActor` (the actor guard did not run) the answer is 401.
  * Staff never comes through here: staff routes have their own guard.
  *
  * No route used a role check before this guard, and no older route uses it:
- * routes take it one by one. Both lookups are options so that unit tests run
+ * routes take it one by one. Every organization route refuses a login or a
+ * partner's person without an active membership, with or without this guard;
+ * this guard adds the role and the module. Both lookups are options so that unit tests run
  * without a database; the server registers the plugin with the defaults
  * (`findMembershipByClerkUser` and `findPartnerPersonAccess`, the team
  * repository).
@@ -128,10 +134,6 @@ function belowMinimum(minimum: OrganizationRole) {
   });
 }
 
-function noActiveAccess(what: string) {
-  return errors.forbidden(`The ${what} has no active access to this organization`);
-}
-
 function moduleNotGiven(module: string) {
   return errors.forbidden("This module was not given to this person", { module });
 }
@@ -152,14 +154,20 @@ async function checkRole(
     case "partner_person": {
       // The embed token always names its person and partner; checked to keep
       // the type honest.
-      if (!actor.actor_id || !actor.partner_id) throw noActiveAccess("person");
-      // A failed read throws here and goes through untouched.
-      const stored = await readers.readPartnerPersonAccess(
-        actor.organization_id,
-        actor.actor_id,
-        actor.partner_id,
-      );
-      if (!stored || stored.status !== "active") throw noActiveAccess("person");
+      if (!actor.actor_id || !actor.partner_id) throw errors.noActiveAccess("person");
+      // The actor guard already read it for this request: reused, not read
+      // twice. Otherwise read here; a failed read throws and goes through
+      // untouched.
+      const kept = req.partnerPersonAccess;
+      const stored =
+        kept && kept.organization_id === actor.organization_id
+          ? kept.access
+          : await readers.readPartnerPersonAccess(
+              actor.organization_id,
+              actor.actor_id,
+              actor.partner_id,
+            );
+      if (!stored || stored.status !== "active") throw errors.noActiveAccess("person");
       const requested = actor.modules ?? [];
       // The token's role is checked when the token is verified; a role the
       // guard does not know is below every minimum, after the module.
@@ -185,14 +193,20 @@ async function checkRole(
       const clerkUserId = req.auth?.clerk_user_id;
       // The login path always sets `req.auth`; checked to keep the type honest.
       if (!clerkUserId) throw errors.unauthenticated("Authentication required");
-      // A failed read throws here and goes through untouched.
-      const access = await readers.readLoginAccess(actor.organization_id, clerkUserId);
+      // The login guard already read the membership for this request: reused,
+      // not read twice. Otherwise read here; a failed read throws and goes
+      // through untouched.
+      const kept = req.loginAccess;
+      const access =
+        kept && kept.organization_id === actor.organization_id
+          ? kept
+          : await readers.readLoginAccess(actor.organization_id, clerkUserId);
       if (
         !access ||
         access.organization_id !== actor.organization_id ||
         access.status !== "active"
       ) {
-        throw noActiveAccess("login");
+        throw errors.noActiveAccess("login");
       }
       if (!roleAtLeast(access.role, requirement.minimum)) {
         throw belowMinimum(requirement.minimum);

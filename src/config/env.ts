@@ -112,6 +112,20 @@ const baseSchema = z.object({
   // JWKS para validar tokens Clerk; webhook secret para verificar Svix.
   CLERK_JWKS_URL: optionalString,
   CLERK_WEBHOOK_SECRET: optionalString,
+  // Optional checks of a login token. When set, the token's `iss` must be
+  // exactly CLERK_ISSUER, and its `azp` must be present and one of
+  // CLERK_AUTHORIZED_PARTIES (comma-separated origins). Unset: not checked.
+  CLERK_ISSUER: optionalString,
+  CLERK_AUTHORIZED_PARTIES: z
+    .string()
+    .optional()
+    .transform((raw) => {
+      const parties = (raw ?? "")
+        .split(",")
+        .map((v) => v.trim())
+        .filter((v) => v.length > 0);
+      return parties.length === 0 ? undefined : parties;
+    }),
 
   // Staff auth — autenticação de staff Bevox (HS256, painel staff — ADR-013).
   STAFF_JWT_SECRET: optionalString,
@@ -309,9 +323,10 @@ const baseSchema = z.object({
   RETRY_ABORTABLE: z.coerce.boolean().default(false),
 
   // Test-seam feature flag. When true, the Clerk auth + organization-scope
-  // plugins honor `x-test-clerk-organization` / `x-test-claim-organization`
-  // request headers to inject a synthetic principal (used by integration
-  // tests to exercise auth-guarded routes without a live JWKS endpoint).
+  // plugins honor `x-test-clerk-user` / `x-test-clerk-organization` /
+  // `x-test-claim-organization` request headers to inject a synthetic
+  // principal (used by integration tests to exercise auth-guarded routes
+  // without a live JWKS endpoint).
   // Default false — defense-in-depth: simply running the service with
   // NODE_ENV=test (e.g. an operator mistake) is NOT sufficient to enable
   // the seam, and the production refinement below additionally REJECTS

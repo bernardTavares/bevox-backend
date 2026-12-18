@@ -22,6 +22,8 @@ import { GenericContainer, type StartedTestContainer, Wait } from "testcontainer
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 
+import { seedMember } from "./helpers/team.js";
+
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
 const PG_USER = "bevox";
@@ -48,6 +50,9 @@ async function seedOrg(name: string): Promise<string> {
     [id, name],
   );
   await pool.query(`INSERT INTO organization_settings (organization_id) VALUES ($1)`, [id]);
+  // The export has no organization in its path: the token's claim names it,
+  // and the test seam's login is let in only with an active membership there.
+  await seedMember(pool, { organizationId: id, role: "admin" });
   return id;
 }
 

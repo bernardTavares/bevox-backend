@@ -19,6 +19,9 @@
  * | GET onboarding, POST advance       | yes         | no (403)         | yes         |
  * | GET users                          | yes (requireClerkAuth only)                  |
  *
+ * A Bevox login and a partner's person get in only with an active membership
+ * in the organization (the login guard and the actor guard check it).
+ *
  * Every write passes its author (the user or the partner with its key's
  * prefix) to the service, which records it in the audit trail. The
  * organization is answered without its partner fields (`toOrganizationView`).

@@ -14,6 +14,7 @@ import Fastify, { type FastifyInstance, type LightMyRequestResponse } from "fast
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __resetEnvCacheForTests } from "@/config/env.js";
+import { signEmbedAccessToken } from "@/modules/embed/access-token.js";
 import clerkAuth from "@/plugins/clerk-auth.js";
 import errorHandlerPlugin from "@/plugins/error-handler.js";
 import organizationActor, { type OrgActor } from "@/plugins/organization-actor.js";
@@ -509,23 +510,79 @@ describe("requireOrganizationRole — a Bevox login", () => {
   });
 });
 
+/** The login's membership as the team repository reads it (the login guard's read). */
+function membershipRow(role: OrganizationRole, status: LoginAccess["status"] = "active") {
+  return {
+    membership_id: USER_ID,
+    person_id: "01890000-0000-7000-8000-0000000000e1",
+    organization_id: ORG,
+    role,
+    status,
+    profile_id: "01890000-0000-7000-8000-0000000000f1",
+    adjustments: {},
+    name: "Test User",
+    email: null,
+  };
+}
+
 describe("requireOrganizationRole — after the real actor and scope guards", () => {
-  it("a login through the test seam: the membership's role decides", async () => {
+  it("a login through the test seam: the membership's role decides, read once per request", async () => {
     vi.stubEnv("TEST_AUTH_BYPASS_ENABLED", "true");
     await build();
     const url = `/api/v1/organizations/${ORG}/real-check`;
-    const headers = { "x-test-clerk-organization": ORG };
+    const headers = { "x-test-clerk-user": "test_clerk_user" };
 
-    lookup.mockResolvedValue(access("admin"));
+    defaultLookupMock.mockResolvedValue(membershipRow("admin"));
     const ok = await get(url, headers);
     expect(ok.statusCode, ok.body).toBe(200);
     expect(ok.json()).toEqual({ role: "admin" });
-    expect(lookup).toHaveBeenCalledWith(ORG, "test_clerk_user");
+    // One read: the login guard's, which the role guard reuses.
+    expect(defaultLookupMock).toHaveBeenCalledTimes(1);
+    expect(defaultLookupMock).toHaveBeenCalledWith(ORG, "test_clerk_user");
+    expect(lookup).not.toHaveBeenCalled();
 
-    lookup.mockResolvedValue(access("operator"));
+    defaultLookupMock.mockResolvedValue(membershipRow("operator"));
     const low = await get(url, headers);
     expect(low.statusCode).toBe(403);
     expect(errorOf(low).details).toEqual({ required_role: "admin" });
+    expect(defaultLookupMock).toHaveBeenCalledTimes(2);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("a login with a disabled membership is refused by the login guard, the same 403", async () => {
+    vi.stubEnv("TEST_AUTH_BYPASS_ENABLED", "true");
+    await build();
+    defaultLookupMock.mockResolvedValue(membershipRow("owner", "disabled"));
+    const res = await get(`/api/v1/organizations/${ORG}/real-check`, {
+      "x-test-clerk-user": "test_clerk_user",
+    });
+    expect(res.statusCode).toBe(403);
+    expect(errorOf(res).message).toBe("The login has no active access to this organization");
+    expect(errorOf(res).details).toBeUndefined();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("a partner's person: the actor guard's read is the only one", async () => {
+    vi.stubEnv("EMBED_JWT_SECRET", "test-embed-jwt-secret-not-a-real-one-000");
+    vi.stubEnv("EMBED_SERVICE_SECRET", "test-embed-service-secret-not-real-0000");
+    __resetEnvCacheForTests();
+    defaultPersonLookupMock.mockResolvedValue(stored("admin"));
+    await build();
+    const { token } = await signEmbedAccessToken({
+      person_id: PERSON_ID,
+      partner_id: PARTNER_ID,
+      organization_id: ORG,
+      role: "admin",
+      modules: ["faq"],
+    });
+    const res = await get(`/api/v1/organizations/${ORG}/real-check`, {
+      authorization: `Bearer ${token}`,
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ role: "admin" });
+    expect(defaultPersonLookupMock).toHaveBeenCalledTimes(1);
+    expect(defaultPersonLookupMock).toHaveBeenCalledWith(ORG, PERSON_ID, PARTNER_ID);
+    expect(personLookup).not.toHaveBeenCalled();
   });
 
   it("no credentials: 401 from the actor guard, the role guard never reads", async () => {

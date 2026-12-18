@@ -16,7 +16,7 @@ import Fastify, { type FastifyInstance, type LightMyRequestResponse } from "fast
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __resetEnvCacheForTests } from "@/config/env.js";
-import type { LocalUserRow } from "@/modules/team/repository.js";
+import type { MembershipRow, PartnerPersonAccess } from "@/modules/team/repository.js";
 import { signEmbedAccessToken } from "@/modules/embed/access-token.js";
 import { issuePartnerKey, type IssuedKey } from "@/modules/partners/keys.js";
 import type { PartnerCredentialLookupRow } from "@/modules/partners/repository.js";
@@ -32,7 +32,7 @@ const { findUserMock, redisMock, buckets } = vi.hoisted(() => {
   return {
     buckets,
     findUserMock:
-      vi.fn<(organizationId: string, clerkUserId: string) => Promise<LocalUserRow | null>>(),
+      vi.fn<(organizationId: string, clerkUserId: string) => Promise<MembershipRow | null>>(),
     // The rate limiter's Lua script, in memory: a count per key and window.
     redisMock: {
       defineCommand: () => undefined,
@@ -57,9 +57,18 @@ const { findUserMock, redisMock, buckets } = vi.hoisted(() => {
 });
 
 vi.mock("@/modules/team/repository.js", () => ({
-  findLocalUser: (organizationId: string, clerkUserId: string) =>
+  findMembershipByClerkUser: (organizationId: string, clerkUserId: string) =>
     findUserMock(organizationId, clerkUserId),
+  findPartnerPersonAccess: async () => null,
 }));
+
+/** A partner's person's stored access: active, so the embed token passes the actor guard. */
+const ACTIVE_PERSON: PartnerPersonAccess = {
+  membership_id: "01890000-0000-7000-8000-0000000000d1",
+  status: "active",
+  profile: { role: "operator", modules: [] },
+  adjustments: {},
+};
 vi.mock("@/lib/redis.js", () => ({ getRedis: () => redisMock }));
 
 const JWT_SECRET = "test-embed-jwt-secret-not-a-real-one-000";
@@ -164,6 +173,7 @@ async function build(lookup: Lookup): Promise<{ app: FastifyInstance; deps: Deps
   await app.register(organizationActor, {
     partnerAuth: { lookup: deps.lookup, touch: deps.touch },
     readOrganizationOwner: deps.readOwner,
+    readPartnerPersonAccess: async () => ACTIVE_PERSON,
   });
   await app.register(organizationScope, {
     readStatus: async (id) => OWNERS[id]?.status ?? null,

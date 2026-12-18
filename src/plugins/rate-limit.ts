@@ -94,7 +94,8 @@ function ensureScriptRegistered(): void {
 
 function defaultScope(req: FastifyRequest): { scope: string; id: string } {
   if (req.organizationId) return { scope: "organization", id: req.organizationId };
-  if (req.auth?.organization_id) return { scope: "organization", id: req.auth.organization_id };
+  // A login's organization is the one it was admitted to, not its token's claim.
+  if (req.user?.organization_id) return { scope: "organization", id: req.user.organization_id };
   if (req.staff?.staff_id) return { scope: "staff", id: req.staff.staff_id };
   return { scope: "ip", id: req.ip };
 }

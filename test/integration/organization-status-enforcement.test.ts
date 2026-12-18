@@ -34,6 +34,8 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
 import type * as Seams from "@/modules/executions/seams.js";
 
+import { seedMember } from "./helpers/team.js";
+
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 // The author of the partner changes these tests make (recorded in its history).
 const CLI = { kind: "cli" } as const;
@@ -603,9 +605,12 @@ describe("the organization's routes", () => {
   const login = (organizationId: string) => ({ "x-test-clerk-organization": organizationId });
   const get = (url: string, headers: Record<string, string>) =>
     app.inject({ method: "GET", url, headers });
+  // The login is let in only with an active membership in the organization.
+  const member = (organizationId: string) => seedMember(pool, { organizationId, role: "admin" });
 
   it("disabled: 403 ORGANIZATION_DISABLED on the organization, its customers and the live stream", async () => {
     const org = await seedOrganization("disabled");
+    await member(org.id);
     for (const url of [
       `/api/v1/organizations/${org.id}`,
       `/api/v1/organizations/${org.id}/customers`,
@@ -622,6 +627,7 @@ describe("the organization's routes", () => {
     "%s: the organization and its customers answer 200",
     async (status) => {
       const org = await seedOrganization(status);
+      await member(org.id);
       const one = await get(`/api/v1/organizations/${org.id}`, login(org.id));
       expect(one.statusCode, one.body).toBe(200);
       expect((one.json() as { id: string }).id).toBe(org.id);
@@ -633,6 +639,8 @@ describe("the organization's routes", () => {
   it("another organization's caller still gets 403 FORBIDDEN, not the status", async () => {
     const disabled = await seedOrganization("disabled");
     const other = await seedOrganization("active");
+    // A member of the other organization only: the path's organization decides.
+    await member(other.id);
     const res = await get(`/api/v1/organizations/${disabled.id}`, login(other.id));
     expect(res.statusCode, res.body).toBe(403);
     expect(errorCode(res)).toBe("FORBIDDEN");

@@ -3,8 +3,8 @@
  * and memberships), against a real Postgres, with the same answers:
  *
  *  - the team repository's reads, scoped by organization;
- *  - `req.user` of a Bevox login: its membership in the token's organization,
- *    the membership's id as the login's id;
+ *  - `req.user` of a Bevox login: its membership in the path's organization,
+ *    the membership's id as the login's id; no membership there is a 403;
  *  - `GET /api/v1/organizations/:organization_id/users`: one entry per
  *    membership, the oldest first;
  *  - the organization role guard, for a login (active, invited, disabled,
@@ -325,7 +325,7 @@ describe("the team repository's reads", () => {
 // ----- req.user and the users list -----
 
 describe("a login's local user", () => {
-  it("is its membership in the token's organization, the membership's id as its id", async () => {
+  it("is its membership in the path's organization, the membership's id as its id", async () => {
     const a = await seedMember(pool, {
       organizationId: orgA,
       role: "admin",
@@ -349,9 +349,10 @@ describe("a login's local user", () => {
     const inB = await call("GET", whoamiUrl(orgB), login(orgB));
     expect((inB.json() as { user: { id: string } }).user.id).toBe(b.membershipId);
 
+    // No membership there: the login is refused, never let in without a user.
     const inC = await call("GET", whoamiUrl(orgC), login(orgC));
-    expect(inC.statusCode, inC.body).toBe(200);
-    expect(inC.json()).toEqual({ user: null });
+    expect(inC.statusCode, inC.body).toBe(403);
+    expect(errorOf(inC).code).toBe("FORBIDDEN");
   });
 });
 

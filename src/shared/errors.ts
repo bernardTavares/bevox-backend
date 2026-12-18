@@ -108,6 +108,17 @@ export const errors = {
   forbidden: (message = "Permission denied", details?: Record<string, unknown>) =>
     new AppError({ code: "FORBIDDEN", message, details }),
 
+  /**
+   * The one refusal of a caller without an active membership in the
+   * organization of the request: no membership, one of another organization,
+   * `invited` or `disabled`. It never says which, on purpose.
+   */
+  noActiveAccess: (who: "login" | "person") =>
+    new AppError({
+      code: "FORBIDDEN",
+      message: `The ${who} has no active access to this organization`,
+    }),
+
   invalidInput: (message: string, details?: Record<string, unknown>) =>
     new AppError({ code: "INVALID_INPUT", message, details }),
 
