@@ -288,6 +288,20 @@
       "when": 1797597584180,
       "tag": "0040_team_invitations",
       "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1797636623988,
+      "tag": "0041_team_membership_revision",
+      "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1797636634677,
+      "tag": "0042_team_module_in_profiles",
+      "breakpoints": true
     }
   ]
 }

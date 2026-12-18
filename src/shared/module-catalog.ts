@@ -6,7 +6,7 @@
  * These constants mirror the console's own module definitions: the console
  * knew them alone until now. A later task checks the two lists against each
  * other; until then, a module or a part added on one side is added here by
- * hand.
+ * hand. The `team` module is here first: the console gains it later.
  *
  *  - `MODULE_CATALOG`: the modules, in a fixed order, each with its hideable
  *    parts (in the order the output of an access lists them) and its minimum
@@ -50,6 +50,13 @@ export const MODULE_CATALOG = [
       "faq.starter",
     ],
     minimumRole: "operator",
+  },
+  {
+    // The organization's team: its people, their profiles (`team.profiles`)
+    // and their agenda (`team.agenda`).
+    name: "team",
+    hideable: ["team.profiles", "team.agenda"],
+    minimumRole: "admin",
   },
 ] as const satisfies readonly ModuleDefinition[];
 

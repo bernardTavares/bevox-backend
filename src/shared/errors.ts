@@ -247,11 +247,23 @@ export const errors = {
    * (an invitation for a person who is already active or disabled there),
    * `not_invited` (a resend or a cancel of a membership that is not
    * `invited`), `no_email` (a resend for a person without an e-mail),
-   * `in_use` (a cancel of a membership a partner's person points at). Ids
+   * `in_use` (a cancel of a membership a partner's person points at), and
+   * the rules of the team (`src/modules/team/team-policy.ts`): `last_owner`
+   * (the change would leave the organization without an active owner),
+   * `owner_only` (only an owner touches an owner), `self` (nobody disables
+   * themselves), `profile_in_use` (a profile some membership follows). Ids
    * only in the details: never a name or an e-mail.
    */
   teamInvalidState: (
-    reason: "already_member" | "not_invited" | "no_email" | "in_use",
+    reason:
+      | "already_member"
+      | "not_invited"
+      | "no_email"
+      | "in_use"
+      | "last_owner"
+      | "owner_only"
+      | "self"
+      | "profile_in_use",
     details: Record<string, unknown> = {},
   ) =>
     new AppError({
