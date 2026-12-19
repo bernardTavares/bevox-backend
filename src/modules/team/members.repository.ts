@@ -14,8 +14,15 @@
  *  - `lockMember`: a membership for a write, locked (`FOR UPDATE`).
  *  - `lockActiveOwners`: the organization's active owners, counted under the
  *    team's lock (below).
- *  - `resolveProfile`: a profile by platform key or by id.
+ *  - `resolveProfile`: a profile by platform key or by id (held with
+ *    `FOR SHARE` in a write).
  *  - `updateMember`, `updateMemberStatus`: the writes; each bumps `revision`.
+ *  - `lockProfessional`, `lockLinkedProfessional`, `setProfessionalMembership`:
+ *    the link of a membership to a professional of the organization (the
+ *    calendar), each scoped by the organization.
+ *  - `findPersonForStaff`, `listPersonMemberships`: the staff's search for a
+ *    person, by exact e-mail (ignoring case) or id, and its memberships in
+ *    every organization.
  *
  * **The team's lock.** A change that can take the last active owner away
  * (disable, cancel, an update that changes the role) takes a transaction
@@ -24,7 +31,10 @@
  * changes: two such changes of one organization run one after the other, so
  * each one counts the owners the other left. The membership is always locked
  * first and the team's lock second, by every caller, so that two changes
- * never wait for each other in the opposite order.
+ * never wait for each other in the opposite order. A write that reads an
+ * access profile holds it between the two (`FOR SHARE`), and a change of a
+ * profile (`profiles.repository.ts`) locks the memberships that follow it,
+ * then the profile, then the team's lock: the same order.
  *
  * No function here logs, and none puts a name, an e-mail or a phone in an
  * error.
@@ -341,12 +351,16 @@ export async function lockActiveOwners(db: TeamDbOrTx, organizationId: string): 
 /**
  * The profile named by a platform key (`owner`, `admin`, `reception`,
  * `professional`) or by an id: a platform profile or one of this
- * organization. Null when it is none of these.
+ * organization. Null when it is none of these. With `lock: "share"` (a
+ * write), the row is held against a change until the commit (`FOR SHARE`),
+ * after the membership's row lock: a change of the profile running at the
+ * same time either sees the membership's new values or waits for them.
  */
 export async function resolveProfile(
   db: TeamDbOrTx,
   organizationId: string,
   keyOrId: string,
+  lock: "share" | null = null,
 ): Promise<TeamProfileRow | null> {
   const platform = PLATFORM_PROFILES.find((p) => p.key === keyOrId);
   const id = platform ? platform.id : keyOrId;
@@ -357,7 +371,7 @@ export async function resolveProfile(
           FROM access_profiles
          WHERE id = ${id}
            AND (organization_id = ${organizationId} OR organization_id IS NULL)
-         LIMIT 1`,
+         LIMIT 1${lock === "share" ? sql` FOR SHARE` : sql``}`,
   );
   const row = res.rows[0] as Record<string, unknown> | undefined;
   return row ? profileOf(row) : null;
@@ -405,4 +419,144 @@ export async function updateMemberStatus(
                updated_at = now()
          WHERE id = ${membershipId} AND organization_id = ${organizationId}`,
   );
+}
+
+// ---------------------------------------------------------------------------
+// The link to the calendar: a professional of the organization
+// ---------------------------------------------------------------------------
+
+/** A professional of the organization, locked for a link, and the membership it is linked to. */
+export interface LockedProfessional {
+  id: string;
+  membership_id: string | null;
+}
+
+/**
+ * A professional of the organization, locked for a write (`FOR UPDATE`);
+ * null when unknown or another organization's. Taken after the membership's
+ * row lock.
+ */
+export async function lockProfessional(
+  db: TeamDbOrTx,
+  organizationId: string,
+  professionalId: string,
+): Promise<LockedProfessional | null> {
+  if (!UUID.test(professionalId)) return null;
+  const res = await db.execute(
+    sql`SELECT id, membership_id FROM professionals
+         WHERE id = ${professionalId} AND organization_id = ${organizationId}
+         FOR UPDATE`,
+  );
+  const row = res.rows[0] as { id: unknown; membership_id: unknown } | undefined;
+  return row ? { id: String(row.id), membership_id: textOrNull(row.membership_id) } : null;
+}
+
+/** The professional linked to this membership, locked (`FOR UPDATE`); its id or null. */
+export async function lockLinkedProfessional(
+  db: TeamDbOrTx,
+  organizationId: string,
+  membershipId: string,
+): Promise<string | null> {
+  const res = await db.execute(
+    sql`SELECT id FROM professionals
+         WHERE membership_id = ${membershipId} AND organization_id = ${organizationId}
+         FOR UPDATE`,
+  );
+  const row = res.rows[0] as { id: unknown } | undefined;
+  return row ? String(row.id) : null;
+}
+
+/** Links a professional of the organization to a membership, or unlinks it (null). */
+export async function setProfessionalMembership(
+  db: TeamDbOrTx,
+  organizationId: string,
+  professionalId: string,
+  membershipId: string | null,
+): Promise<void> {
+  await db.execute(
+    sql`UPDATE professionals
+           SET membership_id = ${membershipId}, updated_at = now()
+         WHERE id = ${professionalId} AND organization_id = ${organizationId}`,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// The staff's search for a person, across the organizations
+// ---------------------------------------------------------------------------
+
+/** A person as the staff's search finds it. */
+export interface StaffPersonRow {
+  id: string;
+  name: string;
+  email: string | null;
+  phone: string | null;
+  login_linked: boolean;
+}
+
+/** One membership of the person, in any organization. */
+export interface StaffPersonMembershipRow {
+  organization_id: string;
+  organization_name: string;
+  membership_id: string;
+  role: OrganizationRole;
+  status: MembershipStatus;
+  business_function: string | null;
+  /** As stored: checked by `validateAdjustments` before it is used. */
+  adjustments: unknown;
+  profile: TeamProfileRow;
+}
+
+/**
+ * The person with this e-mail (exact, ignoring case) or this id; null when
+ * there is none. Never a partial match.
+ */
+export async function findPersonForStaff(
+  by: { email: string } | { personId: string },
+  db: TeamDbOrTx = getDb(),
+): Promise<StaffPersonRow | null> {
+  if ("personId" in by && !UUID.test(by.personId)) return null;
+  const where = "email" in by ? sql`lower(email) = lower(${by.email})` : sql`id = ${by.personId}`;
+  const res = await db.execute(
+    sql`SELECT id, name, email, phone, (clerk_user_id IS NOT NULL) AS login_linked
+          FROM people
+         WHERE ${where}
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    id: String(row["id"]),
+    name: String(row["name"]),
+    email: textOrNull(row["email"]),
+    phone: textOrNull(row["phone"]),
+    login_linked: row["login_linked"] === true,
+  };
+}
+
+/** Every membership of the person, in every organization, by organization name. */
+export async function listPersonMemberships(
+  personId: string,
+  db: TeamDbOrTx = getDb(),
+): Promise<StaffPersonMembershipRow[]> {
+  const res = await db.execute(
+    sql`SELECT m.organization_id, o.name AS organization_name, m.id AS membership_id,
+               m.role, m.status, m.business_function, m.adjustments,
+               ap.id AS profile_id, ap.key AS profile_key, ap.name AS profile_name,
+               ap.role AS profile_role, ap.modules AS profile_modules
+          FROM memberships m
+          JOIN organizations o ON o.id = m.organization_id
+          JOIN access_profiles ap ON ap.id = m.profile_id
+         WHERE m.person_id = ${personId}
+         ORDER BY lower(o.name) ASC, m.organization_id ASC`,
+  );
+  return (res.rows as Array<Record<string, unknown>>).map((r) => ({
+    organization_id: String(r["organization_id"]),
+    organization_name: String(r["organization_name"]),
+    membership_id: String(r["membership_id"]),
+    role: r["role"] as OrganizationRole,
+    status: r["status"] as MembershipStatus,
+    business_function: textOrNull(r["business_function"]),
+    adjustments: r["adjustments"],
+    profile: profileOf(r),
+  }));
 }

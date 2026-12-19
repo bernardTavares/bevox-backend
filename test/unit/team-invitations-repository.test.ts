@@ -8,6 +8,7 @@
  * What matters here:
  *  - a login's acceptance stays as it was: changed by `system` at the
  *    database's clock, the latest `sent` invitation accepted;
+ *  - every acceptance bumps the membership's `revision`, whichever door;
  *  - a partner's presentation is changed by the partner at the time given,
  *    and accepts every open invitation (`sent`, `not_sent`, `failed`), only
  *    for an `invited` membership of the organization given.
@@ -19,6 +20,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acceptInvitedMembership,
   acceptInvitedMembershipByPartner,
+  linkLoginToPersonByEmail,
 } from "@/modules/team/invitations.repository.js";
 import type { TeamDbOrTx } from "@/modules/team/repository.js";
 
@@ -69,6 +71,9 @@ describe("acceptInvitedMembershipByPartner", () => {
     expect(sql).toContain("AND m.organization_id = $");
     expect(sql).toContain("WHERE mi.status IN ('sent','not_sent','failed')");
     expect(sql).toContain("SET status = 'accepted'");
+    // A status change is a write: the membership's revision goes up.
+    expect(sql).toContain("SET status = 'active'");
+    expect(sql).toContain("revision = m.revision + 1");
     expect(sql).not.toContain("now()");
     expect(params).toEqual(
       expect.arrayContaining(["partner", PARTNER, MEMBERSHIP, ORG, NOW.toISOString()]),
@@ -88,6 +93,27 @@ describe("acceptInvitedMembershipByPartner", () => {
   });
 });
 
+describe("linkLoginToPersonByEmail (the webhook and the first entry)", () => {
+  it("activates the person's invited memberships with their revision bumped", async () => {
+    execute
+      .mockResolvedValueOnce({ rows: [{ id: "person-1", clerk_user_id: null }] })
+      .mockResolvedValueOnce({ rows: [{ id: "person-1" }] })
+      .mockResolvedValueOnce({
+        rows: [{ membership_id: MEMBERSHIP, organization_id: ORG, invitation_id: INVITATION }],
+      });
+    const result = await linkLoginToPersonByEmail(
+      { clerkUserId: "user_test_example", email: "person@example.com" },
+      undefined,
+      db as never,
+    );
+    expect(result.outcome).toBe("linked");
+    const { sql } = sent(2);
+    expect(sql).toContain("SET status = 'active'");
+    expect(sql).toContain("revision = m.revision + 1");
+    expect(sql).toContain("WHERE m.status = 'invited' AND m.person_id = $");
+  });
+});
+
 describe("acceptInvitedMembership (a login), unchanged", () => {
   it("activates by system at the database's clock and accepts the latest sent invitation", async () => {
     const activated = await acceptInvitedMembership(
@@ -103,6 +129,7 @@ describe("acceptInvitedMembership (a login), unchanged", () => {
     });
     const { sql, params } = sent();
     expect(sql).toContain("status_changed_at = now()");
+    expect(sql).toContain("revision = m.revision + 1");
     expect(sql).toContain("SELECT DISTINCT ON (mi.membership_id) mi.id");
     expect(sql).toContain("WHERE mi.status = 'sent'");
     expect(params).toEqual(expect.arrayContaining(["system", null]));

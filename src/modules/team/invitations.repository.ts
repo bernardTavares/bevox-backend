@@ -37,12 +37,15 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /**
  * The profile named by a platform key (`owner`, `admin`, `reception`,
  * `professional`) or by an id: a platform profile or one of this
- * organization. Null when it is none of these.
+ * organization. Null when it is none of these. With `lock: "share"`, the
+ * row is held against a change until the commit (`FOR SHARE`): the role a
+ * new membership gets is the profile's as it stays.
  */
 export async function resolveInviteProfile(
   db: TeamDbOrTx,
   organizationId: string,
   profileKeyOrId: string,
+  lock: "share" | null = null,
 ): Promise<InviteProfile | null> {
   const platform = PLATFORM_PROFILES.find((p) => p.key === profileKeyOrId);
   if (platform) return { id: platform.id, role: platform.role };
@@ -51,7 +54,7 @@ export async function resolveInviteProfile(
     sql`SELECT id, role FROM access_profiles
          WHERE id = ${profileKeyOrId}
            AND (organization_id = ${organizationId} OR organization_id IS NULL)
-         LIMIT 1`,
+         LIMIT 1${lock === "share" ? sql` FOR SHARE` : sql``}`,
   );
   const row = res.rows[0] as { id: unknown; role: unknown } | undefined;
   if (!row) return null;
@@ -318,9 +321,11 @@ const SYSTEM_ACTIVATION: ActivationOptions = {
 /**
  * Turns the `invited` memberships that `where` selects (a condition on
  * `memberships`, aliased `m`) into `active`, changed by the author at the
- * time of `options`, and their invitations that `options` names into
- * `accepted`, in one statement. Each activated membership comes back with
- * the latest invitation accepted with it (or null).
+ * time of `options`, with their `revision` up by one (a status change is a
+ * write, whichever door it comes through), and their invitations that
+ * `options` names into `accepted`, in one statement. Each activated
+ * membership comes back with the latest invitation accepted with it (or
+ * null).
  */
 async function activateInvited(
   db: TeamDbOrTx,
@@ -346,6 +351,7 @@ async function activateInvited(
                  status_changed_at = ${at},
                  status_changed_by_type = ${options.author.type},
                  status_changed_by_id = ${options.author.id},
+                 revision = m.revision + 1,
                  updated_at = ${at}
            WHERE m.status = 'invited' AND ${where}
        RETURNING m.id, m.organization_id

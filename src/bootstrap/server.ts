@@ -71,6 +71,7 @@ import { staffFaqRoutes } from "@/modules/faq/staff.routes.js";
 import { staffFaqStarterSetRoutes } from "@/modules/faq/starter-sets.staff.routes.js";
 import { teamRoutes } from "@/modules/team/routes.js";
 import { staffTeamRoutes } from "@/modules/team/staff.routes.js";
+import { staffPeopleRoutes } from "@/modules/team/people.staff.routes.js";
 import { embedServiceRoutes } from "@/modules/embed/service.routes.js";
 import { calendarRoutes } from "@/modules/calendar/routes.js";
 import { waitlistRoutes } from "@/modules/calendar/waitlist/routes.js";
@@ -250,10 +251,14 @@ export async function buildServer(): Promise<FastifyInstance> {
   // Bevox login, a partner's person, a partner key) and for the staff.
   await app.register(faqRoutes);
   await app.register(staffFaqRoutes);
-  // An organization's team (people and `me`): one route table, mounted for
-  // the organization and, but `me`, for the staff.
+  // An organization's team (people, profiles, the link to the calendar and
+  // `me`): one route table, mounted for the organization and, but `me`, for
+  // the staff.
   await app.register(teamRoutes);
   await app.register(staffTeamRoutes);
+  // The staff's search for a person by exact e-mail or id, across the
+  // organizations (a platform route).
+  await app.register(staffPeopleRoutes);
   // Embedded access: a partner's server asks for a one-time grant (partner key).
   await app.register(partnerEmbedRoutes);
   // A partner's server creates and manages its own organizations (partner key).

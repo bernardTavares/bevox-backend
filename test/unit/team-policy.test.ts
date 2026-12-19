@@ -5,8 +5,10 @@
  * would leave the organization without an active owner
  * (`wouldLeaveNoOwner`), the check of an organization's access profile
  * (`checkOrganizationProfile`), the effective role of a membership
- * (`effectiveRoleOf`), the refusal reasons and the error of each. No database
- * here.
+ * (`effectiveRoleOf`), who may create, change or delete an access profile
+ * (`mayChangeProfile`), whether a profile's change would leave no active
+ * owner (`wouldLeaveNoOwnerAfterAll`), the refusal reasons and the error of
+ * each. No database here.
  */
 import { describe, expect, it } from "vitest";
 
@@ -20,8 +22,10 @@ import {
   checkOrganizationProfile,
   effectiveRoleOf,
   mayChangeMember,
+  mayChangeProfile,
   teamRefusalError,
   wouldLeaveNoOwner,
+  wouldLeaveNoOwnerAfterAll,
   type TeamActor,
   type TeamChange,
   type TeamTarget,
@@ -54,7 +58,7 @@ const ALLOWED = { allowed: true };
 const refused = (reason: string) => ({ allowed: false, reason });
 
 describe("the refusal reasons", () => {
-  it("are exactly the seven reasons of the team", () => {
+  it("are exactly the ten reasons of the team", () => {
     expect(TEAM_REFUSAL_REASONS).toEqual([
       "last_owner",
       "owner_only",
@@ -63,6 +67,9 @@ describe("the refusal reasons", () => {
       "not_invited",
       "profile_in_use",
       "in_use",
+      "name_taken",
+      "platform_profile",
+      "professional_linked",
     ]);
   });
 
@@ -461,5 +468,91 @@ describe("effectiveRoleOf", () => {
   it("does not change with modules added or removed", () => {
     const admin = PLATFORM_PROFILES.find((p) => p.key === "admin")!;
     expect(effectiveRoleOf(admin, { remove_modules: ["team", "faq"] })).toBe("admin");
+  });
+});
+
+describe("mayChangeProfile", () => {
+  it("forbidden for whoever does not manage the team", () => {
+    for (const actor of [OPERATOR, VIEWER, STAFF_OBSERVER]) {
+      expect(mayChangeProfile(actor, false)).toEqual(refused("forbidden"));
+      expect(mayChangeProfile(actor, true)).toEqual(refused("forbidden"));
+    }
+  });
+
+  it("an admin and staff support change a profile that touches no owner", () => {
+    for (const actor of [ADMIN, STAFF_SUPPORT, OWNER, STAFF_ADMIN, PARTNER, SYSTEM]) {
+      expect(mayChangeProfile(actor, false)).toEqual(ALLOWED);
+    }
+  });
+
+  it("owner_only: a profile that touches an owner needs who touches owners", () => {
+    for (const actor of [ADMIN, STAFF_SUPPORT]) {
+      expect(mayChangeProfile(actor, true)).toEqual(refused("owner_only"));
+    }
+    for (const actor of [OWNER, STAFF_ADMIN, PARTNER, SYSTEM]) {
+      expect(mayChangeProfile(actor, true)).toEqual(ALLOWED);
+    }
+  });
+});
+
+describe("wouldLeaveNoOwnerAfterAll", () => {
+  const owner = (membershipId: string, status: TeamTarget["status"] = "active") =>
+    target({ membershipId, role: "owner", status });
+
+  it("demoting every active owner at once leaves none", () => {
+    expect(
+      wouldLeaveNoOwnerAfterAll(
+        [ACTOR_ID, OTHER_ID],
+        [
+          { target: owner(ACTOR_ID), newRole: "admin" },
+          { target: owner(OTHER_ID), newRole: "operator" },
+        ],
+      ),
+    ).toBe(true);
+  });
+
+  it("an active owner the change does not touch remains", () => {
+    expect(
+      wouldLeaveNoOwnerAfterAll(
+        [ACTOR_ID, OTHER_ID, THIRD_ID],
+        [
+          { target: owner(ACTOR_ID), newRole: "admin" },
+          { target: owner(OTHER_ID), newRole: "admin" },
+        ],
+      ),
+    ).toBe(false);
+  });
+
+  it("an owner kept as owner, or an invited or disabled owner demoted, takes nobody away", () => {
+    expect(
+      wouldLeaveNoOwnerAfterAll([ACTOR_ID], [{ target: owner(ACTOR_ID), newRole: "owner" }]),
+    ).toBe(false);
+    expect(
+      wouldLeaveNoOwnerAfterAll(
+        [ACTOR_ID],
+        [
+          { target: owner(OTHER_ID, "invited"), newRole: "admin" },
+          { target: owner(THIRD_ID, "disabled"), newRole: "admin" },
+        ],
+      ),
+    ).toBe(false);
+  });
+
+  it("no change, or changes of members that are no owner, leave the owners as they are", () => {
+    expect(wouldLeaveNoOwnerAfterAll([], [])).toBe(false);
+    expect(wouldLeaveNoOwnerAfterAll([ACTOR_ID], [{ target: target(), newRole: "admin" }])).toBe(
+      false,
+    );
+  });
+
+  it("agrees with wouldLeaveNoOwner for one membership", () => {
+    for (const newRole of ORGANIZATION_ROLES) {
+      for (const owners of [[OTHER_ID], [OTHER_ID, ACTOR_ID]]) {
+        const one = owner(OTHER_ID);
+        expect(wouldLeaveNoOwnerAfterAll(owners, [{ target: one, newRole }])).toBe(
+          wouldLeaveNoOwner(owners, one, { action: "update", newRole }),
+        );
+      }
+    }
   });
 });

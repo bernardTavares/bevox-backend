@@ -68,10 +68,14 @@ import {
   type TeamAuthorRef,
   updateInvitation,
 } from "@/modules/team/invitations.repository.js";
+import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
 import { findOrCreatePersonByEmail, type TeamDbOrTx } from "@/modules/team/repository.js";
 import { type AuditAuthor, writeAuditEvent } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
+
+/** The ids of the platform profiles: they never change, so nothing holds them. */
+const PLATFORM_PROFILE_ID_SET: ReadonlySet<string> = new Set(PLATFORM_PROFILES.map((p) => p.id));
 
 const inviteInputSchema = z.strictObject({
   name: inviteeNameField,
@@ -280,7 +284,18 @@ export async function recordInvitation(
     return recordResend(tx, organizationId, { ...existing, email: v.email }, author, at, reason);
   }
 
-  if (authorize) await authorize(tx, null, role);
+  // A new membership takes its role from an organization's profile held
+  // against a change until the commit: a change of the profile running at the
+  // same time recomputes it, or waits for it.
+  const held = PLATFORM_PROFILE_ID_SET.has(profile.id)
+    ? profile
+    : await resolveInviteProfile(tx, organizationId, profile.id, "share");
+  if (!held) throw errors.notFound("Access profile");
+  const newRole =
+    held.role === profile.role
+      ? role
+      : effectiveAccess({ profile: { role: held.role, modules: [] }, adjustments }).role;
+  if (authorize) await authorize(tx, null, newRole);
   const membershipId = uuidv7();
   await insertInvitedMembership(tx, {
     id: membershipId,
@@ -288,7 +303,7 @@ export async function recordInvitation(
     organizationId,
     profileId: profile.id,
     adjustments,
-    role,
+    role: newRole,
     businessFunction: v.businessFunction ?? null,
     author: teamAuthorRef(author),
     at,
@@ -313,7 +328,7 @@ export async function recordInvitation(
       after: {
         person_id: personId,
         profile_id: profile.id,
-        role,
+        role: newRole,
         status: "invited",
         invitation_id: invitationId,
       },

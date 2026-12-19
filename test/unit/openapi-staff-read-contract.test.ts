@@ -53,7 +53,11 @@ import type {
   StaffFaqStarterSetSchema,
   StaffFaqStarterSetSummarySchema,
 } from "@/modules/faq/starter-sets.schemas.js";
-import type { components } from "@/types/api.js";
+import type {
+  StaffPersonMembershipSchema,
+  StaffPersonSchema,
+} from "@/modules/team/people.staff.schemas.js";
+import type { components, paths } from "@/types/api.js";
 
 const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
 const yaml = readFileSync(resolve(root, "openapi/bevox-backend-v1.yaml"), "utf8");
@@ -68,6 +72,7 @@ const ROUTE_FILES = [
   "src/modules/organizations/staff.routes.ts",
   "src/modules/partners/staff.routes.ts",
   "src/modules/faq/starter-sets.staff.routes.ts",
+  "src/modules/team/people.staff.routes.ts",
 ];
 const STAFF_PREFIX = "/api/v1/staff";
 
@@ -108,8 +113,10 @@ describe("openapi contract — staff routes", () => {
 
   it("finds the staff routes in the code", () => {
     // 14 reads, 7 actions, 1 event stream, 6 in the auth module, 4 in the alerts module,
-    // 7 of organizations, 13 of partners and 4 of the FAQ starter sets.
-    expect(routes.length).toBeGreaterThanOrEqual(56);
+    // 7 of organizations, 13 of partners, 4 of the FAQ starter sets and the
+    // search for a person.
+    expect(routes.length).toBeGreaterThanOrEqual(57);
+    expect(routes).toContainEqual({ method: "get", path: `${STAFF_PREFIX}/people` });
     expect(routes).toContainEqual({ method: "get", path: `${STAFF_PREFIX}/organizations` });
     expect(routes).toContainEqual({
       method: "post",
@@ -211,6 +218,8 @@ describe("openapi contract — staff routes", () => {
       "StaffFaqStarterSetItem",
       "StaffFaqStarterSetCreateRequest",
       "StaffFaqStarterSetUpdateRequest",
+      "StaffPerson",
+      "StaffPersonMembership",
     ]) {
       expect(yaml, name).toMatch(new RegExp(`^ {4}${name}:\\s*$`, "m"));
     }
@@ -231,6 +240,19 @@ describe("openapi contract — staff routes", () => {
     expect(types).toContain("StaffAlertRule");
     expect(types).toContain('"/api/v1/staff/faq-starter-sets/{set_id}"');
     expect(types).toContain("StaffFaqStarterSet");
+    expect(types).toContain('"/api/v1/staff/people"');
+    expect(types).toContain("StaffPerson");
+  });
+
+  it("declares the search for a person with its two parameters and no other", () => {
+    const block = pathBlock(`${STAFF_PREFIX}/people`) ?? "";
+    expect(block).toContain('$ref: "#/components/schemas/StaffPerson"');
+    const names = [...block.matchAll(/^ {8}- name: (\S+)$/gm)].map((m) => m[1]);
+    expect(names).toEqual(["email", "person_id"]);
+    for (const status of ["200", "400", "401", "403", "404"]) {
+      expect(block, status).toMatch(new RegExp(`^ {8}"${status}":`, "m"));
+    }
+    expect(block).not.toMatch(/^ {4}(post|put|patch|delete):/m);
   });
 
   it("declares the starter set routes with their refusals and the import's body limit", () => {
@@ -368,6 +390,15 @@ export type StaffReadAssertions = [
   Expect<Same<Api["StaffFaqStarterSetSummary"], z.infer<typeof StaffFaqStarterSetSummarySchema>>>,
   Expect<Same<Api["StaffFaqStarterSet"], z.infer<typeof StaffFaqStarterSetSchema>>>,
   Expect<Same<Api["StaffFaqStarterSetPage"], z.infer<typeof StaffFaqStarterSetPageSchema>>>,
+  Expect<Same<Api["StaffPersonMembership"], z.infer<typeof StaffPersonMembershipSchema>>>,
+  Expect<Same<Api["StaffPerson"], z.infer<typeof StaffPersonSchema>>>,
+  // The search's two parameters, as the route reads them.
+  Expect<
+    Same<
+      NonNullable<paths["/api/v1/staff/people"]["get"]["parameters"]["query"]>,
+      { email?: string; person_id?: string }
+    >
+  >,
   // The request bodies of POST and PATCH /faq-starter-sets: every field but the
   // items as Zod reads them, and each item as one creation of a FAQ item.
   Expect<

@@ -26,6 +26,11 @@
  *    by the role (its minimum role in `catalog`).
  *  - `effectiveRoleOf(profile, adjustments)`: the effective role a membership
  *    stores, computed again on every write (`effectiveAccess`).
+ *  - `mayChangeProfile(actor, touchesAnOwner)`: whether an actor may create,
+ *    change or delete an organization's access profile (`forbidden`, and
+ *    `owner_only` for a profile that touches an owner).
+ *  - `wouldLeaveNoOwnerAfterAll(activeOwnerIds, changes)`: `wouldLeaveNoOwner`
+ *    for several memberships whose role changes at once (a profile changed).
  *
  * A refusal of the team is a 409 `TEAM_INVALID_STATE` with `details.reason`,
  * one of `TEAM_REFUSAL_REASONS` (`teamRefusalError` builds it); `forbidden`
@@ -57,6 +62,9 @@ export const TEAM_REFUSAL_REASONS = [
   "not_invited",
   "profile_in_use",
   "in_use",
+  "name_taken",
+  "platform_profile",
+  "professional_linked",
 ] as const satisfies readonly TeamInvalidStateReason[];
 export type TeamRefusalReason = (typeof TEAM_REFUSAL_REASONS)[number];
 
@@ -170,6 +178,42 @@ export function wouldLeaveNoOwner(
 
   owners.delete(target.membershipId);
   return owners.size === 0;
+}
+
+/**
+ * Whether the actor may create, change or delete an organization's access
+ * profile: it must manage the team (`forbidden` otherwise), and a profile
+ * that touches an owner (its role is or becomes `owner`, or a membership
+ * with the role `owner` follows it) needs an actor that touches owners
+ * (`owner_only`), as a change to an owner's membership does.
+ */
+export function mayChangeProfile(actor: TeamActor, touchesAnOwner: boolean): TeamDecision {
+  if (!managesTeam(actor)) return refuse("forbidden");
+  if (touchesAnOwner && !touchesOwners(actor)) return refuse("owner_only");
+  return ALLOWED;
+}
+
+/**
+ * Whether changing the effective roles of several memberships at once (a
+ * profile they follow changed) would leave the organization without an
+ * active owner. `activeOwnerIds` are read under the team's lock; each change
+ * is a membership as it is stored and the role it gets.
+ */
+export function wouldLeaveNoOwnerAfterAll(
+  activeOwnerIds: readonly string[],
+  changes: ReadonlyArray<{ target: TeamTarget; newRole: Role }>,
+): boolean {
+  const owners = new Set(activeOwnerIds);
+  let removed = false;
+  for (const { target, newRole } of changes) {
+    const isActiveOwner =
+      owners.has(target.membershipId) || (target.status === "active" && target.role === "owner");
+    if (isActiveOwner && newRole !== "owner") {
+      owners.delete(target.membershipId);
+      removed = true;
+    }
+  }
+  return removed && owners.size === 0;
 }
 
 /** One issue of a profile that does not pass. */

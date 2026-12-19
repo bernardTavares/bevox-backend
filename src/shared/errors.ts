@@ -253,8 +253,12 @@ export const errors = {
    * the rules of the team (`src/modules/team/team-policy.ts`): `last_owner`
    * (the change would leave the organization without an active owner),
    * `owner_only` (only an owner touches an owner), `self` (nobody disables
-   * themselves), `profile_in_use` (a profile some membership follows). Ids
-   * only in the details: never a name or an e-mail.
+   * themselves), `profile_in_use` (a profile some membership follows),
+   * `name_taken` (another profile of the organization has the name, ignoring
+   * case), `platform_profile` (a platform profile is not changed nor deleted
+   * by an organization) and `professional_linked` (the professional is linked
+   * to another membership). Ids only in the details: never a name or an
+   * e-mail.
    */
   teamInvalidState: (
     reason:
@@ -265,7 +269,10 @@ export const errors = {
       | "last_owner"
       | "owner_only"
       | "self"
-      | "profile_in_use",
+      | "profile_in_use"
+      | "name_taken"
+      | "platform_profile"
+      | "professional_linked",
     details: Record<string, unknown> = {},
   ) =>
     new AppError({
@@ -285,6 +292,17 @@ export const errors = {
       code: "TEAM_VERSION_CONFLICT",
       message: "The membership changed since it was read",
       details: { membership_id: membershipId, current_revision: currentRevision },
+    }),
+
+  /**
+   * An organization's access profile changed since the caller read it: the
+   * same code and shape as a membership's conflict, with the profile's id.
+   */
+  teamProfileVersionConflict: (profileId: string, currentRevision: number) =>
+    new AppError({
+      code: "TEAM_VERSION_CONFLICT",
+      message: "The access profile changed since it was read",
+      details: { profile_id: profileId, current_revision: currentRevision },
     }),
 
   faqInvalidState: (itemId: string, action: string, status: string) =>

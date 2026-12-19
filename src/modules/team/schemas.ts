@@ -17,7 +17,15 @@
  *    `adjustments` replaces the membership's whole set.
  *  - `teamBaseRevisionSchema`: the body of a disable or an enable.
  *  - `teamNoFieldSchema`: the body of a resend or a cancel: no field (`{}`
- *    or absent).
+ *    or absent); also of a profile's delete and of an unlink.
+ *  - `teamProfileCreateSchema`: an organization's access profile, `name`
+ *    (1 to 80 characters, trimmed), `role` and `modules` (the catalog's
+ *    modules, each with its hidden parts). The service checks it again with
+ *    `checkOrganizationProfile` (a module the role does not reach is a 400).
+ *  - `teamProfilePatchSchema`: a change of a profile, `base_revision` and at
+ *    least one of `name`, `role` and `modules` (the whole list).
+ *  - `teamProfessionalLinkSchema`: the link of a membership to a professional
+ *    of the organization, `professional_id`.
  *
  * Adjustments are checked by `validateAdjustments` (`access.ts`): an unknown
  * module or part, a repeated one, or one both added and removed is a 400.
@@ -36,11 +44,12 @@ import { z } from "zod";
 
 import { paginated } from "@/modules/staff-ops/schemas.js";
 import { errors } from "@/shared/errors.js";
-import { MODULE_NAMES } from "@/shared/module-catalog.js";
+import { MODULE_NAMES, profileModulesSchema } from "@/shared/module-catalog.js";
 import { ORGANIZATION_ROLES } from "@/shared/organization-roles.js";
 
 import { validateAdjustments, type AccessAdjustments, type EffectiveAccess } from "./access.js";
 import { inviteeEmailField, inviteeNameField } from "./invitation-schemas.js";
+import type { AccessProfileListRow } from "./profiles.repository.js";
 import type {
   TeamMemberDoor,
   TeamMemberInvitationRow,
@@ -103,6 +112,35 @@ export type TeamMemberPatchBody = z.output<typeof teamMemberPatchSchema>;
 export const teamBaseRevisionSchema = z.strictObject({ base_revision: baseRevisionField });
 
 export const teamNoFieldSchema = z.strictObject({});
+
+/** The longest name of an access profile. */
+export const TEAM_PROFILE_NAME_MAX = 80;
+
+const profileNameField = z.string().trim().min(1).max(TEAM_PROFILE_NAME_MAX);
+
+export const teamProfileCreateSchema = z.strictObject({
+  name: profileNameField,
+  role: z.enum(ORGANIZATION_ROLES),
+  modules: profileModulesSchema,
+});
+export type TeamProfileCreateBody = z.output<typeof teamProfileCreateSchema>;
+
+export const teamProfilePatchSchema = z
+  .strictObject({
+    base_revision: baseRevisionField,
+    name: profileNameField.optional(),
+    role: z.enum(ORGANIZATION_ROLES).optional(),
+    modules: profileModulesSchema.optional(),
+  })
+  .refine((v) => v.name !== undefined || v.role !== undefined || v.modules !== undefined, {
+    message: "Nothing to change: send name, role or modules",
+  });
+export type TeamProfilePatchBody = z.output<typeof teamProfilePatchSchema>;
+
+export const teamProfessionalLinkSchema = z.strictObject({
+  professional_id: z.string().uuid(),
+});
+export type TeamProfessionalLinkBody = z.output<typeof teamProfessionalLinkSchema>;
 
 // ----- Answers -----
 
@@ -191,6 +229,33 @@ export const TeamMeSchema = z.strictObject({
   access: TeamAccessSchema,
 });
 export type TeamMe = z.infer<typeof TeamMeSchema>;
+
+export const TeamProfileModuleSchema = z.strictObject({
+  module: z.enum(MODULE_NAMES),
+  /** The parts of the module hidden, by name. */
+  hidden: z.array(z.string()),
+});
+
+export const TeamProfileSchema = z.strictObject({
+  id: z.string(),
+  /** A platform profile's key; null for an organization's. */
+  key: z.string().nullable(),
+  name: z.string(),
+  role: z.enum(ORGANIZATION_ROLES),
+  modules: z.array(TeamProfileModuleSchema),
+  revision: z.number().int(),
+  /** How many memberships of the organization follow it, whatever their status. */
+  membership_count: z.number().int(),
+  /** Whether it is a platform profile (read only for an organization). */
+  platform: z.boolean(),
+});
+export type TeamProfile = z.infer<typeof TeamProfileSchema>;
+
+export const TeamProfileListSchema = z.strictObject({ profiles: z.array(TeamProfileSchema) });
+export type TeamProfileList = z.infer<typeof TeamProfileListSchema>;
+
+export const TeamProfileDeleteResultSchema = z.strictObject({ deleted: z.literal(true) });
+export type TeamProfileDeleteResult = z.infer<typeof TeamProfileDeleteResultSchema>;
 
 // ----- Builders -----
 
@@ -303,4 +368,29 @@ export function toTeamMe(view: TeamMeView): TeamMe {
     { member: memberFields(view.member), access: toTeamAccess(view.access) },
     "me",
   );
+}
+
+export function toTeamProfile(row: AccessProfileListRow): TeamProfile {
+  return parseOrFault(
+    TeamProfileSchema,
+    {
+      id: row.id,
+      key: row.key,
+      name: row.name,
+      role: row.role,
+      modules: row.modules.map((entry) => ({ module: entry.module, hidden: [...entry.hidden] })),
+      revision: row.revision,
+      membership_count: row.membership_count,
+      platform: row.organization_id === null,
+    },
+    "profile",
+  );
+}
+
+export function toTeamProfileList(rows: readonly AccessProfileListRow[]): TeamProfileList {
+  return { profiles: rows.map(toTeamProfile) };
+}
+
+export function toTeamProfileDeleteResult(): TeamProfileDeleteResult {
+  return { deleted: true };
 }

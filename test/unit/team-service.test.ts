@@ -17,7 +17,13 @@
  *  - an invitation, a resend and a cancel: the input handed to
  *    `invitations.ts` with a check of the rules run in its transaction, and
  *    the staff's reason;
- *  - `me`: the access crossed with what a partner asked.
+ *  - `me`: the access crossed with what a partner asked;
+ *  - the link to a professional: another organization's (404), one linked to
+ *    another membership (`professional_linked`), the relink (the previous
+ *    one unlinked in the same transaction), the unlink, nothing written when
+ *    nothing changes, `owner_only`, and the audit events with ids only;
+ *  - the staff's search: the person and its memberships with their access,
+ *    404 without the e-mail in it.
  *
  * The database handle, the repository, the invitations and the audit trail
  * are mocked.
@@ -38,6 +44,11 @@ const m = vi.hoisted(() => ({
   resolveProfile: vi.fn(),
   updateMember: vi.fn(),
   updateMemberStatus: vi.fn(),
+  lockProfessional: vi.fn(),
+  lockLinkedProfessional: vi.fn(),
+  setProfessionalMembership: vi.fn(),
+  findPersonForStaff: vi.fn(),
+  listPersonMemberships: vi.fn(),
   invite: vi.fn(),
   resend: vi.fn(),
   cancel: vi.fn(),
@@ -58,6 +69,11 @@ vi.mock("@/modules/team/members.repository.js", () => ({
   resolveProfile: m.resolveProfile,
   updateMember: m.updateMember,
   updateMemberStatus: m.updateMemberStatus,
+  lockProfessional: m.lockProfessional,
+  lockLinkedProfessional: m.lockLinkedProfessional,
+  setProfessionalMembership: m.setProfessionalMembership,
+  findPersonForStaff: m.findPersonForStaff,
+  listPersonMemberships: m.listPersonMemberships,
 }));
 vi.mock("@/modules/team/invitations.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -73,8 +89,11 @@ import {
   getMe,
   getMember,
   inviteMember,
+  linkProfessional,
   resendInvitation,
+  searchPerson,
   type TeamCaller,
+  unlinkProfessional,
   updateMember,
 } from "@/modules/team/service.js";
 
@@ -173,10 +192,11 @@ async function refusal(promise: Promise<unknown>): Promise<{
   throw new Error("expected a refusal");
 }
 
-/** Nothing was written: no change, no status, no audit event. */
+/** Nothing was written: no change, no status, no link, no audit event. */
 function expectNothingWritten(): void {
   expect(m.updateMember).not.toHaveBeenCalled();
   expect(m.updateMemberStatus).not.toHaveBeenCalled();
+  expect(m.setProfessionalMembership).not.toHaveBeenCalled();
   expect(m.writeAuditEvent).not.toHaveBeenCalled();
 }
 
@@ -240,7 +260,8 @@ describe("updateMember", () => {
   it("changes the profile by key: the role computed again, the revision bumped by the write, the audit event", async () => {
     m.lockMember.mockResolvedValue(locked());
     await updateMember(ORG, TARGET, { base_revision: 5, profile: "admin" }, asOwner);
-    expect(m.resolveProfile).toHaveBeenCalledWith("tx", ORG, "admin");
+    // The profile is held against a change until the commit.
+    expect(m.resolveProfile).toHaveBeenCalledWith("tx", ORG, "admin", "share");
     expect(m.updateMember).toHaveBeenCalledWith("tx", ORG, TARGET, {
       profileId: platform("admin").id,
       adjustments: {},
@@ -635,5 +656,189 @@ describe("getMe", () => {
       partnerRequest: { role: "operator", modules: ["faq"] },
     });
     expect(view.access).toEqual({ role: "operator", modules: [{ module: "faq", hidden: [] }] });
+  });
+});
+
+describe("linkProfessional", () => {
+  const PROFESSIONAL = "00000000-0000-7000-8000-0000000000c7";
+  const PREVIOUS = "00000000-0000-7000-8000-0000000000c8";
+
+  it("links a free professional: the membership, then the professional, locked; the audit event", async () => {
+    m.lockProfessional.mockResolvedValue({ id: PROFESSIONAL, membership_id: null });
+    m.lockLinkedProfessional.mockResolvedValue(null);
+    const view = await linkProfessional(ORG, TARGET, PROFESSIONAL, asAdmin);
+    expect(m.lockMember).toHaveBeenCalledWith("tx", ORG, TARGET);
+    expect(m.lockProfessional).toHaveBeenCalledWith("tx", ORG, PROFESSIONAL);
+    expect(m.lockMember.mock.invocationCallOrder[0]).toBeLessThan(
+      m.lockProfessional.mock.invocationCallOrder[0]!,
+    );
+    expect(m.setProfessionalMembership.mock.calls).toEqual([["tx", ORG, PROFESSIONAL, TARGET]]);
+    expect(m.writeAuditEvent).toHaveBeenCalledWith(
+      "tx",
+      {
+        organizationId: ORG,
+        entityType: "membership",
+        entityId: TARGET,
+        action: "team.professional_linked",
+        reason: null,
+        before: { professional_id: null },
+        after: { professional_id: PROFESSIONAL },
+      },
+      asAdmin.author,
+    );
+    // The link is the professional's row: the membership is not written.
+    expect(m.updateMember).not.toHaveBeenCalled();
+    expect(m.updateMemberStatus).not.toHaveBeenCalled();
+    expect(view.member.membership_id).toBe(TARGET);
+    expectNoPersonalData();
+  });
+
+  it("relinks: the previous professional is unlinked first, in the same transaction", async () => {
+    m.lockProfessional.mockResolvedValue({ id: PROFESSIONAL, membership_id: null });
+    m.lockLinkedProfessional.mockResolvedValue(PREVIOUS);
+    await linkProfessional(ORG, TARGET, PROFESSIONAL, asStaff("bevox_support"));
+    expect(m.setProfessionalMembership.mock.calls).toEqual([
+      ["tx", ORG, PREVIOUS, null],
+      ["tx", ORG, PROFESSIONAL, TARGET],
+    ]);
+    expect(m.writeAuditEvent.mock.calls[0]![1]).toMatchObject({
+      action: "team.professional_linked",
+      reason: "asked by the client",
+      before: { professional_id: PREVIOUS },
+      after: { professional_id: PROFESSIONAL },
+    });
+  });
+
+  it("another organization's or an unknown professional is 404, nothing written", async () => {
+    m.lockProfessional.mockResolvedValue(null);
+    const e = await refusal(linkProfessional(ORG, TARGET, PROFESSIONAL, asAdmin));
+    expect(e.code).toBe("NOT_FOUND");
+    expectNothingWritten();
+  });
+
+  it("professional_linked: linked to another membership; nothing written", async () => {
+    m.lockProfessional.mockResolvedValue({ id: PROFESSIONAL, membership_id: OTHER_OWNER });
+    const e = await refusal(linkProfessional(ORG, TARGET, PROFESSIONAL, asAdmin));
+    expect(e).toMatchObject({
+      code: "TEAM_INVALID_STATE",
+      details: { reason: "professional_linked", professional_id: PROFESSIONAL },
+    });
+    expectNothingWritten();
+  });
+
+  it("the professional already linked to this membership: nothing written", async () => {
+    m.lockProfessional.mockResolvedValue({ id: PROFESSIONAL, membership_id: TARGET });
+    await linkProfessional(ORG, TARGET, PROFESSIONAL, asAdmin);
+    expectNothingWritten();
+    expect(m.findMember).toHaveBeenCalledWith(ORG, TARGET);
+  });
+
+  it("owner_only on an owner's membership; forbidden for the observer; 404 for another's membership", async () => {
+    m.lockMember.mockResolvedValue(locked({ role: "owner" }));
+    let e = await refusal(linkProfessional(ORG, TARGET, PROFESSIONAL, asAdmin));
+    expect(e.details?.["reason"]).toBe("owner_only");
+    e = await refusal(linkProfessional(ORG, TARGET, PROFESSIONAL, asStaff("bevox_observer")));
+    expect(e.code).toBe("FORBIDDEN");
+    m.lockMember.mockResolvedValue(null);
+    e = await refusal(linkProfessional(ORG, TARGET, PROFESSIONAL, asOwner));
+    expect(e.code).toBe("NOT_FOUND");
+    expect(m.lockProfessional).not.toHaveBeenCalled();
+    expectNothingWritten();
+  });
+});
+
+describe("unlinkProfessional", () => {
+  const PROFESSIONAL = "00000000-0000-7000-8000-0000000000c7";
+
+  it("unlinks the linked professional, with the audit event", async () => {
+    m.lockLinkedProfessional.mockResolvedValue(PROFESSIONAL);
+    await unlinkProfessional(ORG, TARGET, asOwner);
+    expect(m.setProfessionalMembership.mock.calls).toEqual([["tx", ORG, PROFESSIONAL, null]]);
+    expect(m.writeAuditEvent).toHaveBeenCalledWith(
+      "tx",
+      {
+        organizationId: ORG,
+        entityType: "membership",
+        entityId: TARGET,
+        action: "team.professional_unlinked",
+        reason: null,
+        before: { professional_id: PROFESSIONAL },
+        after: { professional_id: null },
+      },
+      asOwner.author,
+    );
+  });
+
+  it("nothing linked: nothing written, the card answered", async () => {
+    m.lockLinkedProfessional.mockResolvedValue(null);
+    const view = await unlinkProfessional(ORG, TARGET, asAdmin);
+    expectNothingWritten();
+    expect(view.member.membership_id).toBe(TARGET);
+  });
+
+  it("owner_only on an owner's membership", async () => {
+    m.lockMember.mockResolvedValue(locked({ role: "owner" }));
+    const e = await refusal(unlinkProfessional(ORG, TARGET, asStaff("bevox_support")));
+    expect(e.details?.["reason"]).toBe("owner_only");
+    expect(m.lockLinkedProfessional).not.toHaveBeenCalled();
+  });
+});
+
+describe("searchPerson", () => {
+  const OTHER_ORG = "00000000-0000-7000-8000-0000000000c2";
+
+  it("the person and its memberships in every organization, each with its effective access", async () => {
+    m.findPersonForStaff.mockResolvedValue({
+      id: PERSON,
+      name: NAME,
+      email: EMAIL,
+      phone: PHONE,
+      login_linked: true,
+    });
+    m.listPersonMemberships.mockResolvedValue([
+      {
+        organization_id: ORG,
+        organization_name: "Example A",
+        membership_id: TARGET,
+        role: "operator",
+        status: "active",
+        business_function: "Desk",
+        adjustments: { hide: ["faq.audit"] },
+        profile: platform("reception"),
+      },
+      {
+        organization_id: OTHER_ORG,
+        organization_name: "Example B",
+        membership_id: ME,
+        role: "admin",
+        status: "invited",
+        business_function: null,
+        adjustments: {},
+        profile: platform("admin"),
+      },
+    ]);
+    const view = await searchPerson({ email: EMAIL });
+    expect(m.findPersonForStaff).toHaveBeenCalledWith({ email: EMAIL });
+    expect(m.listPersonMemberships).toHaveBeenCalledWith(PERSON);
+    expect(view.person.id).toBe(PERSON);
+    expect(view.memberships.map((x) => x.membership.organization_id)).toEqual([ORG, OTHER_ORG]);
+    expect(view.memberships[0]!.access.role).toBe("operator");
+    expect(view.memberships[0]!.access.modules.find((x) => x.module === "faq")!.hidden).toContain(
+      "faq.audit",
+    );
+    expect(view.memberships[1]!.access.modules.map((x) => x.module)).toEqual([
+      "diagnostic",
+      "faq",
+      "team",
+    ]);
+  });
+
+  it("by id too; 404 when nobody matches, without the e-mail", async () => {
+    m.findPersonForStaff.mockResolvedValue(null);
+    const e = await refusal(searchPerson({ email: EMAIL }));
+    expect(e.code).toBe("NOT_FOUND");
+    await refusal(searchPerson({ personId: PERSON }));
+    expect(m.findPersonForStaff).toHaveBeenLastCalledWith({ personId: PERSON });
+    expect(m.listPersonMemberships).not.toHaveBeenCalled();
   });
 });

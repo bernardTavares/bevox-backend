@@ -228,6 +228,23 @@ describe("invite", () => {
     });
   });
 
+  it("a profile of the organization is held (FOR SHARE) for a new membership, and its role is the one held", async () => {
+    repo.resolveInviteProfile.mockImplementation(async (_db, _org, key: string, lock?: string) =>
+      key === ORG_PROFILE
+        ? { id: ORG_PROFILE, role: lock === "share" ? "admin" : "operator" }
+        : null,
+    );
+    await invite(ORG, CLI, { name: NAME, email: EMAIL, profileKeyOrId: ORG_PROFILE }, deps());
+    expect(repo.resolveInviteProfile).toHaveBeenLastCalledWith("tx", ORG, ORG_PROFILE, "share");
+    expect(repo.insertInvitedMembership.mock.calls[0]![1]).toMatchObject({ role: "admin" });
+    expect(repo.writeAuditEvent.mock.calls[0]![1].after).toMatchObject({ role: "admin" });
+  });
+
+  it("a platform profile is not held: it never changes", async () => {
+    await invite(ORG, CLI, { name: NAME, email: EMAIL, profileKeyOrId: "admin" }, deps());
+    expect(repo.resolveInviteProfile).toHaveBeenCalledTimes(1);
+  });
+
   it("an unknown profile (another organization's, or no such key): not found, nothing written", async () => {
     const err = await refusal(
       invite(ORG, CLI, { name: NAME, email: EMAIL, profileKeyOrId: "chef" }, deps()),

@@ -12,9 +12,11 @@
  *    side (with the reason), and a `Team*` one without `Staff` on the
  *    organization side;
  *  - the organization routes list the login, the embed access token and the
- *    partner key, name their minimum role, and their writes carry the
- *    `Idempotency-Key` parameter; the staff routes list the staff token
- *    only, and no `Idempotency-Key`;
+ *    partner key, name their minimum role (and their part of the module, when
+ *    they have one), and their POST and PATCH writes carry the
+ *    `Idempotency-Key` parameter (the guard covers those two methods; a PUT
+ *    and a DELETE are idempotent by themselves); the staff routes list the
+ *    staff token only, and no `Idempotency-Key`;
  *  - the refusals of the writes, the list's filters, the contract's version
  *    1.25.0 and the legacy list of users, deprecated;
  *  - compile time: the zod wire formats of src/modules/team/schemas.ts and
@@ -36,6 +38,13 @@ import type {
   TeamAdjustmentsSchema,
   teamBaseRevisionSchema,
   TeamCancelResultSchema,
+  teamProfessionalLinkSchema,
+  teamProfileCreateSchema,
+  TeamProfileDeleteResultSchema,
+  TeamProfileListSchema,
+  TeamProfileModuleSchema,
+  teamProfilePatchSchema,
+  TeamProfileSchema,
   TeamMemberCardSchema,
   TeamMemberDoorsSchema,
   TeamMemberInvitationSchema,
@@ -104,9 +113,11 @@ function componentBlock(name: string): string {
   return yamlLines.slice(start, end).join("\n");
 }
 
-/** The success status of a route: 201 for an invitation, 200 otherwise. */
+/** The success status of a route: 201 for an invitation and a profile created, 200 otherwise. */
 const successOf = (route: TeamRoute) =>
-  route.method === "POST" && route.path === "/members" ? "201" : "200";
+  route.method === "POST" && (route.path === "/members" || route.path === "/profiles")
+    ? "201"
+    : "200";
 
 const sides = [
   { side: "organization", prefix: ORGANIZATION_PREFIX, routes: TEAM_ROUTES },
@@ -116,9 +127,9 @@ const sides = [
 const label = (r: TeamRoute) => `${r.method} ${r.path}`;
 
 describe("openapi contract — team routes", () => {
-  it("has the nine routes to check, eight of them for the staff", () => {
-    expect(TEAM_ROUTES).toHaveLength(9);
-    expect(TEAM_STAFF_MOUNTED).toHaveLength(8);
+  it("has the fifteen routes to check, fourteen of them for the staff", () => {
+    expect(TEAM_ROUTES).toHaveLength(15);
+    expect(TEAM_STAFF_MOUNTED).toHaveLength(14);
     expect(TEAM_ROUTES.filter((r) => r.organizationOnly).map(label)).toEqual(["GET /me"]);
   });
 
@@ -220,11 +231,42 @@ describe("openapi contract — team routes", () => {
     }
   });
 
-  it("puts the Idempotency-Key parameter on organization writes, and only there", () => {
+  it("puts the Idempotency-Key parameter on organization POST and PATCH writes, and only there", () => {
     for (const r of TEAM_ROUTES) {
       const operation = operationBlock(`${ORGANIZATION_PREFIX}${contractPath(r.path)}`, r.method);
       const has = (operation ?? "").includes('$ref: "#/components/parameters/IdempotencyKey"');
-      expect(has, label(r)).toBe(r.write);
+      expect(has, label(r)).toBe(r.write && (r.method === "POST" || r.method === "PATCH"));
+    }
+  });
+
+  it("names the part of the module of every route that has one, on both sides", () => {
+    for (const { prefix, routes } of sides) {
+      for (const r of routes) {
+        const operation = operationBlock(`${prefix}${contractPath(r.path)}`, r.method) ?? "";
+        if (r.part)
+          expect(operation, label(r)).toContain(`Part \`${r.part}\` of the \`team\` module`);
+        else expect(operation, label(r)).not.toContain("Part `team.");
+      }
+    }
+  });
+
+  it("names the refusals of the profiles and of the link", () => {
+    const op = (method: string, path: string) =>
+      [ORGANIZATION_PREFIX, STAFF_PREFIX].map(
+        (prefix) => answerBlock(operationBlock(`${prefix}${path}`, method) ?? "", "409") ?? "",
+      );
+    for (const conflict of op("POST", "/profiles")) expect(conflict).toContain("`name_taken`");
+    for (const conflict of op("PATCH", "/profiles/{profile_id}")) {
+      for (const reason of ["platform_profile", "name_taken", "owner_only", "last_owner"]) {
+        expect(conflict, reason).toContain(`\`${reason}\``);
+      }
+    }
+    for (const conflict of op("DELETE", "/profiles/{profile_id}")) {
+      expect(conflict).toContain("`profile_in_use`");
+      expect(conflict).toContain("`platform_profile`");
+    }
+    for (const conflict of op("PUT", "/members/{membership_id}/professional")) {
+      expect(conflict).toContain("`professional_linked`");
     }
   });
 
@@ -273,7 +315,7 @@ describe("openapi contract — team routes", () => {
     expect(error).toMatch(/^ {16}- TEAM_INVALID_STATE$/m);
     expect(error).toMatch(/^ {16}- TEAM_VERSION_CONFLICT$/m);
     const tag = yaml.slice(yaml.indexOf("  - name: team\n"), yaml.indexOf("components:\n"));
-    for (const reason of TEAM_REFUSAL_REASONS.filter((r) => r !== "profile_in_use")) {
+    for (const reason of TEAM_REFUSAL_REASONS) {
       expect(tag, reason).toContain(`\`${reason}\``);
     }
   });
@@ -304,6 +346,16 @@ describe("openapi contract — team routes", () => {
       "TeamStaffMemberPatch",
       "TeamStaffBaseRevision",
       "TeamStaffReasonRequest",
+      "TeamProfileModule",
+      "TeamProfile",
+      "TeamProfileList",
+      "TeamProfileDeleteResult",
+      "TeamProfileCreate",
+      "TeamProfilePatch",
+      "TeamProfessionalLink",
+      "TeamStaffProfileCreate",
+      "TeamStaffProfilePatch",
+      "TeamStaffProfessionalLink",
     ]) {
       expect(componentBlock(name), name).toContain("additionalProperties: false");
     }
@@ -347,6 +399,18 @@ type MeAnswer = Json<
 type InviteAnswer = Json<
   paths["/api/v1/organizations/{organization_id}/team/members"]["post"]["responses"]["201"]
 >;
+type ProfileListAnswer = Json<
+  paths["/api/v1/staff/organizations/{organization_id}/team/profiles"]["get"]["responses"]["200"]
+>;
+type ProfileCreateAnswer = Json<
+  paths["/api/v1/organizations/{organization_id}/team/profiles"]["post"]["responses"]["201"]
+>;
+type ProfileDeleteAnswer = Json<
+  paths["/api/v1/organizations/{organization_id}/team/profiles/{profile_id}"]["delete"]["responses"]["200"]
+>;
+type LinkAnswer = Json<
+  paths["/api/v1/organizations/{organization_id}/team/members/{membership_id}/professional"]["put"]["responses"]["200"]
+>;
 type CancelAnswer = Json<
   paths["/api/v1/staff/organizations/{organization_id}/team/members/{membership_id}/cancel"]["post"]["responses"]["200"]
 >;
@@ -369,6 +433,14 @@ export type TeamContractAssertions = [
   Expect<Same<MeAnswer, Api["TeamMe"]>>,
   Expect<Same<InviteAnswer, Api["TeamMemberCard"]>>,
   Expect<Same<CancelAnswer, Api["TeamCancelResult"]>>,
+  Expect<Same<Api["TeamProfileModule"], z.infer<typeof TeamProfileModuleSchema>>>,
+  Expect<Same<Api["TeamProfile"], z.infer<typeof TeamProfileSchema>>>,
+  Expect<Same<Api["TeamProfileList"], z.infer<typeof TeamProfileListSchema>>>,
+  Expect<Same<Api["TeamProfileDeleteResult"], z.infer<typeof TeamProfileDeleteResultSchema>>>,
+  Expect<Same<ProfileListAnswer, Api["TeamProfileList"]>>,
+  Expect<Same<ProfileCreateAnswer, Api["TeamProfile"]>>,
+  Expect<Same<ProfileDeleteAnswer, Api["TeamProfileDeleteResult"]>>,
+  Expect<Same<LinkAnswer, Api["TeamMemberCard"]>>,
   // Bodies, the organization's and the staff's.
   Expect<Same<Api["TeamMemberInvite"], z.input<typeof teamMemberInviteSchema>>>,
   Expect<Same<Api["TeamMemberPatch"], z.input<typeof teamMemberPatchSchema>>>,
@@ -378,6 +450,14 @@ export type TeamContractAssertions = [
   Expect<Same<Api["TeamStaffMemberPatch"], WithReason<z.input<typeof teamMemberPatchSchema>>>>,
   Expect<Same<Api["TeamStaffBaseRevision"], WithReason<z.input<typeof teamBaseRevisionSchema>>>>,
   Expect<Same<Api["TeamStaffReasonRequest"], z.input<typeof staffReasonSchema>>>,
+  Expect<Same<Api["TeamProfileCreate"], z.input<typeof teamProfileCreateSchema>>>,
+  Expect<Same<Api["TeamProfilePatch"], z.input<typeof teamProfilePatchSchema>>>,
+  Expect<Same<Api["TeamProfessionalLink"], z.input<typeof teamProfessionalLinkSchema>>>,
+  Expect<Same<Api["TeamStaffProfileCreate"], WithReason<z.input<typeof teamProfileCreateSchema>>>>,
+  Expect<Same<Api["TeamStaffProfilePatch"], WithReason<z.input<typeof teamProfilePatchSchema>>>>,
+  Expect<
+    Same<Api["TeamStaffProfessionalLink"], WithReason<z.input<typeof teamProfessionalLinkSchema>>>
+  >,
   // The list's filters, on both sides.
   Expect<Same<ListQuery, StaffListQuery>>,
   Expect<Same<keyof ListQuery, keyof ZodListQuery>>,

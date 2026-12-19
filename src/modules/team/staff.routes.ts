@@ -4,10 +4,10 @@
  * `/api/v1/staff/organizations/:organization_id/team`, as the FAQ's staff
  * mount. Staff never comes through the organization's routes.
  *
- *  - Roles: the two reads (the list and a member's card), the three staff
- *    roles: they are the organization's team, not its content, and the
- *    observer reads them (`staffObserverReads`). Writes, `bevox_admin` and
- *    `bevox_support` (`bevox_observer` gets 403).
+ *  - Roles: the three reads (the list, a member's card and the profiles),
+ *    the three staff roles: they are the organization's team, not its
+ *    content, and the observer reads them (`staffObserverReads`). Writes,
+ *    `bevox_admin` and `bevox_support` (`bevox_observer` gets 403).
  *  - The rules of the team judge the staff role too (`team-policy.ts`): only
  *    `bevox_admin` touches an owner; `bevox_support` gets 409
  *    `TEAM_INVALID_STATE` `owner_only` there.
@@ -15,8 +15,8 @@
  *    otherwise, the same for a value that is not a UUID. A write to a
  *    `disabled` organization is 403 `ORGANIZATION_DISABLED`; reads work on
  *    it. These routes do not go through `requireOrganizationScope()`.
- *  - A write's body is a JSON object with `reason` (missing or invalid:
- *    400). The reason is taken out, and the rest is the route's body, so the
+ *  - A write's body, a `DELETE`'s too, is a JSON object with `reason`
+ *    (missing or invalid: 400). The reason is taken out, and the rest is the route's body, so the
  *    route's strict schema never sees it. It is recorded with the audit
  *    event, whose action is prefixed `staff.`, with the staff account.
  *  - No `Idempotency-Key`: staff routes have no idempotency guard.
