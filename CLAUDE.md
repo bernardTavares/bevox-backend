@@ -369,7 +369,8 @@ plataforma. O escopo continua sendo a organização (regra
   o módulo). O token e a resposta da troca (`EmbedAccess`, com
   `person.role` efetivo, `modules` e `hidden`) levam esse acesso efetivo,
   de modo que o parceiro só consegue pedir menos do que está guardado.
-  As rotas com `requireOrganizationRole()` (hoje, as da FAQ, seção 15)
+  As rotas com `requireOrganizationRole()` (hoje, as da FAQ e as do
+  time, seções 15 e 16)
   cruzam de novo a cada pedido, numa leitura do banco: módulo que a
   pessoa não tem mais é 403 com `details.module`, mesmo que o token o
   traga. Por isso **baixar** o acesso de alguém vale no pedido seguinte,
@@ -1037,11 +1038,17 @@ O time de uma organização são as pessoas que trabalham nela, cada uma com
 o que pode ver. Três tabelas em `db/schema/team.ts` (migrations
 `0036_team_people_memberships.sql` a `0039_team_drop_users.sql`) tomaram
 o lugar de `users`, que não existe mais; a quarta, `membership_invitations`
-(`0040_team_invitations.sql`), guarda os convites. Código em
+(`0040_team_invitations.sql`), guarda os convites. `0041_team_membership_revision.sql`
+dá a revisão ao vínculo e o índice único de `professionals.membership_id`;
+`0042_team_module_in_profiles.sql` (de dados, escrita à mão) dá o módulo
+`team` aos perfis da plataforma Dono e Admin. Código em
 `src/modules/team/` (`repository.ts`, `access.ts`, `platform-profiles.ts`,
 `clerk-sync.ts`, `clerk-client.ts`, `invitations.ts`,
-`invitations.repository.ts`, `login-link.ts`, `cli.ts`) e em
-`src/shared/module-catalog.ts`.
+`invitations.repository.ts`, `login-link.ts`, `cli.ts`; a API do time em
+`team-policy.ts`, `route-table.ts`, `routes.ts`, `staff.routes.ts`,
+`service.ts`, `members.repository.ts`, `profiles.ts`,
+`profiles.repository.ts`, `schemas.ts`, `people.staff.routes.ts` e
+`people.staff.schemas.ts`) e em `src/shared/module-catalog.ts`.
 
 - **Pessoa** (`people`): um ser humano na plataforma, seja qual for a
   organização. Nome (1 a 200 caracteres), e-mail e telefone opcionais e o
@@ -1055,7 +1062,10 @@ o lugar de `users`, que não existe mais; a quarta, `membership_invitations`
   escrita), a função no negócio (`business_function`, texto livre, 1 a 80
   caracteres) e o estado: `invited`, `active` ou `disabled`, com quem
   mudou por último e quando (`status_changed_*`, com a convenção de autor
-  da FAQ: `user`, `partner`, `partner_person`, `staff`, `system`). O id
+  da FAQ: `user`, `partner`, `partner_person`, `staff`, `system`), e a
+  revisão (`revision`, começa em 1 e nunca fica abaixo de 1; ver "A API do
+  time" abaixo). Um vínculo liga no máximo um profissional da agenda (o
+  índice único parcial de `professionals.membership_id`). O id
   nunca é gerado pela tabela. A organização leva os vínculos junto quando
   sai; pessoa ou perfil com vínculo não podem ser apagados.
 - **Perfil de acesso** (`access_profiles`): um papel, os módulos que a
@@ -1069,22 +1079,29 @@ o lugar de `users`, que não existe mais; a quarta, `membership_invitations`
 
   | Chave | Nome | Papel | Módulos |
   |---|---|---|---|
-  | `owner` | Dono | `owner` | `diagnostic`, `faq` |
-  | `admin` | Admin | `admin` | `diagnostic`, `faq` |
+  | `owner` | Dono | `owner` | `diagnostic`, `faq`, `team` |
+  | `admin` | Admin | `admin` | `diagnostic`, `faq`, `team` |
   | `reception` | Recepção | `operator` | `diagnostic`, `faq` sem `faq.import`, `faq.evaluation`, `faq.audit`, `faq.audit.chat` e `faq.starter` |
   | `professional` | Profissional | `professional_viewer` | `diagnostic` |
 
   O perfil da plataforma de cada papel está em
   `PLATFORM_PROFILE_KEY_BY_ROLE` (`operator` segue `reception`,
   `professional_viewer` segue `professional`). Nunca inventar outro id
-  para um perfil da plataforma.
+  para um perfil da plataforma. O módulo `team` entrou nos perfis Dono e
+  Admin pela migration `0042`, de dados: acrescenta o módulo no fim da
+  lista, sem nada escondido, só onde ainda falta, e sobe a revisão dos dois
+  perfis; rodar de novo não muda nada. Os vínculos não precisam de nada: um
+  módulo nunca muda um papel guardado. Recepção e Profissional não o têm.
 - **O catálogo de módulos** (`MODULE_CATALOG`): os módulos do console, as
   partes de cada um que podem ser escondidas e o menor papel que vê cada
   um. Hoje `diagnostic` (`diagnostic.details`, `diagnostic.notify`; a
-  partir de `professional_viewer`) e `faq` (`faq.keywords`, `faq.import`,
+  partir de `professional_viewer`), `faq` (`faq.keywords`, `faq.import`,
   `faq.suggest`, `faq.validate`, `faq.evaluation`, `faq.audit`,
-  `faq.audit.chat`, `faq.starter`; a partir de `operator`). Espelha as
-  definições do console à mão: módulo ou parte nova entra dos dois lados.
+  `faq.audit.chat`, `faq.starter`; a partir de `operator`) e `team` (o
+  time: `team.profiles`, os perfis de acesso, e `team.agenda`, a ligação
+  com a agenda; a partir de `admin`). Espelha as
+  definições do console à mão: módulo ou parte nova entra dos dois lados
+  (`team` entrou aqui primeiro; o console o ganha depois).
   `profileModulesSchema` confere os módulos de um perfil contra o
   catálogo; uma parte tem nome exato (`faq.audit.chat` é uma parte, não
   filha de `faq.audit`).
@@ -1248,12 +1265,141 @@ o lugar de `users`, que não existe mais; a quarta, `membership_invitations`
   confere o vínculo `active` da pessoa em toda rota, e o guarda de papel
   reusa essa leitura: uma leitura do banco por pedido da pessoa de um
   parceiro.
-- **O que ainda não existe:** a API do time (ler e mudar pessoas,
-  vínculos, convites, perfis e ajustes por rota; plano 3) e a tela do
-  time no console (plano 4). Até lá, convidar, reenviar e cancelar são
-  pela linha de comando (ou pelo dono na criação), e o perfil, os ajustes
-  e o estado de um vínculo só mudam direto no banco.
+- **O que ainda não existe:** a tela do time no console (plano 4). A API
+  do time existe (abaixo); a linha de comando continua para convidar,
+  reenviar e cancelar.
 - **Dados pessoais:** nome, e-mail e telefone ficam em `people` (e, para a
   pessoa de um parceiro, também em `partner_people`), sem política de
   retenção. Nenhuma função do repositório do time loga, e nenhum erro
   dele leva nome, e-mail ou telefone.
+
+### A API do time (rotas, regras, perfis e a busca do staff)
+
+As pessoas de uma organização são lidas e mudadas por rota. As regras
+moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
+`profiles.ts`) as aplica numa transação, com o vínculo travado.
+
+- **Rotas:** declaradas uma vez em `route-table.ts` (`TEAM_ROUTES`) e
+  montadas duas vezes, como as da FAQ: por `routes.ts`, em
+  `/api/v1/organizations/:organization_id/team` (o login, a pessoa de um
+  parceiro e a chave do parceiro), e por `staff.routes.ts`, em
+  `/api/v1/staff/organizations/:organization_id/team` (o staff). Rota nova
+  entra na tabela, nunca num montador só. Tabela e guardas na regra
+  `backend-routes`.
+
+  | Rota (depois de `/team`) | Mínimo | Parte |
+  |---|---|---|
+  | `GET /members`, `GET /members/:membership_id` | `admin` | |
+  | `POST /members` (201), `…/resend`, `…/cancel` | `admin` | |
+  | `PATCH /members/:membership_id`, `…/disable`, `…/enable` | `admin` | |
+  | `GET /me` | `professional_viewer` (sem módulo) | |
+  | `GET /profiles`, `POST /profiles` (201), `PATCH` e `DELETE /profiles/:profile_id` | `admin` | `team.profiles` |
+  | `PUT` e `DELETE /members/:membership_id/professional` | `admin` | `team.agenda` |
+
+  Toda rota, menos `me`, é do módulo `team`: a pessoa de um parceiro só a
+  alcança quando recebeu o módulo. A parte é só uma marca: quem esconde a
+  parte é o console; o guarda confere o módulo e o papel.
+- **`me`:** todo membro lê o próprio vínculo e o acesso efetivo dele,
+  seja o que for que recebeu (o guarda de papel recebe `module: null` e
+  confere só o papel). Para a pessoa de um parceiro, o acesso é o
+  guardado cruzado com o que o parceiro pediu, o mesmo pelo qual o guarda
+  a julga. A chave do parceiro não tem vínculo: 403. Não é montada para o
+  staff.
+- **Quem muda quem** (`mayChangeMember`), nesta ordem:
+  1. quem não gere o time (membro abaixo de `admin`, staff
+     `bevox_observer`) recebe 403 `FORBIDDEN`;
+  2. **só um dono mexe num dono:** toda mudança num vínculo de papel
+     `owner` (mudar, desligar, ligar, convidar, cancelar, reenviar) e
+     toda mudança para o papel `owner` pedem um membro `owner`, a chave
+     do parceiro, o sistema ou o staff `bevox_admin`; um membro `admin` e
+     o staff `bevox_support` recebem `owner_only`;
+  3. um `admin` gere o resto;
+  4. **ninguém se desliga:** desligar o próprio vínculo é `self`.
+- **O último dono** (`wouldLeaveNoOwner`): desligar, cancelar e a mudança
+  que tira o papel `owner` do último dono ativo é `last_owner`. Os donos
+  ativos são contados sob **a trava do time**, uma trava consultiva da
+  organização (`pg_advisory_xact_lock` de `team_owners|<id>`,
+  `lockActiveOwners`), tomada depois da trava da linha do vínculo, para
+  duas mudanças ao mesmo tempo não deixarem a organização sem dono.
+- **Revisão** (`memberships.revision`): sobe um a cada escrita no vínculo
+  (perfil, ajustes, função, estado) e a cada recálculo por um perfil.
+  Toda mudança de estado sobe a revisão, por qualquer porta: o convite
+  aceito pelo login, pelo webhook ou pela porta do parceiro, e o
+  `user.deleted`. Toda escrita num vínculo pela rota leva `base_revision`;
+  se não for a atual, 409 `TEAM_VERSION_CONFLICT` com `current_revision`
+  (o formato do conflito da FAQ, com um código do time). Ligar a agenda
+  não mexe na revisão: a ligação é a linha do profissional.
+- **Mudar um vínculo** (`PATCH`): `profile` (chave da plataforma ou id de
+  um perfil da organização), `adjustments` (o conjunto inteiro) e
+  `business_function` (`null` apaga); o papel efetivo é calculado de novo.
+  O perfil lido fica travado contra mudança até o commit. **Desligar e
+  ligar** pedem só `base_revision`; vínculo `invited` é `not_invited` (um
+  convite se cancela). A mudança que não muda nada não grava nada: nem
+  revisão, nem evento.
+- **Convidar** pela rota é o convite de sempre (seção acima), com
+  `adjustments` opcionais e as regras conferidas na transação; reenviar e
+  cancelar levam o motivo do staff.
+- **Perfis de acesso da organização** (`profiles.ts`, parte
+  `team.profiles`): a lista traz os perfis da plataforma primeiro, na
+  ordem fixa, e os da organização por nome, cada um com a revisão,
+  `platform` e `membership_count` (quantos vínculos da organização o
+  seguem, em qualquer estado). Criar e mudar passam por
+  `checkOrganizationProfile` (nome de 1 a 80 caracteres, um papel, módulos
+  e partes do catálogo, cada módulo alcançado pelo papel; 400
+  `INVALID_INPUT` com os problemas). Nome que outro perfil da organização
+  tem, sem diferença de maiúsculas, é `name_taken`; perfil da plataforma
+  não muda nem é apagado pela organização (`platform_profile`); perfil de
+  outra organização ou desconhecido, 404. A mudança leva `base_revision`
+  (409 `TEAM_VERSION_CONFLICT` com `current_revision` e `profile_id`).
+  **Recálculo:** quando o papel ou os módulos mudam, na mesma transação, o
+  papel efetivo de todo vínculo da organização que segue o perfil é
+  calculado de novo com os ajustes dele, e a revisão de cada um sobe;
+  renomear não toca vínculo. Tirar o papel `owner` do último dono ativo é
+  `last_owner`, contado sob a trava do time. Perfil que toca um dono (o
+  papel é ou vira `owner`, ou um vínculo `owner` o segue) pede quem mexe
+  em dono (`owner_only`). Ordem das travas: os vínculos que seguem o
+  perfil (por id), o perfil, depois a trava do time; mudar um vínculo e
+  convidar seguram o perfil lido até o commit. **Apagar** só o perfil que
+  nenhum vínculo segue (`profile_in_use`).
+- **Ligação com a agenda** (parte `team.agenda`): `PUT …/professional`
+  com `professional_id` liga o vínculo a um profissional da organização,
+  e o profissional anterior do vínculo é desligado na mesma transação;
+  `DELETE` desliga. Profissional de outra organização ou desconhecido:
+  404; ligado a outro vínculo: `professional_linked`. Ligar o que já está
+  ligado, ou desligar sem ligação, não grava nada. Só um dono muda a
+  ligação de um dono. Travas: o vínculo, o profissional, depois o
+  anterior.
+- **Recusas:** 409 `TEAM_INVALID_STATE` com `details.reason`
+  (`TEAM_REFUSAL_REASONS`: `last_owner`, `owner_only`, `self`,
+  `already_member`, `not_invited`, `profile_in_use`, `in_use`,
+  `name_taken`, `platform_profile`, `professional_linked`; e `no_email`
+  no reenvio), 403 `FORBIDDEN` para quem não gere o time, 409
+  `TEAM_VERSION_CONFLICT`, 404 para vínculo, perfil ou profissional que
+  não é da organização. `details` leva só ids.
+- **A busca do staff por uma pessoa** (`GET /api/v1/staff/people`,
+  `people.staff.routes.ts`, rota da plataforma, fora dos dois montadores):
+  pelo e-mail exato (sem diferença de maiúsculas) ou pelo id
+  (`person_id`), exatamente um dos dois; responde a pessoa e os vínculos
+  dela em todas as organizações, cada um com o acesso efetivo. Aberta aos
+  três papéis de staff. **Nunca** busca por parte do e-mail nem pelo nome
+  (sem pessoa, 404), nunca grava nada (nem evento de auditoria) e nunca
+  leva o e-mail buscado a uma linha de log: a rota serializa o pedido sem
+  a consulta, e o 404 não o leva.
+- **Auditoria** (`writeAuditEvent`, `entity_type` `membership`):
+  `team.member_updated` (antes e depois: perfil, ajustes, papel e
+  função), `team.member_disabled` e `team.member_enabled` (o estado),
+  `team.professional_linked` e `team.professional_unlinked` (o id do
+  profissional); `entity_type` `access_profile`: `team.profile_created`,
+  `team.profile_updated` (nome, papel e módulos do perfil, antes e
+  depois, e `memberships_recomputed`) e `team.profile_deleted`. Mais os
+  dos convites. Só ids, os campos do acesso e do perfil e contagens:
+  nunca nome, e-mail ou telefone de uma pessoa. O staff grava com
+  `staff.` na frente da ação, o id do staff e o motivo.
+- **Respostas:** a lista, o cartão e a busca do staff levam nome, e-mail e
+  telefone: são os dados do time, lidos por quem o gere. Nada além delas
+  (log, erro, evento) os leva.
+- **Contrato:** OpenAPI 1.25.0, componentes `Team*` (e `TeamStaff*`, com
+  `reason`) e `StaffPerson*`, nos dois prefixos.
+  `test/unit/openapi-team-contract.test.ts` lê `TEAM_ROUTES`. `GET
+  …/users` está marcada como obsoleta (`deprecated`): use
+  `GET …/team/members`; ela responde como sempre.
