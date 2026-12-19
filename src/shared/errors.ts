@@ -34,6 +34,7 @@ export const ERROR_CODES = [
   "FAQ_EVALUATION_QUESTION_LIMIT",
   "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
   "TEAM_INVALID_STATE",
+  "TEAM_VERSION_CONFLICT",
   "INTERNAL",
 ] as const;
 
@@ -67,6 +68,7 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   FAQ_EVALUATION_QUESTION_LIMIT: 409,
   FAQ_EVALUATION_CONFIRMATION_REQUIRED: 409,
   TEAM_INVALID_STATE: 409,
+  TEAM_VERSION_CONFLICT: 409,
   INTERNAL: 500,
 };
 
@@ -247,17 +249,60 @@ export const errors = {
    * (an invitation for a person who is already active or disabled there),
    * `not_invited` (a resend or a cancel of a membership that is not
    * `invited`), `no_email` (a resend for a person without an e-mail),
-   * `in_use` (a cancel of a membership a partner's person points at). Ids
-   * only in the details: never a name or an e-mail.
+   * `in_use` (a cancel of a membership a partner's person points at), and
+   * the rules of the team (`src/modules/team/team-policy.ts`): `last_owner`
+   * (the change would leave the organization without an active owner),
+   * `owner_only` (only an owner touches an owner), `self` (nobody disables
+   * themselves), `profile_in_use` (a profile some membership follows),
+   * `name_taken` (another profile of the organization has the name, ignoring
+   * case), `platform_profile` (a platform profile is not changed nor deleted
+   * by an organization) and `professional_linked` (the professional is linked
+   * to another membership). Ids only in the details: never a name or an
+   * e-mail.
    */
   teamInvalidState: (
-    reason: "already_member" | "not_invited" | "no_email" | "in_use",
+    reason:
+      | "already_member"
+      | "not_invited"
+      | "no_email"
+      | "in_use"
+      | "last_owner"
+      | "owner_only"
+      | "self"
+      | "profile_in_use"
+      | "name_taken"
+      | "platform_profile"
+      | "professional_linked",
     details: Record<string, unknown> = {},
   ) =>
     new AppError({
       code: "TEAM_INVALID_STATE",
       message: `The membership's state does not allow this (${reason})`,
       details: { reason, ...details },
+    }),
+
+  /**
+   * The membership changed since the caller read it: read it again. The
+   * shape of the FAQ's version conflict (`details.current_revision`), under a
+   * code of the team: `FAQ_VERSION_CONFLICT` names the FAQ, and a client
+   * that branches on the code would read a team conflict as a FAQ one.
+   */
+  teamVersionConflict: (membershipId: string, currentRevision: number) =>
+    new AppError({
+      code: "TEAM_VERSION_CONFLICT",
+      message: "The membership changed since it was read",
+      details: { membership_id: membershipId, current_revision: currentRevision },
+    }),
+
+  /**
+   * An organization's access profile changed since the caller read it: the
+   * same code and shape as a membership's conflict, with the profile's id.
+   */
+  teamProfileVersionConflict: (profileId: string, currentRevision: number) =>
+    new AppError({
+      code: "TEAM_VERSION_CONFLICT",
+      message: "The access profile changed since it was read",
+      details: { profile_id: profileId, current_revision: currentRevision },
     }),
 
   faqInvalidState: (itemId: string, action: string, status: string) =>

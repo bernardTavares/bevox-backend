@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.24.0
+  version: 1.25.0
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -145,6 +145,50 @@ tags:
       (`FaqAiRequest`, kind `generate_questions`), read like the other two,
       whose `result` says how many questions entered the set.
 
+  - name: team
+    description: |
+      An organization's team: the people who work in it, each with a
+      membership (an access profile, its own adjustments over it, the
+      effective role, a business function and a status: `invited`,
+      `active` or `disabled`). The same routes are open to the organization
+      (`/api/v1/organizations/{organization_id}/team`: a Bevox login, a
+      partner's person, a partner key) and, all but `me`, to the staff
+      (`/api/v1/staff/organizations/{organization_id}/team`). Every write to
+      an existing membership but a resend, a cancel and the link to a
+      professional carries the membership's `revision` as `base_revision`,
+      and a change of an access profile the profile's. Every change of a
+      membership's status (a disable, an enable, an invitation accepted
+      through any door, a login deleted at the identity provider) and every
+      recompute of its role bumps its `revision`.
+
+      The access profiles (part `team.profiles` of the `team` module): the
+      platform's, read only, and the organization's own, which an admin
+      creates, changes and deletes. Changing a profile's role or modules
+      recomputes, in the same transaction, the effective role of every
+      membership that follows it. The link to the calendar (part
+      `team.agenda`): a membership is linked to at most one professional of
+      its organization, and a professional to at most one membership. The
+      staff finds a person by exact e-mail or id, with its memberships in
+      every organization, at `GET /api/v1/staff/people`.
+
+      The rules of the team: only an owner (or the partner key, or staff
+      bevox_admin) touches an owner or gives the role `owner`; an admin
+      manages the rest; nobody disables themselves; the organization always
+      keeps an active owner. A refusal is 409 `TEAM_INVALID_STATE` with
+      `details.reason` (`owner_only`, `self`, `last_owner`, `not_invited`,
+      `already_member`, `in_use`, `no_email`, `profile_in_use`, `name_taken`,
+      `platform_profile`, `professional_linked`); a stale `base_revision` is
+      409 `TEAM_VERSION_CONFLICT` with `details.current_revision`.
+
+      The answers carry the people's names, e-mails and phones: they are the
+      team's data, read by whoever manages it. No error and no audit event
+      carries them; the audit events (`team.member_invited`,
+      `team.invitation_resent`, `team.invitation_cancelled`,
+      `team.member_updated`, `team.member_disabled`, `team.member_enabled`,
+      `team.professional_linked`, `team.professional_unlinked`, and
+      `team.profile_created`, `team.profile_updated`, `team.profile_deleted`
+      with the profile's own fields) hold ids, the values of the access and
+      counts only.
 components:
   securitySchemes:
     clerkBearer:
@@ -276,6 +320,22 @@ components:
       schema:
         type: string
         format: uuid
+    TeamMembershipId:
+      name: membership_id
+      in: path
+      required: true
+      description: The id of a membership of the organization (UUID).
+      schema:
+        type: string
+        format: uuid
+    TeamProfileId:
+      name: profile_id
+      in: path
+      required: true
+      description: The id of an access profile (UUID).
+      schema:
+        type: string
+        format: uuid
   schemas:
     Error:
       type: object
@@ -304,6 +364,7 @@ components:
                 - FAQ_EVALUATION_QUESTION_LIMIT
                 - FAQ_EVALUATION_CONFIRMATION_REQUIRED
                 - TEAM_INVALID_STATE
+                - TEAM_VERSION_CONFLICT
             message:
               type: string
             details:
@@ -1217,6 +1278,49 @@ components:
           minLength: 1
           maxLength: 500
           description: Why. Trimmed; blank is refused. Recorded with the change.
+    StaffPersonMembership:
+      type: object
+      description: |
+        A membership of the person, in one organization: the organization's id and name, the
+        membership's id, effective role, status, profile and business function, and its
+        effective access.
+      required: [organization_id, organization_name, membership_id, role, status, profile, business_function, access]
+      additionalProperties: false
+      properties:
+        organization_id: { type: string, format: uuid }
+        organization_name: { type: string }
+        membership_id: { type: string, format: uuid }
+        role:
+          type: string
+          description: The effective role.
+          enum: [owner, admin, operator, professional_viewer]
+        status:
+          type: string
+          enum: [invited, active, disabled]
+        profile:
+          $ref: "#/components/schemas/TeamProfileRef"
+        business_function: { type: [string, "null"] }
+        access:
+          $ref: "#/components/schemas/TeamAccess"
+    StaffPerson:
+      type: object
+      description: |
+        A person of the platform as the staff's search finds it, and its memberships in every
+        organization, by the organization's name.
+      required: [id, name, email, phone, login_linked, memberships]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: [string, "null"] }
+        phone: { type: [string, "null"] }
+        login_linked:
+          type: boolean
+          description: Whether the person has a login.
+        memberships:
+          type: array
+          items:
+            $ref: "#/components/schemas/StaffPersonMembership"
     StaffFaqStarterSetItem:
       type: object
       description: One question of a starter set, as an organization would copy it.
@@ -4631,6 +4735,525 @@ components:
           minLength: 1
           maxLength: 500
           description: Why. Trimmed; blank is refused. Recorded with the change.
+    TeamProfileRef:
+      type: object
+      description: The access profile a membership follows. `key` is a platform profile's; null for an organization's.
+      required: [id, key, name]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        key: { type: [string, "null"] }
+        name: { type: string }
+    TeamMember:
+      type: object
+      description: |
+        A membership of the organization: its person, its effective role, the
+        profile it follows, its business function and status, its `revision`
+        (a write sends it back as `base_revision`), whether the person has a
+        login, and the status of its latest invitation.
+      required: [id, person_id, name, email, role, profile, business_function, status, revision, login_linked, invitation_status, created_at]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid, description: The membership's id. }
+        person_id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: [string, "null"] }
+        role:
+          type: string
+          description: The effective role.
+          enum: [owner, admin, operator, professional_viewer]
+        profile:
+          $ref: "#/components/schemas/TeamProfileRef"
+        business_function: { type: [string, "null"] }
+        status:
+          type: string
+          enum: [invited, active, disabled]
+        revision: { type: integer }
+        login_linked:
+          type: boolean
+          description: Whether the person has a login.
+        invitation_status:
+          type: [string, "null"]
+          description: The status of the latest invitation; null when none was ever sent.
+          enum: [sent, not_sent, revoked, accepted, failed, null]
+        created_at: { type: string, format: date-time }
+    TeamMemberPage:
+      type: object
+      required: [data, pagination]
+      additionalProperties: false
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamMember"
+        pagination:
+          type: object
+          required: [page, per_page, total, total_pages]
+          additionalProperties: false
+          properties:
+            page: { type: integer, minimum: 1 }
+            per_page: { type: integer, minimum: 1, maximum: 100 }
+            total: { type: integer, minimum: 0 }
+            total_pages: { type: integer, minimum: 1 }
+    TeamAdjustments:
+      type: object
+      description: |
+        A membership's own adjustments over its profile: `role` replaces the
+        profile's role, `remove_modules` takes modules out, `add_modules` puts
+        modules in with nothing hidden, `hide` hides parts and `show` shows
+        them again. No module or part twice; none both added and removed, or
+        both hidden and shown. A part is named with its module's prefix.
+      additionalProperties: false
+      properties:
+        role:
+          type: string
+          enum: [owner, admin, operator, professional_viewer]
+        add_modules:
+          type: array
+          items:
+            type: string
+            enum: [diagnostic, faq, team]
+        remove_modules:
+          type: array
+          items:
+            type: string
+            enum: [diagnostic, faq, team]
+        hide:
+          type: array
+          description: Parts to hide, by name (`faq.import`).
+          items: { type: string }
+        show:
+          type: array
+          description: Parts to show again, by name.
+          items: { type: string }
+    TeamAccess:
+      type: object
+      description: |
+        An effective access: the profile, then the adjustments, then each
+        module kept only when the role reaches its minimum. `modules` by
+        name; `hidden`, the parts of those modules hidden, by name.
+      required: [role, modules, hidden]
+      additionalProperties: false
+      properties:
+        role:
+          type: string
+          enum: [owner, admin, operator, professional_viewer]
+        modules:
+          type: array
+          items: { type: string }
+        hidden:
+          type: array
+          items: { type: string }
+    TeamMemberDoors:
+      type: object
+      description: |
+        How the person comes in: with a login (`login`), and through each
+        partner that presents it (the partner's public id and the partner's
+        own id of the person).
+      required: [login, partners]
+      additionalProperties: false
+      properties:
+        login: { type: boolean }
+        partners:
+          type: array
+          items:
+            type: object
+            required: [partner_public_id, external_id]
+            additionalProperties: false
+            properties:
+              partner_public_id: { type: string }
+              external_id: { type: string }
+    TeamMemberInvitation:
+      type: object
+      description: One invitation sent (or tried) for the membership, and who asked for it.
+      required: [id, status, error_code, created_at, invited_by]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [sent, not_sent, revoked, accepted, failed]
+        error_code:
+          type: [string, "null"]
+          description: A short code of what went wrong at the identity provider (`timeout`, `http_5xx`, ...).
+        created_at: { type: string, format: date-time }
+        invited_by:
+          type: object
+          required: [type, id]
+          additionalProperties: false
+          properties:
+            type:
+              type: string
+              enum: [user, partner, partner_person, staff, system]
+            id: { type: [string, "null"] }
+    TeamMemberCard:
+      type: object
+      description: |
+        A member's card: the fields of `TeamMember`, the phone, the
+        adjustments, the effective access, the doors, the professional linked
+        to the membership (or null), and the invitations, the newest first.
+      required: [id, person_id, name, email, role, profile, business_function, status, revision, login_linked, invitation_status, created_at, phone, adjustments, access, doors, professional, invitations]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid, description: The membership's id. }
+        person_id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: [string, "null"] }
+        role:
+          type: string
+          description: The effective role.
+          enum: [owner, admin, operator, professional_viewer]
+        profile:
+          $ref: "#/components/schemas/TeamProfileRef"
+        business_function: { type: [string, "null"] }
+        status:
+          type: string
+          enum: [invited, active, disabled]
+        revision: { type: integer }
+        login_linked:
+          type: boolean
+          description: Whether the person has a login.
+        invitation_status:
+          type: [string, "null"]
+          description: The status of the latest invitation; null when none was ever sent.
+          enum: [sent, not_sent, revoked, accepted, failed, null]
+        created_at: { type: string, format: date-time }
+        phone: { type: [string, "null"] }
+        adjustments:
+          $ref: "#/components/schemas/TeamAdjustments"
+        access:
+          $ref: "#/components/schemas/TeamAccess"
+        doors:
+          $ref: "#/components/schemas/TeamMemberDoors"
+        professional:
+          description: The professional linked to the membership; null when there is none.
+          oneOf:
+            - type: object
+              required: [id, name]
+              additionalProperties: false
+              properties:
+                id: { type: string, format: uuid }
+                name: { type: string }
+            - type: "null"
+        invitations:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamMemberInvitation"
+    TeamCancelResult:
+      type: object
+      required: [cancelled]
+      additionalProperties: false
+      properties:
+        cancelled:
+          type: boolean
+          enum: [true]
+    TeamMe:
+      type: object
+      description: |
+        The caller's own membership and its effective access. For a partner's
+        person, the access is the one stored crossed with what the partner
+        asked for the person (the lower role, the modules both have): the one
+        the routes judge it by.
+      required: [member, access]
+      additionalProperties: false
+      properties:
+        member:
+          $ref: "#/components/schemas/TeamMember"
+        access:
+          $ref: "#/components/schemas/TeamAccess"
+    TeamMemberInvite:
+      type: object
+      description: |
+        An invitation: the person of the e-mail (ignoring case) is found or
+        created and gets an `invited` membership with the profile, the
+        adjustments (none by default) and the business function given. A
+        person already `invited` there gets the invitation again.
+      required: [name, email, profile]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        email: { type: string, format: email, maxLength: 254 }
+        profile:
+          type: string
+          minLength: 1
+          maxLength: 80
+          description: |
+            A platform profile by its key (`owner`, `admin`, `reception`,
+            `professional`) or a profile id: a platform profile or one of the
+            organization.
+        business_function: { type: string, minLength: 1, maxLength: 80 }
+        adjustments:
+          $ref: "#/components/schemas/TeamAdjustments"
+    TeamMemberPatch:
+      type: object
+      description: |
+        A change: the membership's revision the caller read and at least one
+        field. `adjustments` replaces the whole set; `business_function: null`
+        clears it. The effective role is computed again.
+      required: [base_revision]
+      additionalProperties: false
+      minProperties: 2
+      properties:
+        base_revision: { type: integer, minimum: 1 }
+        profile:
+          type: string
+          minLength: 1
+          maxLength: 80
+          description: A platform key or a profile id, as in an invitation.
+        adjustments:
+          $ref: "#/components/schemas/TeamAdjustments"
+        business_function: { type: [string, "null"], minLength: 1, maxLength: 80 }
+    TeamBaseRevision:
+      type: object
+      description: The body of a disable or an enable, the membership's revision the caller read.
+      required: [base_revision]
+      additionalProperties: false
+      properties:
+        base_revision: { type: integer, minimum: 1 }
+    TeamNoFieldRequest:
+      type: object
+      description: The body of a resend or a cancel of an invitation. No field; it may be absent.
+      additionalProperties: false
+      properties: {}
+    TeamStaffMemberInvite:
+      type: object
+      description: "`TeamMemberInvite`, with the staff member's reason."
+      required: [name, email, profile, reason]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        email: { type: string, format: email, maxLength: 254 }
+        profile:
+          type: string
+          minLength: 1
+          maxLength: 80
+          description: |
+            A platform profile by its key (`owner`, `admin`, `reception`,
+            `professional`) or a profile id: a platform profile or one of the
+            organization.
+        business_function: { type: string, minLength: 1, maxLength: 80 }
+        adjustments:
+          $ref: "#/components/schemas/TeamAdjustments"
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with the change.
+    TeamStaffMemberPatch:
+      type: object
+      description: "`TeamMemberPatch`, with the staff member's reason."
+      required: [base_revision, reason]
+      additionalProperties: false
+      minProperties: 3
+      properties:
+        base_revision: { type: integer, minimum: 1 }
+        profile:
+          type: string
+          minLength: 1
+          maxLength: 80
+          description: A platform key or a profile id, as in an invitation.
+        adjustments:
+          $ref: "#/components/schemas/TeamAdjustments"
+        business_function: { type: [string, "null"], minLength: 1, maxLength: 80 }
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with the change.
+    TeamStaffBaseRevision:
+      type: object
+      description: "`TeamBaseRevision`, with the staff member's reason."
+      required: [base_revision, reason]
+      additionalProperties: false
+      properties:
+        base_revision: { type: integer, minimum: 1 }
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with the change.
+    TeamStaffReasonRequest:
+      type: object
+      description: "`TeamNoFieldRequest`, with the staff member's reason: the body of a resend or a cancel on the staff routes."
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with the change.
+    TeamProfileModule:
+      type: object
+      description: A module of a profile and the parts of it hidden, by name (`team.profiles`).
+      required: [module, hidden]
+      additionalProperties: false
+      properties:
+        module:
+          type: string
+          enum: [diagnostic, faq, team]
+        hidden:
+          type: array
+          items: { type: string }
+    TeamProfile:
+      type: object
+      description: |
+        An access profile: a platform profile (`platform: true`, with its `key`; read only for
+        an organization) or one of the organization (`key` null). `revision` goes up by one on
+        every change; `membership_count` is how many memberships of the organization follow it,
+        whatever their status.
+      required: [id, key, name, role, modules, revision, membership_count, platform]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        key: { type: [string, "null"] }
+        name: { type: string }
+        role:
+          type: string
+          enum: [owner, admin, operator, professional_viewer]
+        modules:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamProfileModule"
+        revision: { type: integer }
+        membership_count: { type: integer, minimum: 0 }
+        platform: { type: boolean }
+    TeamProfileList:
+      type: object
+      required: [profiles]
+      additionalProperties: false
+      properties:
+        profiles:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamProfile"
+    TeamProfileDeleteResult:
+      type: object
+      required: [deleted]
+      additionalProperties: false
+      properties:
+        deleted:
+          type: boolean
+          enum: [true]
+    TeamProfileCreate:
+      type: object
+      description: A profile of the organization.
+      required: [name, role, modules]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+          description: Trimmed. No other profile of the organization has it, ignoring case.
+        role:
+          type: string
+          enum: [owner, admin, operator, professional_viewer]
+        modules:
+          type: array
+          description: |
+            The catalog's modules, each once, with the parts hidden in it (each part of its own
+            module, once). Every module must be reachable by the role.
+          items:
+            $ref: "#/components/schemas/TeamProfileModule"
+    TeamProfilePatch:
+      type: object
+      description: |
+        A change of a profile of the organization: the profile's revision the caller read and at
+        least one field. `modules` replaces the whole list.
+      required: [base_revision]
+      additionalProperties: false
+      minProperties: 2
+      properties:
+        base_revision: { type: integer, minimum: 1 }
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+          description: Trimmed. No other profile of the organization has it, ignoring case.
+        role:
+          type: string
+          enum: [owner, admin, operator, professional_viewer]
+        modules:
+          type: array
+          description: |
+            The catalog's modules, each once, with the parts hidden in it (each part of its own
+            module, once). Every module must be reachable by the role.
+          items:
+            $ref: "#/components/schemas/TeamProfileModule"
+    TeamProfessionalLink:
+      type: object
+      description: The professional of the organization to link to the membership.
+      required: [professional_id]
+      additionalProperties: false
+      properties:
+        professional_id: { type: string, format: uuid }
+    TeamStaffProfileCreate:
+      type: object
+      description: "`TeamProfileCreate`, with the staff member's reason."
+      required: [name, role, modules, reason]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+          description: Trimmed. No other profile of the organization has it, ignoring case.
+        role:
+          type: string
+          enum: [owner, admin, operator, professional_viewer]
+        modules:
+          type: array
+          description: |
+            The catalog's modules, each once, with the parts hidden in it (each part of its own
+            module, once). Every module must be reachable by the role.
+          items:
+            $ref: "#/components/schemas/TeamProfileModule"
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with the change.
+    TeamStaffProfilePatch:
+      type: object
+      description: "`TeamProfilePatch`, with the staff member's reason."
+      required: [base_revision, reason]
+      additionalProperties: false
+      minProperties: 3
+      properties:
+        base_revision: { type: integer, minimum: 1 }
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+          description: Trimmed. No other profile of the organization has it, ignoring case.
+        role:
+          type: string
+          enum: [owner, admin, operator, professional_viewer]
+        modules:
+          type: array
+          description: |
+            The catalog's modules, each once, with the parts hidden in it (each part of its own
+            module, once). Every module must be reachable by the role.
+          items:
+            $ref: "#/components/schemas/TeamProfileModule"
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with the change.
+    TeamStaffProfessionalLink:
+      type: object
+      description: "`TeamProfessionalLink`, with the staff member's reason."
+      required: [professional_id, reason]
+      additionalProperties: false
+      properties:
+        professional_id: { type: string, format: uuid }
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why. Trimmed; blank is refused. Recorded with the change.
   responses:
     BadRequest:
       description: Input inválido
@@ -5767,6 +6390,42 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /api/v1/staff/people:
+    get:
+      tags: [team]
+      summary: Find a person by exact e-mail or id, with its memberships in every organization
+      description: |
+        Exactly one of `email` (an exact address, matched ignoring case) and `person_id`: both,
+        neither or another parameter is 400. There is no partial search, by name or otherwise.
+        Answers the person (id, name, e-mail, phone, whether a login is linked) and its
+        memberships in every organization, each with the organization's id and name, the
+        membership's id, role, status, profile and business function, and its effective access.
+        404 when no person matches. Writes nothing, no audit event either; the e-mail searched is
+        never logged. Any staff role.
+      security:
+        - staffBearer: []
+      parameters:
+        - name: email
+          in: query
+          required: false
+          description: An exact e-mail address, matched ignoring case. Not with `person_id`.
+          schema: { type: string, format: email, maxLength: 254 }
+        - name: person_id
+          in: query
+          required: false
+          description: A person's id. Not with `email`.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The person and its memberships
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffPerson"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
   /api/v1/staff/faq-starter-sets:
     get:
       tags: [staff-ops]
@@ -7138,7 +7797,11 @@ paths:
     get:
       tags: [organizations]
       summary: Listar usuários da organization
+      deprecated: true
       description: |
+        Deprecated: use `GET /api/v1/organizations/{organization_id}/team/members`,
+        which pages the memberships with their profile, status, revision and
+        latest invitation. This route answers as it always did.
         Who may call: a Bevox login only.
       security:
         - clerkBearer: []
@@ -14077,6 +14740,1729 @@ paths:
           description: |
             UPSTREAM_UNAVAILABLE: the queue of the search copy could not be reached; nothing
             was sent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/organizations/{organization_id}/team/members:
+    get:
+      tags: [team]
+      summary: List the team's members (paginated)
+      description: |
+        The organization's memberships, the oldest first, each with its person, effective role,
+        profile, business function, status, revision, whether the person has a login and the
+        status of its latest invitation.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - name: status
+          in: query
+          required: false
+          description: Only the memberships in this status.
+          schema:
+            type: string
+            enum: [invited, active, disabled]
+        - name: profile_id
+          in: query
+          required: false
+          description: Only the memberships that follow this profile.
+          schema: { type: string, format: uuid }
+        - name: business_function
+          in: query
+          required: false
+          description: Only the memberships with exactly this business function.
+          schema: { type: string, minLength: 1, maxLength: 80 }
+        - name: q
+          in: query
+          required: false
+          description: |
+            A prefix of the person's name, case-insensitive. The e-mail is never searched
+            here.
+          schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: per_page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        "200":
+          description: A page of members
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberPage"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    post:
+      tags: [team]
+      summary: Invite a person to the team
+      description: |
+        Finds or creates the person of the e-mail (ignoring case) and gives it an `invited`
+        membership with the profile (a platform key or a profile id of the platform or the
+        organization), the adjustments and the business function given; its effective role is
+        the one they give. The invitation is sent through the identity provider after the
+        commit; without it configured the invitation is `not_sent`, and the invitation still
+        succeeds. A person already `invited` there gets the invitation again. Recorded as
+        `team.member_invited` (or `team.invitation_resent`). Answers the member's card.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamMemberInvite"
+      responses:
+        "201":
+          description: The member's card
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The profile is neither a platform profile nor one of the organization's, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `already_member` (the person is `active` or `disabled` there), or
+            `owner_only` (only an owner, the partner key or staff bevox_admin invites with the role
+            `owner`, or invites again a person invited as an owner)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/team/members/{membership_id}:
+    get:
+      tags: [team]
+      summary: Read a member's card
+      description: |
+        The fields of the list, the phone, the adjustments, the effective access (role,
+        modules, `hidden`), the doors (a login; each partner that presents the person, by its
+        public id and its own id of the person), the professional linked to the membership and
+        the invitations, the newest first.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+      responses:
+        "200":
+          description: The member's card
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The membership is not the organization's, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    patch:
+      tags: [team]
+      summary: Change a member's profile, adjustments or business function
+      description: |
+        Writes the fields sent: `profile` (a platform key or a profile id), `adjustments` (the
+        whole set) and `business_function` (`null` clears it). The effective role is computed
+        again, and `revision` goes up by one. A change that changes nothing writes nothing and
+        answers the card as it is. Recorded as `team.member_updated`, with the profile id, the
+        adjustments, the role and the business function before and after.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamMemberPatch"
+      responses:
+        "200":
+          description: The member's card as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The membership is not the organization's, or the profile is neither a platform profile
+            nor one of the organization's, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_VERSION_CONFLICT: `base_revision` is not the membership's revision
+            (`details.current_revision`); TEAM_INVALID_STATE: `owner_only` (only an owner touches an
+            owner or gives the role `owner`), `last_owner` (the change takes the role `owner` from the
+            organization's last active owner)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/team/members/{membership_id}/resend:
+    post:
+      tags: [team]
+      summary: Send a member's invitation again
+      description: |
+        Only for an `invited` membership. The previous invitation the identity provider took is
+        revoked there and a new one is sent. Recorded as `team.invitation_resent`. Answers the
+        member's card.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamNoFieldRequest"
+      responses:
+        "200":
+          description: The member's card as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The membership is not the organization's, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `not_invited` (the membership is not `invited`), `owner_only` (only an
+            owner touches an owner), `no_email` (the person has no e-mail)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/team/members/{membership_id}/cancel:
+    post:
+      tags: [team]
+      summary: Cancel a member's invitation
+      description: |
+        Only for an `invited` membership: its open invitations are revoked and the membership,
+        which was never active, is deleted. Recorded as `team.invitation_cancelled`. Answers
+        `{ cancelled: true }`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamNoFieldRequest"
+      responses:
+        "200":
+          description: The invitation was cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamCancelResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The membership is not the organization's, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `not_invited` (the membership is not `invited`: an active one is
+            disabled, not cancelled), `owner_only` (only an owner touches an owner), `in_use` (a
+            partner's person points at the membership), `last_owner`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/team/members/{membership_id}/disable:
+    post:
+      tags: [team]
+      summary: Disable a member
+      description: |
+        An `active` membership becomes `disabled`: the person no longer comes in. `revision` goes
+        up by one. A disabled membership is answered as it is, with nothing written. Recorded
+        as `team.member_disabled`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamBaseRevision"
+      responses:
+        "200":
+          description: The member's card as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The membership is not the organization's, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_VERSION_CONFLICT: `base_revision` is not the membership's revision
+            (`details.current_revision`); TEAM_INVALID_STATE: `not_invited` (an `invited` membership is
+            cancelled, not disabled), `owner_only` (only an owner touches an owner), `self` (nobody
+            disables themselves), `last_owner` (the organization would have no active owner)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/team/members/{membership_id}/enable:
+    post:
+      tags: [team]
+      summary: Enable a member again
+      description: |
+        A `disabled` membership becomes `active` again. `revision` goes up by one. An active
+        membership is answered as it is, with nothing written. Recorded as
+        `team.member_enabled`.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamBaseRevision"
+      responses:
+        "200":
+          description: The member's card as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The membership is not the organization's, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_VERSION_CONFLICT: `base_revision` is not the membership's revision
+            (`details.current_revision`); TEAM_INVALID_STATE: `not_invited` (an `invited` membership
+            becomes active by accepting its invitation), `owner_only` (only an owner touches an owner)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/team/me:
+    get:
+      tags: [team]
+      summary: Read the caller's own membership
+      description: |
+        The caller's membership in the organization and its effective access: a login's, or a
+        partner's person's (the access stored crossed with what the partner asked for it).
+        Not mounted for the staff.
+        Who may call: a Bevox login and a partner's person (embed access token) with any
+        organization role (`professional_viewer` or above), whatever modules it was given: this
+        route belongs to no module. The partner key is no member of the organization: 403.
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      responses:
+        "200":
+          description: The caller's own membership
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMe"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The partner key (`FORBIDDEN`: it has no membership), or another organization is in
+            the path (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/team/profiles:
+    get:
+      tags: [team]
+      summary: List the access profiles
+      description: |
+        The platform profiles (`platform: true`, read only, each with its `key`) and the
+        organization's own (`key` null), each with its role, its modules and the parts hidden in
+        each, its `revision` (a change sends it back as `base_revision`) and how many memberships
+        of the organization follow it, whatever their status. The platform's first, in their
+        fixed order; then the organization's by name.
+        Part `team.profiles` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      responses:
+        "200":
+          description: The platform's and the organization's profiles
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamProfileList"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    post:
+      tags: [team]
+      summary: Create an access profile of the organization
+      description: |
+        A profile of the organization: a name (1 to 80 characters, trimmed; no other profile of
+        the organization has it, ignoring case), a role, and the catalog's modules with the parts
+        hidden in each; every module must be reachable by the role (400 otherwise). A profile
+        with the role `owner` needs an actor that touches owners. Recorded as
+        `team.profile_created`. Answers the profile, at revision 1.
+        Part `team.profiles` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamProfileCreate"
+      responses:
+        "201":
+          description: The profile created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamProfile"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `name_taken` (another profile of the organization has the name,
+            ignoring case), `owner_only` (only an owner gives a profile the role `owner`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/team/profiles/{profile_id}:
+    patch:
+      tags: [team]
+      summary: Change an access profile of the organization
+      description: |
+        Changes an organization's own profile: the fields sent (`modules` is the whole list),
+        checked as at the creation. When the role or the modules change, the effective role of
+        every membership of the organization that follows the profile is computed again in the
+        same transaction, with its adjustments, and each one's `revision` goes up by one; a
+        rename alone touches no membership. A change of a profile an owner follows, or to or from
+        the role `owner`, needs an actor that touches owners. A change that changes nothing writes
+        nothing. Recorded as `team.profile_updated`, with the name, role and modules before and
+        after and how many memberships were recomputed. Answers the profile as it is now.
+        Part `team.profiles` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamProfileId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamProfilePatch"
+      responses:
+        "200":
+          description: The profile as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamProfile"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The profile is neither the organization's nor a platform profile, or (partner key)
+            the organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_VERSION_CONFLICT: `base_revision` is not the profile's revision
+            (`details.current_revision`); TEAM_INVALID_STATE: `platform_profile` (a platform profile is
+            read only), `name_taken`, `owner_only` (only an owner changes a profile an owner follows, or
+            to or from the role `owner`), `last_owner` (the change takes the role `owner` from the
+            organization's last active owner)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    delete:
+      tags: [team]
+      summary: Delete an access profile of the organization
+      description: |
+        Deletes an organization's own profile that no membership follows. Recorded as
+        `team.profile_deleted`. Answers `{ deleted: true }`.
+        Part `team.profiles` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamProfileId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamNoFieldRequest"
+      responses:
+        "200":
+          description: The profile was deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamProfileDeleteResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The profile is neither the organization's nor a platform profile, or (partner key)
+            the organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `platform_profile` (a platform profile is read only),
+            `profile_in_use` (a membership follows the profile), `owner_only` (only an owner deletes a
+            profile with the role `owner`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/team/members/{membership_id}/professional:
+    put:
+      tags: [team]
+      summary: Link a professional to a member
+      description: |
+        Links a professional of the organization (the calendar's) to the membership. A
+        professional is linked to at most one membership and a membership to at most one
+        professional: the membership's previous professional, if any, is unlinked in the same
+        transaction. Linking the one already linked writes nothing. Only an owner (or the partner
+        key, or staff bevox_admin) changes an owner's link. The membership's `revision` does not
+        move: the link is the professional's. Recorded as `team.professional_linked`, with the
+        professional id before and after. Answers the member's card.
+        Part `team.agenda` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamProfessionalLink"
+      responses:
+        "200":
+          description: The member's card as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The membership or the professional is not the organization's, or (partner key) the
+            organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `professional_linked` (the professional is linked to another
+            membership), `owner_only` (only an owner changes an owner's link)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    delete:
+      tags: [team]
+      summary: Unlink a member's professional
+      description: |
+        Unlinks the membership's professional. With none linked, nothing is written. Only an
+        owner (or the partner key, or staff bevox_admin) changes an owner's link. Recorded as
+        `team.professional_unlinked`, with the professional id. Answers the member's card.
+        Part `team.agenda` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key, which may do what the rules of the team let it (it touches
+        an owner). With the partner key, the organization must be one of the partner's and not
+        deleted (404 otherwise, the same for another partner's, one with no partner and one that
+        does not exist), and the request counts against the per-key limit (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamNoFieldRequest"
+      responses:
+        "200":
+          description: The member's card as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The membership is not the organization's, or (partner key) the organization is not
+            the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `owner_only` (only an owner changes an owner's link)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/staff/organizations/{organization_id}/team/members:
+    get:
+      tags: [team]
+      summary: List the team's members (paginated)
+      description: |
+        The organization's memberships, the oldest first, each with its person, effective role,
+        profile, business function, status, revision, whether the person has a login and the
+        status of its latest invitation.
+        Who may call: any staff role: the team is not the organization's content, and
+        bevox_observer reads it. An organization that does not exist or is deleted answers 404;
+        a disabled organization is read as any other.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - name: status
+          in: query
+          required: false
+          description: Only the memberships in this status.
+          schema:
+            type: string
+            enum: [invited, active, disabled]
+        - name: profile_id
+          in: query
+          required: false
+          description: Only the memberships that follow this profile.
+          schema: { type: string, format: uuid }
+        - name: business_function
+          in: query
+          required: false
+          description: Only the memberships with exactly this business function.
+          schema: { type: string, minLength: 1, maxLength: 80 }
+        - name: q
+          in: query
+          required: false
+          description: |
+            A prefix of the person's name, case-insensitive. The e-mail is never searched
+            here.
+          schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: per_page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        "200":
+          description: A page of members
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberPage"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      tags: [team]
+      summary: Invite a person to the team (bevox_admin, bevox_support)
+      description: |
+        Finds or creates the person of the e-mail (ignoring case) and gives it an `invited`
+        membership with the profile (a platform key or a profile id of the platform or the
+        organization), the adjustments and the business function given; its effective role is
+        the one they give. The invitation is sent through the identity provider after the
+        commit; without it configured the invitation is `not_sent`, and the invitation still
+        succeeds. A person already `invited` there gets the invitation again. Recorded as
+        `team.member_invited` (or `team.invitation_resent`). Answers the member's card.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+        Only bevox_admin touches an owner (bevox_support: 409 `owner_only`). The body carries
+        `reason` next to the route's own fields; the reason is required and recorded with the
+        change in the organization's audit trail, with the action prefixed `staff.` and the
+        staff account. An organization that does not exist or is deleted answers 404; a
+        disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamStaffMemberInvite"
+      responses:
+        "201":
+          description: The member's card
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the profile is neither a platform profile nor one of the organization's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `already_member` (the person is `active` or `disabled` there), or
+            `owner_only` (only an owner, the partner key or staff bevox_admin invites with the role
+            `owner`, or invites again a person invited as an owner)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/team/members/{membership_id}:
+    get:
+      tags: [team]
+      summary: Read a member's card
+      description: |
+        The fields of the list, the phone, the adjustments, the effective access (role,
+        modules, `hidden`), the doors (a login; each partner that presents the person, by its
+        public id and its own id of the person), the professional linked to the membership and
+        the invitations, the newest first.
+        Who may call: any staff role: the team is not the organization's content, and
+        bevox_observer reads it. An organization that does not exist or is deleted answers 404;
+        a disabled organization is read as any other.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+      responses:
+        "200":
+          description: The member's card
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the membership is not the organization's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    patch:
+      tags: [team]
+      summary: Change a member's profile, adjustments or business function (bevox_admin, bevox_support)
+      description: |
+        Writes the fields sent: `profile` (a platform key or a profile id), `adjustments` (the
+        whole set) and `business_function` (`null` clears it). The effective role is computed
+        again, and `revision` goes up by one. A change that changes nothing writes nothing and
+        answers the card as it is. Recorded as `team.member_updated`, with the profile id, the
+        adjustments, the role and the business function before and after.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+        Only bevox_admin touches an owner (bevox_support: 409 `owner_only`). The body carries
+        `reason` next to the route's own fields; the reason is required and recorded with the
+        change in the organization's audit trail, with the action prefixed `staff.` and the
+        staff account. An organization that does not exist or is deleted answers 404; a
+        disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamStaffMemberPatch"
+      responses:
+        "200":
+          description: The member's card as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the membership is not the organization's, or the profile is neither a platform profile
+            nor one of the organization's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_VERSION_CONFLICT: `base_revision` is not the membership's revision
+            (`details.current_revision`); TEAM_INVALID_STATE: `owner_only` (only an owner touches an
+            owner or gives the role `owner`), `last_owner` (the change takes the role `owner` from the
+            organization's last active owner)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/team/members/{membership_id}/resend:
+    post:
+      tags: [team]
+      summary: Send a member's invitation again (bevox_admin, bevox_support)
+      description: |
+        Only for an `invited` membership. The previous invitation the identity provider took is
+        revoked there and a new one is sent. Recorded as `team.invitation_resent`. Answers the
+        member's card.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+        Only bevox_admin touches an owner (bevox_support: 409 `owner_only`). The body carries
+        `reason` next to the route's own fields; the reason is required and recorded with the
+        change in the organization's audit trail, with the action prefixed `staff.` and the
+        staff account. An organization that does not exist or is deleted answers 404; a
+        disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamStaffReasonRequest"
+      responses:
+        "200":
+          description: The member's card as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the membership is not the organization's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `not_invited` (the membership is not `invited`), `owner_only` (only an
+            owner touches an owner), `no_email` (the person has no e-mail)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/team/members/{membership_id}/cancel:
+    post:
+      tags: [team]
+      summary: Cancel a member's invitation (bevox_admin, bevox_support)
+      description: |
+        Only for an `invited` membership: its open invitations are revoked and the membership,
+        which was never active, is deleted. Recorded as `team.invitation_cancelled`. Answers
+        `{ cancelled: true }`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+        Only bevox_admin touches an owner (bevox_support: 409 `owner_only`). The body carries
+        `reason` next to the route's own fields; the reason is required and recorded with the
+        change in the organization's audit trail, with the action prefixed `staff.` and the
+        staff account. An organization that does not exist or is deleted answers 404; a
+        disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamStaffReasonRequest"
+      responses:
+        "200":
+          description: The invitation was cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamCancelResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the membership is not the organization's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `not_invited` (the membership is not `invited`: an active one is
+            disabled, not cancelled), `owner_only` (only an owner touches an owner), `in_use` (a
+            partner's person points at the membership), `last_owner`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/team/members/{membership_id}/disable:
+    post:
+      tags: [team]
+      summary: Disable a member (bevox_admin, bevox_support)
+      description: |
+        An `active` membership becomes `disabled`: the person no longer comes in. `revision` goes
+        up by one. A disabled membership is answered as it is, with nothing written. Recorded
+        as `team.member_disabled`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+        Only bevox_admin touches an owner (bevox_support: 409 `owner_only`). The body carries
+        `reason` next to the route's own fields; the reason is required and recorded with the
+        change in the organization's audit trail, with the action prefixed `staff.` and the
+        staff account. An organization that does not exist or is deleted answers 404; a
+        disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamStaffBaseRevision"
+      responses:
+        "200":
+          description: The member's card as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the membership is not the organization's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_VERSION_CONFLICT: `base_revision` is not the membership's revision
+            (`details.current_revision`); TEAM_INVALID_STATE: `not_invited` (an `invited` membership is
+            cancelled, not disabled), `owner_only` (only an owner touches an owner), `self` (nobody
+            disables themselves), `last_owner` (the organization would have no active owner)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/team/members/{membership_id}/enable:
+    post:
+      tags: [team]
+      summary: Enable a member again (bevox_admin, bevox_support)
+      description: |
+        A `disabled` membership becomes `active` again. `revision` goes up by one. An active
+        membership is answered as it is, with nothing written. Recorded as
+        `team.member_enabled`.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+        Only bevox_admin touches an owner (bevox_support: 409 `owner_only`). The body carries
+        `reason` next to the route's own fields; the reason is required and recorded with the
+        change in the organization's audit trail, with the action prefixed `staff.` and the
+        staff account. An organization that does not exist or is deleted answers 404; a
+        disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamStaffBaseRevision"
+      responses:
+        "200":
+          description: The member's card as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the membership is not the organization's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_VERSION_CONFLICT: `base_revision` is not the membership's revision
+            (`details.current_revision`); TEAM_INVALID_STATE: `not_invited` (an `invited` membership
+            becomes active by accepting its invitation), `owner_only` (only an owner touches an owner)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/team/profiles:
+    get:
+      tags: [team]
+      summary: List the access profiles
+      description: |
+        The platform profiles (`platform: true`, read only, each with its `key`) and the
+        organization's own (`key` null), each with its role, its modules and the parts hidden in
+        each, its `revision` (a change sends it back as `base_revision`) and how many memberships
+        of the organization follow it, whatever their status. The platform's first, in their
+        fixed order; then the organization's by name.
+        Part `team.profiles` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: any staff role: the team is not the organization's content, and
+        bevox_observer reads it. An organization that does not exist or is deleted answers 404;
+        a disabled organization is read as any other.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      responses:
+        "200":
+          description: The platform's and the organization's profiles
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamProfileList"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      tags: [team]
+      summary: Create an access profile of the organization (bevox_admin, bevox_support)
+      description: |
+        A profile of the organization: a name (1 to 80 characters, trimmed; no other profile of
+        the organization has it, ignoring case), a role, and the catalog's modules with the parts
+        hidden in each; every module must be reachable by the role (400 otherwise). A profile
+        with the role `owner` needs an actor that touches owners. Recorded as
+        `team.profile_created`. Answers the profile, at revision 1.
+        Part `team.profiles` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+        Only bevox_admin touches an owner (bevox_support: 409 `owner_only`). The body carries
+        `reason` next to the route's own fields; the reason is required and recorded with the
+        change in the organization's audit trail, with the action prefixed `staff.` and the
+        staff account. An organization that does not exist or is deleted answers 404; a
+        disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamStaffProfileCreate"
+      responses:
+        "201":
+          description: The profile created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamProfile"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `name_taken` (another profile of the organization has the name,
+            ignoring case), `owner_only` (only an owner gives a profile the role `owner`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/team/profiles/{profile_id}:
+    patch:
+      tags: [team]
+      summary: Change an access profile of the organization (bevox_admin, bevox_support)
+      description: |
+        Changes an organization's own profile: the fields sent (`modules` is the whole list),
+        checked as at the creation. When the role or the modules change, the effective role of
+        every membership of the organization that follows the profile is computed again in the
+        same transaction, with its adjustments, and each one's `revision` goes up by one; a
+        rename alone touches no membership. A change of a profile an owner follows, or to or from
+        the role `owner`, needs an actor that touches owners. A change that changes nothing writes
+        nothing. Recorded as `team.profile_updated`, with the name, role and modules before and
+        after and how many memberships were recomputed. Answers the profile as it is now.
+        Part `team.profiles` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+        Only bevox_admin touches an owner (bevox_support: 409 `owner_only`). The body carries
+        `reason` next to the route's own fields; the reason is required and recorded with the
+        change in the organization's audit trail, with the action prefixed `staff.` and the
+        staff account. An organization that does not exist or is deleted answers 404; a
+        disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamProfileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamStaffProfilePatch"
+      responses:
+        "200":
+          description: The profile as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamProfile"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the profile is neither the
+            organization's nor a platform profile (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_VERSION_CONFLICT: `base_revision` is not the profile's revision
+            (`details.current_revision`); TEAM_INVALID_STATE: `platform_profile` (a platform profile is
+            read only), `name_taken`, `owner_only` (only an owner changes a profile an owner follows, or
+            to or from the role `owner`), `last_owner` (the change takes the role `owner` from the
+            organization's last active owner)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    delete:
+      tags: [team]
+      summary: Delete an access profile of the organization (bevox_admin, bevox_support)
+      description: |
+        Deletes an organization's own profile that no membership follows. Recorded as
+        `team.profile_deleted`. Answers `{ deleted: true }`.
+        Part `team.profiles` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+        Only bevox_admin touches an owner (bevox_support: 409 `owner_only`). The body carries
+        `reason` next to the route's own fields; the reason is required and recorded with the
+        change in the organization's audit trail, with the action prefixed `staff.` and the
+        staff account. An organization that does not exist or is deleted answers 404; a
+        disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamProfileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamStaffReasonRequest"
+      responses:
+        "200":
+          description: The profile was deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamProfileDeleteResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the profile is neither the
+            organization's nor a platform profile (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `platform_profile` (a platform profile is read only),
+            `profile_in_use` (a membership follows the profile), `owner_only` (only an owner deletes a
+            profile with the role `owner`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/team/members/{membership_id}/professional:
+    put:
+      tags: [team]
+      summary: Link a professional to a member (bevox_admin, bevox_support)
+      description: |
+        Links a professional of the organization (the calendar's) to the membership. A
+        professional is linked to at most one membership and a membership to at most one
+        professional: the membership's previous professional, if any, is unlinked in the same
+        transaction. Linking the one already linked writes nothing. Only an owner (or the partner
+        key, or staff bevox_admin) changes an owner's link. The membership's `revision` does not
+        move: the link is the professional's. Recorded as `team.professional_linked`, with the
+        professional id before and after. Answers the member's card.
+        Part `team.agenda` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+        Only bevox_admin touches an owner (bevox_support: 409 `owner_only`). The body carries
+        `reason` next to the route's own fields; the reason is required and recorded with the
+        change in the organization's audit trail, with the action prefixed `staff.` and the
+        staff account. An organization that does not exist or is deleted answers 404; a
+        disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamStaffProfessionalLink"
+      responses:
+        "200":
+          description: The member's card as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the membership or the
+            professional is not the organization's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `professional_linked` (the professional is linked to another
+            membership), `owner_only` (only an owner changes an owner's link)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    delete:
+      tags: [team]
+      summary: Unlink a member's professional (bevox_admin, bevox_support)
+      description: |
+        Unlinks the membership's professional. With none linked, nothing is written. Only an
+        owner (or the partner key, or staff bevox_admin) changes an owner's link. Recorded as
+        `team.professional_unlinked`, with the professional id. Answers the member's card.
+        Part `team.agenda` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
+        Only bevox_admin touches an owner (bevox_support: 409 `owner_only`). The body carries
+        `reason` next to the route's own fields; the reason is required and recorded with the
+        change in the organization's audit trail, with the action prefixed `staff.` and the
+        staff account. An organization that does not exist or is deleted answers 404; a
+        disabled organization answers 403 `ORGANIZATION_DISABLED`.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/TeamMembershipId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamStaffReasonRequest"
+      responses:
+        "200":
+          description: The member's card as it is now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberCard"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            bevox_observer (`FORBIDDEN`), or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The organization does not exist or is deleted, or the membership is not the
+            organization's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            TEAM_INVALID_STATE: `owner_only` (only an owner changes an owner's link)
           content:
             application/json:
               schema:

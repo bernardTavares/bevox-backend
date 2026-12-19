@@ -102,7 +102,7 @@ fastify.post('/customers', {
 - **Entra rota por rota.** Hoje: os dados da organização (`GET` e `PATCH /api/v1/organizations/:organization_id`), os ajustes (`GET` e `PATCH …/settings`), o onboarding (`GET …/onboarding`, `POST …/onboarding/advance`) e `GET /api/v1/realtime`. Nas rotas de escrita e nas de ajustes e onboarding entram o login e a chave; a pessoa embutida fica só com a leitura dos dados e com o tempo real (403 no resto). Toda outra rota de organização continua com `requireClerkAuth()`, porque várias leem o id de login de quem chama para registrar quem agiu.
 - As escritas passam o autor ao serviço (`authorOf(req)`), que grava a trilha de auditoria. A resposta dos dados da organização não leva `partner_id`, `external_id` nem os campos de quem mudou o estado (`toOrganizationView`).
 - Para trocar uma rota: o handler e o que ele chama deixam de ler `req.auth` e `req.user` (a pessoa de um parceiro não tem nenhum dos dois); usam `req.orgActor` (`actor_id` para a auditoria); a rota ganha a conferência de papel de que precisar (`requireOrganizationRole()`, seção "Guarda de papel"); o OpenAPI ganha `embedAccess` no `security` da rota.
-- A chave do parceiro abre só as rotas listadas acima e as da FAQ (seção "FAQ"). As outras áreas abrem uma a uma, cada qual com o seu módulo.
+- A chave do parceiro abre só as rotas listadas acima, as da FAQ (seção "FAQ") e as do time (seção "Time"). As outras áreas abrem uma a uma, cada qual com o seu módulo.
 
 ## Organizações do parceiro (`/api/v1/partner/organizations`)
 
@@ -148,7 +148,7 @@ fastify.post('/customers', {
 - Abaixo do mínimo: 403 `FORBIDDEN`, com `details.required_role`.
 - Sem cache: mudar o papel, os ajustes ou o estado de um vínculo vale no pedido seguinte. Leitura que falha não é recusa: o erro passa como está (erro de servidor, nunca permissão).
 - A ordem é `professional_viewer < operator < admin < owner` (`roleAtLeast`, em `src/shared/organization-roles.ts`, que o guarda reexporta). Não escrever outra ordenação de papéis.
-- Só as rotas da FAQ usam o guarda. As rotas antigas não conferem papel, mas toda rota de organização confere o vínculo `active` do login e da pessoa de um parceiro (seção "Ator de organização"): sem ele, o mesmo 403, com ou sem este guarda.
+- Só as rotas da FAQ e as do time usam o guarda. Uma rota de nenhum módulo declara `module: null` de propósito (hoje, só `GET …/team/me`): o guarda confere só o papel; módulo ausente ou vazio é erro de servidor ao montar a rota. As rotas antigas não conferem papel, mas toda rota de organização confere o vínculo `active` do login e da pessoa de um parceiro (seção "Ator de organização"): sem ele, o mesmo 403, com ou sem este guarda.
 
 ## FAQ (`/api/v1/organizations/:organization_id/faq`, `/api/v1/staff/organizations/:organization_id/faq`)
 
@@ -208,6 +208,35 @@ fastify.post('/customers', {
   - Recusas de aplicar: 400 para `set_id` fora do formato ou corpo com campo; 404 para conjunto desconhecido ou desligado (a mesma resposta); 409 `FAQ_ITEM_LIMIT` quando os itens não arquivados mais os novos passariam do teto (nada é criado). Pergunta que a organização já tem não é recusa: é pulada, e aplicar duas vezes não cria nada na segunda.
   - `GET /readiness` responde `ready` e os seis `criteria`, sempre na mesma ordem, cada um com `key`, `passed`, `value` e `required`. Não escreve nada.
 - Corpos e respostas são componentes `Faq*` no OpenAPI, fechados. Os corpos de staff são componentes próprios (`FaqStaff*`), com `reason`. `test/unit/openapi-faq-contract.test.ts` lê `FAQ_ROUTES` e `FAQ_STAFF_ROUTES`: rota nova que não está nos dois prefixos do contrato, ou formato que diverge, falha o teste ou o `pnpm typecheck`.
+
+## Time (`/api/v1/organizations/:organization_id/team`, `/api/v1/staff/organizations/:organization_id/team`)
+
+- As rotas são declaradas uma vez em `src/modules/team/route-table.ts` (`TEAM_ROUTES`) e montadas duas vezes, como as da FAQ: `routes.ts` (organização) e `staff.routes.ts` (staff). Cada rota confere parâmetros, consulta e corpo com `schemas.ts` (corpo estrito), chama o serviço (`service.ts`, `profiles.ts`) e responde com a função `to*`. Rota nova entra na tabela, nunca num montador só. As regras do time (`CLAUDE.md` §16) são do serviço, nunca da rota.
+
+| Rota (depois de `/team`) | Mínimo | Resposta |
+|---|---|---|
+| `GET /members` (filtros `status`, `profile_id`, `business_function`, `q`, o começo do nome; `page`, `per_page`) | `admin` | 200 página de vínculos |
+| `GET /members/:membership_id` | `admin` | 200 o cartão (acesso efetivo, portas, profissional ligado, convites) |
+| `POST /members` (`name`, `email`, `profile`, opcionais `business_function` e `adjustments`) | `admin` | 201 o cartão |
+| `POST /members/:membership_id/resend`, `…/cancel` (corpo sem campo) | `admin` | 200 o cartão; `{ cancelled: true }` |
+| `PATCH /members/:membership_id` (`base_revision` e ao menos um de `profile`, `adjustments`, `business_function`) | `admin` | 200 o cartão |
+| `POST /members/:membership_id/disable`, `…/enable` (`base_revision`) | `admin` | 200 o cartão |
+| `GET /me` (de nenhum módulo; só na organização) | `professional_viewer` | 200 `{ member, access }` |
+| `GET /profiles`, `POST /profiles` (201), `PATCH /profiles/:profile_id` (`base_revision`), `DELETE /profiles/:profile_id` (`{ deleted: true }`) | `admin` | parte `team.profiles` |
+| `PUT /members/:membership_id/professional` (`professional_id`), `DELETE …/professional` | `admin` | 200 o cartão; parte `team.agenda` |
+
+- **Montador da organização** (`routes.ts`), nesta ordem: `requireOrganizationActor()`, `requireOrganizationScope()`, `requireOrganizationRole({ minimum, module: "team" })` (`module: null` em `me`) e, nas escritas, `requireIdempotency()`. Entram o login, a pessoa de um parceiro e a chave do parceiro. A pessoa de um parceiro sem o módulo `team` no acesso efetivo recebe 403 com `details.module`; com ele, é julgada pelo papel do acesso cruzado. A chave do parceiro passa no guarda e não tem `me` (403).
+- **Montador de staff** (`staff.routes.ts`): todas as rotas menos `me`. As três leituras (a lista, o cartão e os perfis) são dos três papéis (`staffObserverReads`): são o time da organização, não o conteúdo dela. As escritas são de `bevox_admin` e `bevox_support` (`bevox_observer` recebe 403), com `reason` no corpo ao lado dos campos da rota, inclusive num `DELETE`; o motivo é tirado do corpo antes de a rota conferi-lo. As regras do time julgam o papel do staff: só `bevox_admin` mexe num dono, e `bevox_support` recebe `owner_only`. Organização inexistente, `deleted` ou fora do formato: 404. Escrita em organização desligada: 403 `ORGANIZATION_DISABLED`; a leitura funciona. Sem guarda de idempotência.
+- **Recusas:** 409 `TEAM_INVALID_STATE` com `details.reason`: `last_owner` (tiraria o último dono ativo), `owner_only` (só um dono mexe num dono), `self` (ninguém se desliga), `already_member`, `not_invited`, `no_email`, `in_use`, `profile_in_use` (apagar perfil seguido), `name_taken`, `platform_profile` (mudar ou apagar perfil da plataforma), `professional_linked` (profissional ligado a outro vínculo); 403 `FORBIDDEN` para quem não gere o time (membro abaixo de `admin`, `bevox_observer`); 409 `TEAM_VERSION_CONFLICT` com `details.current_revision` (e `membership_id` ou `profile_id`) quando `base_revision` não é a atual; 400 `INVALID_INPUT` para corpo fora do formato e para perfil que não passa por `checkOrganizationProfile` (com os problemas); 404 para vínculo, perfil ou profissional que não é da organização (a mesma resposta para inexistente). `details` leva só ids.
+- A mudança que não muda nada responde 200 com o vínculo como está, sem gravar revisão nem evento.
+- Corpos e respostas são componentes `Team*` no OpenAPI, fechados; os corpos de staff são `TeamStaff*`, com `reason`. `test/unit/openapi-team-contract.test.ts` lê `TEAM_ROUTES`: rota que não está nos dois prefixos do contrato (fora `me`, só na organização), ou formato que diverge, falha o teste ou o `pnpm typecheck`.
+- `GET /api/v1/organizations/:organization_id/users` está marcada como obsoleta (`deprecated: true`): responde como sempre; o que a substitui é `GET …/team/members`.
+
+## Busca de uma pessoa pelo staff (`GET /api/v1/staff/people`)
+
+- Rota da plataforma, em `src/modules/team/people.staff.routes.ts`, fora dos dois montadores do time; formato em `people.staff.schemas.ts` (`StaffPerson*` no OpenAPI), coberto pelo teste de contrato das leituras de staff. Os três papéis.
+- Exatamente um de `email` (o endereço exato, sem diferença de maiúsculas) e `person_id` (UUID): outro parâmetro, os dois ou nenhum é 400. Sem pessoa, 404. Responde a pessoa (id, nome, e-mail, telefone, `login_linked`) e os vínculos dela em todas as organizações, cada um com a organização, o papel, o estado, o perfil, a função e o acesso efetivo.
+- O que ela nunca faz: buscar por parte do e-mail ou pelo nome; gravar qualquer coisa, evento de auditoria inclusive; levar o e-mail buscado a uma linha de log (a rota serializa o pedido sem a consulta, `requestWithoutQuery`) ou ao 404.
 
 ## Pedido recusado antes do handler
 

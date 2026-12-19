@@ -36,14 +36,17 @@
  *    key, because it points at different tables by type, and at none for
  *    `system`). A person has at most one membership per organization
  *    (`memberships_person_org_uniq`). The id is never generated here: a row
- *    brought from `users` keeps that row's id.
+ *    brought from `users` keeps that row's id. `revision` starts at 1 and goes
+ *    up by one on every write, the concurrency token, as
+ *    `access_profiles.revision` (migration 0041).
  *  - `membership_invitations`: the invitations sent for `invited`
  *    memberships (see the table below).
  *
  * Elsewhere, two columns point at a membership: `partner_people.membership_id`
  * (the membership of the person a partner presents, always there; a
  * membership with one cannot be deleted) and `professionals.membership_id`
- * (the membership of a professional, back to null when the membership goes).
+ * (the membership of a professional, back to null when the membership goes;
+ * at most one professional per membership, `professionals_membership_uniq`).
  *
  * These tables replaced `users` (dropped by migration 0039): a login is the
  * person with its `clerk_user_id`, its place in an organization is its
@@ -179,6 +182,8 @@ export const memberships = pgTable(
     // user | partner | partner_person | staff | system
     statusChangedByType: text("status_changed_by_type"),
     statusChangedById: uuidFk("status_changed_by_id"),
+    // Goes up by one on every write to the membership: the concurrency token.
+    revision: integer("revision").notNull().default(1),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -195,6 +200,7 @@ export const memberships = pgTable(
       "memberships_status_changed_by_type_check",
       sql`${t.statusChangedByType} IS NULL OR ${t.statusChangedByType} IN ('user','partner','partner_person','staff','system')`,
     ),
+    revisionCk: check("memberships_revision_check", sql`${t.revision} >= 1`),
     // One membership per person and organization. Also serves as the index
     // of the person FK.
     personOrgUniq: uniqueIndex("memberships_person_org_uniq").on(t.personId, t.organizationId),

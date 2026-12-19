@@ -6,9 +6,9 @@
  * person of the team: `professionals.membership_id`.
  */
 
+import { sql } from "drizzle-orm";
 import {
   boolean,
-  index,
   integer,
   jsonb,
   numeric,
@@ -42,7 +42,7 @@ export const professionals = pgTable(
     roleType: professionalRoleTypeEnum("role_type").notNull(),
     // The professional's membership in the organization (`team.ts`), when the
     // professional is a person of the team. Back to null when the membership
-    // goes.
+    // goes. A membership is the link of at most one professional.
     membershipId: uuidFk("membership_id").references(() => memberships.id, {
       onDelete: "set null",
     }),
@@ -54,8 +54,11 @@ export const professionals = pgTable(
     updatedAt: updatedAt(),
   },
   (t) => ({
-    // The index of the membership FK.
-    membershipIdx: index("professionals_membership_idx").on(t.membershipId),
+    // At most one professional per membership; the professionals without one
+    // are free. Also serves as the index of the membership FK.
+    membershipUniq: uniqueIndex("professionals_membership_uniq")
+      .on(t.membershipId)
+      .where(sql`membership_id IS NOT NULL`),
   }),
 );
 

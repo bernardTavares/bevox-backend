@@ -3,10 +3,11 @@
  *
  * Migration `0037_team_move_people` writes them with these exact ids, keys,
  * names, roles and modules, and gives every membership brought from `users`
- * the profile of its role (`PLATFORM_PROFILE_KEY_BY_ROLE`). The ids are
- * fixed so that code and tests can name a platform profile without reading
- * the database. A unit test pins this list to the migration and to the
- * module catalog.
+ * the profile of its role (`PLATFORM_PROFILE_KEY_BY_ROLE`). Migration
+ * `0042_team_module_in_profiles` then gives `owner` and `admin` the module
+ * `team`. The ids are fixed so that code and tests can name a platform
+ * profile without reading the database. A unit test pins this list to the
+ * two migrations and to the module catalog.
  *
  * The names are data in the product's default language (Portuguese).
  */
@@ -34,6 +35,7 @@ export const PLATFORM_PROFILES: readonly PlatformProfile[] = [
     modules: [
       { module: "diagnostic", hidden: [] },
       { module: "faq", hidden: [] },
+      { module: "team", hidden: [] },
     ],
   },
   {
@@ -44,6 +46,7 @@ export const PLATFORM_PROFILES: readonly PlatformProfile[] = [
     modules: [
       { module: "diagnostic", hidden: [] },
       { module: "faq", hidden: [] },
+      { module: "team", hidden: [] },
     ],
   },
   {

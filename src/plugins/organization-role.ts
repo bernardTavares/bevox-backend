@@ -24,7 +24,8 @@
  *      with `partnerRequest`): the partner can only ask for less than what is
  *      stored. The route's module must be among that access's modules (403,
  *      `details: { module }`), then its role must reach the minimum (403,
- *      `details: { required_role }`).
+ *      `details: { required_role }`). A route declared with `module: null`
+ *      belongs to no module: only the role is checked (the team's `GET /me`).
  *   3. A Bevox login (`bevox_user`): the role is read from the organization's
  *      own record of the login, its membership in the organization of the
  *      request (the person whose login is `req.auth.clerk_user_id`), never
@@ -82,8 +83,13 @@ export type { PartnerPersonAccess };
 
 export interface OrganizationRoleRequirement {
   minimum: OrganizationRole;
-  /** The module the route belongs to: a partner's person must have been given it. */
-  module: string;
+  /**
+   * The module the route belongs to: a partner's person must have been given
+   * it. `null` says, explicitly, that the route belongs to no module, and no
+   * module is checked: only the role (the team's `GET /me`, which every
+   * member reads about itself, whatever it was given).
+   */
+  module: string | null;
 }
 
 /** What the login path reads about the caller: its membership in the organization. */
@@ -171,8 +177,11 @@ async function checkRole(
       const requested = actor.modules ?? [];
       // The token's role is checked when the token is verified; a role the
       // guard does not know is below every minimum, after the module.
+      const routeModule = requirement.module;
       if (!isOrganizationRole(actor.role)) {
-        if (!requested.includes(requirement.module)) throw moduleNotGiven(requirement.module);
+        if (routeModule !== null && !requested.includes(routeModule)) {
+          throw moduleNotGiven(routeModule);
+        }
         throw belowMinimum(requirement.minimum);
       }
       const access = effectiveAccess({
@@ -180,8 +189,8 @@ async function checkRole(
         adjustments: stored.adjustments,
         partnerRequest: { role: actor.role, modules: requested },
       });
-      if (!access.modules.some((entry) => entry.module === requirement.module)) {
-        throw moduleNotGiven(requirement.module);
+      if (routeModule !== null && !access.modules.some((entry) => entry.module === routeModule)) {
+        throw moduleNotGiven(routeModule);
       }
       if (!roleAtLeast(access.role, requirement.minimum)) {
         throw belowMinimum(requirement.minimum);
@@ -235,7 +244,11 @@ const plugin: FastifyPluginAsync<OrganizationRoleOptions> = async (
       if (!isOrganizationRole(requirement.minimum)) {
         throw errors.internal(`Unknown organization role: ${String(requirement.minimum)}`);
       }
-      if (typeof requirement.module !== "string" || requirement.module.length === 0) {
+      // A module, or `null` said on purpose; never a forgotten one.
+      if (
+        requirement.module !== null &&
+        (typeof requirement.module !== "string" || requirement.module.length === 0)
+      ) {
         throw errors.internal("An organization role requirement needs a module");
       }
       return async (req) => {

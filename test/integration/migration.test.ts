@@ -5905,6 +5905,7 @@ describe("0036 team: people, access profiles and memberships", () => {
     businessFunction?: string | null;
     status?: string;
     statusChangedByType?: string | null;
+    revision?: number | null;
   }
 
   /**
@@ -5946,6 +5947,10 @@ describe("0036 team: people, access profiles and memberships", () => {
     if (fields.statusChangedByType !== undefined) {
       columns.push("status_changed_by_type");
       values.push(fields.statusChangedByType);
+    }
+    if (fields.revision !== undefined) {
+      columns.push("revision");
+      values.push(fields.revision);
     }
     const { rows } = await pool.query<{ id: string }>(
       `INSERT INTO memberships (${columns.join(", ")})
@@ -6168,6 +6173,8 @@ describe("0036 team: people, access profiles and memberships", () => {
       status_changed_at: nullable(TIMESTAMP),
       status_changed_by_type: nullable("text"),
       status_changed_by_id: nullable("uuid"),
+      // Since 0041.
+      revision: required("integer", "1"),
       created_at: required(TIMESTAMP, "now()"),
       updated_at: required(TIMESTAMP, "now()"),
     });
@@ -6206,6 +6213,8 @@ describe("0036 team: people, access profiles and memberships", () => {
     expect(await checksOf("memberships")).toEqual([
       "memberships_adjustments_check",
       "memberships_business_function_check",
+      // Since 0041.
+      "memberships_revision_check",
       "memberships_status_changed_by_type_check",
     ]);
     const broken: Array<[MembershipFields, string]> = [
@@ -6343,9 +6352,15 @@ describe("0036 team: people, access profiles and memberships", () => {
       { column: "membership_id", target: "memberships", on_delete: "SET NULL" },
       { column: "organization_id", target: "organizations", on_delete: "CASCADE" },
     ]);
-    const idx = await indexDef("professionals_membership_idx");
-    expect(idx.indisunique).toBe(false);
-    expect(idx.indexdef).toMatch(/\(membership_id\)/);
+    // The index of the membership FK is the partial unique index of 0041,
+    // which replaced professionals_membership_idx.
+    const idx = await indexDef("professionals_membership_uniq");
+    expect(idx.indisunique).toBe(true);
+    expect(idx.indexdef).toMatch(/\(membership_id\) WHERE \(membership_id IS NOT NULL\)$/);
+    expect(await indexNamesOf("professionals")).toEqual([
+      "professionals_membership_uniq",
+      "professionals_pkey",
+    ]);
 
     const membership = await newMembership();
     await expect(
@@ -6366,6 +6381,64 @@ describe("0036 team: people, access profiles and memberships", () => {
       rows[0]!.id,
     ]);
     expect(after.rows).toEqual([{ membership_id: null }]);
+  });
+
+  // ----- 0041: memberships.revision and one professional per membership -----
+
+  it("0041: a membership starts at revision 1, which is never null and never below 1", async () => {
+    const { id } = await newMembership();
+    const { rows } = await pool.query(`SELECT revision FROM memberships WHERE id = $1`, [id]);
+    expect(rows).toEqual([{ revision: 1 }]);
+    await newMembership({ revision: 7 });
+    for (const revision of [0, -1]) {
+      await expect(newMembership({ revision }), String(revision)).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "memberships_revision_check",
+      });
+    }
+    await expect(newMembership({ revision: null })).rejects.toMatchObject({
+      code: NOT_NULL_VIOLATION,
+    });
+    await expect(
+      pool.query(`UPDATE memberships SET revision = 0 WHERE id = $1`, [id]),
+    ).rejects.toMatchObject({ code: CHECK_VIOLATION, constraint: "memberships_revision_check" });
+    await pool.query(`UPDATE memberships SET revision = revision + 1 WHERE id = $1`, [id]);
+    const after = await pool.query(`SELECT revision FROM memberships WHERE id = $1`, [id]);
+    expect(after.rows).toEqual([{ revision: 2 }]);
+  });
+
+  it("0041: a membership links at most one professional; professionals without one are free", async () => {
+    const first = await newMembership();
+    const second = await newMembership({ organizationId: first.organizationId });
+    const insertProfessional = (membershipId: string | null) =>
+      pool.query<{ id: string }>(
+        `INSERT INTO professionals (id, organization_id, name, role_type, membership_id)
+         VALUES (uuid_generate_v7(), $1, 'Bruno Example', 'provider', $2)
+         RETURNING id`,
+        [first.organizationId, membershipId],
+      );
+
+    // Two memberships, one professional each.
+    const pro = (await insertProfessional(first.id)).rows[0]!.id;
+    await insertProfessional(second.id);
+    // Two professionals, one membership: refused, on insert and on update.
+    await expect(insertProfessional(first.id)).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+      constraint: "professionals_membership_uniq",
+    });
+    const free = (await insertProfessional(null)).rows[0]!.id;
+    await expect(
+      pool.query(`UPDATE professionals SET membership_id = $1 WHERE id = $2`, [second.id, free]),
+    ).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+      constraint: "professionals_membership_uniq",
+    });
+    // Many professionals without a membership.
+    await insertProfessional(null);
+    await insertProfessional(null);
+    // Unlinked, the membership can be linked to another professional.
+    await pool.query(`UPDATE professionals SET membership_id = NULL WHERE id = $1`, [pro]);
+    await pool.query(`UPDATE professionals SET membership_id = $1 WHERE id = $2`, [first.id, free]);
   });
 
   it("applies on a database that already holds users, professionals and a partner's people", async () => {
@@ -6636,7 +6709,9 @@ describe("0037 moves users and partner people into people and memberships", () =
       // own block covers that.
       await migrate(drizzle(movePool), { migrationsFolder: through });
 
-      // The four platform profiles, as the code names them.
+      // The four platform profiles, as the code names them, without the
+      // module team: 0042 gives it to owner and admin, and its own block
+      // covers that.
       const { rows: profiles } = await movePool.query(
         `SELECT id, key, name, role, modules, organization_id FROM access_profiles ORDER BY key`,
       );
@@ -6648,7 +6723,7 @@ describe("0037 moves users and partner people into people and memberships", () =
             key: p.key,
             name: p.name,
             role: p.role,
-            modules: p.modules,
+            modules: p.modules.filter((m) => m.module !== "team"),
             organization_id: null,
           })),
       );
@@ -6887,9 +6962,16 @@ describe("0038 and 0039 drop users and professionals.user_id, and require a part
       expect(required).toEqual([{ is_nullable: "NO" }]);
 
       // Nothing of the team changed; the professional keeps its membership.
+      // 0041 only adds memberships.revision, at 1.
+      const membershipsAfter = (
+        await dropPool.query<Record<string, unknown>>(`SELECT * FROM memberships ORDER BY id`)
+      ).rows;
+      expect(membershipsAfter.map((m) => m["revision"])).toEqual(
+        teamBefore.memberships.map(() => 1),
+      );
       expect({
         people: (await dropPool.query(`SELECT * FROM people ORDER BY id`)).rows,
-        memberships: (await dropPool.query(`SELECT * FROM memberships ORDER BY id`)).rows,
+        memberships: membershipsAfter.map(({ revision: _revision, ...rest }) => rest),
         links: (await dropPool.query(`SELECT id, membership_id FROM partner_people ORDER BY id`))
           .rows,
       }).toEqual(teamBefore);
@@ -7049,5 +7131,116 @@ describe("0040 team: membership invitations", () => {
     ]);
     expect(rows[0]!.indexdef).toMatch(/\(membership_id, created_at\)/);
     expect(rows[1]!.indexdef).toMatch(/\(organization_id\)/);
+  });
+});
+
+describe("0042 gives the platform profiles owner and admin the module team", () => {
+  const TEAM_MODULE_TAG = "0042_team_module_in_profiles";
+  const TEAM_MODULE_DB = "bevox_team_module_in_profiles_test";
+  const TEAM_MODULE_SQL = `./db/migrations/${TEAM_MODULE_TAG}.sql`;
+
+  const idOf = (key: string) => PLATFORM_PROFILES.find((p) => p.key === key)!.id;
+
+  it("adds team once to owner and admin, bumps their revision, leaves the rest, and runs twice without a change", async () => {
+    await pool.query(`CREATE DATABASE ${TEAM_MODULE_DB}`);
+    const modulePool = new pg.Pool({ connectionString: databaseUrl(TEAM_MODULE_DB), max: 2 });
+    const before = migrationsBefore(TEAM_MODULE_TAG);
+    try {
+      await migrate(drizzle(modulePool), { migrationsFolder: before });
+      const profilesNow = async () =>
+        (
+          await modulePool.query<Record<string, unknown>>(
+            `SELECT * FROM access_profiles ORDER BY id`,
+          )
+        ).rows;
+      const membershipsNow = async () =>
+        (await modulePool.query(`SELECT * FROM memberships ORDER BY id`)).rows;
+
+      // A membership of each of the two profiles, as 0037 or an invitation
+      // left them.
+      const ids = (
+        await modulePool.query<Record<"org" | "ana" | "bruno" | "anaM" | "brunoM", string>>(
+          `SELECT uuid_generate_v7() AS org, uuid_generate_v7() AS ana,
+                  uuid_generate_v7() AS bruno, uuid_generate_v7() AS "anaM",
+                  uuid_generate_v7() AS "brunoM"`,
+        )
+      ).rows[0]!;
+      await modulePool.query(
+        `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+         VALUES ($1,'Org Team Module','Org Team Module','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+        [ids.org],
+      );
+      await modulePool.query(
+        `INSERT INTO people (id, name) VALUES ($1, 'Ana Example'), ($2, 'Bruno Example')`,
+        [ids.ana, ids.bruno],
+      );
+      await modulePool.query(
+        `INSERT INTO memberships (id, person_id, organization_id, profile_id, role, status)
+         VALUES ($1, $2, $3, $4, 'owner', 'active'), ($5, $6, $3, $7, 'admin', 'active')`,
+        [ids.anaM, ids.ana, ids.org, idOf("owner"), ids.brunoM, ids.bruno, idOf("admin")],
+      );
+
+      // Before 0042: the four profiles as 0037 wrote them, at revision 1.
+      const profilesBefore = await profilesNow();
+      expect(
+        profilesBefore.map((p) => ({ key: p["key"], modules: p["modules"], rev: p["revision"] })),
+      ).toEqual(
+        [...PLATFORM_PROFILES]
+          .sort((a, b) => (a.id < b.id ? -1 : 1))
+          .map((p) => ({
+            key: p.key,
+            modules: p.modules.filter((m) => m.module !== "team"),
+            rev: 1,
+          })),
+      );
+      const membershipsBefore = await membershipsNow();
+
+      // 0042 through the migrator.
+      await migrate(drizzle(modulePool), { migrationsFolder: "./db/migrations" });
+      const profilesAfter = await profilesNow();
+      const byKey = (rows: Array<Record<string, unknown>>, key: string) =>
+        rows.find((r) => r["key"] === key)!;
+      for (const key of ["owner", "admin"]) {
+        const after = byKey(profilesAfter, key);
+        const was = byKey(profilesBefore, key);
+        expect(after["modules"], key).toEqual(
+          PLATFORM_PROFILES.find((p) => p.key === key)!.modules,
+        );
+        expect(after["modules"], key).toEqual([
+          { module: "diagnostic", hidden: [] },
+          { module: "faq", hidden: [] },
+          { module: "team", hidden: [] },
+        ]);
+        expect(after["revision"], key).toBe(2);
+        expect((after["updated_at"] as Date).getTime(), key).toBeGreaterThanOrEqual(
+          (was["updated_at"] as Date).getTime(),
+        );
+        const { modules: _m, revision: _r, updated_at: _u, ...rest } = after;
+        const { modules: _wm, revision: _wr, updated_at: _wu, ...wasRest } = was;
+        expect(rest, key).toEqual(wasRest);
+      }
+      // reception and professional are as they were, row for row.
+      for (const key of ["reception", "professional"]) {
+        expect(byKey(profilesAfter, key), key).toEqual(byKey(profilesBefore, key));
+      }
+      // The memberships need nothing: same rows, same roles.
+      expect(await membershipsNow()).toEqual(membershipsBefore);
+
+      // Run the migration's SQL a second time: nothing changes.
+      const statements = readFileSync(TEAM_MODULE_SQL, "utf8")
+        .split("--> statement-breakpoint")
+        .map((statement) => statement.trim())
+        .filter((statement) => statement.length > 0);
+      expect(statements.length).toBeGreaterThan(0);
+      for (const statement of statements) {
+        const result = await modulePool.query(statement);
+        expect(result.rowCount).toBe(0);
+      }
+      expect(await profilesNow()).toEqual(profilesAfter);
+      expect(await membershipsNow()).toEqual(membershipsBefore);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await modulePool.end();
+    }
   });
 });

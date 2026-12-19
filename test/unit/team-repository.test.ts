@@ -294,6 +294,8 @@ describe("disablePersonByClerkUser", () => {
     expect(disable.sql).toMatch(/^UPDATE memberships SET status = 'disabled'/);
     expect(disable.sql).toContain("status_changed_by_type = 'system'");
     expect(disable.sql).toContain("status_changed_by_id = NULL");
+    // A status change is a write: the revision goes up.
+    expect(disable.sql).toContain("revision = revision + 1");
     expect(disable.sql).toMatch(/WHERE person_id = \$1 AND status <> 'disabled'/);
     expect(disable.params).toEqual([PERSON]);
     expect(sent(2).sql).toMatch(/^UPDATE people SET clerk_user_id = NULL/);

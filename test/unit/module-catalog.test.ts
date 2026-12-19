@@ -1,6 +1,6 @@
 /**
  * Unit — the catalog of the console's modules (src/shared/module-catalog.ts):
- * the two modules with their hideable parts and minimum roles, which part
+ * the three modules with their hideable parts and minimum roles, which part
  * belongs to which module, and the schema of an access profile's `modules`
  * value, with each of its refusals. No database here.
  */
@@ -24,7 +24,7 @@ function issuesOf(value: unknown) {
 }
 
 describe("the module catalog", () => {
-  it("has exactly the diagnostic and the FAQ, with their parts and minimum roles", () => {
+  it("has exactly the diagnostic, the FAQ and the team, with their parts and minimum roles", () => {
     expect(MODULE_CATALOG).toEqual([
       {
         name: "diagnostic",
@@ -45,13 +45,19 @@ describe("the module catalog", () => {
         ],
         minimumRole: "operator",
       },
+      {
+        name: "team",
+        hideable: ["team.profiles", "team.agenda"],
+        minimumRole: "admin",
+      },
     ]);
-    expect(MODULE_NAMES).toEqual(["diagnostic", "faq"]);
+    expect(MODULE_NAMES).toEqual(["diagnostic", "faq", "team"]);
   });
 
   it("knows its module names and nothing else", () => {
     expect(isModuleName("faq")).toBe(true);
     expect(isModuleName("diagnostic")).toBe(true);
+    expect(isModuleName("team")).toBe(true);
     expect(isModuleName("agenda")).toBe(false);
     expect(isModuleName("FAQ")).toBe(false);
     expect(isModuleName("")).toBe(false);
@@ -63,6 +69,11 @@ describe("the module catalog", () => {
       "diagnostic.details",
       "diagnostic.notify",
     ]);
+    expect(moduleDefinition("team")).toEqual({
+      name: "team",
+      hideable: ["team.profiles", "team.agenda"],
+      minimumRole: "admin",
+    });
   });
 
   it("says whether a part belongs to a module, by its exact name", () => {
@@ -73,11 +84,17 @@ describe("the module catalog", () => {
     expect(partBelongsTo("diagnostic.details", "faq")).toBe(false);
     expect(partBelongsTo("faq.audit.other", "faq")).toBe(false);
     expect(partBelongsTo("faq", "faq")).toBe(false);
+    expect(partBelongsTo("team.profiles", "team")).toBe(true);
+    expect(partBelongsTo("team.agenda", "team")).toBe(true);
+    expect(partBelongsTo("team.agenda", "faq")).toBe(false);
+    expect(partBelongsTo("team", "team")).toBe(false);
   });
 
   it("finds the module of a part, or none", () => {
     expect(moduleOfPart("faq.starter")).toBe("faq");
     expect(moduleOfPart("diagnostic.details")).toBe("diagnostic");
+    expect(moduleOfPart("team.profiles")).toBe("team");
+    expect(moduleOfPart("team.agenda")).toBe("team");
     expect(moduleOfPart("faq.unknown")).toBeNull();
     expect(moduleOfPart("")).toBeNull();
   });
@@ -109,6 +126,17 @@ describe("the modules of an access profile", () => {
   it("refuses an unknown part", () => {
     expect(issuesOf([{ module: "faq", hidden: ["faq.unknown"] }])).toEqual([
       { path: [0, "hidden", 0], message: "Unknown part: faq.unknown" },
+    ]);
+  });
+
+  it("accepts the team with its parts hidden, and refuses a part of the team under another module", () => {
+    const value = [{ module: "team", hidden: ["team.agenda", "team.profiles"] }];
+    expect(profileModulesSchema.parse(value)).toEqual(value);
+    expect(issuesOf([{ module: "faq", hidden: ["team.profiles"] }])).toEqual([
+      {
+        path: [0, "hidden", 0],
+        message: "The part team.profiles belongs to the module team, not faq",
+      },
     ]);
   });
 

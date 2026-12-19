@@ -62,6 +62,8 @@ const CLERK_USER = "test_clerk_user_example";
 
 const URL = `/api/v1/organizations/${ORG}/role-check`;
 const ADMIN_URL = `/api/v1/organizations/${ORG}/admin-check`;
+/** A route of no module (`module: null`), as the team's `GET /me`, with the minimum operator. */
+const NO_MODULE_URL = `/api/v1/organizations/${ORG}/no-module-check`;
 
 /** What the stub preHandler puts on the request before the guard runs. */
 let actor: OrgActor | undefined;
@@ -148,6 +150,19 @@ async function build(
           if (auth) req.auth = auth;
         },
         app.requireOrganizationRole({ minimum: "admin", module: "faq" }),
+      ],
+    },
+    async (req) => ({ role: req.orgRole ?? null }),
+  );
+  app.get(
+    "/api/v1/organizations/:organization_id/no-module-check",
+    {
+      preHandler: [
+        async (req) => {
+          if (actor) req.orgActor = actor;
+          if (auth) req.auth = auth;
+        },
+        app.requireOrganizationRole({ minimum: "operator", module: null }),
       ],
     },
     async (req) => ({ role: req.orgRole ?? null }),
@@ -590,5 +605,59 @@ describe("requireOrganizationRole — after the real actor and scope guards", ()
     const res = await get(`/api/v1/organizations/${ORG}/real-check`);
     expect(res.statusCode).toBe(401);
     expect(lookup).not.toHaveBeenCalled();
+  });
+});
+
+describe("requireOrganizationRole — a route of no module (module: null)", () => {
+  it("a partner's person passes without any module, by its role", async () => {
+    asPerson("owner", []);
+    await build();
+    const res = await get(NO_MODULE_URL);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ role: "owner" });
+  });
+
+  it("a token with no module list passes too", async () => {
+    asPerson("operator", null);
+    await build();
+    const res = await get(NO_MODULE_URL);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ role: "operator" });
+  });
+
+  it("the role is still checked: below the minimum is 403 naming the role, not a module", async () => {
+    asPerson("professional_viewer", []);
+    await build();
+    const res = await get(NO_MODULE_URL);
+    expect(res.statusCode).toBe(403);
+    expect(errorOf(res).details).toEqual({ required_role: "operator" });
+  });
+
+  it("a stored access that is not active is still refused", async () => {
+    asPerson("owner", []);
+    personLookup.mockResolvedValue(stored("owner", { status: "disabled" }));
+    await build();
+    const res = await get(NO_MODULE_URL);
+    expect(res.statusCode).toBe(403);
+    expect(errorOf(res).details).toBeUndefined();
+  });
+
+  it("a login passes by its organization role", async () => {
+    asLogin();
+    lookup.mockResolvedValue(access("operator"));
+    await build();
+    const res = await get(NO_MODULE_URL);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ role: "operator" });
+  });
+
+  it("only null says no module: an empty module is still refused when the route is declared", async () => {
+    await build();
+    const a = app!;
+    expect(() => a.requireOrganizationRole({ minimum: "operator", module: "" })).toThrow();
+    expect(() =>
+      a.requireOrganizationRole({ minimum: "operator", module: undefined as unknown as null }),
+    ).toThrow();
+    expect(() => a.requireOrganizationRole({ minimum: "operator", module: null })).not.toThrow();
   });
 });

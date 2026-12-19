@@ -15,6 +15,7 @@ import {
   type AccessAdjustments,
   type AccessProfile,
 } from "@/modules/team/access.js";
+import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
 import { ORGANIZATION_ROLES } from "@/plugins/organization-role.js";
 
 const OPERATOR: AccessProfile = {
@@ -226,6 +227,77 @@ describe("effectiveAccess: the minimum role of each module", () => {
         { module: "faq", hidden: [] },
       ]);
     }
+  });
+});
+
+describe("effectiveAccess: the team module, from admin up", () => {
+  const profileOf = (key: string): AccessProfile => {
+    const profile = PLATFORM_PROFILES.find((p) => p.key === key)!;
+    return { role: profile.role, modules: profile.modules };
+  };
+
+  it("a reception membership given the team by its adjustments does not get it: operator does not reach admin", () => {
+    expect(access(profileOf("reception"), { add_modules: ["team"] })).toEqual({
+      role: "operator",
+      modules: [
+        { module: "diagnostic", hidden: [] },
+        {
+          module: "faq",
+          hidden: ["faq.import", "faq.evaluation", "faq.audit", "faq.audit.chat", "faq.starter"],
+        },
+      ],
+    });
+  });
+
+  it("a reception membership raised to admin by its adjustments keeps the team it adds", () => {
+    expect(
+      access(profileOf("reception"), { role: "admin", add_modules: ["team"] }).modules,
+    ).toContainEqual({ module: "team", hidden: [] });
+  });
+
+  it("an admin membership keeps the team of its profile, with the parts it hides", () => {
+    expect(access(profileOf("admin"))).toEqual({
+      role: "admin",
+      modules: [
+        { module: "diagnostic", hidden: [] },
+        { module: "faq", hidden: [] },
+        { module: "team", hidden: [] },
+      ],
+    });
+    expect(access(profileOf("admin"), { hide: ["team.agenda", "team.profiles"] }).modules).toEqual([
+      { module: "diagnostic", hidden: [] },
+      { module: "faq", hidden: [] },
+      { module: "team", hidden: ["team.profiles", "team.agenda"] },
+    ]);
+  });
+
+  it("an owner keeps it, and an admin lowered to operator loses it", () => {
+    expect(access(profileOf("owner")).modules.map((m) => m.module)).toEqual([
+      "diagnostic",
+      "faq",
+      "team",
+    ]);
+    expect(access(profileOf("admin"), { role: "operator" }).modules.map((m) => m.module)).toEqual([
+      "diagnostic",
+      "faq",
+    ]);
+  });
+
+  it("a partner asking for the team gets it only for an admin and up", () => {
+    const partnerRequest = { role: "owner" as const, modules: ["team", "faq"] };
+    expect(
+      effectiveAccess({ profile: profileOf("admin"), adjustments: {}, partnerRequest }).modules,
+    ).toEqual([
+      { module: "faq", hidden: [] },
+      { module: "team", hidden: [] },
+    ]);
+    expect(
+      effectiveAccess({
+        profile: profileOf("admin"),
+        adjustments: {},
+        partnerRequest: { role: "operator", modules: ["team", "faq"] },
+      }).modules,
+    ).toEqual([{ module: "faq", hidden: [] }]);
   });
 });
 

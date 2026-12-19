@@ -303,7 +303,8 @@ export async function updatePersonFromClerk(
 /**
  * The login was deleted at the identity provider: every membership of its
  * person that is not disabled yet becomes `disabled` (changed by `system`,
- * now), and the person loses its login (`clerk_user_id` null). Nothing is
+ * now, its `revision` up by one), and the person loses its login
+ * (`clerk_user_id` null). Nothing is
  * deleted: what the person authored keeps pointing at its memberships.
  * Returns whether a person had the login and how many memberships changed.
  */
@@ -324,6 +325,7 @@ export async function disablePersonByClerkUser(
                  status_changed_at = now(),
                  status_changed_by_type = 'system',
                  status_changed_by_id = NULL,
+                 revision = revision + 1,
                  updated_at = now()
            WHERE person_id = ${personRow.id}
              AND status <> 'disabled'
