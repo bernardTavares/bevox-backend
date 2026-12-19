@@ -494,6 +494,119 @@ describe("cancel", () => {
   });
 });
 
+describe("the caller's checks, the adjustments and the reason", () => {
+  it("a new invitation: the check runs before anything is written, with the role the adjustments give", async () => {
+    const authorize = vi.fn(async () => undefined);
+    await invite(
+      ORG,
+      STAFF,
+      {
+        name: NAME,
+        email: EMAIL,
+        profileKeyOrId: "admin",
+        adjustments: { role: "owner", hide: ["faq.import"] },
+      },
+      deps(),
+      null,
+      authorize,
+    );
+    expect(authorize).toHaveBeenCalledExactlyOnceWith("tx", null, "owner");
+    expect(repo.insertInvitedMembership.mock.calls[0]![1]).toMatchObject({
+      role: "owner",
+      adjustments: { role: "owner", hide: ["faq.import"] },
+    });
+  });
+
+  it("a refusal of the check writes nothing and sends nothing", async () => {
+    const refusal = new Error("refused");
+    await expect(
+      invite(
+        ORG,
+        STAFF,
+        { name: NAME, email: EMAIL, profileKeyOrId: "owner" },
+        deps(),
+        null,
+        async () => {
+          throw refusal;
+        },
+      ),
+    ).rejects.toBe(refusal);
+    expect(repo.insertInvitedMembership).not.toHaveBeenCalled();
+    expect(repo.insertInvitation).not.toHaveBeenCalled();
+    expect(repo.writeAuditEvent).not.toHaveBeenCalled();
+    expect(createInvitation).not.toHaveBeenCalled();
+  });
+
+  it("an invitation again: the check gets the membership there", async () => {
+    repo.lockPersonMembership.mockResolvedValue(locked());
+    const authorize = vi.fn(async () => undefined);
+    await invite(
+      ORG,
+      STAFF,
+      { name: NAME, email: EMAIL, profileKeyOrId: "admin" },
+      deps(),
+      null,
+      authorize,
+    );
+    expect(authorize).toHaveBeenCalledExactlyOnceWith("tx", locked(), "admin");
+  });
+
+  it("adjustments the catalog does not know: INVALID_INPUT naming the field, nothing written", async () => {
+    await expect(
+      invite(
+        ORG,
+        STAFF,
+        { name: NAME, email: EMAIL, profileKeyOrId: "admin", adjustments: { hide: ["x.y"] } },
+        deps(),
+      ),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT", details: { field: "adjustments" } });
+    expect(repo.insertInvitedMembership).not.toHaveBeenCalled();
+  });
+
+  it("resend: the check gets the locked membership, the reason goes to the audit event", async () => {
+    repo.lockMembership.mockResolvedValue(locked());
+    const authorize = vi.fn(async () => undefined);
+    await resend(ORG, MEMBERSHIP, STAFF, deps(), { reason: "Asked again", authorize });
+    expect(authorize).toHaveBeenCalledExactlyOnceWith("tx", locked());
+    expect(repo.writeAuditEvent.mock.calls[0]![1]).toMatchObject({
+      action: "team.invitation_resent",
+      reason: "Asked again",
+    });
+  });
+
+  it("cancel: a refusal of the check deletes nothing; the reason goes to the audit event", async () => {
+    repo.lockMembership.mockResolvedValue(locked());
+    const refusal = new Error("refused");
+    await expect(
+      cancel(ORG, MEMBERSHIP, STAFF, deps(), {
+        authorize: async () => {
+          throw refusal;
+        },
+      }),
+    ).rejects.toBe(refusal);
+    expect(repo.deleteMembership).not.toHaveBeenCalled();
+    expect(repo.revokeOpenInvitations).not.toHaveBeenCalled();
+
+    await cancel(ORG, MEMBERSHIP, STAFF, deps(), { reason: "Wrong person" });
+    expect(repo.writeAuditEvent.mock.calls[0]![1]).toMatchObject({
+      action: "team.invitation_cancelled",
+      reason: "Wrong person",
+    });
+  });
+
+  it("cancel and resend of a membership that is not invited: not_invited before the check", async () => {
+    repo.lockMembership.mockResolvedValue(locked({ status: "active" }));
+    const authorize = vi.fn(async () => undefined);
+    await expect(cancel(ORG, MEMBERSHIP, STAFF, deps(), { authorize })).rejects.toMatchObject({
+      details: { reason: "not_invited" },
+    });
+    await expect(resend(ORG, MEMBERSHIP, STAFF, deps(), { authorize })).rejects.toMatchObject({
+      details: { reason: "not_invited" },
+    });
+    expect(authorize).not.toHaveBeenCalled();
+  });
+});
+
 describe("teamAuthorRef", () => {
   it("stores each author as the FAQ does; the command line is system", () => {
     expect(teamAuthorRef(STAFF)).toEqual({ type: "staff", id: STAFF_ID });

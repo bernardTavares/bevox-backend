@@ -34,6 +34,7 @@ export const ERROR_CODES = [
   "FAQ_EVALUATION_QUESTION_LIMIT",
   "FAQ_EVALUATION_CONFIRMATION_REQUIRED",
   "TEAM_INVALID_STATE",
+  "TEAM_VERSION_CONFLICT",
   "INTERNAL",
 ] as const;
 
@@ -67,6 +68,7 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   FAQ_EVALUATION_QUESTION_LIMIT: 409,
   FAQ_EVALUATION_CONFIRMATION_REQUIRED: 409,
   TEAM_INVALID_STATE: 409,
+  TEAM_VERSION_CONFLICT: 409,
   INTERNAL: 500,
 };
 
@@ -270,6 +272,19 @@ export const errors = {
       code: "TEAM_INVALID_STATE",
       message: `The membership's state does not allow this (${reason})`,
       details: { reason, ...details },
+    }),
+
+  /**
+   * The membership changed since the caller read it: read it again. The
+   * shape of the FAQ's version conflict (`details.current_revision`), under a
+   * code of the team: `FAQ_VERSION_CONFLICT` names the FAQ, and a client
+   * that branches on the code would read a team conflict as a FAQ one.
+   */
+  teamVersionConflict: (membershipId: string, currentRevision: number) =>
+    new AppError({
+      code: "TEAM_VERSION_CONFLICT",
+      message: "The membership changed since it was read",
+      details: { membership_id: membershipId, current_revision: currentRevision },
     }),
 
   faqInvalidState: (itemId: string, action: string, status: string) =>

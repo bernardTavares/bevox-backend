@@ -136,7 +136,10 @@ export async function lockPersonMembership(
   return lockedOf(res.rows[0] as Record<string, unknown> | undefined);
 }
 
-/** Inserts an `invited` membership with this profile and role, its status changed by the author. */
+/**
+ * Inserts an `invited` membership with this profile, adjustments (none by
+ * default) and role, its status changed by the author.
+ */
 export async function insertInvitedMembership(
   db: TeamDbOrTx,
   input: {
@@ -144,6 +147,7 @@ export async function insertInvitedMembership(
     personId: string;
     organizationId: string;
     profileId: string;
+    adjustments?: Record<string, unknown>;
     role: OrganizationRole;
     businessFunction: string | null;
     author: TeamAuthorRef;
@@ -157,7 +161,8 @@ export async function insertInvitedMembership(
              status, status_changed_at, status_changed_by_type, status_changed_by_id,
              created_at, updated_at)
         VALUES (${input.id}, ${input.personId}, ${input.organizationId}, ${input.profileId},
-                '{}'::jsonb, ${input.role}::user_role, ${input.businessFunction},
+                ${JSON.stringify(input.adjustments ?? {})}::jsonb, ${input.role}::user_role,
+                ${input.businessFunction},
                 'invited'::user_status, ${at}::timestamptz, ${input.author.type},
                 ${input.author.id}, ${at}::timestamptz, ${at}::timestamptz)`,
   );

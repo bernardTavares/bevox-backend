@@ -1,0 +1,408 @@
+/**
+ * Repository of the team's routes (`service.ts`): the memberships of an
+ * organization as the routes show them, the reads of a member's card, and
+ * the writes of a change. Parameterized SQL with explicit columns; no static
+ * `@db` import. Every read and write of a membership is scoped by its
+ * organization: another organization's membership is never seen.
+ *
+ *  - `listMembers`: a page of memberships, with their person, profile and
+ *    latest invitation, the oldest first; filters on the status, the
+ *    profile, the business function (exact) and a prefix of the person's
+ *    name (case-insensitive; never the e-mail).
+ *  - `findMember`: one of them; `readMemberDoors`, `readMemberProfessional`
+ *    and `listMemberInvitations`: what a card adds.
+ *  - `lockMember`: a membership for a write, locked (`FOR UPDATE`).
+ *  - `lockActiveOwners`: the organization's active owners, counted under the
+ *    team's lock (below).
+ *  - `resolveProfile`: a profile by platform key or by id.
+ *  - `updateMember`, `updateMemberStatus`: the writes; each bumps `revision`.
+ *
+ * **The team's lock.** A change that can take the last active owner away
+ * (disable, cancel, an update that changes the role) takes a transaction
+ * advisory lock keyed by the organization (`team_owners|<organization id>`)
+ * before it counts the active owners, after it locked the membership it
+ * changes: two such changes of one organization run one after the other, so
+ * each one counts the owners the other left. The membership is always locked
+ * first and the team's lock second, by every caller, so that two changes
+ * never wait for each other in the opposite order.
+ *
+ * No function here logs, and none puts a name, an e-mail or a phone in an
+ * error.
+ */
+
+import { sql, type SQL } from "drizzle-orm";
+import { z } from "zod";
+
+import { getDb } from "@/db/client.js";
+import type { InvitationStatus, TeamAuthorRef } from "@/modules/team/invitations.repository.js";
+import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
+import type { MembershipStatus, TeamDbOrTx } from "@/modules/team/repository.js";
+import { errors } from "@/shared/errors.js";
+import { prefixPattern } from "@/shared/like.js";
+import { isModuleName, type ModuleName } from "@/shared/module-catalog.js";
+import { isOrganizationRole, type OrganizationRole } from "@/shared/organization-roles.js";
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** An access profile as the team's routes need it. */
+export interface TeamProfileRow {
+  id: string;
+  /** The platform profile's key; null for an organization's own profile. */
+  key: string | null;
+  name: string;
+  role: OrganizationRole;
+  /** The stored modules the catalog knows, as stored. */
+  modules: Array<{ module: ModuleName; hidden: string[] }>;
+}
+
+/** A membership as the list and the card show it. */
+export interface TeamMemberRow {
+  membership_id: string;
+  person_id: string;
+  name: string;
+  email: string | null;
+  phone: string | null;
+  /** Whether the person has a login. */
+  login_linked: boolean;
+  role: OrganizationRole;
+  status: MembershipStatus;
+  business_function: string | null;
+  revision: number;
+  created_at: Date;
+  /** As stored: checked by `validateAdjustments` before it is used. */
+  adjustments: unknown;
+  profile: TeamProfileRow;
+  /** The status of the latest invitation row; null when none was ever sent. */
+  invitation_status: InvitationStatus | null;
+}
+
+/** A partner that presents the person: its public id and its own id of the person. */
+export interface TeamMemberDoor {
+  partner_public_id: string;
+  external_id: string;
+}
+
+/** The professional linked to a membership. */
+export interface TeamMemberProfessional {
+  id: string;
+  name: string;
+}
+
+/** One invitation row of a membership. */
+export interface TeamMemberInvitationRow {
+  id: string;
+  status: InvitationStatus;
+  error_code: string | null;
+  created_at: Date;
+  invited_by_type: TeamAuthorRef["type"];
+  invited_by_id: string | null;
+}
+
+/** A membership locked for a write: what the rules and the change need. */
+export interface LockedTeamMember {
+  membership_id: string;
+  person_id: string;
+  role: OrganizationRole;
+  status: MembershipStatus;
+  profile_id: string;
+  adjustments: unknown;
+  business_function: string | null;
+  revision: number;
+}
+
+/** The filters of the list. */
+export interface TeamMemberFilters {
+  status?: MembershipStatus;
+  profile_id?: string;
+  business_function?: string;
+  /** A prefix of the person's name, case-insensitive. */
+  q?: string;
+}
+
+/** A profile's stored modules, read leniently: the ones the catalog does not know are left out. */
+const storedModulesSchema = z.array(z.object({ module: z.string(), hidden: z.array(z.string()) }));
+
+function profileOf(row: Record<string, unknown>): TeamProfileRow {
+  const role = String(row["profile_role"]);
+  const modules = storedModulesSchema.safeParse(row["profile_modules"]);
+  if (!isOrganizationRole(role) || !modules.success) {
+    throw errors.internal("team: a stored access profile cannot be read");
+  }
+  const known: TeamProfileRow["modules"] = [];
+  for (const entry of modules.data) {
+    if (isModuleName(entry.module)) known.push({ module: entry.module, hidden: entry.hidden });
+  }
+  return {
+    id: String(row["profile_id"]),
+    key:
+      row["profile_key"] === null || row["profile_key"] === undefined
+        ? null
+        : String(row["profile_key"]),
+    name: String(row["profile_name"]),
+    role,
+    modules: known,
+  };
+}
+
+function textOrNull(value: unknown): string | null {
+  return value === null || value === undefined ? null : String(value);
+}
+
+function dateOf(value: unknown): Date {
+  return value instanceof Date ? value : new Date(String(value));
+}
+
+function memberOf(row: Record<string, unknown>): TeamMemberRow {
+  return {
+    membership_id: String(row["membership_id"]),
+    person_id: String(row["person_id"]),
+    name: String(row["name"]),
+    email: textOrNull(row["email"]),
+    phone: textOrNull(row["phone"]),
+    login_linked: row["login_linked"] === true,
+    role: row["role"] as OrganizationRole,
+    status: row["status"] as MembershipStatus,
+    business_function: textOrNull(row["business_function"]),
+    revision: Number(row["revision"]),
+    created_at: dateOf(row["created_at"]),
+    adjustments: row["adjustments"],
+    profile: profileOf(row),
+    invitation_status: textOrNull(row["invitation_status"]) as InvitationStatus | null,
+  };
+}
+
+const MEMBER_COLUMNS = sql`m.id AS membership_id, m.person_id, p.name, p.email, p.phone,
+  (p.clerk_user_id IS NOT NULL) AS login_linked, m.role, m.status, m.business_function,
+  m.revision, m.created_at, m.adjustments,
+  ap.id AS profile_id, ap.key AS profile_key, ap.name AS profile_name,
+  ap.role AS profile_role, ap.modules AS profile_modules,
+  (SELECT mi.status FROM membership_invitations mi
+    WHERE mi.membership_id = m.id
+    ORDER BY mi.created_at DESC, mi.id DESC
+    LIMIT 1) AS invitation_status`;
+
+const MEMBER_FROM = sql`FROM memberships m
+  JOIN people p ON p.id = m.person_id
+  JOIN access_profiles ap ON ap.id = m.profile_id`;
+
+function whereOf(organizationId: string, filters: TeamMemberFilters): SQL {
+  const parts: SQL[] = [sql`m.organization_id = ${organizationId}`];
+  if (filters.status !== undefined) parts.push(sql`m.status = ${filters.status}::user_status`);
+  if (filters.profile_id !== undefined) parts.push(sql`m.profile_id = ${filters.profile_id}`);
+  if (filters.business_function !== undefined) {
+    parts.push(sql`m.business_function = ${filters.business_function}`);
+  }
+  if (filters.q !== undefined) {
+    parts.push(sql`lower(p.name) LIKE lower(${prefixPattern(filters.q)}) ESCAPE '\\'`);
+  }
+  return sql.join(parts, sql` AND `);
+}
+
+/** A page of the organization's memberships, the oldest first, and how many match. */
+export async function listMembers(
+  organizationId: string,
+  filters: TeamMemberFilters,
+  page: number,
+  perPage: number,
+  db: TeamDbOrTx = getDb(),
+): Promise<{ rows: TeamMemberRow[]; total: number }> {
+  const where = whereOf(organizationId, filters);
+  const counted = await db.execute(
+    sql`SELECT count(*)::int AS total ${MEMBER_FROM} WHERE ${where}`,
+  );
+  const total = Number((counted.rows[0] as { total: unknown } | undefined)?.total ?? 0);
+  const res = await db.execute(
+    sql`SELECT ${MEMBER_COLUMNS} ${MEMBER_FROM}
+         WHERE ${where}
+         ORDER BY m.created_at ASC, m.id ASC
+         LIMIT ${perPage} OFFSET ${(page - 1) * perPage}`,
+  );
+  return { rows: (res.rows as Array<Record<string, unknown>>).map(memberOf), total };
+}
+
+/** A membership of the organization as the routes show it, or null (unknown or another's). */
+export async function findMember(
+  organizationId: string,
+  membershipId: string,
+  db: TeamDbOrTx = getDb(),
+): Promise<TeamMemberRow | null> {
+  if (!UUID.test(membershipId)) return null;
+  const res = await db.execute(
+    sql`SELECT ${MEMBER_COLUMNS} ${MEMBER_FROM}
+         WHERE m.id = ${membershipId} AND m.organization_id = ${organizationId}
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as Record<string, unknown> | undefined;
+  return row ? memberOf(row) : null;
+}
+
+/** Each partner that presents the person of this membership, by public id. */
+export async function readMemberDoors(
+  organizationId: string,
+  membershipId: string,
+  db: TeamDbOrTx = getDb(),
+): Promise<TeamMemberDoor[]> {
+  const res = await db.execute(
+    sql`SELECT pa.public_id, pp.external_id
+          FROM partner_people pp
+          JOIN partners pa ON pa.id = pp.partner_id
+         WHERE pp.membership_id = ${membershipId}
+           AND pp.organization_id = ${organizationId}
+         ORDER BY pa.public_id ASC, pp.external_id ASC`,
+  );
+  return (res.rows as Array<Record<string, unknown>>).map((r) => ({
+    partner_public_id: String(r["public_id"]),
+    external_id: String(r["external_id"]),
+  }));
+}
+
+/** The professional linked to this membership, or null. */
+export async function readMemberProfessional(
+  organizationId: string,
+  membershipId: string,
+  db: TeamDbOrTx = getDb(),
+): Promise<TeamMemberProfessional | null> {
+  const res = await db.execute(
+    sql`SELECT id, name FROM professionals
+         WHERE membership_id = ${membershipId} AND organization_id = ${organizationId}
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as { id: unknown; name: unknown } | undefined;
+  return row ? { id: String(row.id), name: String(row.name) } : null;
+}
+
+/** The invitation rows of this membership, the newest first. */
+export async function listMemberInvitations(
+  organizationId: string,
+  membershipId: string,
+  db: TeamDbOrTx = getDb(),
+): Promise<TeamMemberInvitationRow[]> {
+  const res = await db.execute(
+    sql`SELECT id, status, error_code, created_at, invited_by_type, invited_by_id
+          FROM membership_invitations
+         WHERE membership_id = ${membershipId} AND organization_id = ${organizationId}
+         ORDER BY created_at DESC, id DESC`,
+  );
+  return (res.rows as Array<Record<string, unknown>>).map((r) => ({
+    id: String(r["id"]),
+    status: String(r["status"]) as InvitationStatus,
+    error_code: textOrNull(r["error_code"]),
+    created_at: dateOf(r["created_at"]),
+    invited_by_type: String(r["invited_by_type"]) as TeamAuthorRef["type"],
+    invited_by_id: textOrNull(r["invited_by_id"]),
+  }));
+}
+
+/** A membership of the organization, locked for a write; null when unknown or another's. */
+export async function lockMember(
+  db: TeamDbOrTx,
+  organizationId: string,
+  membershipId: string,
+): Promise<LockedTeamMember | null> {
+  if (!UUID.test(membershipId)) return null;
+  const res = await db.execute(
+    sql`SELECT id, person_id, role, status, profile_id, adjustments, business_function, revision
+          FROM memberships
+         WHERE id = ${membershipId} AND organization_id = ${organizationId}
+         FOR UPDATE`,
+  );
+  const row = res.rows[0] as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    membership_id: String(row["id"]),
+    person_id: String(row["person_id"]),
+    role: row["role"] as OrganizationRole,
+    status: row["status"] as MembershipStatus,
+    profile_id: String(row["profile_id"]),
+    adjustments: row["adjustments"],
+    business_function: textOrNull(row["business_function"]),
+    revision: Number(row["revision"]),
+  };
+}
+
+/**
+ * Takes the team's lock of the organization (a transaction advisory lock,
+ * released at the commit or the rollback) and returns the ids of its active
+ * owners, read under it. Call it after locking the membership the change is
+ * about.
+ */
+export async function lockActiveOwners(db: TeamDbOrTx, organizationId: string): Promise<string[]> {
+  await db.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`team_owners|${organizationId}`}))`);
+  const res = await db.execute(
+    sql`SELECT id FROM memberships
+         WHERE organization_id = ${organizationId}
+           AND status = 'active'
+           AND role = 'owner'
+         ORDER BY id`,
+  );
+  return (res.rows as Array<{ id: unknown }>).map((r) => String(r.id));
+}
+
+/**
+ * The profile named by a platform key (`owner`, `admin`, `reception`,
+ * `professional`) or by an id: a platform profile or one of this
+ * organization. Null when it is none of these.
+ */
+export async function resolveProfile(
+  db: TeamDbOrTx,
+  organizationId: string,
+  keyOrId: string,
+): Promise<TeamProfileRow | null> {
+  const platform = PLATFORM_PROFILES.find((p) => p.key === keyOrId);
+  const id = platform ? platform.id : keyOrId;
+  if (!UUID.test(id)) return null;
+  const res = await db.execute(
+    sql`SELECT id AS profile_id, key AS profile_key, name AS profile_name,
+               role AS profile_role, modules AS profile_modules
+          FROM access_profiles
+         WHERE id = ${id}
+           AND (organization_id = ${organizationId} OR organization_id IS NULL)
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as Record<string, unknown> | undefined;
+  return row ? profileOf(row) : null;
+}
+
+/** Writes a membership's profile, adjustments, role and business function; bumps its revision. */
+export async function updateMember(
+  db: TeamDbOrTx,
+  organizationId: string,
+  membershipId: string,
+  change: {
+    profileId: string;
+    adjustments: Record<string, unknown>;
+    role: OrganizationRole;
+    businessFunction: string | null;
+  },
+): Promise<void> {
+  await db.execute(
+    sql`UPDATE memberships
+           SET profile_id = ${change.profileId},
+               adjustments = ${JSON.stringify(change.adjustments)}::jsonb,
+               role = ${change.role}::user_role,
+               business_function = ${change.businessFunction},
+               revision = revision + 1,
+               updated_at = now()
+         WHERE id = ${membershipId} AND organization_id = ${organizationId}`,
+  );
+}
+
+/** Writes a membership's status, changed by the author now; bumps its revision. */
+export async function updateMemberStatus(
+  db: TeamDbOrTx,
+  organizationId: string,
+  membershipId: string,
+  status: Exclude<MembershipStatus, "invited">,
+  author: TeamAuthorRef,
+): Promise<void> {
+  await db.execute(
+    sql`UPDATE memberships
+           SET status = ${status}::user_status,
+               status_changed_at = now(),
+               status_changed_by_type = ${author.type},
+               status_changed_by_id = ${author.id},
+               revision = revision + 1,
+               updated_at = now()
+         WHERE id = ${membershipId} AND organization_id = ${organizationId}`,
+  );
+}

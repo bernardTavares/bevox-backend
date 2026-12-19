@@ -7,7 +7,8 @@
  *    is refused (409 `TEAM_INVALID_STATE`, `already_member`); one already
  *    `invited` there is a resend. Otherwise an `invited` membership is
  *    created with the profile given (a platform key or a profile of the
- *    organization) and the role of its effective access. Then the
+ *    organization), the adjustments given (none by default, checked by
+ *    `validateAdjustments`) and the role of its effective access. Then the
  *    invitation is sent and a row records it. Audit event
  *    `team.member_invited`.
  *  - **Resend** (`resend`): only for an `invited` membership (409
@@ -19,6 +20,12 @@
  *    `not_invited` otherwise). Its open rows become `revoked`, the membership
  *    is deleted (it was never active), and the invitations Clerk took are
  *    revoked there. Audit event `team.invitation_cancelled`.
+ *
+ * A caller may add a check to each (`InviteAuthorization`,
+ * `InvitationAuthorization`), run in the transaction with the membership
+ * locked, before anything is written: the routes of the team check their
+ * rules there. Resend and cancel also take a staff member's reason, recorded
+ * with their audit event.
  *
  * Every write to the database is one transaction; Clerk is called after the
  * commit, and the row is then updated: `sent` with Clerk's id, or `failed`
@@ -38,7 +45,7 @@ import { z } from "zod";
 import { env } from "@/config/env.js";
 import { getDb } from "@/db/client.js";
 import { contextLogger } from "@/shared/logger.js";
-import { effectiveAccess } from "@/modules/team/access.js";
+import { effectiveAccess, type Role, validateAdjustments } from "@/modules/team/access.js";
 import { inviteeEmailField, inviteeNameField } from "@/modules/team/invitation-schemas.js";
 import {
   type ClerkClient,
@@ -51,6 +58,7 @@ import {
   insertInvitedMembership,
   type InvitationStatus,
   latestSentInvitation,
+  type LockedMembership,
   lockMembership,
   lockPersonMembership,
   membershipHasPartnerPerson,
@@ -71,8 +79,40 @@ const inviteInputSchema = z.strictObject({
   // A platform key (owner, admin, reception, professional) or a profile id.
   profileKeyOrId: z.string().trim().min(1).max(80),
   businessFunction: z.string().trim().min(1).max(80).optional(),
+  // The new membership's own adjustments over its profile; none by default.
+  adjustments: validateAdjustments.optional(),
 });
 export type InviteInput = z.input<typeof inviteInputSchema>;
+
+/**
+ * A check a caller adds to an invitation, run in its transaction before
+ * anything is written there; it throws to refuse. `existing` is the person's
+ * membership in the organization, locked, when there is one (then `invited`:
+ * the invitation is a resend), null for a new membership; `role` is the
+ * effective role the new membership would have. The routes of the team check
+ * their rules here (`service.ts`).
+ */
+export type InviteAuthorization = (
+  tx: TeamDbOrTx,
+  existing: LockedMembership | null,
+  role: Role,
+) => Promise<void>;
+
+/**
+ * The same for a resend or a cancel: `membership` is the one named, locked,
+ * already known to be `invited`.
+ */
+export type InvitationAuthorization = (
+  tx: TeamDbOrTx,
+  membership: LockedMembership,
+) => Promise<void>;
+
+/** What a resend or a cancel takes besides the membership. */
+export interface InvitationActionOptions {
+  /** Staff only: why. Recorded with the audit event. */
+  reason?: string | null;
+  authorize?: InvitationAuthorization;
+}
 
 /** Who invites: the audit trail's author. The command line is `cli`. */
 export type InviteAuthor = AuditAuthor;
@@ -213,10 +253,16 @@ export async function recordInvitation(
   input: InviteInput,
   at: Date,
   reason: string | null = null,
+  authorize?: InviteAuthorization,
 ): Promise<PendingInvitation> {
   const v = checkInviteInput(input);
   const profile = await resolveInviteProfile(tx, organizationId, v.profileKeyOrId);
   if (!profile) throw errors.notFound("Access profile");
+  const adjustments = v.adjustments ?? {};
+  const role = effectiveAccess({
+    profile: { role: profile.role, modules: [] },
+    adjustments,
+  }).role;
 
   const personId = await findOrCreatePersonByEmail(tx, {
     id: uuidv7(),
@@ -230,19 +276,18 @@ export async function recordInvitation(
     if (existing.status !== "invited") {
       throw errors.teamInvalidState("already_member", { membership_id: existing.id });
     }
+    if (authorize) await authorize(tx, existing, role);
     return recordResend(tx, organizationId, { ...existing, email: v.email }, author, at, reason);
   }
 
-  const role = effectiveAccess({
-    profile: { role: profile.role, modules: [] },
-    adjustments: {},
-  }).role;
+  if (authorize) await authorize(tx, null, role);
   const membershipId = uuidv7();
   await insertInvitedMembership(tx, {
     id: membershipId,
     personId,
     organizationId,
     profileId: profile.id,
+    adjustments,
     role,
     businessFunction: v.businessFunction ?? null,
     author: teamAuthorRef(author),
@@ -354,6 +399,7 @@ export async function invite(
   input: InviteInput,
   deps: InvitationDeps = defaultDeps(),
   reason: string | null = null,
+  authorize?: InviteAuthorization,
 ): Promise<InvitationResult> {
   // Checked before the database is opened.
   checkInviteInput(input);
@@ -361,7 +407,7 @@ export async function invite(
     if (!(await organizationExists(tx, organizationId))) {
       throw errors.notFound("Organization", organizationId);
     }
-    return recordInvitation(tx, organizationId, author, input, deps.now(), reason);
+    return recordInvitation(tx, organizationId, author, input, deps.now(), reason, authorize);
   });
   return deliverInvitation(pending, deps);
 }
@@ -372,6 +418,7 @@ export async function resend(
   membershipId: string,
   author: InviteAuthor,
   deps: InvitationDeps = defaultDeps(),
+  options: InvitationActionOptions = {},
 ): Promise<InvitationResult> {
   const pending = await getDb().transaction(async (tx) => {
     const membership = await lockMembership(tx, organizationId, membershipId);
@@ -379,7 +426,8 @@ export async function resend(
     if (membership.status !== "invited") {
       throw errors.teamInvalidState("not_invited", { membership_id: membershipId });
     }
-    return recordResend(tx, organizationId, membership, author, deps.now(), null);
+    if (options.authorize) await options.authorize(tx, membership);
+    return recordResend(tx, organizationId, membership, author, deps.now(), options.reason ?? null);
   });
   return deliverInvitation(pending, deps);
 }
@@ -399,6 +447,7 @@ export async function cancel(
   membershipId: string,
   author: InviteAuthor,
   deps: InvitationDeps = defaultDeps(),
+  options: InvitationActionOptions = {},
 ): Promise<CancelResult> {
   const toRevoke = await getDb().transaction(async (tx) => {
     const membership = await lockMembership(tx, organizationId, membershipId);
@@ -406,6 +455,7 @@ export async function cancel(
     if (membership.status !== "invited") {
       throw errors.teamInvalidState("not_invited", { membership_id: membershipId });
     }
+    if (options.authorize) await options.authorize(tx, membership);
     if (await membershipHasPartnerPerson(tx, membershipId)) {
       throw errors.teamInvalidState("in_use", { membership_id: membershipId });
     }
@@ -418,6 +468,7 @@ export async function cancel(
         entityType: "membership",
         entityId: membershipId,
         action: "team.invitation_cancelled",
+        ...(options.reason ? { reason: options.reason } : {}),
         before: { person_id: membership.person_id, status: "invited" },
       },
       author,
