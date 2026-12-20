@@ -4,10 +4,11 @@
  * `/api/v1/staff/organizations/:organization_id/team`, as the FAQ's staff
  * mount. Staff never comes through the organization's routes.
  *
- *  - Roles: the three reads (the list, a member's card and the profiles),
- *    the three staff roles: they are the organization's team, not its
- *    content, and the observer reads them (`staffObserverReads`). Writes,
- *    `bevox_admin` and `bevox_support` (`bevox_observer` gets 403).
+ *  - Roles: the four reads (the list, a member's card, the profiles and the
+ *    professionals), the three staff roles: they are the organization's
+ *    team, not its content, and the observer reads them
+ *    (`staffObserverReads`). Writes, `bevox_admin` and `bevox_support`
+ *    (`bevox_observer` gets 403).
  *  - The rules of the team judge the staff role too (`team-policy.ts`): only
  *    `bevox_admin` touches an owner; `bevox_support` gets 409
  *    `TEAM_INVALID_STATE` `owner_only` there.

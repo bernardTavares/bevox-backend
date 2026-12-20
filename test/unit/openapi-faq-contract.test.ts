@@ -291,8 +291,8 @@ describe("openapi contract — FAQ routes", () => {
     expect(FAQ_ROUTES.filter((r) => successOf(r) === "201").map((r) => r.path)).toEqual(CREATIONS);
   });
 
-  it("is contract 1.25.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.25\.0$/m);
+  it("is contract 1.26.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.26\.0$/m);
   });
 
   it("declares nothing under the organization prefix that only the staff has", () => {

@@ -17,8 +17,9 @@
  *    `Idempotency-Key` parameter (the guard covers those two methods; a PUT
  *    and a DELETE are idempotent by themselves); the staff routes list the
  *    staff token only, and no `Idempotency-Key`;
- *  - the refusals of the writes, the list's filters, the contract's version
- *    1.25.0 and the legacy list of users, deprecated;
+ *  - the refusals of the writes, the list's filters, the professionals'
+ *    filter and their answer without an e-mail or a phone, the contract's
+ *    version 1.26.0 and the legacy list of users, deprecated;
  *  - compile time: the zod wire formats of src/modules/team/schemas.ts and
  *    the contract's components describe the same types.
  *
@@ -39,6 +40,9 @@ import type {
   teamBaseRevisionSchema,
   TeamCancelResultSchema,
   teamProfessionalLinkSchema,
+  teamProfessionalListQuerySchema,
+  TeamProfessionalListSchema,
+  TeamProfessionalSchema,
   teamProfileCreateSchema,
   TeamProfileDeleteResultSchema,
   TeamProfileListSchema,
@@ -127,14 +131,14 @@ const sides = [
 const label = (r: TeamRoute) => `${r.method} ${r.path}`;
 
 describe("openapi contract — team routes", () => {
-  it("has the fifteen routes to check, fourteen of them for the staff", () => {
-    expect(TEAM_ROUTES).toHaveLength(15);
-    expect(TEAM_STAFF_MOUNTED).toHaveLength(14);
+  it("has the sixteen routes to check, fifteen of them for the staff", () => {
+    expect(TEAM_ROUTES).toHaveLength(16);
+    expect(TEAM_STAFF_MOUNTED).toHaveLength(15);
     expect(TEAM_ROUTES.filter((r) => r.organizationOnly).map(label)).toEqual(["GET /me"]);
   });
 
-  it("is contract 1.25.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.25\.0$/m);
+  it("is contract 1.26.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.26\.0$/m);
   });
 
   it("declares nothing under the staff prefix that only the organization has", () => {
@@ -310,6 +314,22 @@ describe("openapi contract — team routes", () => {
     }
   });
 
+  it("the professionals' list takes unlinked on both sides, and answers no e-mail or phone", () => {
+    for (const prefix of [ORGANIZATION_PREFIX, STAFF_PREFIX]) {
+      const operation = operationBlock(`${prefix}/professionals`, "GET") ?? "";
+      expect(operation, prefix).toContain("- name: unlinked\n          in: query");
+      expect(operation, prefix).not.toContain("- name: page");
+      expect(answerBlock(operation, "200") ?? "", prefix).toContain(
+        '$ref: "#/components/schemas/TeamProfessionalList"',
+      );
+    }
+    const professional = componentBlock("TeamProfessional");
+    expect(professional).toMatch(
+      /required: \[id, name, role_type, is_active, is_bookable, linked_membership_id\]/,
+    );
+    expect(professional).not.toMatch(/^ {8}(email|phone):/m);
+  });
+
   it("lists TEAM_VERSION_CONFLICT among the error codes, and names every reason of the team", () => {
     const error = componentBlock("Error");
     expect(error).toMatch(/^ {16}- TEAM_INVALID_STATE$/m);
@@ -353,6 +373,8 @@ describe("openapi contract — team routes", () => {
       "TeamProfileCreate",
       "TeamProfilePatch",
       "TeamProfessionalLink",
+      "TeamProfessional",
+      "TeamProfessionalList",
       "TeamStaffProfileCreate",
       "TeamStaffProfilePatch",
       "TeamStaffProfessionalLink",
@@ -411,12 +433,26 @@ type ProfileDeleteAnswer = Json<
 type LinkAnswer = Json<
   paths["/api/v1/organizations/{organization_id}/team/members/{membership_id}/professional"]["put"]["responses"]["200"]
 >;
+type ProfessionalListAnswer = Json<
+  paths["/api/v1/organizations/{organization_id}/team/professionals"]["get"]["responses"]["200"]
+>;
+type StaffProfessionalListAnswer = Json<
+  paths["/api/v1/staff/organizations/{organization_id}/team/professionals"]["get"]["responses"]["200"]
+>;
+type ProfessionalListQuery = NonNullable<
+  paths["/api/v1/organizations/{organization_id}/team/professionals"]["get"]["parameters"]["query"]
+>;
+type StaffProfessionalListQuery = NonNullable<
+  paths["/api/v1/staff/organizations/{organization_id}/team/professionals"]["get"]["parameters"]["query"]
+>;
 type CancelAnswer = Json<
   paths["/api/v1/staff/organizations/{organization_id}/team/members/{membership_id}/cancel"]["post"]["responses"]["200"]
 >;
 
 /** The list's filters as the zod query reads them, all optional strings or the status. */
 type ZodListQuery = z.input<typeof teamMemberListQuerySchema>;
+/** The professionals' filter as the zod query reads it. */
+type ZodProfessionalListQuery = z.input<typeof teamProfessionalListQuerySchema>;
 
 export type TeamContractAssertions = [
   // Answers.
@@ -441,6 +477,10 @@ export type TeamContractAssertions = [
   Expect<Same<ProfileCreateAnswer, Api["TeamProfile"]>>,
   Expect<Same<ProfileDeleteAnswer, Api["TeamProfileDeleteResult"]>>,
   Expect<Same<LinkAnswer, Api["TeamMemberCard"]>>,
+  Expect<Same<Api["TeamProfessional"], z.infer<typeof TeamProfessionalSchema>>>,
+  Expect<Same<Api["TeamProfessionalList"], z.infer<typeof TeamProfessionalListSchema>>>,
+  Expect<Same<ProfessionalListAnswer, Api["TeamProfessionalList"]>>,
+  Expect<Same<StaffProfessionalListAnswer, Api["TeamProfessionalList"]>>,
   // Bodies, the organization's and the staff's.
   Expect<Same<Api["TeamMemberInvite"], z.input<typeof teamMemberInviteSchema>>>,
   Expect<Same<Api["TeamMemberPatch"], z.input<typeof teamMemberPatchSchema>>>,
@@ -462,4 +502,8 @@ export type TeamContractAssertions = [
   Expect<Same<ListQuery, StaffListQuery>>,
   Expect<Same<keyof ListQuery, keyof ZodListQuery>>,
   Expect<Same<ListQuery["status"], ZodListQuery["status"]>>,
+  // The professionals' filter, on both sides.
+  Expect<Same<ProfessionalListQuery, StaffProfessionalListQuery>>,
+  Expect<Same<keyof ProfessionalListQuery, keyof ZodProfessionalListQuery>>,
+  Expect<Same<ProfessionalListQuery["unlinked"], ZodProfessionalListQuery["unlinked"]>>,
 ];

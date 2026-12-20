@@ -20,6 +20,9 @@
  *  - `lockProfessional`, `lockLinkedProfessional`, `setProfessionalMembership`:
  *    the link of a membership to a professional of the organization (the
  *    calendar), each scoped by the organization.
+ *  - `listTeamProfessionals`: the organization's professionals for the link,
+ *    by name, each with the membership it is linked to; never their e-mail
+ *    or phone, which the statement does not read.
  *  - `findPersonForStaff`, `listPersonMemberships`: the staff's search for a
  *    person, by exact e-mail (ignoring case) or id, and its memberships in
  *    every organization.
@@ -478,6 +481,50 @@ export async function setProfessionalMembership(
            SET membership_id = ${membershipId}, updated_at = now()
          WHERE id = ${professionalId} AND organization_id = ${organizationId}`,
   );
+}
+
+/** The kinds of professional of the calendar (`professional_role_type`). */
+export type ProfessionalRoleType = "provider" | "operator" | "provider_operator";
+
+/**
+ * A professional of the organization as the team's list shows it: what a
+ * link needs, and never its e-mail or phone.
+ */
+export interface TeamProfessionalRow {
+  id: string;
+  name: string;
+  role_type: ProfessionalRoleType;
+  is_active: boolean;
+  is_bookable: boolean;
+  /** The membership it is linked to; null when it is free. */
+  membership_id: string | null;
+}
+
+/**
+ * The organization's professionals, by name (ignoring case), each with the
+ * membership it is linked to; with `unlinkedOnly`, only those linked to none.
+ * No page: an organization has few professionals.
+ */
+export async function listTeamProfessionals(
+  organizationId: string,
+  filters: { unlinkedOnly?: boolean },
+  db: TeamDbOrTx = getDb(),
+): Promise<TeamProfessionalRow[]> {
+  const unlinked = filters.unlinkedOnly === true ? sql` AND membership_id IS NULL` : sql``;
+  const res = await db.execute(
+    sql`SELECT id, name, role_type, is_active, is_bookable, membership_id
+          FROM professionals
+         WHERE organization_id = ${organizationId}${unlinked}
+         ORDER BY lower(name) ASC, id ASC`,
+  );
+  return (res.rows as Array<Record<string, unknown>>).map((r) => ({
+    id: String(r["id"]),
+    name: String(r["name"]),
+    role_type: String(r["role_type"]) as ProfessionalRoleType,
+    is_active: r["is_active"] === true,
+    is_bookable: r["is_bookable"] === true,
+    membership_id: textOrNull(r["membership_id"]),
+  }));
 }
 
 // ---------------------------------------------------------------------------

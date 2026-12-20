@@ -15340,6 +15340,88 @@ export interface paths {
         };
         trace?: never;
     };
+    "/api/v1/organizations/{organization_id}/team/professionals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the professionals of the calendar, for the link
+         * @description The organization's professionals (the calendar's), by name, each with its kind, whether
+         *     it is active and bookable, and the membership it is linked to (`linked_membership_id`,
+         *     null when it is free): what a screen of the team needs to link a member to one. Never a
+         *     professional's e-mail or phone. No page: an organization has few professionals. Writes
+         *     nothing.
+         *     Part `team.agenda` of the `team` module: the console hides it; the guard checks the
+         *     module and the role only.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, the person only when it was given the `team` module;
+         *     and the partner with its key. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description With `true`, only the professionals linked to no membership. */
+                    unlinked?: "true" | "false";
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The organization's professionals, by name */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TeamProfessionalList"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
+                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/organizations/{organization_id}/team/members/{membership_id}/professional": {
         parameters: {
             query?: never;
@@ -16503,6 +16585,71 @@ export interface paths {
                 };
             };
         };
+        trace?: never;
+    };
+    "/api/v1/staff/organizations/{organization_id}/team/professionals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the professionals of the calendar, for the link
+         * @description The organization's professionals (the calendar's), by name, each with its kind, whether
+         *     it is active and bookable, and the membership it is linked to (`linked_membership_id`,
+         *     null when it is free): what a screen of the team needs to link a member to one. Never a
+         *     professional's e-mail or phone. No page: an organization has few professionals. Writes
+         *     nothing.
+         *     Part `team.agenda` of the `team` module: the console hides it; the guard checks the
+         *     module and the role only.
+         *     Who may call: any staff role: the team is not the organization's content, and
+         *     bevox_observer reads it. An organization that does not exist or is deleted answers 404;
+         *     a disabled organization is read as any other.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description With `true`, only the professionals linked to no membership. */
+                    unlinked?: "true" | "false";
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The organization's professionals, by name */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TeamProfessionalList"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                /** @description The organization does not exist or is deleted (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/staff/organizations/{organization_id}/team/members/{membership_id}/professional": {
@@ -19972,6 +20119,28 @@ export interface components {
         TeamProfessionalLink: {
             /** Format: uuid */
             professional_id: string;
+        };
+        /**
+         * @description A professional of the organization's calendar, as the link to a member needs it: never
+         *     its e-mail or phone.
+         */
+        TeamProfessional: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** @enum {string} */
+            role_type: "provider" | "operator" | "provider_operator";
+            is_active: boolean;
+            is_bookable: boolean;
+            /**
+             * Format: uuid
+             * @description The membership it is linked to; null when it is linked to none.
+             */
+            linked_membership_id: string | null;
+        };
+        TeamProfessionalList: {
+            /** @description By name, ignoring case. */
+            professionals: components["schemas"]["TeamProfessional"][];
         };
         /** @description `TeamProfileCreate`, with the staff member's reason. */
         TeamStaffProfileCreate: {

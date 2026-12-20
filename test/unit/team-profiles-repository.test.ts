@@ -14,6 +14,9 @@
  *    each membership's revision up by one;
  *  - a name is compared ignoring case;
  *  - the professional of a link is the organization's, locked;
+ *  - the professionals' list is the organization's, by name, with the
+ *    membership each is linked to, filtered to the unlinked ones on demand,
+ *    and never reads a professional's e-mail or phone;
  *  - the staff's search is an exact e-mail (ignoring case) or an id, never a
  *    partial match.
  */
@@ -24,6 +27,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   findPersonForStaff,
   listPersonMemberships,
+  listTeamProfessionals,
   lockLinkedProfessional,
   lockProfessional,
   resolveProfile,
@@ -197,6 +201,65 @@ describe("the link to a professional", () => {
     await setProfessionalMembership(db, ORG, PROFESSIONAL, null);
     expect(sent(1).sql).toContain("SET membership_id = $1, updated_at = now()");
     expect(sent(1).params).toEqual([null, PROFESSIONAL, ORG]);
+  });
+});
+
+describe("the professionals' list", () => {
+  it("the organization's, by name, with the link; no e-mail and no phone", async () => {
+    execute.mockResolvedValue({
+      rows: [
+        {
+          id: PROFESSIONAL,
+          name: "Test Doctor",
+          role_type: "provider",
+          is_active: true,
+          is_bookable: false,
+          membership_id: M1,
+        },
+        {
+          id: M2,
+          name: "Test Nurse",
+          role_type: "operator",
+          is_active: false,
+          is_bookable: true,
+          membership_id: null,
+        },
+      ],
+    });
+    expect(await listTeamProfessionals(ORG, {}, db)).toEqual([
+      {
+        id: PROFESSIONAL,
+        name: "Test Doctor",
+        role_type: "provider",
+        is_active: true,
+        is_bookable: false,
+        membership_id: M1,
+      },
+      {
+        id: M2,
+        name: "Test Nurse",
+        role_type: "operator",
+        is_active: false,
+        is_bookable: true,
+        membership_id: null,
+      },
+    ]);
+    const { sql, params } = sent();
+    expect(sql).toBe(
+      "SELECT id, name, role_type, is_active, is_bookable, membership_id FROM professionals " +
+        "WHERE organization_id = $1 ORDER BY lower(name) ASC, id ASC",
+    );
+    expect(sql).not.toMatch(/email|phone/);
+    expect(params).toEqual([ORG]);
+  });
+
+  it("only the unlinked ones, when asked", async () => {
+    await listTeamProfessionals(ORG, { unlinkedOnly: true }, db);
+    expect(sent().sql).toContain(
+      "WHERE organization_id = $1 AND membership_id IS NULL ORDER BY lower(name) ASC, id ASC",
+    );
+    await listTeamProfessionals(ORG, { unlinkedOnly: false }, db);
+    expect(sent(1).sql).not.toContain("IS NULL");
   });
 });
 

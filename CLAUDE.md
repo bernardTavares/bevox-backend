@@ -1294,6 +1294,7 @@ moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
   | `PATCH /members/:membership_id`, `…/disable`, `…/enable` | `admin` | |
   | `GET /me` | `professional_viewer` (sem módulo) | |
   | `GET /profiles`, `POST /profiles` (201), `PATCH` e `DELETE /profiles/:profile_id` | `admin` | `team.profiles` |
+  | `GET /professionals` | `admin` | `team.agenda` |
   | `PUT` e `DELETE /members/:membership_id/professional` | `admin` | `team.agenda` |
 
   Toda rota, menos `me`, é do módulo `team`: a pessoa de um parceiro só a
@@ -1368,7 +1369,16 @@ moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
   404; ligado a outro vínculo: `professional_linked`. Ligar o que já está
   ligado, ou desligar sem ligação, não grava nada. Só um dono muda a
   ligação de um dono. Travas: o vínculo, o profissional, depois o
-  anterior.
+  anterior. **`GET /professionals`** lista os profissionais da
+  organização para a ligação, para a tela do time escolher um em vez de
+  pedir o id: por nome (sem diferença de maiúsculas), cada um com
+  `role_type`, `is_active`, `is_bookable` e o vínculo a que está ligado
+  (`linked_membership_id`, nulo quando livre); `unlinked=true` traz só os
+  livres. Sem página: uma organização tem poucos profissionais. **Nunca**
+  leva e-mail nem telefone do profissional: não servem para ligar, e as
+  respostas do time não alargam o que a pessoa de um parceiro vê. É uma
+  leitura: sem trava, sem escrita, sem evento. No staff, os três papéis
+  leem. As rotas próprias dos profissionais não mudam.
 - **Recusas:** 409 `TEAM_INVALID_STATE` com `details.reason`
   (`TEAM_REFUSAL_REASONS`: `last_owner`, `owner_only`, `self`,
   `already_member`, `not_invited`, `profile_in_use`, `in_use`,
@@ -1397,8 +1407,9 @@ moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
   `staff.` na frente da ação, o id do staff e o motivo.
 - **Respostas:** a lista, o cartão e a busca do staff levam nome, e-mail e
   telefone: são os dados do time, lidos por quem o gere. Nada além delas
-  (log, erro, evento) os leva.
-- **Contrato:** OpenAPI 1.25.0, componentes `Team*` (e `TeamStaff*`, com
+  (log, erro, evento) os leva. A lista dos profissionais não é o time: leva
+  só o nome do profissional, nunca o e-mail nem o telefone dele.
+- **Contrato:** OpenAPI 1.26.0, componentes `Team*` (e `TeamStaff*`, com
   `reason`) e `StaffPerson*`, nos dois prefixos.
   `test/unit/openapi-team-contract.test.ts` lê `TEAM_ROUTES`. `GET
   …/users` está marcada como obsoleta (`deprecated`): use
