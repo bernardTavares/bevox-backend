@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.25.0
+  version: 1.26.0
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -167,9 +167,11 @@ tags:
       recomputes, in the same transaction, the effective role of every
       membership that follows it. The link to the calendar (part
       `team.agenda`): a membership is linked to at most one professional of
-      its organization, and a professional to at most one membership. The
-      staff finds a person by exact e-mail or id, with its memberships in
-      every organization, at `GET /api/v1/staff/people`.
+      its organization, and a professional to at most one membership;
+      `GET …/team/professionals` lists the organization's professionals for
+      the link, each with the membership it is linked to and without its
+      e-mail or phone. The staff finds a person by exact e-mail or id, with
+      its memberships in every organization, at `GET /api/v1/staff/people`.
 
       The rules of the team: only an owner (or the partner key, or staff
       bevox_admin) touches an owner or gives the role `owner`; an admin
@@ -5188,6 +5190,35 @@ components:
       additionalProperties: false
       properties:
         professional_id: { type: string, format: uuid }
+    TeamProfessional:
+      type: object
+      description: |
+        A professional of the organization's calendar, as the link to a member needs it: never
+        its e-mail or phone.
+      required: [id, name, role_type, is_active, is_bookable, linked_membership_id]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        role_type:
+          type: string
+          enum: [provider, operator, provider_operator]
+        is_active: { type: boolean }
+        is_bookable: { type: boolean }
+        linked_membership_id:
+          type: [string, "null"]
+          format: uuid
+          description: The membership it is linked to; null when it is linked to none.
+    TeamProfessionalList:
+      type: object
+      required: [professionals]
+      additionalProperties: false
+      properties:
+        professionals:
+          type: array
+          description: By name, ignoring case.
+          items:
+            $ref: "#/components/schemas/TeamProfessional"
     TeamStaffProfileCreate:
       type: object
       description: "`TeamProfileCreate`, with the staff member's reason."
@@ -15545,6 +15576,63 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/organizations/{organization_id}/team/professionals:
+    get:
+      tags: [team]
+      summary: List the professionals of the calendar, for the link
+      description: |
+        The organization's professionals (the calendar's), by name, each with its kind, whether
+        it is active and bookable, and the membership it is linked to (`linked_membership_id`,
+        null when it is free): what a screen of the team needs to link a member to one. Never a
+        professional's e-mail or phone. No page: an organization has few professionals. Writes
+        nothing.
+        Part `team.agenda` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: a Bevox login and a partner's person (embed access token) with the
+        organization role `admin` or above, the person only when it was given the `team` module;
+        and the partner with its key. With the partner key, the organization must be one of the
+        partner's and not deleted (404 otherwise, the same for another partner's, one with no
+        partner and one that does not exist), and the request counts against the per-key limit
+        (429).
+      security:
+        - clerkBearer: []
+        - embedAccess: []
+        - partnerKey: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - name: unlinked
+          in: query
+          required: false
+          description: With `true`, only the professionals linked to no membership.
+          schema:
+            type: string
+            enum: ["true", "false"]
+      responses:
+        "200":
+          description: The organization's professionals, by name
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamProfessionalList"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The caller's role is below `admin`, or a partner's person was not given the `team`
+            module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
+            organization is disabled (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            (partner key) The organization is not the partner's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
   /api/v1/organizations/{organization_id}/team/members/{membership_id}/professional:
     put:
       tags: [team]
@@ -16341,6 +16429,48 @@ paths:
             TEAM_INVALID_STATE: `platform_profile` (a platform profile is read only),
             `profile_in_use` (a membership follows the profile), `owner_only` (only an owner deletes a
             profile with the role `owner`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/staff/organizations/{organization_id}/team/professionals:
+    get:
+      tags: [team]
+      summary: List the professionals of the calendar, for the link
+      description: |
+        The organization's professionals (the calendar's), by name, each with its kind, whether
+        it is active and bookable, and the membership it is linked to (`linked_membership_id`,
+        null when it is free): what a screen of the team needs to link a member to one. Never a
+        professional's e-mail or phone. No page: an organization has few professionals. Writes
+        nothing.
+        Part `team.agenda` of the `team` module: the console hides it; the guard checks the
+        module and the role only.
+        Who may call: any staff role: the team is not the organization's content, and
+        bevox_observer reads it. An organization that does not exist or is deleted answers 404;
+        a disabled organization is read as any other.
+      security:
+        - staffBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - name: unlinked
+          in: query
+          required: false
+          description: With `true`, only the professionals linked to no membership.
+          schema:
+            type: string
+            enum: ["true", "false"]
+      responses:
+        "200":
+          description: The organization's professionals, by name
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamProfessionalList"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The organization does not exist or is deleted (`NOT_FOUND`)
           content:
             application/json:
               schema:

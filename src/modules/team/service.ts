@@ -33,7 +33,10 @@
  * unlinked in the same transaction. Linking the one already linked, or
  * unlinking when none is, writes nothing. The link is the professional's
  * row: the membership's `revision` does not move. Locks: the membership,
- * then the professional, then the previous one.
+ * then the professional, then the previous one. The professionals a link
+ * can take are listed by `listProfessionals` (a read: no lock, nothing
+ * written), with the membership each is linked to and never their e-mail or
+ * phone.
  *
  * Audit events, entity `membership`, ids and values of the access only (never
  * a name, an e-mail or a phone): `team.member_updated` (before and after:
@@ -68,6 +71,7 @@ import {
   listMemberInvitations,
   listMembers as listMemberRows,
   listPersonMemberships,
+  listTeamProfessionals,
   lockActiveOwners,
   lockLinkedProfessional,
   lockMember,
@@ -80,6 +84,7 @@ import {
   type StaffPersonMembershipRow,
   type StaffPersonRow,
   type TeamMemberRow,
+  type TeamProfessionalRow,
   updateMember as writeMember,
   updateMemberStatus,
 } from "./members.repository.js";
@@ -90,6 +95,7 @@ import type {
   TeamMemberInviteBody,
   TeamMemberListFilters,
   TeamMemberPatchBody,
+  TeamProfessionalListFilters,
 } from "./schemas.js";
 import {
   effectiveRoleOf,
@@ -203,6 +209,17 @@ async function cardOf(organizationId: string, member: TeamMemberRow): Promise<Te
     listMemberInvitations(organizationId, member.membership_id),
   ]);
   return { member, adjustments, access, doors, professional, invitations };
+}
+
+/**
+ * The organization's professionals a membership can be linked to, by name,
+ * each with its link; `unlinked: true` keeps only the free ones.
+ */
+export async function listProfessionals(
+  organizationId: string,
+  filters: TeamProfessionalListFilters,
+): Promise<TeamProfessionalRow[]> {
+  return listTeamProfessionals(organizationId, { unlinkedOnly: filters.unlinked === true });
 }
 
 /** A member's card; 404 for a membership that is not the organization's. */

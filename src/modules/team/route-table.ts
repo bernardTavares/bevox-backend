@@ -6,23 +6,24 @@
  * mount adds its own guards and builds the caller; the routes here are the
  * same on both sides, but `me`, which only the organization mounts.
  *
- * | Method and path                             | Minimum             | Part          | Answer               |
- * |---------------------------------------------|---------------------|---------------|----------------------|
- * | GET    /members                             | admin               |               | 200 page of members  |
- * | GET    /members/:membership_id              | admin               |               | 200 the card         |
- * | POST   /members                             | admin               |               | 201 the card         |
- * | POST   /members/:membership_id/resend       | admin               |               | 200 the card         |
- * | POST   /members/:membership_id/cancel       | admin               |               | 200 `{ cancelled }`  |
- * | PATCH  /members/:membership_id              | admin               |               | 200 the card         |
- * | POST   /members/:membership_id/disable      | admin               |               | 200 the card         |
- * | POST   /members/:membership_id/enable       | admin               |               | 200 the card         |
- * | GET    /me                                  | professional_viewer |               | 200 the caller's own |
- * | GET    /profiles                            | admin               | team.profiles | 200 `{ profiles }`   |
- * | POST   /profiles                            | admin               | team.profiles | 201 the profile      |
- * | PATCH  /profiles/:profile_id                | admin               | team.profiles | 200 the profile      |
- * | DELETE /profiles/:profile_id                | admin               | team.profiles | 200 `{ deleted }`    |
- * | PUT    /members/:membership_id/professional | admin               | team.agenda   | 200 the card         |
- * | DELETE /members/:membership_id/professional | admin               | team.agenda   | 200 the card         |
+ * | Method and path                             | Minimum             | Part          | Answer                  |
+ * |---------------------------------------------|---------------------|---------------|-------------------------|
+ * | GET    /members                             | admin               |               | 200 page of members     |
+ * | GET    /members/:membership_id              | admin               |               | 200 the card            |
+ * | POST   /members                             | admin               |               | 201 the card            |
+ * | POST   /members/:membership_id/resend       | admin               |               | 200 the card            |
+ * | POST   /members/:membership_id/cancel       | admin               |               | 200 `{ cancelled }`     |
+ * | PATCH  /members/:membership_id              | admin               |               | 200 the card            |
+ * | POST   /members/:membership_id/disable      | admin               |               | 200 the card            |
+ * | POST   /members/:membership_id/enable       | admin               |               | 200 the card            |
+ * | GET    /me                                  | professional_viewer |               | 200 the caller's own    |
+ * | GET    /profiles                            | admin               | team.profiles | 200 `{ profiles }`      |
+ * | POST   /profiles                            | admin               | team.profiles | 201 the profile         |
+ * | PATCH  /profiles/:profile_id                | admin               | team.profiles | 200 the profile         |
+ * | DELETE /profiles/:profile_id                | admin               | team.profiles | 200 `{ deleted }`       |
+ * | GET    /professionals                       | admin               | team.agenda   | 200 `{ professionals }` |
+ * | PUT    /members/:membership_id/professional | admin               | team.agenda   | 200 the card            |
+ * | DELETE /members/:membership_id/professional | admin               | team.agenda   | 200 the card            |
  *
  * Every route but `me` belongs to the module `team`: a partner's person
  * reaches it only when it was given that module (the role guard). The part
@@ -34,10 +35,15 @@
  * `module: null`. It is not mounted for the staff (`organizationOnly`): the
  * staff has no membership.
  *
- * On the staff side the three reads (the list, a member's card and the
- * profiles) are open to the three staff roles (`staffObserverReads`): they
- * are not the organization's content but its team. Every write asks a staff
- * member for a reason.
+ * On the staff side the four reads (the list, a member's card, the profiles
+ * and the professionals) are open to the three staff roles
+ * (`staffObserverReads`): they are not the organization's content but its
+ * team. Every write asks a staff member for a reason.
+ *
+ * `GET /professionals` lists the calendar's professionals a membership can
+ * be linked to, so that a screen of the team picks one instead of taking an
+ * id: each with the membership it is linked to, never its e-mail or phone.
+ * It has no page: an organization has few professionals.
  *
  * The rules (who may change whom, the last owner) are the services'
  * (`service.ts`, `profiles.ts`); each `handle` parses the params, the query and the body
@@ -58,12 +64,14 @@ import {
   teamMemberPatchSchema,
   teamNoFieldSchema,
   teamProfessionalLinkSchema,
+  teamProfessionalListQuerySchema,
   teamProfileCreateSchema,
   teamProfilePatchSchema,
   toTeamCancelResult,
   toTeamMe,
   toTeamMemberCard,
   toTeamMemberPage,
+  toTeamProfessionalList,
   toTeamProfile,
   toTeamProfileDeleteResult,
   toTeamProfileList,
@@ -76,6 +84,7 @@ import {
   inviteMember,
   linkProfessional,
   listMembers,
+  listProfessionals,
   resendInvitation,
   type TeamCaller,
   type TeamSelf,
@@ -101,7 +110,7 @@ export interface TeamRoute {
   write: boolean;
   /**
    * For the staff mount, on a read whose minimum is `admin`: the staff role
-   * that only reads may read it too. Both reads of the team have it.
+   * that only reads may read it too. Every such read of the team has it.
    */
   staffObserverReads?: true;
   /** The route belongs to no module: the role guard checks the role only (`me`). */
@@ -289,6 +298,19 @@ export const TEAM_ROUTES: readonly TeamRoute[] = Object.freeze([
       teamNoFieldSchema.parse(body ?? {});
       await deleteProfile(organizationId, profileId, caller);
       return ok(toTeamProfileDeleteResult());
+    },
+  },
+  {
+    method: "GET",
+    path: "/professionals",
+    minimum: "admin",
+    write: false,
+    staffObserverReads: true,
+    part: "team.agenda",
+    async handle({ organizationId, query }) {
+      // No page: an organization has few professionals.
+      const filters = teamProfessionalListQuerySchema.parse(query ?? {});
+      return ok(toTeamProfessionalList(await listProfessionals(organizationId, filters)));
     },
   },
   {

@@ -22,6 +22,8 @@
  *    another membership (`professional_linked`), the relink (the previous
  *    one unlinked in the same transaction), the unlink, nothing written when
  *    nothing changes, `owner_only`, and the audit events with ids only;
+ *  - the professionals' list: the repository's read, the `unlinked` filter
+ *    handed down, nothing locked or written;
  *  - the staff's search: the person and its memberships with their access,
  *    404 without the e-mail in it.
  *
@@ -47,6 +49,7 @@ const m = vi.hoisted(() => ({
   lockProfessional: vi.fn(),
   lockLinkedProfessional: vi.fn(),
   setProfessionalMembership: vi.fn(),
+  listTeamProfessionals: vi.fn(),
   findPersonForStaff: vi.fn(),
   listPersonMemberships: vi.fn(),
   invite: vi.fn(),
@@ -72,6 +75,7 @@ vi.mock("@/modules/team/members.repository.js", () => ({
   lockProfessional: m.lockProfessional,
   lockLinkedProfessional: m.lockLinkedProfessional,
   setProfessionalMembership: m.setProfessionalMembership,
+  listTeamProfessionals: m.listTeamProfessionals,
   findPersonForStaff: m.findPersonForStaff,
   listPersonMemberships: m.listPersonMemberships,
 }));
@@ -90,6 +94,7 @@ import {
   getMember,
   inviteMember,
   linkProfessional,
+  listProfessionals,
   resendInvitation,
   searchPerson,
   type TeamCaller,
@@ -781,6 +786,33 @@ describe("unlinkProfessional", () => {
     const e = await refusal(unlinkProfessional(ORG, TARGET, asStaff("bevox_support")));
     expect(e.details?.["reason"]).toBe("owner_only");
     expect(m.lockLinkedProfessional).not.toHaveBeenCalled();
+  });
+});
+
+describe("listProfessionals", () => {
+  const PROFESSIONAL = "00000000-0000-7000-8000-0000000000c7";
+  const rows = [
+    {
+      id: PROFESSIONAL,
+      name: "Test Doctor",
+      role_type: "provider",
+      is_active: true,
+      is_bookable: true,
+      membership_id: null,
+    },
+  ];
+
+  it("reads the organization's professionals; unlinked=true asks only the unlinked ones", async () => {
+    m.listTeamProfessionals.mockResolvedValue(rows);
+    expect(await listProfessionals(ORG, {})).toEqual(rows);
+    expect(m.listTeamProfessionals).toHaveBeenLastCalledWith(ORG, { unlinkedOnly: false });
+    await listProfessionals(ORG, { unlinked: true });
+    expect(m.listTeamProfessionals).toHaveBeenLastCalledWith(ORG, { unlinkedOnly: true });
+    await listProfessionals(ORG, { unlinked: false });
+    expect(m.listTeamProfessionals).toHaveBeenLastCalledWith(ORG, { unlinkedOnly: false });
+    expect(m.lockMember).not.toHaveBeenCalled();
+    expect(m.lockProfessional).not.toHaveBeenCalled();
+    expectNothingWritten();
   });
 });
 

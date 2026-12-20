@@ -2,12 +2,15 @@
  * Unit — the team's route table (src/modules/team/route-table.ts) and its
  * two mounts (routes.ts, staff.routes.ts):
  *
- *  - the fifteen routes, each once: fourteen of the module `team` with the
+ *  - the sixteen routes, each once: fifteen of the module `team` with the
  *    minimum `admin`, and `me`, of no module (`skipModule`), any role, only
  *    for the organization (`organizationOnly`); writes are POST, PATCH, PUT
- *    or DELETE, reads GET; the three reads of the team (the list, the card,
- *    the profiles) are open to the staff observer; the profiles' routes are
- *    marked with the part `team.profiles`, the link's with `team.agenda`;
+ *    or DELETE, reads GET; the four reads of the team (the list, the card,
+ *    the profiles, the professionals) are open to the staff observer; the
+ *    profiles' routes are marked with the part `team.profiles`, the
+ *    professionals' list and the link's with `team.agenda`;
+ *  - the professionals' list: the `unlinked` filter, and never a
+ *    professional's e-mail or phone in the answer;
  *  - what each `handle` does with its params, query and body: parsed with
  *    the module's schemas (a bad one throws the Zod error the error handler
  *    turns into a 400, before the service runs), the service called with the
@@ -34,6 +37,7 @@ const svc = vi.hoisted(() => ({
   changeMemberStatus: vi.fn(),
   linkProfessional: vi.fn(),
   unlinkProfessional: vi.fn(),
+  listProfessionals: vi.fn(),
 }));
 vi.mock("@/modules/team/service.js", () => svc);
 const prof = vi.hoisted(() => ({
@@ -44,7 +48,7 @@ const prof = vi.hoisted(() => ({
 }));
 vi.mock("@/modules/team/profiles.js", () => prof);
 
-import type { TeamMemberRow } from "@/modules/team/members.repository.js";
+import type { TeamMemberRow, TeamProfessionalRow } from "@/modules/team/members.repository.js";
 import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
 import type { AccessProfileListRow } from "@/modules/team/profiles.repository.js";
 import {
@@ -59,6 +63,7 @@ import {
   toTeamMe,
   toTeamMemberCard,
   toTeamMemberPage,
+  toTeamProfessionalList,
   toTeamProfile,
   toTeamProfileList,
 } from "@/modules/team/schemas.js";
@@ -80,6 +85,26 @@ const STAFF_ID = "00000000-0000-7000-8000-0000000000f1";
 const ADMIN_PROFILE = PLATFORM_PROFILES.find((p) => p.key === "admin")!;
 const ORG_PROFILE = "00000000-0000-7000-8000-0000000000e2";
 const PROFESSIONAL = "00000000-0000-7000-8000-0000000000e3";
+const FREE_PROFESSIONAL = "00000000-0000-7000-8000-0000000000e4";
+
+const PROFESSIONALS: TeamProfessionalRow[] = [
+  {
+    id: PROFESSIONAL,
+    name: "Test Doctor",
+    role_type: "provider",
+    is_active: true,
+    is_bookable: true,
+    membership_id: MEMBERSHIP,
+  },
+  {
+    id: FREE_PROFESSIONAL,
+    name: "Test Nurse",
+    role_type: "provider_operator",
+    is_active: false,
+    is_bookable: false,
+    membership_id: null,
+  },
+];
 
 function profileRow(over: Partial<AccessProfileListRow> = {}): AccessProfileListRow {
   return {
@@ -171,6 +196,7 @@ beforeEach(() => {
   svc.getMe.mockResolvedValue({ member: row(), access: card().access });
   svc.linkProfessional.mockResolvedValue(card());
   svc.unlinkProfessional.mockResolvedValue(card());
+  svc.listProfessionals.mockResolvedValue(PROFESSIONALS);
   for (const fn of Object.values(prof)) fn.mockReset();
   prof.listProfiles.mockResolvedValue([profileRow()]);
   prof.createProfile.mockResolvedValue(profileRow({ revision: 1, membership_count: 0 }));
@@ -179,7 +205,7 @@ beforeEach(() => {
 });
 
 describe("the team's route table", () => {
-  it("has fifteen routes, each once", () => {
+  it("has sixteen routes, each once", () => {
     const keys = TEAM_ROUTES.map((r) => `${r.method} ${r.path}`);
     expect(keys).toEqual([
       "GET /members",
@@ -195,6 +221,7 @@ describe("the team's route table", () => {
       "POST /profiles",
       "PATCH /profiles/:profile_id",
       "DELETE /profiles/:profile_id",
+      "GET /professionals",
       "PUT /members/:membership_id/professional",
       "DELETE /members/:membership_id/professional",
     ]);
@@ -212,7 +239,7 @@ describe("the team's route table", () => {
     expect(TEAM_ROUTES.filter((r) => r.write)).toHaveLength(11);
   });
 
-  it("marks the profiles' routes team.profiles and the link's team.agenda, no other", () => {
+  it("marks the profiles' routes team.profiles, the professionals' and the link's team.agenda", () => {
     const parts = TEAM_ROUTES.filter((r) => r.part !== undefined).map(
       (r) => `${r.method} ${r.path} ${r.part}`,
     );
@@ -221,6 +248,7 @@ describe("the team's route table", () => {
       "POST /profiles team.profiles",
       "PATCH /profiles/:profile_id team.profiles",
       "DELETE /profiles/:profile_id team.profiles",
+      "GET /professionals team.agenda",
       "PUT /members/:membership_id/professional team.agenda",
       "DELETE /members/:membership_id/professional team.agenda",
     ]);
@@ -237,11 +265,12 @@ describe("the team's route table", () => {
     expect(TEAM_ROUTES.filter((r) => r.organizationOnly).map((r) => r.path)).toEqual(["/me"]);
   });
 
-  it("the reads of the people and of the profiles are open to the staff observer", () => {
+  it("the reads of the people, the profiles and the professionals are open to the staff observer", () => {
     expect(TEAM_ROUTES.filter((r) => r.staffObserverReads).map((r) => r.path)).toEqual([
       "/members",
       "/members/:membership_id",
       "/profiles",
+      "/professionals",
     ]);
   });
 });
@@ -443,6 +472,66 @@ describe("the profiles' handles", () => {
     await expect(del.handle(withProfile({ body: { base_revision: 1 } }))).rejects.toBeInstanceOf(
       ZodError,
     );
+  });
+});
+
+describe("the professionals' list", () => {
+  it("GET /professionals answers every professional, with its link", async () => {
+    const res = await route("GET", "/professionals").handle(ctx());
+    expect(svc.listProfessionals).toHaveBeenCalledWith(ORG, {});
+    expect(res).toEqual({ status: 200, body: toTeamProfessionalList(PROFESSIONALS) });
+    expect(res.body).toEqual({
+      professionals: [
+        {
+          id: PROFESSIONAL,
+          name: "Test Doctor",
+          role_type: "provider",
+          is_active: true,
+          is_bookable: true,
+          linked_membership_id: MEMBERSHIP,
+        },
+        {
+          id: FREE_PROFESSIONAL,
+          name: "Test Nurse",
+          role_type: "provider_operator",
+          is_active: false,
+          is_bookable: false,
+          linked_membership_id: null,
+        },
+      ],
+    });
+  });
+
+  it("GET /professionals reads unlinked=true and unlinked=false; another value is a 400", async () => {
+    const list = route("GET", "/professionals");
+    await list.handle(ctx({ query: { unlinked: "true" } }));
+    expect(svc.listProfessionals).toHaveBeenLastCalledWith(ORG, { unlinked: true });
+    await list.handle(ctx({ query: { unlinked: "false" } }));
+    expect(svc.listProfessionals).toHaveBeenLastCalledWith(ORG, { unlinked: false });
+    for (const unlinked of ["yes", "1", ""]) {
+      await expect(list.handle(ctx({ query: { unlinked } }))).rejects.toBeInstanceOf(ZodError);
+    }
+    expect(svc.listProfessionals).toHaveBeenCalledTimes(2);
+  });
+
+  it("never carries a professional's e-mail or phone, even when the row has them", () => {
+    const leaky = PROFESSIONALS.map((p) => ({
+      ...p,
+      email: "doctor@example.com",
+      phone: "+00 0000 0000",
+    }));
+    const body = toTeamProfessionalList(leaky);
+    for (const entry of body.professionals) {
+      expect(Object.keys(entry).sort()).toEqual([
+        "id",
+        "is_active",
+        "is_bookable",
+        "linked_membership_id",
+        "name",
+        "role_type",
+      ]);
+    }
+    expect(JSON.stringify(body)).not.toMatch(/example\.com|0000 0000/);
   });
 });
 

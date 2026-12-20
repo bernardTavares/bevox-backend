@@ -6,6 +6,7 @@
  *   /api/v1/organizations/{organization_id}/team/profiles                     GET, POST
  *   …/team/profiles/{profile_id}                                              PATCH, DELETE
  *   …/team/members/{membership_id}/professional                               PUT, DELETE
+ *   …/team/professionals                                                      GET
  *   /api/v1/staff/organizations/{organization_id}/team/…                      the same, for the staff
  *   /api/v1/staff/people                                                      GET
  *
@@ -16,9 +17,13 @@
  * a stale revision; the last owner and `owner_only` through a profile; the
  * staff's writes with a reason; the link to a professional and its refusals
  * (another organization's, already linked, the relink, the unlink); the
- * staff's search by e-mail and by id across two organizations, for the three
- * staff roles; and an invitation accepted through the partner's door bumping
- * the membership's revision.
+ * list of the organization's professionals for the link (by name, with the
+ * membership each is linked to, `unlinked=true`, never an e-mail or a phone,
+ * never another organization's), for the owner, a partner's person with and
+ * without the `team` module and the three staff roles; the staff's search
+ * by e-mail and by id across two organizations, for the three staff roles;
+ * and an invitation accepted through the partner's door bumping the
+ * membership's revision.
  *
  * Bevox logins come in through their test seam (`x-test-clerk-organization`
  * and `x-test-clerk-user`, honored only with TEST_AUTH_BYPASS_ENABLED=true),
@@ -239,11 +244,16 @@ async function seedOrganization(name = "Example Organization"): Promise<string> 
   return id;
 }
 
-async function seedProfessional(organizationId: string, name: string): Promise<string> {
+async function seedProfessional(
+  organizationId: string,
+  name: string,
+  contact: { email?: string; phone?: string } = {},
+): Promise<string> {
   const id = newId();
   await pool.query(
-    `INSERT INTO professionals (id, organization_id, name, role_type) VALUES ($1,$2,$3,'provider')`,
-    [id, organizationId, name],
+    `INSERT INTO professionals (id, organization_id, name, role_type, email, phone)
+     VALUES ($1,$2,$3,'provider',$4,$5)`,
+    [id, organizationId, name, contact.email ?? null, contact.phone ?? null],
   );
   return id;
 }
@@ -724,6 +734,184 @@ describe("the link of a member to a professional", () => {
       { reason: "Asked by the client" },
     );
     expect(observer.statusCode).toBe(403);
+  });
+});
+
+// ----- The professionals, for the link -----
+
+interface ProfessionalBody {
+  id: string;
+  name: string;
+  role_type: string;
+  is_active: boolean;
+  is_bookable: boolean;
+  linked_membership_id: string | null;
+}
+
+// Synthetic contact of a professional: it must never appear in the list.
+const PROFESSIONAL_EMAIL = "profiles-professional@example.com";
+const PROFESSIONAL_PHONE = "+00 0000 0001";
+
+async function professionalsOf(
+  url: string,
+  headers: Record<string, string>,
+): Promise<ProfessionalBody[]> {
+  return bodyOf<{ professionals: ProfessionalBody[] }>(await call("GET", url, headers))
+    .professionals;
+}
+
+/** A partner owning the organization; its key. */
+async function partnerKeyOwning(organizationId: string): Promise<string> {
+  const partner = await partners.createPartner("Example Partner", CLI);
+  const issued = await partners.issueCredential(partner.id, "test key", CLI);
+  await partners.linkOrganization(partner.id, organizationId, CLI);
+  return issued.key;
+}
+
+/** The partner's person, asked with these modules: an access token, by a grant and its redeem. */
+async function partnerPersonToken(
+  key: string,
+  organizationId: string,
+  modules: string[],
+): Promise<string> {
+  const grant = await call("POST", "/api/v1/partner/embed-grants", bearer(key), {
+    organization_id: organizationId,
+    person: { external_id: "person-admin", name: "Test Partner Person", role: "admin" },
+    modules,
+    delivery: "direct",
+  });
+  expect(grant.statusCode, grant.body).toBe(201);
+  const { code } = grant.json() as { code: string };
+  const redeem = await call("POST", "/api/v1/embed/grants/redeem", bearer(EMBED_SERVICE_SECRET), {
+    code,
+  });
+  expect(redeem.statusCode, redeem.body).toBe(200);
+  return (redeem.json() as { access_token: string }).access_token;
+}
+
+/** An organization with an owner, a member, three professionals (one linked) and a foreign one. */
+async function withProfessionals() {
+  const { org } = await withOwner();
+  const ownerH = asLogin(org, OWNER_LOGIN);
+  const member = await seedMember(pool, {
+    organizationId: org,
+    role: "operator",
+    clerkUserId: FIRST_LOGIN,
+  });
+  const nurse = await seedProfessional(org, "Test Nurse");
+  const doctor = await seedProfessional(org, "Test Doctor", {
+    email: PROFESSIONAL_EMAIL,
+    phone: PROFESSIONAL_PHONE,
+  });
+  const assistant = await seedProfessional(org, "test assistant");
+  const other = await seedOrganization("Other Organization");
+  const foreign = await seedProfessional(other, "Test Foreign");
+  bodyOf(
+    await call("PUT", teamUrl(org, `/members/${member.membershipId}/professional`), ownerH, {
+      professional_id: doctor,
+    }),
+  );
+  return { org, other, ownerH, member: member.membershipId, nurse, doctor, assistant, foreign };
+}
+
+describe("the organization's professionals, for the link", () => {
+  it("the owner lists them by name with their link, filters the unlinked, sees no contact", async () => {
+    const { org, ownerH, member, nurse, doctor, assistant, foreign } = await withProfessionals();
+
+    const res = await call("GET", teamUrl(org, "/professionals"), ownerH);
+    const all = bodyOf<{ professionals: ProfessionalBody[] }>(res).professionals;
+    // By name, ignoring case; another organization's never appears.
+    expect(all.map((p) => p.id)).toEqual([assistant, doctor, nurse]);
+    expect(all.map((p) => p.id)).not.toContain(foreign);
+    expect(all.find((p) => p.id === doctor)).toEqual({
+      id: doctor,
+      name: "Test Doctor",
+      role_type: "provider",
+      is_active: true,
+      is_bookable: true,
+      linked_membership_id: member,
+    });
+    expect(all.filter((p) => p.linked_membership_id === null).map((p) => p.id)).toEqual([
+      assistant,
+      nurse,
+    ]);
+    // Never a professional's e-mail or phone.
+    for (const p of all) {
+      expect(Object.keys(p).sort()).toEqual([
+        "id",
+        "is_active",
+        "is_bookable",
+        "linked_membership_id",
+        "name",
+        "role_type",
+      ]);
+    }
+    expect(res.body).not.toContain(PROFESSIONAL_EMAIL);
+    expect(res.body).not.toContain(PROFESSIONAL_PHONE);
+
+    // Only the unlinked ones; `false` is the whole list; another value is a 400.
+    const free = await professionalsOf(teamUrl(org, "/professionals?unlinked=true"), ownerH);
+    expect(free.map((p) => p.id)).toEqual([assistant, nurse]);
+    const every = await professionalsOf(teamUrl(org, "/professionals?unlinked=false"), ownerH);
+    expect(every.map((p) => p.id)).toEqual([assistant, doctor, nurse]);
+    const bad = await call("GET", teamUrl(org, "/professionals?unlinked=yes"), ownerH);
+    expect(bad.statusCode).toBe(400);
+
+    // After an unlink, the doctor is free again.
+    bodyOf(await call("DELETE", teamUrl(org, `/members/${member}/professional`), ownerH));
+    const after = await professionalsOf(teamUrl(org, "/professionals?unlinked=true"), ownerH);
+    expect(after.map((p) => p.id)).toEqual([assistant, doctor, nurse]);
+
+    // A member below admin does not read it; reading writes no audit event.
+    const operator = await call("GET", teamUrl(org, "/professionals"), asLogin(org, FIRST_LOGIN));
+    expect(operator.statusCode).toBe(403);
+    expect((await auditOf(org)).map((a) => a.action)).toEqual([
+      "team.professional_linked",
+      "team.professional_unlinked",
+    ]);
+  });
+
+  it("a partner's person reads it with the team module, and is refused, naming it, without", async () => {
+    const { org, doctor, foreign } = await withProfessionals();
+    const key = await partnerKeyOwning(org);
+    const withoutTeam = await partnerPersonToken(key, org, ["faq"]);
+    const refused = await call("GET", teamUrl(org, "/professionals"), bearer(withoutTeam));
+    expect(refused.statusCode).toBe(403);
+    expect(errorOf(refused).details).toEqual({ module: "team" });
+
+    const withTeam = await partnerPersonToken(key, org, ["faq", "team"]);
+    const res = await call("GET", teamUrl(org, "/professionals"), bearer(withTeam));
+    const listed = bodyOf<{ professionals: ProfessionalBody[] }>(res).professionals;
+    expect(listed.map((p) => p.name)).toEqual(["test assistant", "Test Doctor", "Test Nurse"]);
+    expect(listed.map((p) => p.id)).toContain(doctor);
+    expect(listed.map((p) => p.id)).not.toContain(foreign);
+    expect(res.body).not.toContain(PROFESSIONAL_EMAIL);
+    expect(res.body).not.toContain(PROFESSIONAL_PHONE);
+  });
+
+  it("the three staff roles read it, each organization its own", async () => {
+    const { org, other, member, doctor, foreign } = await withProfessionals();
+    for (const role of ["admin", "support", "observer"] as const) {
+      const listed = await professionalsOf(staffTeamUrl(org, "/professionals"), asStaff(role));
+      expect(
+        listed.map((p) => p.name),
+        role,
+      ).toEqual(["test assistant", "Test Doctor", "Test Nurse"]);
+      expect(listed.find((p) => p.id === doctor)?.linked_membership_id, role).toBe(member);
+      const free = await professionalsOf(
+        staffTeamUrl(org, "/professionals?unlinked=true"),
+        asStaff(role),
+      );
+      expect(
+        free.map((p) => p.id),
+        role,
+      ).not.toContain(doctor);
+      const theirs = await professionalsOf(staffTeamUrl(other, "/professionals"), asStaff(role));
+      expect(
+        theirs.map((p) => p.id),
+        role,
+      ).toEqual([foreign]);
+    }
   });
 });
 

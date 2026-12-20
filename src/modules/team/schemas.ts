@@ -26,6 +26,8 @@
  *    least one of `name`, `role` and `modules` (the whole list).
  *  - `teamProfessionalLinkSchema`: the link of a membership to a professional
  *    of the organization, `professional_id`.
+ *  - `teamProfessionalListQuerySchema`: the filter of the professionals'
+ *    list, `unlinked` (`true` or `false`).
  *
  * Adjustments are checked by `validateAdjustments` (`access.ts`): an unknown
  * module or part, a repeated one, or one both added and removed is a 400.
@@ -34,7 +36,8 @@
  * declared keys leave, and a value of the wrong shape is a server fault.
  * They carry the person's name, e-mail and phone: they are the team's data,
  * read by whoever manages it. Nothing else (a log line, an error, an audit
- * event) does.
+ * event) does. The professionals' list is not the team's people: it carries
+ * what a link needs, and never a professional's e-mail or phone.
  *
  * The same shapes are declared in openapi/bevox-backend-v1.yaml
  * (components `Team*`, and `TeamStaff*` for the staff's bodies with their
@@ -55,6 +58,7 @@ import type {
   TeamMemberInvitationRow,
   TeamMemberProfessional,
   TeamMemberRow,
+  TeamProfessionalRow,
 } from "./members.repository.js";
 
 export const TEAM_MEMBER_STATUSES = ["invited", "active", "disabled"] as const;
@@ -141,6 +145,15 @@ export const teamProfessionalLinkSchema = z.strictObject({
   professional_id: z.string().uuid(),
 });
 export type TeamProfessionalLinkBody = z.output<typeof teamProfessionalLinkSchema>;
+
+/** The filter of the professionals' list: `unlinked=true` keeps the ones linked to no membership. */
+export const teamProfessionalListQuerySchema = z.object({
+  unlinked: z
+    .enum(["true", "false"])
+    .transform((value) => value === "true")
+    .optional(),
+});
+export type TeamProfessionalListFilters = z.output<typeof teamProfessionalListQuerySchema>;
 
 // ----- Answers -----
 
@@ -256,6 +269,25 @@ export type TeamProfileList = z.infer<typeof TeamProfileListSchema>;
 
 export const TeamProfileDeleteResultSchema = z.strictObject({ deleted: z.literal(true) });
 export type TeamProfileDeleteResult = z.infer<typeof TeamProfileDeleteResultSchema>;
+
+export const TEAM_PROFESSIONAL_ROLE_TYPES = ["provider", "operator", "provider_operator"] as const;
+
+/** A professional of the calendar, as a link needs it: no e-mail and no phone. */
+export const TeamProfessionalSchema = z.strictObject({
+  id: z.string(),
+  name: z.string(),
+  role_type: z.enum(TEAM_PROFESSIONAL_ROLE_TYPES),
+  is_active: z.boolean(),
+  is_bookable: z.boolean(),
+  /** The membership it is linked to; null when it is free. */
+  linked_membership_id: z.string().nullable(),
+});
+export type TeamProfessional = z.infer<typeof TeamProfessionalSchema>;
+
+export const TeamProfessionalListSchema = z.strictObject({
+  professionals: z.array(TeamProfessionalSchema),
+});
+export type TeamProfessionalList = z.infer<typeof TeamProfessionalListSchema>;
 
 // ----- Builders -----
 
@@ -393,4 +425,22 @@ export function toTeamProfileList(rows: readonly AccessProfileListRow[]): TeamPr
 
 export function toTeamProfileDeleteResult(): TeamProfileDeleteResult {
   return { deleted: true };
+}
+
+/** The professionals' list: each field named, so a professional's e-mail or phone never leaves. */
+export function toTeamProfessionalList(rows: readonly TeamProfessionalRow[]): TeamProfessionalList {
+  return parseOrFault(
+    TeamProfessionalListSchema,
+    {
+      professionals: rows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        role_type: row.role_type,
+        is_active: row.is_active,
+        is_bookable: row.is_bookable,
+        linked_membership_id: row.membership_id,
+      })),
+    },
+    "professional list",
+  );
 }
