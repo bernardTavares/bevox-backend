@@ -9,6 +9,9 @@
  *    changed by the partner; its open invitations become accepted (a revoked
  *    one stays revoked), with the audit event `team.invitation_accepted` by
  *    the partner;
+ *  - a new person's first grant creates its membership with one audit event
+ *    `team.member_registered_by_partner` by the partner (ids and codes only,
+ *    no name and no e-mail); a second grant for the same person writes none;
  *  - a membership disabled between the grant and the redeem: the same
  *    `EMBED_GRANT_INVALID`, and the code is spent;
  *  - the token and the redeem's answer carry the effective access: the
@@ -424,6 +427,11 @@ describe("a grant and the membership's status", () => {
       member.membershipId,
     ]);
     expect(after.rows).toEqual(before.rows);
+    // Not created by the grant: no event of the partner for it.
+    const { rows: known } = await pool.query(
+      `SELECT count(*)::int AS n FROM audit_events WHERE action = 'team.member_registered_by_partner'`,
+    );
+    expect(known[0]).toEqual({ n: 0 });
 
     await codeOf(await grant(p, { external_id: "ext-new", role: "operator" }));
     expect(await membershipOf("ext-new")).toMatchObject({
@@ -435,6 +443,64 @@ describe("a grant and the membership's status", () => {
       `SELECT count(*)::int AS n FROM audit_events WHERE action = 'team.invitation_accepted'`,
     );
     expect(rows[0]).toEqual({ n: 0 });
+  });
+
+  it("a new person's first grant is an event of the partner; the second writes none", async () => {
+    const p = await partnerOwning(orgA);
+    const { rows: credentials } = await pool.query<{ key_prefix: string }>(
+      `SELECT key_prefix FROM partner_credentials WHERE partner_id = $1`,
+      [p.partnerId],
+    );
+    const person = {
+      external_id: "ext-first",
+      name: "First Entry Person",
+      email: "first.entry@example.com",
+      role: "operator",
+    };
+
+    await codeOf(await grant(p, person));
+    const created = await membershipOf("ext-first");
+    const { rows: profile } = await pool.query<{ profile_id: string }>(
+      `SELECT profile_id FROM memberships WHERE id = $1`,
+      [created.membership_id],
+    );
+
+    const eventsQuery = `SELECT entity_type, entity_id, action, actor_type, actor_id, reason_text,
+                                before_json, after_json
+                           FROM audit_events WHERE action = 'team.member_registered_by_partner'`;
+    const { rows: events } = await pool.query(eventsQuery);
+    expect(events).toEqual([
+      {
+        entity_type: "membership",
+        entity_id: created.membership_id,
+        action: "team.member_registered_by_partner",
+        actor_type: "partner",
+        actor_id: p.partnerId,
+        reason_text: null,
+        before_json: null,
+        after_json: {
+          person_id: created.person_id,
+          membership_id: created.membership_id,
+          profile_id: profile[0]!.profile_id,
+          role: "operator",
+          status: "active",
+          credential_prefix: credentials[0]!.key_prefix,
+        },
+      },
+    ]);
+    // No name and no e-mail anywhere in the row.
+    const { rows: whole } = await pool.query(
+      `SELECT * FROM audit_events WHERE action = 'team.member_registered_by_partner'`,
+    );
+    const text = JSON.stringify(whole).toLowerCase();
+    expect(text).not.toContain("first.entry@example.com");
+    expect(text).not.toContain("first entry person");
+
+    // The same person again: the membership exists, nothing new is audited.
+    await codeOf(await grant(p, person));
+    expect(await grantCount()).toBe(2);
+    const { rows: again } = await pool.query(eventsQuery);
+    expect(again).toHaveLength(1);
   });
 
   it("drops the modules the catalog does not know", async () => {

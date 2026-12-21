@@ -6,7 +6,9 @@
  * platform profile of the role asked. A membership already there, either
  * way, is checked: disabled is the same 404 as an organization that is not
  * the partner's; invited becomes active, by the partner, with its open
- * invitations accepted and an audit event; active is left as it is. Modules
+ * invitations accepted and an audit event; active is left as it is. A
+ * membership the grant creates is an audit event of the partner
+ * (`team.member_registered_by_partner`, ids and codes only). Modules
  * the catalog does not know are dropped. The body and the answer are the
  * same as before. The database and the repositories are mocked; the
  * statements run against a real Postgres in
@@ -53,6 +55,7 @@ vi.mock("@/modules/team/invitations.repository.js", () => ({
 vi.mock("@/shared/audit-trail.js", () => ({ writeAuditEvent: mocks.writeAuditEvent }));
 
 const { createGrant } = await import("@/modules/embed/grants.js");
+const { PLATFORM_PROFILE_IDS } = await import("@/modules/team/platform-profiles.js");
 
 const PARTNER = "01890a5d-ac96-774b-bcce-b302099f4000";
 const ORG = "01890a5d-ac96-774b-bcce-b302099f4001";
@@ -157,7 +160,49 @@ describe("createGrant — the person's membership", () => {
     // Created just now, active: nothing to check or to accept.
     expect(mocks.lockMembership).not.toHaveBeenCalled();
     expect(mocks.acceptInvitedMembershipByPartner).not.toHaveBeenCalled();
-    expect(mocks.writeAuditEvent).not.toHaveBeenCalled();
+  });
+
+  it("a new membership is an event of the partner: one audit event, ids and codes only", async () => {
+    await createGrant(CALLER, body({ email: "person@example.com", role: "operator" }), NOW);
+
+    expect(mocks.writeAuditEvent).toHaveBeenCalledTimes(1);
+    expect(mocks.writeAuditEvent).toHaveBeenCalledWith(
+      tx,
+      {
+        organizationId: ORG,
+        entityType: "membership",
+        entityId: MEMBERSHIP,
+        action: "team.member_registered_by_partner",
+        before: null,
+        after: {
+          person_id: PERSON,
+          membership_id: MEMBERSHIP,
+          profile_id: PLATFORM_PROFILE_IDS.reception,
+          role: "operator",
+          status: "active",
+        },
+      },
+      { kind: "partner", partnerId: PARTNER, credentialPrefix: "bvxp_testprefix" },
+    );
+    // Never a name or an e-mail.
+    const written = JSON.stringify(mocks.writeAuditEvent.mock.calls[0]);
+    expect(written).not.toContain("person@example.com");
+    expect(written).not.toContain("Test Person");
+    // Written before the partner's person and the grant: the same transaction.
+    expect(mocks.writeAuditEvent.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.upsertPartnerPerson.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("the event records the platform profile of the role asked", async () => {
+    await createGrant(CALLER, body({ role: "owner" }), NOW);
+    expect(mocks.writeAuditEvent).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({
+        after: expect.objectContaining({ profile_id: PLATFORM_PROFILE_IDS.owner, role: "owner" }),
+      }),
+      expect.anything(),
+    );
   });
 
   it("without an e-mail: a person of its own", async () => {
@@ -177,6 +222,8 @@ describe("createGrant — the person's membership", () => {
       tx,
       expect.objectContaining({ membershipId: MEMBERSHIP, role: "owner" }),
     );
+    // Not created by this grant: no event of the partner.
+    expect(mocks.writeAuditEvent).not.toHaveBeenCalled();
   });
 
   it("a person the partner sent before keeps its membership: no person or membership is looked up", async () => {

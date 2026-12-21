@@ -23,6 +23,10 @@ import {
   lockMembership,
 } from "@/modules/team/invitations.repository.js";
 import {
+  PLATFORM_PROFILE_IDS,
+  PLATFORM_PROFILE_KEY_BY_ROLE,
+} from "@/modules/team/platform-profiles.js";
+import {
   findOrCreateMembership,
   findOrCreatePersonByEmail,
   findPartnerPersonAccess,
@@ -91,7 +95,8 @@ function refuseGrant(body: EmbedGrantRequest) {
 
 /**
  * The membership a grant's person is linked to (step 2 of `createGrant`),
- * checked and, when it waits for an invitation, activated.
+ * checked and, when it waits for an invitation, activated. A membership
+ * created here is audited as `team.member_registered_by_partner`.
  */
 async function ensurePartnerPersonMembership(
   tx: EmbedDbOrTx,
@@ -120,8 +125,30 @@ async function ensurePartnerPersonMembership(
       author: { type: "partner", id: partner.id },
       createdAt: now,
     });
-    // Created just now: active, nothing to check.
-    if (membership.created) return membership.id;
+    if (membership.created) {
+      // Created just now: active, nothing to check. A person's first entry
+      // through the partner is an event of the partner: ids and codes only,
+      // never a name, an e-mail or a phone.
+      await writeAuditEvent(
+        tx,
+        {
+          organizationId,
+          entityType: "membership",
+          entityId: membership.id,
+          action: "team.member_registered_by_partner",
+          before: null,
+          after: {
+            person_id: personId,
+            membership_id: membership.id,
+            profile_id: PLATFORM_PROFILE_IDS[PLATFORM_PROFILE_KEY_BY_ROLE[body.person.role]],
+            role: body.person.role,
+            status: "active",
+          },
+        },
+        { kind: "partner", partnerId: partner.id, credentialPrefix: partner.credential_prefix },
+      );
+      return membership.id;
+    }
     membershipId = membership.id;
   }
 
@@ -168,8 +195,11 @@ async function ensurePartnerPersonMembership(
  *     the person is created when there is none, and without an e-mail it is
  *     always a person of its own), created when that person has none there:
  *     the platform profile of the requested role, that role, `active`,
- *     changed by the partner. A membership already there, whichever way it
- *     was found, is locked and checked: `disabled` is the same 404 as an
+ *     changed by the partner, with the audit event
+ *     `team.member_registered_by_partner` by the partner (ids, the profile,
+ *     the role and the status; never a name, an e-mail or a phone). A
+ *     membership already there, whichever way it was found, is locked and
+ *     checked, with no such event: `disabled` is the same 404 as an
  *     unknown organization; `invited` becomes `active` (changed by the
  *     partner: presenting the person counts as accepting the invitation),
  *     its open invitations `accepted`, with the audit event

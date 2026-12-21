@@ -1252,12 +1252,17 @@ dá a revisão ao vínculo e o índice único de `professionals.membership_id`;
   (sem diferença de maiúsculas; a pessoa é criada quando falta, e sem
   e-mail é sempre uma pessoa sua), criado quando ela não tem um ali: o
   perfil da plataforma do papel pedido, esse papel, `active`, mudado pelo
-  parceiro. **O vínculo que já existe obedece ao que está guardado**,
-  achado de um jeito ou de outro: `disabled` recebe o mesmo 404 de uma
-  organização desconhecida, sem nada gravado; `invited` vira `active`,
-  mudado pelo parceiro (apresentar a pessoa é aceitar o convite), com os
-  convites abertos `accepted` e o evento `team.invitation_accepted` pelo
-  parceiro; `active` fica como está. Perfil, ajustes e papel nunca mudam.
+  parceiro. Essa primeira entrada pelo parceiro é um evento do parceiro:
+  `team.member_registered_by_partner`, na mesma transação, com o vínculo
+  como entidade, `before` nulo e, em `after`, só ids e códigos (a pessoa,
+  o vínculo, o perfil, o papel e o estado), nunca nome, e-mail ou
+  telefone. Só quando o pedido cria o vínculo. **O vínculo que já existe
+  obedece ao que está guardado**, achado de um jeito ou de outro:
+  `disabled` recebe o mesmo 404 de uma organização desconhecida, sem nada
+  gravado; `invited` vira `active`, mudado pelo parceiro (apresentar a
+  pessoa é aceitar o convite), com os convites abertos `accepted` e o
+  evento `team.invitation_accepted` pelo parceiro; `active` fica como
+  está. Perfil, ajustes e papel nunca mudam.
   Módulo pedido que o catálogo não conhece é tirado, não recusado. A
   troca lê o vínculo de novo: ausente ou não `active` é o mesmo
   `EMBED_GRANT_INVALID`, e o código fica gasto; o token e a resposta
@@ -1402,7 +1407,10 @@ moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
   profissional); `entity_type` `access_profile`: `team.profile_created`,
   `team.profile_updated` (nome, papel e módulos do perfil, antes e
   depois, e `memberships_recomputed`) e `team.profile_deleted`. Mais os
-  dos convites. Só ids, os campos do acesso e do perfil e contagens:
+  dos convites e o da porta do parceiro,
+  `team.member_registered_by_partner` (o vínculo criado pela primeira
+  entrada de uma pessoa pelo parceiro, com o parceiro como autor e o
+  prefixo da chave). Só ids, os campos do acesso e do perfil e contagens:
   nunca nome, e-mail ou telefone de uma pessoa. O staff grava com
   `staff.` na frente da ação, o id do staff e o motivo.
 - **Respostas:** a lista, o cartão e a busca do staff levam nome, e-mail e
