@@ -7051,11 +7051,12 @@ export interface paths {
          *     `confidence` of its item, from the evaluation; `confidence_below` lists the items the
          *     AI answers worst.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -7110,9 +7111,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -7140,11 +7142,12 @@ export interface paths {
          * @description Creates the item (source `form`) and its version 1 in `draft`, with the caller as its
          *     author. Recorded in the audit trail as `faq.item_created`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -7177,9 +7180,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -7230,11 +7234,12 @@ export interface paths {
          * Read a FAQ item
          * @description The item with its published version and its pending version.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -7262,9 +7267,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -7302,11 +7308,12 @@ export interface paths {
          *     `revision` the caller read. A save that changes nothing writes nothing and answers the
          *     item as it is. Recorded as `faq.item_updated`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         patch: {
             parameters: {
@@ -7341,9 +7348,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -7404,11 +7412,12 @@ export interface paths {
          *     language model turned off or past the organization's review rounds of the day, and the
          *     version then says why (`skip`). A version in review cannot be saved.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -7443,9 +7452,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -7508,11 +7518,12 @@ export interface paths {
          *     and submitted again, the version of a merge still archives its items when it is
          *     published.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -7547,9 +7558,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -7609,11 +7621,12 @@ export interface paths {
          *     `faq.change_discarded`. A discarded version of a merge archives nothing, and the
          *     finding it came from stays `applied`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -7648,9 +7661,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -7731,11 +7745,12 @@ export interface paths {
          *     (`moved_questions`). A publication that archived at least one item never takes the
          *     results of its round as the last results of the test questions.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq` module;
-         *     and the partner with its key, which reaches every FAQ route. With the partner key, the
-         *     organization must be one of the partner's and not deleted (404 otherwise, the same for
-         *     another partner's, one with no partner and one that does not exist), and the request
-         *     counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -7770,9 +7785,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -7836,11 +7852,12 @@ export interface paths {
          *     discarded. `base_revision` is the item's `revision` the caller read. Recorded as
          *     `faq.item_archived`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq` module;
-         *     and the partner with its key, which reaches every FAQ route. With the partner key, the
-         *     organization must be one of the partner's and not deleted (404 otherwise, the same for
-         *     another partner's, one with no partner and one that does not exist), and the request
-         *     counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -7875,9 +7892,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -7936,11 +7954,12 @@ export interface paths {
          *     (without one, the latest). `base_revision` is the item's `revision` the caller read.
          *     Recorded as `faq.item_unarchived`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq` module;
-         *     and the partner with its key, which reaches every FAQ route. With the partner key, the
-         *     organization must be one of the partner's and not deleted (404 otherwise, the same for
-         *     another partner's, one with no partner and one that does not exist), and the request
-         *     counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -7975,9 +7994,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -8040,11 +8060,12 @@ export interface paths {
          *     to the item: no `base_revision`, and the item's `revision`, content and `updated_at` do
          *     not change. The body has no field. Recorded as `faq.item_resync_requested`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq` module;
-         *     and the partner with its key, which reaches every FAQ route. With the partner key, the
-         *     organization must be one of the partner's and not deleted (404 otherwise, the same for
-         *     another partner's, one with no partner and one that does not exist), and the request
-         *     counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -8079,9 +8100,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -8137,11 +8159,12 @@ export interface paths {
          * List a FAQ item's versions
          * @description The item's published and superseded versions and its pending one, newest first.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -8169,9 +8192,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -8224,11 +8248,12 @@ export interface paths {
          *     column or without `question`, no line at all and too many lines refuse the whole request
          *     (400). Recorded once per import that created anything, as `faq.items_imported`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -8261,9 +8286,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -8339,11 +8365,12 @@ export interface paths {
          *     of the version of a merge archives the items that version names, as the publication of
          *     one item does, in that item's transaction.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -8376,10 +8403,11 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`). Also `FORBIDDEN` for `publish` or `archive` with
-                 *     a role below `admin`.
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`). Also `FORBIDDEN` for `publish` or `archive` with a role below
+                 *     `admin`.
                  */
                 403: {
                     headers: {
@@ -8418,11 +8446,12 @@ export interface paths {
          * List the FAQ categories in use
          * @description The categories on the head versions of the items that are not archived, alphabetically.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -8447,9 +8476,10 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -8494,11 +8524,12 @@ export interface paths {
          *     validated as consistent; and the evaluation: its test questions, their last results,
          *     its last full round and what is on its way.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -8523,9 +8554,10 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -8573,11 +8605,12 @@ export interface paths {
          *     answer is 202 with a request that is `queued`; its `result` (`FaqAiSuggestAnswerResult`)
          *     arrives later, on the request. The text of the question is not kept on the request.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -8610,9 +8643,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -8702,11 +8736,12 @@ export interface paths {
          *     change in the meantime. It is not a write to the item: no `base_revision`, and the item's
          *     `revision`, content and `updated_at` do not change. The body has no field.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -8741,9 +8776,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -8836,11 +8872,12 @@ export interface paths {
          *     `result`, or `failed` with its `error_code`. Read it again until it is `done` or `failed`.
          *     A request of another organization and one that does not exist answer the same 404.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -8868,9 +8905,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -8917,11 +8955,12 @@ export interface paths {
          *     refers to, what a round over what is published would expect of it today
          *     (`expects_now`) and its last result.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -8963,9 +9002,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -8996,11 +9036,12 @@ export interface paths {
          *     collapsed and without regard to case. Recorded in the audit trail as
          *     `faq.evaluation_question_created`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -9033,9 +9074,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -9102,11 +9144,12 @@ export interface paths {
          *     writes nothing and answers the question as it is. Recorded as
          *     `faq.evaluation_question_updated`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         patch: {
             parameters: {
@@ -9141,9 +9184,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -9209,11 +9253,12 @@ export interface paths {
          *     `faq.evaluation_generation_requested`, and `faq.evaluation_questions_generated` when the
          *     result is applied.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -9246,9 +9291,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -9344,11 +9390,12 @@ export interface paths {
          *     would, and judges the answer; each line says where the round stands and, once its
          *     result is applied, what it added up to. `mode` keeps the rounds of one mode.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -9379,9 +9426,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -9417,11 +9465,12 @@ export interface paths {
          *     on its way at a time. The body has no field. It writes none of the organization's
          *     content and is recorded in no audit event: the round is the record, with who asked.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -9454,9 +9503,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -9557,11 +9607,12 @@ export interface paths {
          *     A round of another organization, one that does not exist and an id that is no UUID
          *     answer the same 404.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -9598,9 +9649,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -9647,11 +9699,12 @@ export interface paths {
          *     line says where the report stands, what it was asked with and, once its result is
          *     applied, what came back and what was done with its findings.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -9680,9 +9733,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -9726,11 +9780,12 @@ export interface paths {
          *     event: the report is the record, with who asked. When findings are written, the audit
          *     trail records it once, as `faq.audit_findings_reported`, with counts only.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -9763,9 +9818,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -9866,11 +9922,12 @@ export interface paths {
          *     name that item; the filters combine. Without a `state` every finding is listed,
          *     whatever its state.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -9909,9 +9966,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -9959,11 +10017,12 @@ export interface paths {
          *     trail as `faq.audit_finding_ignored`, with the state before and after.
          *     The body has no field.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -9998,9 +10057,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -10069,11 +10129,12 @@ export interface paths {
          *     `faq.audit_finding_applied`, on the finding.
          *     The body has no field.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -10108,9 +10169,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -10185,11 +10247,12 @@ export interface paths {
          *     stays, and as `faq.audit_finding_merged`, on the finding.
          *     The body has no field.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -10224,9 +10287,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -10296,11 +10360,12 @@ export interface paths {
          *     auditor wrote, so reading it asks for the same role as writing to it, not for the role
          *     that reads the FAQ.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -10329,9 +10394,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -10376,11 +10442,12 @@ export interface paths {
          *     routes of the findings. Sending writes none of the items and is recorded in no audit
          *     event: the message is the record, with who wrote it.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -10413,9 +10480,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -10503,11 +10571,12 @@ export interface paths {
          *     the organization's (trimmed, ignoring case). The suggested first, then by name. No
          *     page: the platform keeps few sets. Inactive sets are not listed.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -10532,9 +10601,10 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -10587,11 +10657,12 @@ export interface paths {
          *     revision, the counts and the items created.
          *     The body has no field.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `faq` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches every
+         *     FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         post: {
             parameters: {
@@ -10626,9 +10697,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -10686,11 +10758,12 @@ export interface paths {
          *     search copy turned off, `synchronized` does not pass. Whether the AI is turned on
          *     changes nothing: the criteria of the evaluation read what is stored.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `operator` or above, the person only when it was given the `faq`
-         *     module; and the partner with its key, which reaches every FAQ route. With the partner
-         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the
-         *     same for another partner's, one with no partner and one that does not exist), and the
-         *     request counts against the per-key limit (429).
+         *     organization role `operator` or above, each only with the `faq` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every FAQ route. With the partner key, the organization must be one of the partner's and not
+         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
+         *     does not exist), and the request counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -10715,9 +10788,10 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `operator`, or a partner's person was not given the `faq`
-                 *     module, or another organization is in the path (`FORBIDDEN`); or the organization is
-                 *     disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `faq` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -14205,11 +14279,13 @@ export interface paths {
          *     profile, business function, status, revision, whether the person has a login and the
          *     status of its latest invitation.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         get: {
             parameters: {
@@ -14249,9 +14325,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -14284,11 +14361,13 @@ export interface paths {
          *     succeeds. A person already `invited` there gets the invitation again. Recorded as
          *     `team.member_invited` (or `team.invitation_resent`). Answers the member's card.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         post: {
             parameters: {
@@ -14321,9 +14400,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -14378,11 +14458,13 @@ export interface paths {
          *     public id and its own id of the person), the professional linked to the membership and
          *     the invitations, the newest first.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         get: {
             parameters: {
@@ -14410,9 +14492,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -14447,11 +14530,13 @@ export interface paths {
          *     answers the card as it is. Recorded as `team.member_updated`, with the profile id, the
          *     adjustments, the role and the business function before and after.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         patch: {
             parameters: {
@@ -14486,9 +14571,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -14544,11 +14630,13 @@ export interface paths {
          *     revoked there and a new one is sent. Recorded as `team.invitation_resent`. Answers the
          *     member's card.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         post: {
             parameters: {
@@ -14583,9 +14671,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -14640,11 +14729,13 @@ export interface paths {
          *     which was never active, is deleted. Recorded as `team.invitation_cancelled`. Answers
          *     `{ cancelled: true }`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         post: {
             parameters: {
@@ -14679,9 +14770,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -14737,11 +14829,13 @@ export interface paths {
          *     up by one. A disabled membership is answered as it is, with nothing written. Recorded
          *     as `team.member_disabled`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         post: {
             parameters: {
@@ -14776,9 +14870,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -14835,11 +14930,13 @@ export interface paths {
          *     membership is answered as it is, with nothing written. Recorded as
          *     `team.member_enabled`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         post: {
             parameters: {
@@ -14874,9 +14971,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -15296,11 +15394,13 @@ export interface paths {
          *     Part `team.profiles` of the `team` module: the console hides it; the guard checks the
          *     module and the role only.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         get: {
             parameters: {
@@ -15326,9 +15426,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -15361,11 +15462,13 @@ export interface paths {
          *     Part `team.profiles` of the `team` module: the console hides it; the guard checks the
          *     module and the role only.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         post: {
             parameters: {
@@ -15398,9 +15501,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -15457,11 +15561,13 @@ export interface paths {
          *     Part `team.profiles` of the `team` module: the console hides it; the guard checks the
          *     module and the role only.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         delete: {
             parameters: {
@@ -15493,9 +15599,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -15548,11 +15655,13 @@ export interface paths {
          *     Part `team.profiles` of the `team` module: the console hides it; the guard checks the
          *     module and the role only.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         patch: {
             parameters: {
@@ -15587,9 +15696,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -15648,11 +15758,12 @@ export interface paths {
          *     Part `team.agenda` of the `team` module: the console hides it; the guard checks the
          *     module and the role only.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key. With the partner key, the organization must be one of the
-         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
-         *     partner and one that does not exist), and the request counts against the per-key limit
-         *     (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key. With the partner
+         *     key, the organization must be one of the partner's and not deleted (404 otherwise, the same
+         *     for another partner's, one with no partner and one that does not exist), and the request
+         *     counts against the per-key limit (429).
          */
         get: {
             parameters: {
@@ -15681,9 +15792,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -15733,11 +15845,13 @@ export interface paths {
          *     Part `team.agenda` of the `team` module: the console hides it; the guard checks the
          *     module and the role only.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         put: {
             parameters: {
@@ -15769,9 +15883,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -15817,11 +15932,13 @@ export interface paths {
          *     Part `team.agenda` of the `team` module: the console hides it; the guard checks the
          *     module and the role only.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
-         *     organization role `admin` or above, the person only when it was given the `team` module;
-         *     and the partner with its key, which may do what the rules of the team let it (it touches
-         *     an owner). With the partner key, the organization must be one of the partner's and not
-         *     deleted (404 otherwise, the same for another partner's, one with no partner and one that
-         *     does not exist), and the request counts against the per-key limit (429).
+         *     organization role `admin` or above, each only with the `team` module in its effective access
+         *     (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first, 403
+         *     `FORBIDDEN` with `details.required_role`); and the partner with its key, which may do what
+         *     the rules of the team let it (it touches an owner). With the partner key, the organization
+         *     must be one of the partner's and not deleted (404 otherwise, the same for another partner's,
+         *     one with no partner and one that does not exist), and the request counts against the per-key
+         *     limit (429).
          */
         delete: {
             parameters: {
@@ -15853,9 +15970,10 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description The caller's role is below `admin`, or a partner's person was not given the `team`
-                 *     module (`details.module`), or another organization is in the path (`FORBIDDEN`); or the
-                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `team` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
@@ -20597,6 +20715,9 @@ export interface components {
          * @description Sem permissão / fora do escopo (`FORBIDDEN`). On a route of an
          *     organization (`/api/v1/organizations/{organization_id}/...`), also a
          *     disabled organization (`ORGANIZATION_DISABLED`), whoever the caller.
+         *     Where a route of an organization asks for a minimum role or a module,
+         *     `details.required_role` names the role the caller is below, or
+         *     `details.module` the module its effective access does not have.
          */
         Forbidden: {
             headers: {

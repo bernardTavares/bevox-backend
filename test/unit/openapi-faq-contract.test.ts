@@ -291,8 +291,8 @@ describe("openapi contract — FAQ routes", () => {
     expect(FAQ_ROUTES.filter((r) => successOf(r) === "201").map((r) => r.path)).toEqual(CREATIONS);
   });
 
-  it("is contract 1.27.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.27\.0$/m);
+  it("is contract 1.28.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.28\.0$/m);
   });
 
   it("declares nothing under the organization prefix that only the staff has", () => {
@@ -402,6 +402,21 @@ describe("openapi contract — FAQ routes", () => {
     for (const r of FAQ_ROUTES) {
       const operation = operationBlock(`${ORGANIZATION_PREFIX}${contractPath(r.path)}`, r.method);
       expect(operation, `${r.method} ${r.path}`).toContain(`\`${r.minimum}\``);
+    }
+  });
+
+  it("says that a login needs the module too, after the role, in every organization route", () => {
+    for (const r of FAQ_ROUTES) {
+      const operation = operationBlock(`${ORGANIZATION_PREFIX}${contractPath(r.path)}`, r.method);
+      const text = (operation ?? "").replace(/\s+/g, " ");
+      const label = `${r.method} ${r.path}`;
+      expect(text, label).toContain("each only with the `faq` module in its effective access");
+      expect(text, label).toContain("a login's role is checked first");
+      // The 403 answer names what each refusal carries.
+      expect(text, label).toContain(`below \`${r.minimum}\` (\`details.required_role\`)`);
+      expect(text, label).toContain(
+        "a Bevox login or a partner's person does not have the `faq` module (`details.module`)",
+      );
     }
   });
 

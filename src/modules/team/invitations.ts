@@ -34,9 +34,11 @@
  * `not_sent`. In both cases the membership stays `invited` and the action
  * succeeds; a resend tries again.
  *
- * Clerk gets the e-mail and, in `public_metadata`, only the membership id.
- * No log line, error or audit event carries a name or an e-mail: ids, status
- * and codes only.
+ * Clerk gets the e-mail, in `public_metadata` only the membership id, and,
+ * when `CLERK_INVITE_REDIRECT_URL` is set, that address with the
+ * organization's id (`invitationReturnUrl`). No log line, error or audit
+ * event carries a name, an e-mail or that address: ids, status and codes
+ * only.
  */
 
 import type { FastifyBaseLogger } from "fastify";
@@ -125,6 +127,7 @@ export type InviteAuthor = AuditAuthor;
 export interface InvitationDeps {
   /** Null: Clerk is not configured, and nothing is sent. */
   clerk: ClerkClient | null;
+  /** The configured return address, as it is; each invitation adds its organization. */
   redirectUrl: string | undefined;
   now: () => Date;
   log: Pick<FastifyBaseLogger, "info" | "warn">;
@@ -347,6 +350,24 @@ export async function recordInvitation(
 }
 
 /**
+ * Where an invitation's link lands: the configured address with the
+ * organization's id in the `organization_id` parameter, in place of any
+ * already there. The other parameters keep their values, and a fragment stays
+ * after the query. Undefined when no address is configured. The parameter is
+ * a shortcut for the page only: nothing in the backend reads it back, and no
+ * permission depends on it.
+ */
+export function invitationReturnUrl(
+  configured: string | undefined,
+  organizationId: string,
+): string | undefined {
+  if (configured === undefined) return undefined;
+  const url = new URL(configured);
+  url.searchParams.set("organization_id", organizationId);
+  return url.href;
+}
+
+/**
  * Sends a recorded invitation through Clerk, after the commit, and updates
  * its row. A resend first revokes the invitation it replaces; a failure
  * there is recorded on that row (`error_code`) and the resend goes on.
@@ -388,10 +409,11 @@ export async function deliverInvitation(
   }
 
   try {
+    const redirectUrl = invitationReturnUrl(deps.redirectUrl, pending.organizationId);
     const sent = await deps.clerk.createInvitation({
       emailAddress: pending.email,
       membershipId: pending.membershipId,
-      ...(deps.redirectUrl !== undefined ? { redirectUrl: deps.redirectUrl } : {}),
+      ...(redirectUrl !== undefined ? { redirectUrl } : {}),
     });
     await updateInvitation(db, pending.invitationId, {
       status: "sent",

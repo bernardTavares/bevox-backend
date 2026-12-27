@@ -19,7 +19,7 @@
  *    staff token only, and no `Idempotency-Key`;
  *  - the refusals of the writes, the list's filters, the professionals'
  *    filter and their answer without an e-mail or a phone, the contract's
- *    version 1.27.0 and the legacy list of users, deprecated;
+ *    version 1.28.0 and the legacy list of users, deprecated;
  *  - compile time: the zod wire formats of src/modules/team/schemas.ts and
  *    the contract's components describe the same types.
  *
@@ -137,8 +137,8 @@ describe("openapi contract — team routes", () => {
     expect(TEAM_ROUTES.filter((r) => r.organizationOnly).map(label)).toEqual(["GET /me"]);
   });
 
-  it("is contract 1.27.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.27\.0$/m);
+  it("is contract 1.28.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.28\.0$/m);
   });
 
   it("declares nothing under the staff prefix that only the organization has", () => {
@@ -293,6 +293,25 @@ describe("openapi contract — team routes", () => {
       expect(operation, label(r)).toContain(`\`${r.minimum}\``);
       if (r.skipModule) expect(operation, label(r)).toContain("belongs to no module");
       else expect(operation, label(r)).toContain("`team` module");
+    }
+  });
+
+  it("says that a login needs the module too, after the role, in every route but `me`", () => {
+    for (const r of TEAM_ROUTES) {
+      const operation =
+        operationBlock(`${ORGANIZATION_PREFIX}${contractPath(r.path)}`, r.method) ?? "";
+      const text = operation.replace(/\s+/g, " ");
+      if (r.skipModule) {
+        expect(text, label(r)).not.toContain("details.module");
+        continue;
+      }
+      expect(text, label(r)).toContain("each only with the `team` module in its effective access");
+      expect(text, label(r)).toContain("a login's role is checked first");
+      // The 403 answer names what each refusal carries.
+      expect(text, label(r)).toContain(`below \`${r.minimum}\` (\`details.required_role\`)`);
+      expect(text, label(r)).toContain(
+        "a Bevox login or a partner's person does not have the `team` module (`details.module`)",
+      );
     }
   });
 

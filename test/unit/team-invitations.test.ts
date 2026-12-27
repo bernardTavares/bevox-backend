@@ -8,6 +8,9 @@
  *    one refused (`already_member`); an `invited` one resent; the row, the
  *    audit event (ids only) and then Clerk, with only the membership id in
  *    the metadata and the redirect;
+ *  - the return address: the configured one with the organization's id, in
+ *    each of its forms; an invitation, a resend and the owner at creation
+ *    each carry the id of their own organization, and no log line has it;
  *  - Clerk not configured: the row stays `not_sent`, the call succeeds;
  *  - Clerk failing: the row `failed` with the code, the call succeeds;
  *  - resend: the previous invitation revoked at Clerk (a failure there is
@@ -63,7 +66,9 @@ vi.mock("@/shared/audit-trail.js", () => ({ writeAuditEvent: repo.writeAuditEven
 
 import {
   cancel,
+  deliverInvitation,
   type InvitationDeps,
+  invitationReturnUrl,
   invite,
   recordInvitation,
   resend,
@@ -71,6 +76,7 @@ import {
 } from "@/modules/team/invitations.js";
 
 const ORG = "00000000-0000-7000-8000-0000000000c1";
+const OTHER_ORG = "00000000-0000-7000-8000-0000000000c2";
 const PERSON = "00000000-0000-7000-8000-0000000000a1";
 const MEMBERSHIP = "00000000-0000-7000-8000-0000000000b1";
 const ORG_PROFILE = "00000000-0000-7000-8000-0000000000e1";
@@ -208,7 +214,7 @@ describe("invite", () => {
     expect(createInvitation).toHaveBeenCalledExactlyOnceWith({
       emailAddress: EMAIL,
       membershipId: membership.id,
-      redirectUrl: REDIRECT,
+      redirectUrl: `${REDIRECT}?organization_id=${ORG}`,
     });
     expect(repo.updateInvitation).toHaveBeenCalledExactlyOnceWith(
       expect.anything(),
@@ -342,6 +348,113 @@ describe("invite", () => {
       expectNoPersonalData();
     });
   }
+});
+
+describe("invitationReturnUrl", () => {
+  const cases: Array<[string, string, string]> = [
+    [
+      "no query: the parameter is added",
+      "https://console.example.com/invite",
+      `https://console.example.com/invite?organization_id=${ORG}`,
+    ],
+    [
+      "another query: it stays",
+      "https://console.example.com/invite?lang=pt-BR&from=email",
+      `https://console.example.com/invite?lang=pt-BR&from=email&organization_id=${ORG}`,
+    ],
+    [
+      "an organization_id already there: replaced",
+      `https://console.example.com/invite?organization_id=${OTHER_ORG}&lang=en`,
+      `https://console.example.com/invite?organization_id=${ORG}&lang=en`,
+    ],
+    [
+      "organization_id there twice: exactly one is left",
+      `https://console.example.com/invite?organization_id=${OTHER_ORG}&lang=en&organization_id=x`,
+      `https://console.example.com/invite?organization_id=${ORG}&lang=en`,
+    ],
+    [
+      "a fragment: it stays, after the query",
+      "https://console.example.com/invite#start",
+      `https://console.example.com/invite?organization_id=${ORG}#start`,
+    ],
+    [
+      "no path: the root",
+      "https://console.example.com",
+      `https://console.example.com/?organization_id=${ORG}`,
+    ],
+    [
+      "http and a port: they stay",
+      "http://127.0.0.1:13999/invite",
+      `http://127.0.0.1:13999/invite?organization_id=${ORG}`,
+    ],
+  ];
+  for (const [name, configured, expected] of cases) {
+    it(name, () => {
+      expect(invitationReturnUrl(configured, ORG)).toBe(expected);
+    });
+  }
+
+  it("not configured: no address", () => {
+    expect(invitationReturnUrl(undefined, ORG)).toBeUndefined();
+  });
+});
+
+describe("the return address of each invitation", () => {
+  const INPUT = { name: NAME, email: EMAIL, profileKeyOrId: "admin" };
+  const sentAddresses = () => createInvitation.mock.calls.map(([input]) => input.redirectUrl);
+
+  it("invitations of two organizations carry each its own id", async () => {
+    await invite(ORG, CLI, INPUT, deps());
+    await invite(OTHER_ORG, CLI, INPUT, deps());
+    expect(sentAddresses()).toEqual([
+      `${REDIRECT}?organization_id=${ORG}`,
+      `${REDIRECT}?organization_id=${OTHER_ORG}`,
+    ]);
+  });
+
+  it("a resend carries the organization's id", async () => {
+    repo.lockMembership.mockResolvedValue(locked());
+    await resend(OTHER_ORG, MEMBERSHIP, CLI, deps());
+    expect(sentAddresses()).toEqual([`${REDIRECT}?organization_id=${OTHER_ORG}`]);
+  });
+
+  it("the owner recorded at creation carries the new organization's id", async () => {
+    const pending = await recordInvitation(
+      "tx" as unknown as Parameters<typeof recordInvitation>[0],
+      OTHER_ORG,
+      STAFF,
+      { ...INPUT, profileKeyOrId: "owner" },
+      new Date("2026-01-02T03:04:05.000Z"),
+    );
+    await deliverInvitation(pending, deps());
+    expect(sentAddresses()).toEqual([`${REDIRECT}?organization_id=${OTHER_ORG}`]);
+  });
+
+  it("not configured: no address is sent", async () => {
+    await invite(ORG, CLI, INPUT, { ...deps(), redirectUrl: undefined });
+    expect(createInvitation).toHaveBeenCalledOnce();
+    expect(createInvitation.mock.calls[0]![0]).not.toHaveProperty("redirectUrl");
+  });
+
+  it("no log line has the address: sent, failed, previous one not revoked, Clerk absent", async () => {
+    await invite(ORG, CLI, INPUT, deps());
+    createInvitation.mockRejectedValue(new ClerkApiError("http_4xx"));
+    revokeInvitation.mockRejectedValue(new ClerkApiError("timeout"));
+    repo.lockMembership.mockResolvedValue(locked());
+    repo.latestSentInvitation.mockResolvedValue({
+      id: "row-previous",
+      clerk_invitation_id: "inv_test_old",
+    });
+    await resend(ORG, MEMBERSHIP, CLI, deps());
+    await invite(ORG, CLI, INPUT, deps("absent"));
+
+    expect(lines).toHaveLength(4);
+    const text = JSON.stringify(lines);
+    expect(text).toContain(ORG);
+    expect(text).not.toContain("console.example.com");
+    expect(text).not.toContain("organization_id=");
+    expectNoPersonalData();
+  });
 });
 
 describe("recordInvitation (the owner at creation)", () => {

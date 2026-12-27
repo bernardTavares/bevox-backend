@@ -6,6 +6,9 @@
  *  - staff creates an organization with an owner: an `invited` membership
  *    with the platform profile `owner`, a `sent` row, and one request to
  *    Clerk with the redirect and only the membership id in the metadata;
+ *  - the redirect carries the id of the invitation's own organization: the
+ *    owner at creation, the team's route and its resend, in two
+ *    organizations;
  *  - the owner's login, which the database does not know yet, calls an
  *    organization route: the backend asks Clerk for the user, finds the
  *    verified primary e-mail, links the login, activates the membership,
@@ -179,6 +182,9 @@ async function handleClerk(req: IncomingMessage, res: ServerResponse): Promise<v
   }
   send(res, 404, { errors: [{ code: "resource_not_found" }] });
 }
+
+/** The configured redirect with the organization's id, as Clerk must get it. */
+const returnUrl = (organizationId: string) => `${REDIRECT}?organization_id=${organizationId}`;
 
 const invitationPosts = () =>
   recorded.filter((r) => r.method === "POST" && r.path === "/v1/invitations");
@@ -450,7 +456,7 @@ describe("the owner named at creation, and linking at first login", () => {
         public_metadata: { membership_id: membership!.id },
         notify: true,
         ignore_existing: true,
-        redirect_url: REDIRECT,
+        redirect_url: returnUrl(organizationId),
       },
     });
     expect(await auditActions(organizationId)).toEqual([
@@ -540,6 +546,68 @@ describe("the owner named at creation, and linking at first login", () => {
     expect((await asLogin("user_test_stranger", organizationId)).statusCode).toBe(403);
     const { rows } = await pool.query(`SELECT count(*)::int AS n FROM people`);
     expect(rows).toEqual([{ n: 0 }]);
+  });
+});
+
+// ----- The return address -----
+
+describe("the redirect carries the invitation's organization", () => {
+  /** A write of the team's routes, as the login named. */
+  function teamWrite(
+    login: string,
+    organizationId: string,
+    path: string,
+    payload: Record<string, unknown>,
+  ): Promise<LightMyRequestResponse> {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${organizationId}/team${path}`,
+      headers: { "x-test-clerk-user": login, "idempotency-key": `test-${newId()}` },
+      payload,
+    });
+  }
+  const sent = () => invitationPosts().map((r) => r.body?.["redirect_url"]);
+
+  it("the owner at creation, the route and the resend, each organization with its own id", async () => {
+    clerkUsers.set(OWNER_LOGIN, clerkUser(OWNER_LOGIN, OWNER_EMAIL));
+    const organizationIds: string[] = [];
+    for (const name of ["Example Clinic", "Example Second Clinic"]) {
+      const created = await staffCreate({
+        name,
+        owner: { name: "Example Owner", email: OWNER_EMAIL },
+      });
+      expect(created.statusCode, created.body).toBe(201);
+      organizationIds.push((created.json() as { id: string }).id);
+    }
+    const [first, second] = organizationIds as [string, string];
+    expect(first).not.toBe(second);
+    expect(sent()).toEqual([returnUrl(first), returnUrl(second)]);
+
+    for (const organizationId of [second, first]) {
+      recorded.length = 0;
+      expect((await asLogin(OWNER_LOGIN, organizationId)).statusCode).toBe(200);
+      const invited = await teamWrite(OWNER_LOGIN, organizationId, "/members", {
+        name: "Example Person",
+        email: "route.person@example.com",
+        profile: "reception",
+      });
+      expect(invited.statusCode, invited.body).toBe(201);
+      expect(sent()).toEqual([returnUrl(organizationId)]);
+
+      const { rows } = await pool.query<{ id: string }>(
+        `SELECT id FROM memberships WHERE organization_id = $1 AND status = 'invited'`,
+        [organizationId],
+      );
+      expect(rows).toHaveLength(1);
+      const again = await teamWrite(
+        OWNER_LOGIN,
+        organizationId,
+        `/members/${rows[0]!.id}/resend`,
+        {},
+      );
+      expect(again.statusCode, again.body).toBe(200);
+      expect(sent()).toEqual([returnUrl(organizationId), returnUrl(organizationId)]);
+    }
   });
 });
 
