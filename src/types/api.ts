@@ -15008,7 +15008,92 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Change the language of the login's person
+         * @description Sets the language the login's own person chose for the screens, or clears it with null,
+         *     and answers the person. No other person can be named, and no other field is taken. It is a
+         *     preference, not a write in an organization: no audit event.
+         *     The record of an `Idempotency-Key` is kept per person: another login with the same key
+         *     never gets this one's answer.
+         *     Who may call: a Bevox login only. Per-login rate limit (429), shared with the read.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MeLanguageUpdate"];
+                };
+            };
+            responses: {
+                /** @description The person, with its language as stored */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MePerson"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                /**
+                 * @description No login token, or one that does not verify; also a partner key, an embed access token
+                 *     and a staff token (`UNAUTHENTICATED`)
+                 */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description A first login whose primary e-mail the identity provider did not verify (`FORBIDDEN`,
+                 *     `details.reason` `email_not_verified`); nothing is written
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description A first login whose e-mail is the person of another login (`CONFLICT`,
+                 *     `details.reason` `login_conflict`); nothing is written
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+                /**
+                 * @description A first login, and the identity provider could not be asked (down, rate limiting, or
+                 *     not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
         trace?: never;
     };
     "/api/v1/organizations/{organization_id}/team/me": {
@@ -20322,6 +20407,14 @@ export interface components {
             person: components["schemas"]["MePerson"];
             memberships: components["schemas"]["MeMembership"][];
             can_create_organization: boolean;
+        };
+        /**
+         * @description The language the login's person chooses for the screens: a language
+         *     tag such as `pt-BR` or `en`, checked as an organization's locale is;
+         *     null clears the choice.
+         */
+        MeLanguageUpdate: {
+            language: string | null;
         };
     };
     responses: {

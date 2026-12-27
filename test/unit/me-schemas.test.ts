@@ -7,11 +7,14 @@
  *    access as `TeamAccess`, or null), and `can_create_organization`;
  *  - only the declared keys leave (a stored column such as the adjustments or
  *    whether an invitation is open never does), and a shape that does not
- *    pass is a server fault.
+ *    pass is a server fault;
+ *  - `toMePerson`: the person alone, as the language change answers it;
+ *  - `MeLanguageUpdateSchema`: only `language`, required, a language tag of 2
+ *    to 12 characters or null.
  */
 import { describe, expect, it } from "vitest";
 
-import { MeSchema, toMe } from "@/modules/me/schemas.js";
+import { MeLanguageUpdateSchema, MeSchema, toMe, toMePerson } from "@/modules/me/schemas.js";
 import type { MeView } from "@/modules/me/service.js";
 import type { LoginMembershipRow } from "@/modules/team/members.repository.js";
 import type { LoginPersonRow } from "@/modules/team/repository.js";
@@ -157,5 +160,55 @@ describe("toMe", () => {
         can_create_organization: true,
       }).success,
     ).toBe(false);
+  });
+});
+
+describe("toMePerson", () => {
+  it("the person alone, with its language", () => {
+    expect(toMePerson({ ...PERSON, language: "pt-BR" })).toEqual({
+      id: PERSON.id,
+      name: PERSON.name,
+      email: PERSON.email,
+      language: "pt-BR",
+    });
+  });
+
+  it("never lets out a column that is not declared", () => {
+    const row = { ...PERSON, phone: "000", clerk_user_id: "user_test_example" };
+    expect(Object.keys(toMePerson(row))).toEqual(["id", "name", "email", "language"]);
+  });
+
+  it("a shape that does not pass is a server fault", () => {
+    expect(() => toMePerson({ ...PERSON, name: null as never })).toThrow(
+      expect.objectContaining({ code: "INTERNAL" }),
+    );
+  });
+});
+
+describe("MeLanguageUpdateSchema", () => {
+  const accepts = (body: unknown) => MeLanguageUpdateSchema.safeParse(body).success;
+
+  it.each(["pt-BR", "en", "en-GB", "zh-Hant-TW"])("takes %s", (language) => {
+    expect(MeLanguageUpdateSchema.parse({ language })).toEqual({ language });
+  });
+
+  it("takes null, which clears it", () => {
+    expect(MeLanguageUpdateSchema.parse({ language: null })).toEqual({ language: null });
+  });
+
+  it.each(["", "x", "pt_BR", "not a tag", "en-GB-oxendict", 5, true, ["en"]])(
+    "refuses %j",
+    (language) => {
+      expect(accepts({ language })).toBe(false);
+    },
+  );
+
+  it("refuses a missing language, another field and a body that is not an object", () => {
+    expect(accepts({})).toBe(false);
+    expect(accepts({ language: "en", name: "Another Name" })).toBe(false);
+    expect(accepts({ language: "en", id: PERSON.id })).toBe(false);
+    expect(accepts(undefined)).toBe(false);
+    expect(accepts(null)).toBe(false);
+    expect(accepts("en")).toBe(false);
   });
 });

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import Fastify from "fastify";
+import { errorHandler } from "@/bootstrap/error-handler.js";
 import idempotency from "@/plugins/idempotency.js";
 
 /**
@@ -17,6 +18,14 @@ function makeFakeRedis() {
   };
 }
 
+const ORG_A = "018f0000-0000-7000-8000-0000000000a1";
+const ORG_B = "018f0000-0000-7000-8000-0000000000b1";
+
+/** Stands for the scope guard, on a route with no organization in the path. */
+const inOrganizationA = async (req: { organizationId?: string }) => {
+  req.organizationId = ORG_A;
+};
+
 describe("idempotency plugin (ADR-015)", () => {
   it("replays cached response on a second identical POST WITHOUT re-running the handler", async () => {
     const app = Fastify();
@@ -26,7 +35,7 @@ describe("idempotency plugin (ADR-015)", () => {
     await app.register(idempotency);
 
     const handler = vi.fn(async () => ({ value: Math.random() }));
-    app.post("/api/v1/m", { preHandler: [app.requireIdempotency()] }, handler);
+    app.post("/api/v1/m", { preHandler: [inOrganizationA, app.requireIdempotency()] }, handler);
 
     const headers = { "idempotency-key": "key-abc-123" };
 
@@ -60,7 +69,7 @@ describe("idempotency plugin (ADR-015)", () => {
     await app.register(idempotency);
 
     const handler = vi.fn(async () => ({ ok: true }));
-    app.post("/api/v1/m", { preHandler: [app.requireIdempotency()] }, handler);
+    app.post("/api/v1/m", { preHandler: [inOrganizationA, app.requireIdempotency()] }, handler);
 
     const res = await app.inject({
       method: "POST",
@@ -102,8 +111,6 @@ describe("idempotency plugin (ADR-015)", () => {
       return { app, handler };
     }
     const headers = { "idempotency-key": "same-key-for-everyone" };
-    const ORG_A = "018f0000-0000-7000-8000-0000000000a1";
-    const ORG_B = "018f0000-0000-7000-8000-0000000000b1";
 
     it("is not replayed to another organization", async () => {
       const { app, handler } = await build();
@@ -174,5 +181,183 @@ describe("idempotency plugin (ADR-015)", () => {
       expect(again.headers["idempotent-replay"]).toBe("true");
       await app.close();
     });
+  });
+
+  // Records live for a day: the ones written before a deploy must still be
+  // found after it. These digests are fixed values, never recomputed here.
+  describe("the record of a request with an organization", () => {
+    const RECORDS = {
+      POST: "idempotency:0c362bedbd0dd6096464d32f1b1b8043d32c971b977ffd49b87180b81866cdfd:kept-key",
+      PATCH:
+        "idempotency:503e3f1a232061f498d60d2bd7c53bf128b881453ce4992cc0daddea735f31c9:kept-key",
+    } as const;
+    const url = `/api/v1/organizations/${ORG_A}/things`;
+    const headers = { "idempotency-key": "kept-key" };
+
+    async function build(person?: { id: string }) {
+      const app = Fastify();
+      const redis = makeFakeRedis();
+      app.decorate("__idempotencyRedis", redis);
+      await app.register(idempotency);
+      const handler = vi.fn(async () => ({ ok: true }));
+      const scope = async (req: { organizationId?: string; loginPerson?: unknown }) => {
+        req.organizationId = ORG_A;
+        if (person) req.loginPerson = person;
+      };
+      const guards = { preHandler: [scope, app.requireIdempotency()] };
+      app.post("/api/v1/organizations/:organization_id/things", guards, handler);
+      app.patch("/api/v1/organizations/:organization_id/things", guards, handler);
+      return { app, redis, handler };
+    }
+
+    it.each(["POST", "PATCH"] as const)("%s keeps its key", async (method) => {
+      const { app, redis } = await build();
+      await app.inject({ method, url, headers, payload: {} });
+      expect(redis.get.mock.calls).toEqual([[RECORDS[method]]]);
+      expect(redis.set.mock.calls[0]?.[0]).toBe(RECORDS[method]);
+      await app.close();
+    });
+
+    it("keeps its key whatever person the request carries", async () => {
+      const { app, redis } = await build({ id: "018f0000-0000-7000-8000-0000000000e1" });
+      await app.inject({ method: "POST", url, headers, payload: {} });
+      expect(redis.get.mock.calls).toEqual([[RECORDS.POST]]);
+      expect(redis.set.mock.calls[0]?.[0]).toBe(RECORDS.POST);
+      await app.close();
+    });
+
+    it("a record already stored is still replayed", async () => {
+      const { app, redis, handler } = await build();
+      await redis.set(RECORDS.POST, JSON.stringify({ status: 201, body: { stored: "before" } }));
+      const res = await app.inject({ method: "POST", url, headers, payload: {} });
+      expect(res.statusCode).toBe(201);
+      expect(res.headers["idempotent-replay"]).toBe("true");
+      expect(res.json()).toEqual({ stored: "before" });
+      expect(handler).not.toHaveBeenCalled();
+      await app.close();
+    });
+  });
+
+  // A login's own routes have no organization: the record is the person's.
+  describe("the record of a request without an organization", () => {
+    const PERSON_A = "018f0000-0000-7000-8000-0000000000e1";
+    const PERSON_B = "018f0000-0000-7000-8000-0000000000e2";
+
+    async function build() {
+      const app = Fastify();
+      app.setErrorHandler(errorHandler);
+      const redis = makeFakeRedis();
+      app.decorate("__idempotencyRedis", redis);
+      await app.register(idempotency);
+      let count = 0;
+      const handler = vi.fn(async (req: { loginPerson?: { id: string } }) => ({
+        person: req.loginPerson?.id ?? null,
+        count: ++count,
+      }));
+      // Stands for requireLogin(), which sets the person before this one runs.
+      const login = async (req: {
+        headers: Record<string, unknown>;
+        loginPerson?: { id: string };
+      }) => {
+        const id = req.headers["x-person"];
+        if (typeof id === "string") req.loginPerson = { id };
+      };
+      const guards = { preHandler: [login, app.requireIdempotency()] };
+      app.patch("/api/v1/own", guards, handler as never);
+      app.post("/api/v1/own", guards, handler as never);
+      const call = (person: string | null, method: "PATCH" | "POST" = "PATCH") =>
+        app.inject({
+          method,
+          url: "/api/v1/own",
+          headers: {
+            "idempotency-key": "same-key-for-everyone",
+            ...(person === null ? {} : { "x-person": person }),
+          },
+          payload: {},
+        });
+      return { app, redis, handler, call };
+    }
+
+    it("two people with the same key never share an answer; each retry gets its own", async () => {
+      const { app, redis, handler, call } = await build();
+      const a = await call(PERSON_A);
+      const b = await call(PERSON_B);
+      expect(a.json()).toEqual({ person: PERSON_A, count: 1 });
+      expect(b.json()).toEqual({ person: PERSON_B, count: 2 });
+      expect(b.headers["idempotent-replay"]).toBeUndefined();
+
+      for (const [person, first] of [
+        [PERSON_A, a],
+        [PERSON_B, b],
+      ] as const) {
+        const again = await call(person);
+        expect(again.headers["idempotent-replay"]).toBe("true");
+        expect(again.json()).toEqual(first.json());
+      }
+      expect(handler).toHaveBeenCalledTimes(2);
+
+      const keys = redis.set.mock.calls.map((c) => c[0]);
+      expect(new Set(keys).size).toBe(2);
+      // The person's id is under the digest, never in the clear.
+      for (const key of keys) {
+        expect(key).toMatch(/^idempotency:[0-9a-f]{64}:same-key-for-everyone$/);
+      }
+      await app.close();
+    });
+
+    it("the same person's key in another method is another request", async () => {
+      const { app, handler, call } = await build();
+      await call(PERSON_A, "PATCH");
+      const other = await call(PERSON_A, "POST");
+      expect(other.headers["idempotent-replay"]).toBeUndefined();
+      expect(handler).toHaveBeenCalledTimes(2);
+      await app.close();
+    });
+
+    it("neither an organization nor a person: a server fault, no record read or written", async () => {
+      const { app, redis, handler, call } = await build();
+      const res = await call(null);
+      expect(res.statusCode).toBe(500);
+      expect(res.json().error.code).toBe("INTERNAL");
+      expect(handler).not.toHaveBeenCalled();
+      expect(redis.get).not.toHaveBeenCalled();
+      expect(redis.set).not.toHaveBeenCalled();
+      await app.close();
+    });
+  });
+
+  it("a record that cannot be stored: the answer goes out, and the log never carries it", async () => {
+    const lines: string[] = [];
+    const app = Fastify({
+      logger: { level: "warn", stream: { write: (line: string) => void lines.push(line) } },
+    });
+    const redis = makeFakeRedis();
+    // The Redis client puts the refused command, with its arguments, on the error.
+    redis.set.mockImplementation(async (key: string, value: string) => {
+      throw Object.assign(new Error(`OOM command not allowed: ${value}`), {
+        name: "ReplyError",
+        command: { name: "set", args: [key, value] },
+      });
+    });
+    app.decorate("__idempotencyRedis", redis);
+    await app.register(idempotency);
+    app.post(
+      "/api/v1/m",
+      { preHandler: [inOrganizationA, app.requireIdempotency()] },
+      async () => ({ name: "Example Person", email: "person@example.com" }),
+    );
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/m",
+      headers: { "idempotency-key": "unstored-key" },
+      payload: {},
+    });
+    expect(res.statusCode).toBe(200);
+    const log = lines.join("");
+    expect(log).toContain("failed to persist idempotency record");
+    expect(log).toContain("ReplyError");
+    expect(log).not.toContain("person@example.com");
+    expect(log).not.toContain("Example Person");
+    await app.close();
   });
 });

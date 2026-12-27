@@ -34,6 +34,7 @@ import {
   listMemberships,
   type TeamDbOrTx,
   updatePersonFromClerk,
+  updatePersonLanguage,
 } from "@/modules/team/repository.js";
 
 const ORG = "01890a5d-ac96-774b-bcce-b302099f3000";
@@ -403,5 +404,27 @@ describe("findOrCreateMembership", () => {
     );
     expect(params).toEqual([PERSON, ORG]);
     for (let call = 0; call < 2; call++) expect(sent(call).sql).not.toMatch(/^UPDATE/);
+  });
+});
+
+describe("updatePersonLanguage", () => {
+  it.each(["pt-BR", null])(
+    "sets %j on that person only, and returns the person",
+    async (language) => {
+      const row = { id: PERSON, name: "Test Person", email: null, language };
+      execute.mockResolvedValue({ rows: [row] });
+
+      expect(await updatePersonLanguage(PERSON, language, handle)).toEqual(row);
+
+      const { sql, params } = sent();
+      expect(sql).toMatch(
+        /^UPDATE people SET language = \$1, updated_at = now\(\) WHERE id = \$2 RETURNING id, name, email, language$/,
+      );
+      expect(params).toEqual([language, PERSON]);
+    },
+  );
+
+  it("is null when there is no such person", async () => {
+    expect(await updatePersonLanguage(PERSON, "en", handle)).toBeNull();
   });
 });

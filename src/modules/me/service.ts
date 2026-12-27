@@ -20,14 +20,19 @@
  *
  * Reading never changes a membership: accepting an invitation is entering
  * the organization, as today.
+ *
+ * And the language of the person (`changeLanguage`, `PATCH /api/v1/me`): a
+ * preference of the login's own person, not a write in an organization, so
+ * it has no audit event.
  */
 
 import type { LoginMembershipRow } from "@/modules/team/members.repository.js";
 import { type EffectiveAccess, effectiveAccess } from "@/modules/team/access.js";
 import type { LoginPersonRow } from "@/modules/team/repository.js";
 import { storedAdjustments } from "@/modules/team/service.js";
+import { errors } from "@/shared/errors.js";
 
-import { readLoginMemberships } from "./repository.js";
+import { readLoginMemberships, writeLoginLanguage } from "./repository.js";
 
 /** One membership a login sees, with its effective access when it is active. */
 export interface MeMembershipView {
@@ -77,4 +82,15 @@ export async function getMe(person: LoginPersonRow): Promise<MeView> {
       .map((membership) => ({ membership, access: accessOf(membership) })),
     canCreateOrganization: mayCreateOrganization(rows),
   };
+}
+
+/** Sets the language of the login's own person (null clears it), and returns it as stored. */
+export async function changeLanguage(
+  person: LoginPersonRow,
+  language: string | null,
+): Promise<LoginPersonRow> {
+  const stored = await writeLoginLanguage(person.id, language);
+  // The guard has just read this person, and no person is ever deleted.
+  if (!stored) throw errors.internal("me: the login's person is no longer there");
+  return stored;
 }

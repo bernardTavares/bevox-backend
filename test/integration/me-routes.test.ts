@@ -1,7 +1,7 @@
 /**
- * Integration test — a login's own routes (`GET /api/v1/me`) and the person
- * of a first login, against a real Postgres and Redis, with Clerk replaced by
- * a local `node:http` server:
+ * Integration test — a login's own routes (`GET` and `PATCH /api/v1/me`) and
+ * the person of a first login, against a real Postgres and Redis, with Clerk
+ * replaced by a local `node:http` server:
  *
  *  - a new login with a verified e-mail: its person is created (Clerk's name,
  *    the e-mail, the login; no membership), `can_create_organization` is
@@ -29,6 +29,9 @@
  *    request carries;
  *  - with no active membership, only the declared fields of the
  *    organization (id, name, status) and no access;
+ *  - the language: set, read back, cleared; only the login's own person,
+ *    with no audit event; a body out of shape and a missing key refused; two
+ *    logins with the same `Idempotency-Key` never share an answer;
  *  - a partner key, an embed access token, a staff token and no credential:
  *    401;
  *  - the per-login rate limit: 429 for that login only.
@@ -42,7 +45,7 @@
  *
  * Run: pnpm vitest run --config vitest.integration.config.ts test/integration/me-routes.test.ts
  */
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -249,6 +252,37 @@ afterAll(async () => {
 
 function me(login: string): Promise<LightMyRequestResponse> {
   return app.inject({ method: "GET", url: "/api/v1/me", headers: { "x-test-clerk-user": login } });
+}
+
+interface LanguageChange {
+  login?: string;
+  key?: string | null;
+  payload: unknown;
+  headers?: Record<string, string>;
+  query?: string;
+}
+
+function changeLanguage(change: LanguageChange): Promise<LightMyRequestResponse> {
+  return app.inject({
+    method: "PATCH",
+    url: `/api/v1/me${change.query ?? ""}`,
+    headers: {
+      ...(change.login === undefined ? {} : { "x-test-clerk-user": change.login }),
+      ...(change.key === null ? {} : { "idempotency-key": change.key ?? randomUUID() }),
+      ...change.headers,
+    },
+    payload: change.payload as Record<string, unknown>,
+  });
+}
+
+/** A person already linked to its login; returns its id. */
+async function seedPerson(login: string, email: string, name = "Seeded Person"): Promise<string> {
+  const { rows } = await pool.query<{ id: string }>(
+    `INSERT INTO people (id, name, email, clerk_user_id) VALUES (gen_uuid_v7(), $1, $2, $3)
+     RETURNING id`,
+    [name, email, login],
+  );
+  return rows[0]!.id;
 }
 
 async function seedOrganization(name: string, status = "active"): Promise<string> {
@@ -756,9 +790,113 @@ describe("GET /api/v1/me — the memberships", () => {
   });
 });
 
+// ----- The language of the person -----
+
+describe("PATCH /api/v1/me — the person's language", () => {
+  const LOGIN = "user_test_language";
+  const OTHER = "user_test_language_other";
+
+  it("sets it, reads it back, clears it with null, and writes no audit event", async () => {
+    const id = await seedPerson(LOGIN, "language@example.com", "Language Person");
+    const person = { id, name: "Language Person", email: "language@example.com" };
+
+    const set = await changeLanguage({ login: LOGIN, payload: { language: "pt-BR" } });
+    expect(set.statusCode, set.body).toBe(200);
+    expect(set.json()).toEqual({ ...person, language: "pt-BR" });
+    expect((await me(LOGIN)).json().person).toEqual({ ...person, language: "pt-BR" });
+
+    const cleared = await changeLanguage({ login: LOGIN, payload: { language: null } });
+    expect(cleared.statusCode, cleared.body).toBe(200);
+    expect(cleared.json()).toEqual({ ...person, language: null });
+    expect((await me(LOGIN)).json().person.language).toBeNull();
+
+    const { rows: events } = await pool.query(`SELECT id FROM audit_events`);
+    expect(events).toEqual([]);
+  });
+
+  it("changes the login's own person only, whatever the request carries", async () => {
+    const mine = await seedPerson(LOGIN, "language@example.com");
+    const other = await seedPerson(OTHER, "language.other@example.com");
+    const org = await seedOrganization("Org Of The Other");
+
+    const pointed = await changeLanguage({
+      login: LOGIN,
+      payload: { language: "en" },
+      query: `?id=${other}&person_id=${other}&organization_id=${org}`,
+      headers: { "x-test-clerk-organization": org },
+    });
+    expect(pointed.statusCode, pointed.body).toBe(200);
+    expect(pointed.json().id).toBe(mine);
+    // Naming a person in the body is refused.
+    const named = await changeLanguage({ login: LOGIN, payload: { language: "en", id: other } });
+    expect(named.statusCode, named.body).toBe(400);
+
+    expect(await peopleWith("clerk_user_id = $1", LOGIN)).toMatchObject([{ language: "en" }]);
+    expect(await peopleWith("clerk_user_id = $1", OTHER)).toMatchObject([{ language: null }]);
+  });
+
+  it("refuses a body out of shape and a missing key, with nothing written", async () => {
+    await seedPerson(LOGIN, "language@example.com");
+    for (const payload of [
+      {},
+      { language: "pt_BR" },
+      { language: "x" },
+      { language: "" },
+      { language: "en-GB-oxendict" },
+      { language: 5 },
+      { language: "en", name: "Another Name" },
+    ]) {
+      const res = await changeLanguage({ login: LOGIN, payload });
+      expect(res.statusCode, JSON.stringify(payload)).toBe(400);
+      expect(res.json().error.code).toBe("INVALID_INPUT");
+    }
+    const noKey = await changeLanguage({ login: LOGIN, key: null, payload: { language: "en" } });
+    expect(noKey.statusCode, noKey.body).toBe(400);
+    expect(noKey.json().error.details).toEqual({ header: "Idempotency-Key" });
+    expect(await peopleWith("clerk_user_id = $1", LOGIN)).toMatchObject([
+      { name: "Seeded Person", language: null },
+    ]);
+  });
+
+  it("two logins with the same key: each its own change, and each retry its own answer", async () => {
+    const mine = await seedPerson(LOGIN, "language@example.com");
+    const other = await seedPerson(OTHER, "language.other@example.com");
+    const key = "same-key-for-everyone";
+
+    const a = await changeLanguage({ login: LOGIN, key, payload: { language: "pt-BR" } });
+    const b = await changeLanguage({ login: OTHER, key, payload: { language: "en" } });
+    expect(a.json()).toMatchObject({ id: mine, language: "pt-BR" });
+    expect(b.headers["idempotent-replay"]).toBeUndefined();
+    expect(b.json()).toMatchObject({ id: other, language: "en" });
+    expect(await peopleWith("clerk_user_id = $1", OTHER)).toMatchObject([{ language: "en" }]);
+
+    // A retry repeats the login's own answer and does not run again.
+    await pool.query(`UPDATE people SET language = 'fr'`);
+    for (const [login, first] of [
+      [LOGIN, a],
+      [OTHER, b],
+    ] as const) {
+      const again = await changeLanguage({ login, key, payload: { language: "es" } });
+      expect(again.statusCode, again.body).toBe(200);
+      expect(again.headers["idempotent-replay"]).toBe("true");
+      expect(again.json()).toEqual(first.json());
+      expect(await peopleWith("clerk_user_id = $1", login)).toMatchObject([{ language: "fr" }]);
+    }
+  });
+
+  it("as a first call it makes the person, with the language", async () => {
+    clerkUsers.set(LOGIN, clerkUser(LOGIN, "language.first@example.com"));
+    const res = await changeLanguage({ login: LOGIN, payload: { language: "en" } });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(await peopleWith("clerk_user_id = $1", LOGIN)).toMatchObject([
+      { id: res.json().id, email: "language.first@example.com", language: "en" },
+    ]);
+  });
+});
+
 // ----- Who may call -----
 
-describe("GET /api/v1/me — who may call", () => {
+describe("GET and PATCH /api/v1/me — who may call", () => {
   async function hs256(payload: Record<string, unknown>): Promise<string> {
     const now = Math.floor(Date.now() / 1000);
     return new SignJWT({ iat: now, exp: now + 300, ...payload })
@@ -783,6 +921,9 @@ describe("GET /api/v1/me — who may call", () => {
       const res = await app.inject({ method: "GET", url: "/api/v1/me", headers });
       expect(res.statusCode, name).toBe(401);
       expect(res.json().error.code, name).toBe("UNAUTHENTICATED");
+      const write = await changeLanguage({ headers, payload: { language: "en" } });
+      expect(write.statusCode, name).toBe(401);
+      expect(write.json().error.code, name).toBe("UNAUTHENTICATED");
     }
     expect(recorded).toEqual([]);
     const { rows } = await pool.query(`SELECT id FROM people`);
@@ -807,6 +948,9 @@ describe("GET /api/v1/me — who may call", () => {
     expect(limited.statusCode).toBe(429);
     expect(limited.headers["x-ratelimit-scope"]).toBe("login");
     expect(Number(limited.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+    // One counter for the login's reads and writes.
+    const write = await changeLanguage({ login, payload: { language: "en" } });
+    expect(write.statusCode).toBe(429);
     const fine = await me(other);
     expect(fine.statusCode, fine.body).toBe(200);
   });

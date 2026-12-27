@@ -21,8 +21,9 @@
  *  - an embed grant makes sure its person has a person and a membership
  *    (`findOrCreatePersonByEmail`, `findOrCreateMembership`);
  *  - the login's own routes (`/api/v1/me`) read the person of a login with
- *    its language (`findLoginPersonByClerkUser`) and, at a first login whose
- *    e-mail no person has, create it (`createPersonForLogin`).
+ *    its language (`findLoginPersonByClerkUser`), change that language
+ *    (`updatePersonLanguage`) and, at a first login whose e-mail no person
+ *    has, create the person (`createPersonForLogin`).
  *
  * No function here logs, and none puts a name, an e-mail or a phone in an
  * error.
@@ -166,6 +167,17 @@ export interface LoginPersonRow {
   language: string | null;
 }
 
+function loginPersonOf(row: Record<string, unknown> | undefined): LoginPersonRow | null {
+  if (!row) return null;
+  return {
+    id: String(row["id"]),
+    name: String(row["name"]),
+    email: row["email"] === null || row["email"] === undefined ? null : String(row["email"]),
+    language:
+      row["language"] === null || row["language"] === undefined ? null : String(row["language"]),
+  };
+}
+
 /** The person with this login, with its language, or null. */
 export async function findLoginPersonByClerkUser(
   clerkUserId: string,
@@ -177,15 +189,22 @@ export async function findLoginPersonByClerkUser(
          WHERE clerk_user_id = ${clerkUserId}
          LIMIT 1`,
   );
-  const row = res.rows[0] as Record<string, unknown> | undefined;
-  if (!row) return null;
-  return {
-    id: String(row["id"]),
-    name: String(row["name"]),
-    email: row["email"] === null || row["email"] === undefined ? null : String(row["email"]),
-    language:
-      row["language"] === null || row["language"] === undefined ? null : String(row["language"]),
-  };
+  return loginPersonOf(res.rows[0] as Record<string, unknown> | undefined);
+}
+
+/** Sets the person's language (null clears it); the person as stored, or null when unknown. */
+export async function updatePersonLanguage(
+  personId: string,
+  language: string | null,
+  db: TeamDbOrTx = getDb(),
+): Promise<LoginPersonRow | null> {
+  const res = await db.execute(
+    sql`UPDATE people
+           SET language = ${language}, updated_at = now()
+         WHERE id = ${personId}
+     RETURNING id, name, email, language`,
+  );
+  return loginPersonOf(res.rows[0] as Record<string, unknown> | undefined);
 }
 
 /**

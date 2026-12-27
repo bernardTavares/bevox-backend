@@ -10,7 +10,9 @@
  *  - `can_create_organization`: only a person with no membership at all, in
  *    any status (an `invited` one without an open invitation counts too);
  *  - the order is the read's (by organization name), and the read writes
- *    nothing.
+ *    nothing;
+ *  - `changeLanguage`: writes the language of the login's own person, null
+ *    included, and answers the person as stored.
  *
  * The module's repository is mocked: no database.
  */
@@ -20,15 +22,22 @@ import type { LoginMembershipRow } from "@/modules/team/members.repository.js";
 import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
 import type { LoginPersonRow } from "@/modules/team/repository.js";
 
-const { readMock } = vi.hoisted(() => ({
+const { readMock, writeMock } = vi.hoisted(() => ({
   readMock: vi.fn<(personId: string) => Promise<LoginMembershipRow[]>>(),
+  writeMock: vi.fn<(personId: string, language: string | null) => Promise<LoginPersonRow | null>>(),
 }));
 
 vi.mock("@/modules/me/repository.js", () => ({
   readLoginMemberships: (personId: string) => readMock(personId),
+  writeLoginLanguage: (personId: string, language: string | null) => writeMock(personId, language),
 }));
 
-import { getMe, isShownToLogin, mayCreateOrganization } from "@/modules/me/service.js";
+import {
+  changeLanguage,
+  getMe,
+  isShownToLogin,
+  mayCreateOrganization,
+} from "@/modules/me/service.js";
 
 const PERSON: LoginPersonRow = {
   id: "00000000-0000-7000-8000-0000000000a1",
@@ -66,6 +75,7 @@ function membership(over: Partial<LoginMembershipRow> = {}): LoginMembershipRow 
 
 beforeEach(() => {
   readMock.mockReset();
+  writeMock.mockReset();
   seq = 0;
 });
 
@@ -158,5 +168,28 @@ describe("getMe", () => {
   it("a failed read goes through", async () => {
     readMock.mockRejectedValue(new Error("database down"));
     await expect(getMe(PERSON)).rejects.toThrow("database down");
+  });
+});
+
+describe("changeLanguage", () => {
+  it.each(["en", null])(
+    "writes %j on the login's own person and answers it as stored",
+    async (l) => {
+      const stored = { ...PERSON, name: "Name As Stored", language: l };
+      writeMock.mockResolvedValue(stored);
+      expect(await changeLanguage(PERSON, l)).toEqual(stored);
+      expect(writeMock).toHaveBeenCalledExactlyOnceWith(PERSON.id, l);
+      expect(readMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("a person that is no longer there is a server fault", async () => {
+    writeMock.mockResolvedValue(null);
+    await expect(changeLanguage(PERSON, "en")).rejects.toMatchObject({ code: "INTERNAL" });
+  });
+
+  it("a failed write goes through", async () => {
+    writeMock.mockRejectedValue(new Error("database down"));
+    await expect(changeLanguage(PERSON, "en")).rejects.toThrow("database down");
   });
 });

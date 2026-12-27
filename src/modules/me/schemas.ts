@@ -12,14 +12,19 @@
  *    membership is not active.
  *  - `MeSchema`: the person, its memberships, and `can_create_organization`,
  *    whether creating its own organization would be accepted now.
+ *  - `MeLanguageUpdateSchema`: the strict body of `PATCH /api/v1/me`, a
+ *    language tag checked as an organization's locale is, or null to clear
+ *    it. The answer is the person (`MePersonSchema`).
  *
- * `toMe` ends in a parse: only the declared keys leave, and a shape that
- * does not pass is a server fault. The same shapes are the `Me*` components
+ * `toMe` and `toMePerson` end in a parse: only the declared keys leave, and a
+ * shape that does not pass is a server fault. The same shapes are the `Me*` components
  * of openapi/bevox-backend-v1.yaml; test/unit/openapi-me-contract.test.ts
  * keeps the two in step.
  */
 import { z } from "zod";
 
+import { organizationCreateFields } from "@/modules/organizations/schemas.js";
+import type { LoginPersonRow } from "@/modules/team/repository.js";
 import {
   TEAM_MEMBER_STATUSES,
   TeamAccessSchema,
@@ -67,22 +72,31 @@ export const MeSchema = z.strictObject({
 });
 export type Me = z.infer<typeof MeSchema>;
 
+export const MeLanguageUpdateSchema = z.strictObject({
+  language: organizationCreateFields.locale.nullable(),
+});
+export type MeLanguageUpdate = z.infer<typeof MeLanguageUpdateSchema>;
+
 function parseOrFault<S extends z.ZodType>(schema: S, value: unknown, what: string): z.output<S> {
   const result = schema.safeParse(value);
   if (!result.success) throw errors.internal(`me: unexpected ${what} shape`);
   return result.data;
 }
 
+/** The declared keys of the person, before the parse. */
+function personFields(person: LoginPersonRow): MePerson {
+  return { id: person.id, name: person.name, email: person.email, language: person.language };
+}
+
+export function toMePerson(person: LoginPersonRow): MePerson {
+  return parseOrFault(MePersonSchema, personFields(person), "person");
+}
+
 export function toMe(view: MeView): Me {
   return parseOrFault(
     MeSchema,
     {
-      person: {
-        id: view.person.id,
-        name: view.person.name,
-        email: view.person.email,
-        language: view.person.language,
-      },
+      person: personFields(view.person),
       memberships: view.memberships.map(({ membership, access }) => ({
         membership_id: membership.membership_id,
         status: membership.status,

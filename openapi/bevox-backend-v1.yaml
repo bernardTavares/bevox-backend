@@ -195,8 +195,8 @@ tags:
     description: |
       A Bevox login's own routes, without an organization in the path
       (`/api/v1/me`): who the login is, which organizations it is in, and
-      with what access in each. Only a Bevox login (`clerkBearer`) opens
-      them: a partner key, an embed access token and a staff token answer
+      with what access in each; and the language its person chose. Only a
+      Bevox login (`clerkBearer`) opens them: a partner key, an embed access token and a staff token answer
       401. Every request counts against a per-login rate limit (429).
 
       The person of a login is made at its first call to one of these
@@ -5376,6 +5376,16 @@ components:
           items:
             $ref: "#/components/schemas/MeMembership"
         can_create_organization: { type: boolean }
+    MeLanguageUpdate:
+      type: object
+      description: |
+        The language the login's person chooses for the screens: a language
+        tag such as `pt-BR` or `en`, checked as an organization's locale is;
+        null clears the choice.
+      required: [language]
+      additionalProperties: false
+      properties:
+        language: { type: [string, "null"], minLength: 2, maxLength: 12 }
   responses:
     BadRequest:
       description: Input inválido
@@ -15396,6 +15406,67 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Me"
+        "401":
+          description: |
+            No login token, or one that does not verify; also a partner key, an embed access token
+            and a staff token (`UNAUTHENTICATED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: |
+            A first login whose primary e-mail the identity provider did not verify (`FORBIDDEN`,
+            `details.reason` `email_not_verified`); nothing is written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            A first login whose e-mail is the person of another login (`CONFLICT`,
+            `details.reason` `login_conflict`); nothing is written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "502":
+          description: |
+            A first login, and the identity provider could not be asked (down, rate limiting, or
+            not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    patch:
+      tags: [me]
+      summary: Change the language of the login's person
+      description: |
+        Sets the language the login's own person chose for the screens, or clears it with null,
+        and answers the person. No other person can be named, and no other field is taken. It is a
+        preference, not a write in an organization: no audit event.
+        The record of an `Idempotency-Key` is kept per person: another login with the same key
+        never gets this one's answer.
+        Who may call: a Bevox login only. Per-login rate limit (429), shared with the read.
+      security:
+        - clerkBearer: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MeLanguageUpdate"
+      responses:
+        "200":
+          description: The person, with its language as stored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MePerson"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401":
           description: |
             No login token, or one that does not verify; also a partner key, an embed access token

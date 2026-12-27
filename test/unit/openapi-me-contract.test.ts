@@ -10,6 +10,8 @@
  *    401, the 429 of the per-login limit, and the refusals of the person of a
  *    first login: 403 `email_not_verified`, 409 `login_conflict`, 502
  *    `UPSTREAM_UNAVAILABLE`;
+ *  - a write requires the `Idempotency-Key` header and takes a `Me*` body,
+ *    with its 400; a read has neither;
  *  - the `Me*` components are closed (`additionalProperties: false`), and no
  *    `/api/v1/me` path answers a free object;
  *  - the contract's version 1.27.0;
@@ -26,7 +28,12 @@ import { describe, expect, it } from "vitest";
 import type { z } from "zod";
 
 import { ME_ROUTES } from "@/modules/me/routes.js";
-import type { MeMembershipSchema, MePersonSchema, MeSchema } from "@/modules/me/schemas.js";
+import type {
+  MeLanguageUpdateSchema,
+  MeMembershipSchema,
+  MePersonSchema,
+  MeSchema,
+} from "@/modules/me/schemas.js";
 import type { components, paths } from "@/types/api.js";
 
 const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
@@ -79,7 +86,7 @@ const label = (r: (typeof ME_ROUTES)[number]) => `${r.method} ${r.path}`;
 
 describe("openapi contract — the login's own routes", () => {
   it("has the routes to check", () => {
-    expect(ME_ROUTES.map(label)).toEqual(["GET /api/v1/me"]);
+    expect(ME_ROUTES.map(label)).toEqual(["GET /api/v1/me", "PATCH /api/v1/me"]);
   });
 
   it("is contract 1.27.0", () => {
@@ -127,6 +134,12 @@ describe("openapi contract — the login's own routes", () => {
       if (r.method === "GET") {
         expect(operation, name).not.toMatch(/^ {6}requestBody:/m);
         expect(operation, name).not.toContain('$ref: "#/components/parameters/IdempotencyKey"');
+      } else {
+        expect(operation, name).toContain('$ref: "#/components/parameters/IdempotencyKey"');
+        expect(operation, name).toMatch(
+          /^ {6}requestBody:\n {8}required: true\n {8}content:\n {10}application\/json:\n {12}schema:\n {14}\$ref: "#\/components\/schemas\/Me[A-Za-z]*"$/m,
+        );
+        expect(answerBlock(operation, "400"), name).not.toBeNull();
       }
     }
   });
@@ -135,7 +148,7 @@ describe("openapi contract — the login's own routes", () => {
     for (const r of ME_ROUTES) {
       expect(pathBlock(r.path) ?? "", r.path).not.toContain("additionalProperties: true");
     }
-    for (const name of ["Me", "MePerson", "MeMembership"]) {
+    for (const name of ["Me", "MePerson", "MeMembership", "MeLanguageUpdate"]) {
       const block = componentBlock(name);
       expect(block, name).toContain("additionalProperties: false");
       expect(block, name).not.toContain("additionalProperties: true");
@@ -164,6 +177,8 @@ type Api = components["schemas"];
 
 type Json<T> = T extends { content: { "application/json": infer B } } ? B : never;
 
+type LanguageBody = Json<paths["/api/v1/me"]["patch"]["requestBody"]>;
+type LanguageAnswer = Json<paths["/api/v1/me"]["patch"]["responses"]["200"]>;
 type MeAnswer = Json<paths["/api/v1/me"]["get"]["responses"]["200"]>;
 
 export type MeContractAssertions = [
@@ -171,4 +186,7 @@ export type MeContractAssertions = [
   Expect<Same<Api["MeMembership"], z.infer<typeof MeMembershipSchema>>>,
   Expect<Same<Api["Me"], z.infer<typeof MeSchema>>>,
   Expect<Same<MeAnswer, Api["Me"]>>,
+  Expect<Same<Api["MeLanguageUpdate"], z.infer<typeof MeLanguageUpdateSchema>>>,
+  Expect<Same<LanguageBody, Api["MeLanguageUpdate"]>>,
+  Expect<Same<LanguageAnswer, Api["MePerson"]>>,
 ];
