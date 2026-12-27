@@ -545,6 +545,62 @@ describe("requireLogin() — the login's own routes, without an organization", (
     await app.close();
   });
 
+  it("the identity provider to be asked again later: 502 with the wait, in the body and in Retry-After", async () => {
+    process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+    const app = await ownRouteApp();
+    for (const [seconds, header] of [
+      [30, "30"],
+      [1, "1"],
+      // A fraction is rounded up: never less than what is left.
+      [7.2, "8"],
+    ] as const) {
+      ensurePersonMock.mockResolvedValueOnce({
+        ok: false,
+        refusal: "clerk_unavailable",
+        retryAfterSeconds: seconds,
+      });
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/me",
+        headers: { "x-test-clerk-user": LOGIN },
+      });
+      expect(res.statusCode).toBe(502);
+      expect(res.json().error).toMatchObject({
+        code: "UPSTREAM_UNAVAILABLE",
+        details: { retry_after_seconds: Number(header) },
+      });
+      expect(res.headers["retry-after"]).toBe(header);
+      expect(res.body).not.toContain(LOGIN);
+    }
+    // Without a wait to tell (the provider is not configured): no header, no details.
+    ensurePersonMock.mockResolvedValueOnce({ ok: false, refusal: "clerk_unavailable" });
+    const plain = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { "x-test-clerk-user": LOGIN },
+    });
+    expect(plain.statusCode).toBe(502);
+    expect(plain.headers["retry-after"]).toBeUndefined();
+    expect(plain.json().error.details).toBeUndefined();
+    await app.close();
+  });
+
+  it("the other refusals say no wait, whatever the lookup remembered", async () => {
+    process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+    const app = await ownRouteApp();
+    for (const refusal of ["email_not_verified", "login_conflict"] as const) {
+      ensurePersonMock.mockResolvedValueOnce({ ok: false, refusal, retryAfterSeconds: 9 });
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/me",
+        headers: { "x-test-clerk-user": LOGIN },
+      });
+      expect(res.json().error.details, refusal).toEqual({ reason: refusal });
+      expect(res.headers["retry-after"], refusal).toBeUndefined();
+    }
+    await app.close();
+  });
+
   it("a failed read of the person is a server error, never a pass", async () => {
     process.env.TEST_AUTH_BYPASS_ENABLED = "true";
     ensurePersonMock.mockRejectedValue(new Error("database down"));

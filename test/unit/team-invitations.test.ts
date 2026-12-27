@@ -17,7 +17,9 @@
  *    recorded and the resend goes on), a new row; `not_invited` otherwise;
  *  - cancel: rows revoked, the membership deleted, Clerk revokes;
  *    `not_invited`, `in_use`, not found;
- *  - no name or e-mail in a log line, an error or an audit event.
+ *  - no name or e-mail in a log line, an error or an audit event;
+ *  - the pause Clerk's 429 puts on the lookups of logins does not hold an
+ *    invitation, and an invitation's own 429 starts no pause.
  *
  * The database handle, the repositories and the audit trail are mocked; the
  * Clerk client is injected.
@@ -25,6 +27,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ClerkApiError, type ClerkClient } from "@/modules/team/clerk-client.js";
+import { clerkLookupMemory } from "@/modules/team/clerk-lookup-memory.js";
 import type { LockedMembership } from "@/modules/team/invitations.repository.js";
 
 const repo = vi.hoisted(() => ({
@@ -885,6 +888,38 @@ describe("an owner always has the team module", () => {
     await resend(ORG, MEMBERSHIP, STAFF, deps());
     expect(repo.insertInvitation).toHaveBeenCalledTimes(2);
     expect(repo.insertInvitedMembership).not.toHaveBeenCalled();
+  });
+});
+
+describe("the pause of the lookups at Clerk does not hold invitations", () => {
+  it("an invitation is sent while every login's lookup waits, and its own 429 pauses nobody", async () => {
+    clerkLookupMemory.clear();
+    try {
+      // Clerk told the lookups to wait a minute.
+      clerkLookupMemory.pause(60);
+      const sent = await invite(
+        ORG,
+        STAFF,
+        { name: NAME, email: EMAIL, profileKeyOrId: "admin" },
+        deps(),
+      );
+      expect(sent.status).toBe("sent");
+      expect(createInvitation).toHaveBeenCalledOnce();
+
+      // And an invitation Clerk refuses for its rate starts no pause.
+      clerkLookupMemory.clear();
+      createInvitation.mockRejectedValueOnce(new ClerkApiError("rate_limited", 120));
+      const refused = await invite(
+        ORG,
+        STAFF,
+        { name: NAME, email: EMAIL, profileKeyOrId: "admin" },
+        deps(),
+      );
+      expect(refused).toMatchObject({ status: "failed", errorCode: "rate_limited" });
+      expect(clerkLookupMemory.pausedSeconds()).toBe(0);
+    } finally {
+      clerkLookupMemory.clear();
+    }
   });
 });
 

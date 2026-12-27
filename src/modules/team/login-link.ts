@@ -24,16 +24,25 @@
  *    remembered per login for `LOGIN_LOOKUP_CACHE_SECONDS` in Redis (longer
  *    when Clerk answers 429 with `Retry-After`), so a refused login does not
  *    call Clerk on every request. Without `CLERK_SECRET_KEY` nothing is asked
- *    and nothing is linked.
+ *    and nothing is linked. Clerk's 429 also pauses every login's lookup in
+ *    this process (below).
  *  - `ensureLoginPerson`: the login's own routes (`/api/v1/me`, no
  *    organization; `requireLogin()` in `src/plugins/clerk-auth.ts`) make
  *    sure the login has its person: linked by the same function when a
  *    person has its verified e-mail and no login (its invitations stay
- *    `invited`), created when nobody has that e-mail. It does not use the
- *    remembered lookup above; those routes
- *    have a per-login rate limit instead. It says why there is no person
- *    (Clerk unavailable, no verified e-mail, the e-mail's person has another
- *    login); the guard turns that into the refusal.
+ *    `invited`), created when nobody has that e-mail. It says why there is
+ *    no person (Clerk unavailable, no verified e-mail, the e-mail's person
+ *    has another login); the guard turns that into the refusal. A lookup
+ *    that was refused or failed is remembered per login in this process's
+ *    memory for a short time (`clerk-lookup-memory.ts`: ten seconds for an
+ *    unverified e-mail), and answered from there without Clerk: the routes'
+ *    per-login rate limit alone let each such login cost a call to Clerk on
+ *    every request.
+ *  - **Clerk's 429 pauses every lookup**, on both doors: no login is looked
+ *    up by this process until Clerk's `Retry-After` has passed, at most a
+ *    minute (`clerkLookupMemory.pause`). On the login's own routes the
+ *    answer says how long. Invitations are not held (the reasons are in
+ *    `clerk-lookup-memory.ts`).
  *  - `acceptInvitationAtLogin`: a login whose person is linked (just now or
  *    before) comes into an organization where its membership is `invited`
  *    with an open invitation (`sent`, `not_sent`, `failed`): that membership
@@ -59,6 +68,13 @@ import {
   type ClerkUser,
   primaryEmailOf,
 } from "@/modules/team/clerk-client.js";
+import {
+  type ClerkLookupMemory,
+  clerkLookupMemory,
+  EMAIL_NOT_VERIFIED_SECONDS,
+  FAILED_LOOKUP_SECONDS,
+  LOGIN_CONFLICT_SECONDS,
+} from "@/modules/team/clerk-lookup-memory.js";
 import {
   acceptInvitedMembership,
   type ActivatedMembership,
@@ -124,6 +140,8 @@ export type FirstUseOutcome =
   | "has_person"
   | "not_configured"
   | "cached"
+  /** Clerk asked this process to wait: no login is looked up until then. */
+  | "paused"
   | "no_email"
   | "not_verified"
   | "not_linked"
@@ -138,6 +156,8 @@ export interface FirstUseDeps {
     has(key: string): Promise<boolean>;
     remember(key: string, seconds: number): Promise<void>;
   };
+  /** The process's memory: here, only its pause is read and started. */
+  memory: Pick<ClerkLookupMemory, "pause" | "pausedSeconds">;
 }
 
 function defaultFirstUseDeps(): FirstUseDeps | null {
@@ -147,6 +167,7 @@ function defaultFirstUseDeps(): FirstUseDeps | null {
     clerk,
     hasPerson: async (clerkUserId) => (await findPersonByClerkUser(clerkUserId)) !== null,
     link: linkLoginByVerifiedEmail,
+    memory: clerkLookupMemory,
     cache: {
       has: async (key) => (await getRedis().exists(key)) > 0,
       remember: async (key, seconds) => {
@@ -175,6 +196,9 @@ export async function linkLoginAtFirstUse(
     log.warn({ code: "cache_unavailable" }, "team: the login lookup cache could not be read");
   }
   if (await deps.hasPerson(clerkUserId)) return "has_person";
+  // Clerk asked to slow down: nobody is looked up, and nothing is remembered
+  // of this login, so that it is asked for as soon as the pause ends.
+  if (deps.memory.pausedSeconds() > 0) return "paused";
 
   const remember = async (seconds = LOGIN_LOOKUP_CACHE_SECONDS) => {
     try {
@@ -208,6 +232,8 @@ export async function linkLoginAtFirstUse(
     if (!(err instanceof ClerkApiError)) throw err;
     const code = clerkFailureCode(err);
     log.warn({ code }, "team: Clerk could not be asked for a login's e-mail");
+    // The limit is the key's: every login's lookup waits, on both doors.
+    if (code === "rate_limited") deps.memory.pause(err.retryAfterSeconds);
     const wait =
       err.retryAfterSeconds === null
         ? LOGIN_LOOKUP_CACHE_SECONDS
@@ -263,7 +289,16 @@ export type LoginPersonRefusal = "clerk_unavailable" | "email_not_verified" | "l
 
 export type LoginPersonResult =
   | { ok: true; outcome: LoginPersonOutcome; person: LoginPersonRow }
-  | { ok: false; refusal: LoginPersonRefusal };
+  | {
+      ok: false;
+      refusal: LoginPersonRefusal;
+      /**
+       * Only with `clerk_unavailable`: the whole seconds until Clerk is asked
+       * again for this login (the pause Clerk asked for, or the time the
+       * failed lookup is remembered). Absent when no wait is known.
+       */
+      retryAfterSeconds?: number;
+    };
 
 /** What `ensureLoginPerson` reads and writes; tests give their own. */
 export interface LoginPersonDeps {
@@ -277,6 +312,8 @@ export interface LoginPersonDeps {
     clerkUserId: string;
   }) => Promise<boolean>;
   newId: () => string;
+  /** What this process remembers of its lookups, and its pause. */
+  memory: ClerkLookupMemory;
 }
 
 function defaultLoginPersonDeps(): LoginPersonDeps {
@@ -286,6 +323,7 @@ function defaultLoginPersonDeps(): LoginPersonDeps {
     link: linkLoginByVerifiedEmail,
     create: (input) => createPersonForLogin(input),
     newId: uuidv7,
+    memory: clerkLookupMemory,
   };
 }
 
@@ -297,18 +335,26 @@ const LOGIN_PERSON_ATTEMPTS = 2;
  * when there is none yet, in this order:
  *
  *  1. the login has a person: it goes on, Clerk is not asked;
- *  2. otherwise Clerk is asked for the user (every time: this door does not
- *     remember a lookup; the routes' per-login rate limit is the brake).
- *     Clerk not configured or failing: `clerk_unavailable`;
- *  3. no primary e-mail, or one Clerk did not verify: `email_not_verified`,
- *     nothing written;
- *  4. a person with that e-mail and no login: linked, by the same function as
+ *  2. otherwise, what this process remembers of the login's last lookup
+ *     (`clerk-lookup-memory.ts`) is answered again, without Clerk, while it
+ *     holds; and while Clerk's 429 pauses the lookups, `clerk_unavailable`
+ *     with the seconds left;
+ *  3. otherwise Clerk is asked for the user. Clerk not configured:
+ *     `clerk_unavailable`, with no wait to tell. Clerk failing:
+ *     `clerk_unavailable`, remembered for `FAILED_LOOKUP_SECONDS`; when the
+ *     failure is a 429, every login's lookup is paused for Clerk's
+ *     `Retry-After` instead, at most a minute;
+ *  4. no primary e-mail, or one Clerk did not verify: `email_not_verified`,
+ *     nothing written, remembered for `EMAIL_NOT_VERIFIED_SECONDS`: a person
+ *     who confirms the e-mail waits at most that;
+ *  5. a person with that e-mail and no login: linked, by the same function as
  *     the organization routes (`linkLoginByVerifiedEmail`), and given the
  *     name the login has at Clerk. Its invitations are not accepted: they
  *     stay `invited` until the person comes into each organization;
- *  5. no person with that e-mail: one is created with Clerk's name, the
+ *  6. no person with that e-mail: one is created with Clerk's name, the
  *     e-mail and the login, and nothing else (no membership);
- *  6. the person of that e-mail has another login: `login_conflict`.
+ *  7. the person of that e-mail has another login: `login_conflict`,
+ *     remembered for `LOGIN_CONFLICT_SECONDS`.
  *
  * Two requests at once make one person: the two unique indexes of `people`
  * decide, and the one that loses reads the winner's person (or, when an
@@ -329,23 +375,50 @@ export async function ensureLoginPerson(
     log.warn({ code: "not_configured" }, "team: Clerk is not configured for a first login");
     return { ok: false, refusal: "clerk_unavailable" };
   }
+
+  // What the last lookup of this login ended as, while it holds: answered
+  // again without Clerk, and without a log line (the first answer has one).
+  const remembered = deps.memory.recall(clerkUserId);
+  if (remembered !== null) {
+    return remembered.refusal === "clerk_unavailable"
+      ? { ok: false, refusal: "clerk_unavailable", retryAfterSeconds: remembered.secondsLeft }
+      : { ok: false, refusal: remembered.refusal };
+  }
+  // Clerk asked to slow down: no login is looked up until then.
+  const paused = deps.memory.pausedSeconds();
+  if (paused > 0) return { ok: false, refusal: "clerk_unavailable", retryAfterSeconds: paused };
+
   let user: ClerkUser;
   try {
     user = await deps.clerk.getUser(clerkUserId);
   } catch (err) {
     if (!(err instanceof ClerkApiError)) throw err;
-    log.warn({ code: clerkFailureCode(err) }, "team: Clerk could not be asked for a first login");
-    return { ok: false, refusal: "clerk_unavailable" };
+    const code = clerkFailureCode(err);
+    if (code === "rate_limited") {
+      // The limit is the key's, not this login's: every lookup waits.
+      const pausedSeconds = deps.memory.pause(err.retryAfterSeconds);
+      log.warn(
+        { code, paused_seconds: pausedSeconds },
+        "team: Clerk is rate limiting; the lookups of first logins are paused",
+      );
+      return { ok: false, refusal: "clerk_unavailable", retryAfterSeconds: pausedSeconds };
+    }
+    log.warn({ code }, "team: Clerk could not be asked for a first login");
+    const held = deps.memory.remember(clerkUserId, "clerk_unavailable", FAILED_LOOKUP_SECONDS);
+    return { ok: false, refusal: "clerk_unavailable", retryAfterSeconds: held };
   }
   const primary = primaryEmailOf(user);
   if (primary === null || !primary.verified) {
     log.info({ outcome: "email_not_verified" }, "team: a first login has no verified e-mail");
+    deps.memory.remember(clerkUserId, "email_not_verified", EMAIL_NOT_VERIFIED_SECONDS);
     return { ok: false, refusal: "email_not_verified" };
   }
 
   const settled = async (outcome: LoginPersonOutcome): Promise<LoginPersonResult> => {
     const person = await deps.findPerson(clerkUserId);
     if (!person) throw errors.internal("team: the person of a login could not be read");
+    // The login has its person: an old refusal of it takes no room any more.
+    deps.memory.forget(clerkUserId);
     if (outcome !== "existing") {
       log.info({ person_id: person.id, outcome }, "team: the person of a first login was settled");
     }
@@ -363,6 +436,7 @@ export async function ensureLoginPerson(
         return settled("existing");
       case "person_has_other_login":
         log.info({ outcome: "login_conflict" }, "team: the person of a first login has another");
+        deps.memory.remember(clerkUserId, "login_conflict", LOGIN_CONFLICT_SECONDS);
         return { ok: false, refusal: "login_conflict" };
       case "no_person": {
         const created = await deps.create({

@@ -55,10 +55,11 @@ import { SignJWT } from "jose";
 import pg from "pg";
 import pino from "pino";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
+import { clerkLookupMemory } from "@/modules/team/clerk-lookup-memory.js";
 import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
 
 import { clearTeam, seedMember, setMemberAdjustments } from "./helpers/team.js";
@@ -81,7 +82,9 @@ interface RecordedRequest {
 }
 
 /** How the fake Clerk answers a user read. */
-let clerkMode: "ok" | "fail500" = "ok";
+let clerkMode: "ok" | "fail500" | "rate429" = "ok";
+/** What the fake Clerk's 429 says in `Retry-After`; null for no header. */
+let clerkRetryAfter: string | null = "30";
 const recorded: RecordedRequest[] = [];
 /** The users the fake Clerk knows, by login id. */
 const clerkUsers = new Map<string, Record<string, unknown>>();
@@ -125,6 +128,14 @@ function handleClerk(req: IncomingMessage, res: ServerResponse): void {
   }
   if (clerkMode === "fail500") {
     send(res, 500, { errors: [{ code: "internal_clerk_error" }] });
+    return;
+  }
+  if (clerkMode === "rate429") {
+    res.writeHead(429, {
+      "content-type": "application/json",
+      ...(clerkRetryAfter === null ? {} : { "retry-after": clerkRetryAfter }),
+    });
+    res.end(JSON.stringify({ errors: [{ code: "too_many_requests" }] }));
     return;
   }
   const user = /^\/v1\/users\/([^/]+)$/.exec(path);
@@ -230,12 +241,17 @@ beforeAll(async () => {
 
 beforeEach(() => {
   clerkMode = "ok";
+  clerkRetryAfter = "30";
   recorded.length = 0;
   clerkUsers.clear();
   logLines.length = 0;
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
+  // What the process remembers of its lookups at Clerk is the process's: a
+  // case must not leave a refusal, or a pause, to the next one.
+  clerkLookupMemory.clear();
   await clearTeam(pool);
   await pool.query(`DELETE FROM audit_events`);
   await pool.query(`DELETE FROM organization_settings`);
@@ -318,6 +334,16 @@ async function seedInvitation(
     [membershipId, organizationId, status],
   );
   return rows[0]!.id;
+}
+
+/**
+ * Lets `seconds` pass for the process: only the clock is replaced (timers
+ * and I/O run as usual), and `afterEach` gives the real one back.
+ */
+function passTime(seconds: number): void {
+  const at = Date.now() + seconds * 1000;
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(at);
 }
 
 /** The membership's team route of its own: a request that comes into the organization. */
@@ -717,7 +743,7 @@ describe("GET /api/v1/me — the person of a first login", () => {
     expect((await pool.query(`SELECT action FROM audit_events`)).rows).toEqual([]);
   });
 
-  it("an unverified e-mail: 403 email_not_verified, nothing written; verified, it passes at once", async () => {
+  it("an unverified e-mail: 403 email_not_verified, nothing written; verified, it passes ten seconds after", async () => {
     const login = "user_test_unverified";
     clerkUsers.set(login, clerkUser(login, "unverified@example.com", { status: "unverified" }));
 
@@ -731,11 +757,145 @@ describe("GET /api/v1/me — the person of a first login", () => {
     expect(await peopleWith("clerk_user_id = $1", login)).toEqual([]);
     expect(await peopleWith("lower(email) = lower($1)", "unverified@example.com")).toEqual([]);
 
-    // No lookup is remembered on this door: the next request asks Clerk again.
+    // The person confirms the e-mail. The refusal is remembered for ten
+    // seconds: until then the answer is the same and Clerk is not asked.
     clerkUsers.set(login, clerkUser(login, "unverified@example.com"));
+    const tooSoon = await me(login);
+    expect(tooSoon.statusCode, tooSoon.body).toBe(403);
+    expect(tooSoon.json().error.details).toEqual({ reason: "email_not_verified" });
+    expect(userGets(login)).toHaveLength(1);
+
+    // Ten seconds after the refusal it passes.
+    passTime(10);
     const passed = await me(login);
     expect(passed.statusCode, passed.body).toBe(200);
     expect(userGets(login)).toHaveLength(2);
+  });
+
+  it("a login that gets no person asks Clerk once, not on every request", async () => {
+    const login = "user_test_unverified_often";
+    clerkUsers.set(login, clerkUser(login, "often@example.com", { status: "unverified" }));
+    const other = "user_test_unverified_other";
+    clerkUsers.set(other, clerkUser(other, "other.often@example.com", { status: "unverified" }));
+
+    for (let i = 0; i < 12; i++) {
+      const res = await me(login);
+      expect(res.statusCode).toBe(403);
+      expect(res.json().error.details).toEqual({ reason: "email_not_verified" });
+      expect(res.headers["retry-after"]).toBeUndefined();
+    }
+    // The language and the creation ask through the same guard.
+    expect((await changeLanguage({ login, payload: { language: "en" } })).statusCode).toBe(403);
+    expect(userGets(login)).toHaveLength(1);
+    // What is remembered is that login's: another one is asked for.
+    expect((await me(other)).statusCode).toBe(403);
+    expect(userGets(other)).toHaveLength(1);
+
+    // Asked again once the ten seconds have passed, and once only.
+    passTime(10);
+    expect((await me(login)).statusCode).toBe(403);
+    expect((await me(login)).statusCode).toBe(403);
+    expect(userGets(login)).toHaveLength(2);
+    expect(await peopleWith("clerk_user_id = $1", login)).toEqual([]);
+  });
+
+  it("Clerk rate limiting: every login waits its Retry-After, and the answer says how long", async () => {
+    const login = "user_test_limited_by_clerk";
+    const other = "user_test_limited_other";
+    clerkUsers.set(login, clerkUser(login, "limited.by.clerk@example.com"));
+    clerkUsers.set(other, clerkUser(other, "limited.other@example.com"));
+    clerkMode = "rate429";
+
+    const first = await me(login);
+    expect(first.statusCode, first.body).toBe(502);
+    expect(first.json().error).toMatchObject({
+      code: "UPSTREAM_UNAVAILABLE",
+      details: { retry_after_seconds: 30 },
+    });
+    expect(first.headers["retry-after"]).toBe("30");
+    expect(first.body).not.toContain(login);
+
+    // Clerk is not asked again: not for this login, not for another one, on
+    // none of the three routes, and each answer says how long is left.
+    for (let i = 0; i < 12; i++) {
+      for (const who of [login, other]) {
+        const res = await me(who);
+        expect(res.statusCode).toBe(502);
+        expect(res.json().error.details.retry_after_seconds).toBeGreaterThan(0);
+        expect(res.json().error.details.retry_after_seconds).toBeLessThanOrEqual(30);
+        expect(Number(res.headers["retry-after"])).toBe(
+          res.json().error.details.retry_after_seconds,
+        );
+      }
+    }
+    expect((await changeLanguage({ login: other, payload: { language: "en" } })).statusCode).toBe(
+      502,
+    );
+    expect(recorded).toHaveLength(1);
+    // A login that has its person does not wait: Clerk is not needed for it.
+    await seedPerson("user_test_known", "known@example.com");
+    expect((await me("user_test_known")).statusCode).toBe(200);
+
+    // Still paused just before the time, asked again after it.
+    clerkMode = "ok";
+    passTime(29);
+    expect((await me(other)).statusCode).toBe(502);
+    expect(recorded).toHaveLength(1);
+    passTime(1);
+    expect((await me(other)).statusCode).toBe(200);
+    expect((await me(login)).statusCode).toBe(200);
+    expect(recorded).toHaveLength(3);
+    expect(logLines.join("")).not.toContain("example.com");
+  });
+
+  it("the pause is bounded: at most a minute, and ten seconds without Retry-After", async () => {
+    const login = "user_test_limited_long";
+    clerkUsers.set(login, clerkUser(login, "limited.long@example.com"));
+    clerkMode = "rate429";
+    clerkRetryAfter = "3600";
+    const long = await me(login);
+    expect(long.json().error.details).toEqual({ retry_after_seconds: 60 });
+    expect(long.headers["retry-after"]).toBe("60");
+
+    clerkLookupMemory.clear();
+    clerkRetryAfter = null;
+    const none = await me(login);
+    expect(none.json().error.details).toEqual({ retry_after_seconds: 10 });
+    expect(none.headers["retry-after"]).toBe("10");
+  });
+
+  it("the first use of an organization's route obeys the same pause, and starts it", async () => {
+    const organizationId = await seedOrganization("Org Paused");
+    const invited = await seedMember(pool, {
+      organizationId,
+      role: "operator",
+      status: "invited",
+      email: "paused.invited@example.com",
+      clerkUserId: null,
+    });
+    await seedInvitation(invited.membershipId, organizationId, "sent");
+    const login = "user_test_paused_invited";
+    clerkUsers.set(login, clerkUser(login, "paused.invited@example.com"));
+    const stranger = "user_test_paused_stranger";
+    clerkUsers.set(stranger, clerkUser(stranger, "paused.stranger@example.com"));
+
+    // An organization's route gets the 429: the pause starts there too.
+    clerkMode = "rate429";
+    expect((await enter(stranger, organizationId)).statusCode).toBe(403);
+    expect(recorded).toHaveLength(1);
+    clerkMode = "ok";
+    // While it lasts, neither door asks Clerk for anybody.
+    expect((await enter(login, organizationId)).statusCode).toBe(403);
+    const paused = await me(login);
+    expect(paused.statusCode).toBe(502);
+    expect(paused.json().error.details).toEqual({ retry_after_seconds: 30 });
+    expect(recorded).toHaveLength(1);
+    expect(await membershipState(invited.membershipId)).toMatchObject({ status: "invited" });
+
+    // After it, the invited person comes in, as if nothing had happened.
+    passTime(30);
+    expect((await enter(login, organizationId)).statusCode).toBe(200);
+    expect(await membershipState(invited.membershipId)).toMatchObject({ status: "active" });
   });
 
   it("an unverified primary e-mail with a verified second one: 403, and the second one's person is not reached", async () => {
@@ -855,18 +1015,32 @@ describe("GET /api/v1/me — the person of a first login", () => {
     }
   });
 
-  it("Clerk failing: 502, nothing written; the next attempt passes", async () => {
+  it("Clerk failing: 502 with the wait, nothing written; it passes once the failure is no longer remembered", async () => {
     const login = "user_test_clerk_down";
     clerkUsers.set(login, clerkUser(login, "clerk.down@example.com"));
     clerkMode = "fail500";
     const refused = await me(login);
     expect(refused.statusCode, refused.body).toBe(502);
     expect(refused.json().error.code).toBe("UPSTREAM_UNAVAILABLE");
+    // The failed lookup is remembered for ten seconds, and the answer says so.
+    expect(refused.json().error.details).toEqual({ retry_after_seconds: 10 });
+    expect(refused.headers["retry-after"]).toBe("10");
     expect(await peopleWith("clerk_user_id = $1", login)).toEqual([]);
 
+    // Clerk is back, but until then this login is answered from memory.
     clerkMode = "ok";
+    const tooSoon = await me(login);
+    expect(tooSoon.statusCode).toBe(502);
+    expect(userGets(login)).toHaveLength(1);
+    // A failure pauses nobody else: another login is asked for at once.
+    const other = "user_test_clerk_back";
+    clerkUsers.set(other, clerkUser(other, "clerk.back@example.com"));
+    expect((await me(other)).statusCode).toBe(200);
+
+    passTime(10);
     const passed = await me(login);
     expect(passed.statusCode, passed.body).toBe(200);
+    expect(userGets(login)).toHaveLength(2);
   });
 
   it("Clerk not configured: 502, nothing asked and nothing written", async () => {
@@ -878,6 +1052,9 @@ describe("GET /api/v1/me — the person of a first login", () => {
       const res = await me(login);
       expect(res.statusCode, res.body).toBe(502);
       expect(res.json().error.code).toBe("UPSTREAM_UNAVAILABLE");
+      // No wait to tell: nothing was asked, and a retry asks nothing either.
+      expect(res.json().error.details).toBeUndefined();
+      expect(res.headers["retry-after"]).toBeUndefined();
       expect(recorded).toEqual([]);
       expect(await peopleWith("clerk_user_id = $1", login)).toEqual([]);
     } finally {

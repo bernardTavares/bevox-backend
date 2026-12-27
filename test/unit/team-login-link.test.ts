@@ -10,9 +10,12 @@
  *    not ask Clerk again; a cache that fails does not stop it; a database
  *    error goes through;
  *  - `ensureLoginPerson` (the login's own routes): a login with a person
- *    goes on without Clerk; otherwise Clerk is asked every time (no
- *    remembered lookup); Clerk not configured or failing is
- *    `clerk_unavailable`; no verified primary e-mail is
+ *    goes on without Clerk; otherwise Clerk is asked, and a lookup that was
+ *    refused or failed is remembered per login for a short time (ten
+ *    seconds for an unverified e-mail) and answered from memory; Clerk's 429
+ *    pauses every login's lookup for its `Retry-After`, at most a minute, on
+ *    both doors, and the answer says how long; Clerk not configured or
+ *    failing is `clerk_unavailable`; no verified primary e-mail is
  *    `email_not_verified`, nothing written; a person of that e-mail without
  *    a login is linked by the same function as today; no person of that
  *    e-mail: one is created with Clerk's name (or the e-mail's local part,
@@ -33,6 +36,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ClerkApiError, type ClerkClient, type ClerkUser } from "@/modules/team/clerk-client.js";
+import {
+  type ClerkLookupMemory,
+  createClerkLookupMemory,
+} from "@/modules/team/clerk-lookup-memory.js";
 import type { ActivatedMembership, LinkResult } from "@/modules/team/invitations.repository.js";
 
 const { linkRepoMock, acceptRepoMock, auditMock } = vi.hoisted(() => ({
@@ -95,6 +102,12 @@ let link: ReturnType<typeof vi.fn<FirstUseDeps["link"]>>;
 let cached: Set<string>;
 let remembered: Array<[string, number]>;
 let cacheFails: boolean;
+/** The process's memory of the lookups, with a clock the cases move. */
+let memory: ClerkLookupMemory;
+let clock = 0;
+const later = (seconds: number) => {
+  clock += seconds * 1000;
+};
 
 function deps(): FirstUseDeps {
   return {
@@ -105,6 +118,7 @@ function deps(): FirstUseDeps {
     },
     hasPerson,
     link,
+    memory,
     cache: {
       has: async (key) => {
         if (cacheFails) throw new Error("redis down");
@@ -126,6 +140,8 @@ beforeEach(() => {
   cached = new Set();
   remembered = [];
   cacheFails = false;
+  clock = 1_000_000;
+  memory = createClerkLookupMemory({ now: () => clock });
   lines.length = 0;
   linkRepoMock.mockReset();
   acceptRepoMock.mockReset();
@@ -209,11 +225,51 @@ describe("linkLoginAtFirstUse", () => {
   it("Clerk rate limiting: remembered for its Retry-After, at most an hour", async () => {
     getUser.mockRejectedValueOnce(new ClerkApiError("rate_limited", 300));
     await linkLoginAtFirstUse(LOGIN, log, deps());
+    // A 429 also pauses the other logins' lookups: each case here starts
+    // without the pause the one before left.
+    memory.clear();
     getUser.mockRejectedValueOnce(new ClerkApiError("rate_limited", 99_999));
     await linkLoginAtFirstUse("user_test_other", log, deps());
+    memory.clear();
     getUser.mockRejectedValueOnce(new ClerkApiError("rate_limited", 1));
     await linkLoginAtFirstUse("user_test_third", log, deps());
     expect(remembered.map(([, s]) => s)).toEqual([300, 3600, 60]);
+  });
+
+  it("Clerk rate limiting pauses every login's lookup in this process, for its Retry-After", async () => {
+    getUser.mockRejectedValueOnce(new ClerkApiError("rate_limited", 30));
+    expect(await linkLoginAtFirstUse(LOGIN, log, deps())).toBe("clerk_failed");
+    expect(memory.pausedSeconds()).toBe(30);
+    // Another login is not asked for while the pause lasts, and nothing is
+    // remembered of it: it is asked for as soon as the pause ends.
+    expect(await linkLoginAtFirstUse("user_test_other", log, deps())).toBe("paused");
+    expect(getUser).toHaveBeenCalledOnce();
+    expect(remembered.map(([key]) => key)).toEqual([`team:clerk-lookup:${LOGIN}`]);
+    later(30);
+    getUser.mockResolvedValue(user());
+    expect(await linkLoginAtFirstUse("user_test_other", log, deps())).toBe("linked");
+    expect(getUser).toHaveBeenCalledTimes(2);
+  });
+
+  it("the pause is at most a minute, whatever Clerk asks", async () => {
+    getUser.mockRejectedValueOnce(new ClerkApiError("rate_limited", 99_999));
+    await linkLoginAtFirstUse(LOGIN, log, deps());
+    expect(memory.pausedSeconds()).toBe(60);
+  });
+
+  it("a login that has a person is let through during the pause: Clerk is not needed", async () => {
+    memory.pause(30);
+    hasPerson.mockResolvedValue(true);
+    expect(await linkLoginAtFirstUse(LOGIN, log, deps())).toBe("has_person");
+    expect(getUser).not.toHaveBeenCalled();
+  });
+
+  it("another failure of Clerk pauses nobody else", async () => {
+    getUser.mockRejectedValueOnce(new ClerkApiError("http_5xx"));
+    await linkLoginAtFirstUse(LOGIN, log, deps());
+    expect(memory.pausedSeconds()).toBe(0);
+    getUser.mockResolvedValue(user());
+    expect(await linkLoginAtFirstUse("user_test_other", log, deps())).toBe("linked");
   });
 
   it("a remembered lookup does not ask Clerk again", async () => {
@@ -376,6 +432,7 @@ describe("ensureLoginPerson", () => {
       link: linkPerson,
       create,
       newId: () => NEW_ID,
+      memory,
       ...over,
     };
   }
@@ -448,12 +505,149 @@ describe("ensureLoginPerson", () => {
     expect(JSON.stringify(lines)).not.toContain("Ana");
   });
 
-  it("Clerk is asked again on the next request: no lookup is remembered", async () => {
+  it("an unverified e-mail is remembered for ten seconds: Clerk is asked once, then again", async () => {
+    getUser.mockResolvedValue(user("unverified"));
+    const d = personDeps();
+    const refused = { ok: false, refusal: "email_not_verified" };
+    for (let i = 0; i < 12; i++) {
+      expect(await ensureLoginPerson(LOGIN, log, d)).toMatchObject(refused);
+    }
+    expect(getUser).toHaveBeenCalledOnce();
+    // The login is looked for in the database every time: it may have got
+    // its person through another door meanwhile.
+    expect(findPerson).toHaveBeenCalledTimes(12);
+    later(9);
+    await ensureLoginPerson(LOGIN, log, d);
+    expect(getUser).toHaveBeenCalledOnce();
+
+    // The person confirms the e-mail: ten seconds after the refusal it passes.
+    later(1);
+    getUser.mockResolvedValue(user());
+    linkPerson.mockResolvedValue(linked());
+    findPerson.mockResolvedValueOnce(null).mockResolvedValueOnce(PERSON_ROW);
+    expect(await ensureLoginPerson(LOGIN, log, d)).toMatchObject({ ok: true, outcome: "linked" });
+    expect(getUser).toHaveBeenCalledTimes(2);
+    expect(memory.recall(LOGIN)).toBeNull();
+  });
+
+  it("what is remembered is one login's: another one is asked for", async () => {
     getUser.mockResolvedValue(user("unverified"));
     const d = personDeps();
     await ensureLoginPerson(LOGIN, log, d);
+    await ensureLoginPerson("user_test_other", log, d);
+    await ensureLoginPerson("user_test_other", log, d);
+    expect(getUser.mock.calls.map(([id]) => id)).toEqual([LOGIN, "user_test_other"]);
+  });
+
+  it("a login that got its person meanwhile goes on, whatever is remembered of it", async () => {
+    memory.remember(LOGIN, "email_not_verified", 10);
+    memory.pause(30);
+    findPerson.mockResolvedValue(PERSON_ROW);
+    expect(await ensureLoginPerson(LOGIN, log, personDeps())).toMatchObject({
+      ok: true,
+      outcome: "existing",
+    });
+    expect(getUser).not.toHaveBeenCalled();
+  });
+
+  it("a failed lookup is remembered for ten seconds, and the answer says how long", async () => {
+    getUser.mockRejectedValue(new ClerkApiError("http_5xx"));
+    const d = personDeps();
+    expect(await ensureLoginPerson(LOGIN, log, d)).toEqual({
+      ok: false,
+      refusal: "clerk_unavailable",
+      retryAfterSeconds: 10,
+    });
+    later(4);
+    expect(await ensureLoginPerson(LOGIN, log, d)).toEqual({
+      ok: false,
+      refusal: "clerk_unavailable",
+      retryAfterSeconds: 6,
+    });
+    expect(getUser).toHaveBeenCalledOnce();
+    // It pauses nobody else.
+    expect(memory.pausedSeconds()).toBe(0);
+    later(6);
     await ensureLoginPerson(LOGIN, log, d);
     expect(getUser).toHaveBeenCalledTimes(2);
+  });
+
+  it("the person of that e-mail with another login is remembered for thirty seconds", async () => {
+    linkPerson.mockResolvedValue(linked({ outcome: "person_has_other_login" }));
+    const d = personDeps();
+    for (let i = 0; i < 3; i++) {
+      expect(await ensureLoginPerson(LOGIN, log, d)).toMatchObject({ refusal: "login_conflict" });
+      later(9);
+    }
+    expect(getUser).toHaveBeenCalledOnce();
+    expect(linkPerson).toHaveBeenCalledOnce();
+    later(3);
+    await ensureLoginPerson(LOGIN, log, d);
+    expect(getUser).toHaveBeenCalledTimes(2);
+  });
+
+  it("Clerk rate limiting: every login waits its Retry-After, and each answer says how long", async () => {
+    getUser.mockRejectedValueOnce(new ClerkApiError("rate_limited", 30));
+    const d = personDeps();
+    expect(await ensureLoginPerson(LOGIN, log, d)).toEqual({
+      ok: false,
+      refusal: "clerk_unavailable",
+      retryAfterSeconds: 30,
+    });
+    // The same login, and any other one: Clerk is not asked.
+    later(10);
+    for (const login of [LOGIN, "user_test_other", "user_test_third"]) {
+      expect(await ensureLoginPerson(login, log, d)).toEqual({
+        ok: false,
+        refusal: "clerk_unavailable",
+        retryAfterSeconds: 20,
+      });
+    }
+    expect(getUser).toHaveBeenCalledOnce();
+    // The first use of an organization's route obeys the same pause.
+    expect(await linkLoginAtFirstUse("user_test_fourth", log, deps())).toBe("paused");
+    expect(getUser).toHaveBeenCalledOnce();
+
+    later(20);
+    getUser.mockResolvedValue(user());
+    findPerson.mockResolvedValueOnce(null).mockResolvedValueOnce(PERSON_ROW);
+    expect(await ensureLoginPerson("user_test_other", log, d)).toMatchObject({ ok: true });
+    expect(getUser).toHaveBeenCalledTimes(2);
+  });
+
+  it("the pause is bounded: at most a minute, and ten seconds when Clerk gives no Retry-After", async () => {
+    getUser.mockRejectedValueOnce(new ClerkApiError("rate_limited", 3600));
+    expect(await ensureLoginPerson(LOGIN, log, personDeps())).toMatchObject({
+      retryAfterSeconds: 60,
+    });
+    memory.clear();
+    getUser.mockRejectedValueOnce(new ClerkApiError("rate_limited", null));
+    expect(await ensureLoginPerson(LOGIN, log, personDeps())).toMatchObject({
+      retryAfterSeconds: 10,
+    });
+  });
+
+  it("the pause is not what a login's own refusal waits for: it is told its own", async () => {
+    getUser.mockResolvedValueOnce(user("unverified"));
+    const d = personDeps();
+    await ensureLoginPerson(LOGIN, log, d);
+    memory.pause(60);
+    // Remembered as unverified: that is what it is answered, not the pause.
+    expect(await ensureLoginPerson(LOGIN, log, d)).toEqual({
+      ok: false,
+      refusal: "email_not_verified",
+    });
+  });
+
+  it("no log line of a remembered answer, nor of the pause, carries the login or the e-mail", async () => {
+    getUser.mockRejectedValueOnce(new ClerkApiError("rate_limited", 30));
+    const d = personDeps();
+    await ensureLoginPerson(LOGIN, log, d);
+    await ensureLoginPerson(LOGIN, log, d);
+    await ensureLoginPerson("user_test_other", log, d);
+    expect(JSON.stringify(lines)).not.toContain(LOGIN);
+    expectNoEmailLogged();
+    expect(lines.map((l) => l[0])).toEqual([{ code: "rate_limited", paused_seconds: 30 }]);
   });
 
   it("an unverified or missing primary e-mail: email_not_verified, nothing written", async () => {
@@ -489,12 +683,13 @@ describe("ensureLoginPerson", () => {
     expect(JSON.stringify(lines)).not.toContain("secondary@example.com");
   });
 
-  it("Clerk not configured: clerk_unavailable, nothing asked", async () => {
+  it("Clerk not configured: clerk_unavailable, nothing asked, no wait to tell and nothing remembered", async () => {
     expect(await ensureLoginPerson(LOGIN, log, personDeps({ clerk: null }))).toEqual({
       ok: false,
       refusal: "clerk_unavailable",
     });
     expect(lines.at(-1)![0]).toEqual({ code: "not_configured" });
+    expect(memory.size()).toBe(0);
   });
 
   for (const code of ["http_5xx", "rate_limited", "timeout", "http_4xx"] as const) {
@@ -503,8 +698,9 @@ describe("ensureLoginPerson", () => {
       expect(await ensureLoginPerson(LOGIN, log, personDeps())).toEqual({
         ok: false,
         refusal: "clerk_unavailable",
+        retryAfterSeconds: code === "rate_limited" ? 30 : 10,
       });
-      expect(lines.at(-1)![0]).toEqual({ code });
+      expect(lines.at(-1)![0]).toMatchObject({ code });
       expect(linkPerson).not.toHaveBeenCalled();
       expect(create).not.toHaveBeenCalled();
     });

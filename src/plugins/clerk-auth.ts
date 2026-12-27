@@ -71,7 +71,12 @@
  *      `FORBIDDEN` with `details.reason` `email_not_verified`; the person of
  *      that e-mail has another login: 409 `CONFLICT` with `details.reason`
  *      `login_conflict`; Clerk not configured or failing: 502
- *      `UPSTREAM_UNAVAILABLE`. Nothing is written on a refusal.
+ *      `UPSTREAM_UNAVAILABLE`, with `details.retry_after_seconds` and the
+ *      `Retry-After` header when Clerk is to be asked again later (its 429
+ *      pauses every login's lookup; a failed lookup is remembered for a few
+ *      seconds). A refused or failed lookup is answered again from the
+ *      process's memory for a short time, without Clerk. Nothing is written
+ *      on a refusal.
  *
  * It sets `req.auth` and `req.loginPerson` (`{ id, name, email, language }`);
  * `req.user` stays unset.
@@ -380,8 +385,12 @@ async function authenticateLoginToken(req: FastifyRequest): Promise<ClerkAuth> {
   return { clerk_user_id: auth.clerk_user_id, role: auth.role };
 }
 
-/** The answer to a login that gets no person. `details` carries a code only. */
-function loginPersonRefusal(refusal: LoginPersonRefusal): AppError {
+/**
+ * The answer to a login that gets no person. `details` carries a code only;
+ * and, when the identity provider is to be asked again later, the whole
+ * seconds until then (`retry_after_seconds`).
+ */
+function loginPersonRefusal(refusal: LoginPersonRefusal, retryAfterSeconds?: number): AppError {
   switch (refusal) {
     case "email_not_verified":
       return errors.forbidden("The login's e-mail is not verified", { reason: refusal });
@@ -390,7 +399,10 @@ function loginPersonRefusal(refusal: LoginPersonRefusal): AppError {
         reason: refusal,
       });
     case "clerk_unavailable":
-      return errors.upstreamUnavailable();
+      return errors.upstreamUnavailable(
+        undefined,
+        retryAfterSeconds === undefined ? undefined : { retry_after_seconds: retryAfterSeconds },
+      );
   }
 }
 
@@ -414,7 +426,16 @@ export async function authenticateLogin(
   }
   // A failed read throws here and goes through untouched: a server error.
   const result = await ensureLoginPerson(req.auth.clerk_user_id, req.log);
-  if (!result.ok) throw loginPersonRefusal(result.refusal);
+  if (!result.ok) {
+    // Only an unavailable provider tells a wait: until then it is not asked
+    // again, for this login or (after its 429) for any.
+    const wait =
+      result.refusal === "clerk_unavailable" && result.retryAfterSeconds !== undefined
+        ? Math.max(1, Math.ceil(result.retryAfterSeconds))
+        : undefined;
+    if (wait !== undefined) void reply.header("retry-after", String(wait));
+    throw loginPersonRefusal(result.refusal, wait);
+  }
   req.loginPerson = result.person;
 }
 

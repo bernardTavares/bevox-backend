@@ -194,6 +194,23 @@ describe("openapi contract — the login's own routes", () => {
     expect(tags).not.toContain("its open invitations are accepted");
   });
 
+  it("declares the wait of a first login's 502 on every route, and how long a refusal is repeated", () => {
+    const flat = (text: string) => text.replace(/\s+/g, " ");
+    for (const r of ME_ROUTES) {
+      const name = label(r);
+      const unavailable = answerBlock(operationBlock(r.path, r.method) ?? "", "502") ?? "";
+      expect(flat(unavailable), name).toContain("`Retry-After` and `details.retry_after_seconds`");
+      expect(unavailable, name).toMatch(
+        /^ {10}headers:\n {12}Retry-After:\n {14}schema: \{ type: integer, minimum: 1 \}$/m,
+      );
+      const refused = flat(answerBlock(operationBlock(r.path, r.method) ?? "", "403") ?? "");
+      expect(refused, name).toContain("10 seconds");
+    }
+    const tag = flat(yaml.slice(yaml.indexOf("  - name: me\n"), yaml.indexOf("components:\n")));
+    expect(tag).toContain("does not make the backend ask the provider on every request");
+    expect(tag).toContain("at most 60 seconds");
+  });
+
   it("the creation takes four required fields, and the reserved niche is documented", () => {
     const create = componentBlock("MeOrganizationCreate");
     expect(create).toContain("required: [name, timezone, currency, locale]");

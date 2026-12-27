@@ -15074,7 +15074,9 @@ export interface paths {
                 };
                 /**
                  * @description A first login whose primary e-mail the identity provider did not verify (`FORBIDDEN`,
-                 *     `details.reason` `email_not_verified`); nothing is written
+                 *     `details.reason` `email_not_verified`); nothing is written. The answer is repeated,
+                 *     without the provider being asked, for 10 seconds: a person who has just confirmed
+                 *     the e-mail gets through after that
                  */
                 403: {
                     headers: {
@@ -15099,10 +15101,16 @@ export interface paths {
                 429: components["responses"]["TooManyRequests"];
                 /**
                  * @description A first login, and the identity provider could not be asked (down, rate limiting, or
-                 *     not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written
+                 *     not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written. When the
+                 *     provider is to be asked again later, `Retry-After` and `details.retry_after_seconds`
+                 *     say in how many seconds: until then the answer is this one, without the provider
+                 *     being asked. After its "too many requests" that is the wait it gave, at most 60, for
+                 *     every first login; after another failure, 10, for this login. Neither is sent when
+                 *     the provider is not configured.
                  */
                 502: {
                     headers: {
+                        "Retry-After"?: number;
                         [name: string]: unknown;
                     };
                     content: {
@@ -15165,7 +15173,9 @@ export interface paths {
                 };
                 /**
                  * @description A first login whose primary e-mail the identity provider did not verify (`FORBIDDEN`,
-                 *     `details.reason` `email_not_verified`); nothing is written
+                 *     `details.reason` `email_not_verified`); nothing is written. The answer is repeated,
+                 *     without the provider being asked, for 10 seconds: a person who has just confirmed
+                 *     the e-mail gets through after that
                  */
                 403: {
                     headers: {
@@ -15190,10 +15200,16 @@ export interface paths {
                 429: components["responses"]["TooManyRequests"];
                 /**
                  * @description A first login, and the identity provider could not be asked (down, rate limiting, or
-                 *     not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written
+                 *     not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written. When the
+                 *     provider is to be asked again later, `Retry-After` and `details.retry_after_seconds`
+                 *     say in how many seconds: until then the answer is this one, without the provider
+                 *     being asked. After its "too many requests" that is the wait it gave, at most 60, for
+                 *     every first login; after another failure, 10, for this login. Neither is sent when
+                 *     the provider is not configured.
                  */
                 502: {
                     headers: {
+                        "Retry-After"?: number;
                         [name: string]: unknown;
                     };
                     content: {
@@ -15272,7 +15288,8 @@ export interface paths {
                  * @description Creating an organization is not open to this person yet (`FORBIDDEN`,
                  *     `details.reason` `signup_not_released`); or a first login whose primary e-mail the
                  *     identity provider did not verify (`FORBIDDEN`, `details.reason`
-                 *     `email_not_verified`); nothing is written
+                 *     `email_not_verified`, repeated for 10 seconds without the provider being asked);
+                 *     nothing is written
                  */
                 403: {
                     headers: {
@@ -15302,10 +15319,16 @@ export interface paths {
                 429: components["responses"]["TooManyRequests"];
                 /**
                  * @description A first login, and the identity provider could not be asked (down, rate limiting, or
-                 *     not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written
+                 *     not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written. When the
+                 *     provider is to be asked again later, `Retry-After` and `details.retry_after_seconds`
+                 *     say in how many seconds: until then the answer is this one, without the provider
+                 *     being asked. After its "too many requests" that is the wait it gave, at most 60, for
+                 *     every first login; after another failure, 10, for this login. Neither is sent when
+                 *     the provider is not configured.
                  */
                 502: {
                     headers: {
+                        "Retry-After"?: number;
                         [name: string]: unknown;
                     };
                     content: {

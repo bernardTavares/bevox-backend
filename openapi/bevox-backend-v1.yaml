@@ -238,6 +238,16 @@ tags:
       `UPSTREAM_UNAVAILABLE`. After the first call these routes no longer
       depend on the provider. Errors carry ids and codes only, never an
       e-mail or a name.
+
+      A login that gets no person does not make the backend ask the
+      provider on every request: the refusal is repeated from the server's
+      memory for a short time (10 seconds for `email_not_verified` and for a
+      failed lookup, 30 for `login_conflict`), then the provider is asked
+      again. When the provider answers "too many requests", no first login
+      is looked up until the wait it gave has passed, at most 60 seconds;
+      the 502 then carries `Retry-After` and `details.retry_after_seconds`.
+      A client should wait that long before it tries again, and about 10
+      seconds after the person says the e-mail is confirmed.
 components:
   securitySchemes:
     clerkBearer:
@@ -15621,7 +15631,9 @@ paths:
         "403":
           description: |
             A first login whose primary e-mail the identity provider did not verify (`FORBIDDEN`,
-            `details.reason` `email_not_verified`); nothing is written
+            `details.reason` `email_not_verified`); nothing is written. The answer is repeated,
+            without the provider being asked, for 10 seconds: a person who has just confirmed
+            the e-mail gets through after that
           content:
             application/json:
               schema:
@@ -15638,7 +15650,15 @@ paths:
         "502":
           description: |
             A first login, and the identity provider could not be asked (down, rate limiting, or
-            not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written
+            not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written. When the
+            provider is to be asked again later, `Retry-After` and `details.retry_after_seconds`
+            say in how many seconds: until then the answer is this one, without the provider
+            being asked. After its "too many requests" that is the wait it gave, at most 60, for
+            every first login; after another failure, 10, for this login. Neither is sent when
+            the provider is not configured.
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
           content:
             application/json:
               schema:
@@ -15682,7 +15702,9 @@ paths:
         "403":
           description: |
             A first login whose primary e-mail the identity provider did not verify (`FORBIDDEN`,
-            `details.reason` `email_not_verified`); nothing is written
+            `details.reason` `email_not_verified`); nothing is written. The answer is repeated,
+            without the provider being asked, for 10 seconds: a person who has just confirmed
+            the e-mail gets through after that
           content:
             application/json:
               schema:
@@ -15699,7 +15721,15 @@ paths:
         "502":
           description: |
             A first login, and the identity provider could not be asked (down, rate limiting, or
-            not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written
+            not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written. When the
+            provider is to be asked again later, `Retry-After` and `details.retry_after_seconds`
+            say in how many seconds: until then the answer is this one, without the provider
+            being asked. After its "too many requests" that is the wait it gave, at most 60, for
+            every first login; after another failure, 10, for this login. Neither is sent when
+            the provider is not configured.
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
           content:
             application/json:
               schema:
@@ -15754,7 +15784,8 @@ paths:
             Creating an organization is not open to this person yet (`FORBIDDEN`,
             `details.reason` `signup_not_released`); or a first login whose primary e-mail the
             identity provider did not verify (`FORBIDDEN`, `details.reason`
-            `email_not_verified`); nothing is written
+            `email_not_verified`, repeated for 10 seconds without the provider being asked);
+            nothing is written
           content:
             application/json:
               schema:
@@ -15776,7 +15807,15 @@ paths:
         "502":
           description: |
             A first login, and the identity provider could not be asked (down, rate limiting, or
-            not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written
+            not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written. When the
+            provider is to be asked again later, `Retry-After` and `details.retry_after_seconds`
+            say in how many seconds: until then the answer is this one, without the provider
+            being asked. After its "too many requests" that is the wait it gave, at most 60, for
+            every first login; after another failure, 10, for this login. Neither is sent when
+            the provider is not configured.
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
           content:
             application/json:
               schema:
