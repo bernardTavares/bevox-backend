@@ -10,7 +10,9 @@
  *    staff token answer 401 and nothing else runs; then the per-login rate
  *    limit, then the person of the login (`ensureLoginPerson`), set as
  *    `req.loginPerson`; its refusals: 403 `email_not_verified`, 409
- *    `login_conflict`, 502 `UPSTREAM_UNAVAILABLE`. No membership is read.
+ *    `login_conflict`, 502 `UPSTREAM_UNAVAILABLE`. No membership is read. A
+ *    person whose account was deleted is refused with 401, after the rate
+ *    limit, with nothing of the person in the answer.
  *
  * The JWKS is a local RSA key pair (jose's `createRemoteJWKSet` replaced);
  * the person and the rate limit are mocked. Every key and token is made in
@@ -518,6 +520,49 @@ describe("requireLogin() — the login's own routes, without an organization", (
     );
     await app.inject({ method: "GET", url: "/own", headers: { "x-test-clerk-user": LOGIN } });
     expect(rateLimitMock.mock.calls[0]![1]).toEqual({ scope: "login_tighter", id: LOGIN });
+    await app.close();
+  });
+
+  it.each(["pending", "deleted"] as const)(
+    "a person whose account was deleted (%s): 401, and the person is not on the request",
+    async (deletion) => {
+      process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+      ensurePersonMock.mockResolvedValue({
+        ok: false,
+        refusal: "account_deleted",
+        person: { id: PERSON.id, deletion },
+      });
+      const app = await ownRouteApp();
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/me",
+        headers: { "x-test-clerk-user": LOGIN },
+      });
+      expect(res.statusCode, res.body).toBe(401);
+      expect(res.json().error.code).toBe("UNAUTHENTICATED");
+      expect(res.json().error.details).toBeUndefined();
+      expect(res.body).not.toContain(PERSON.id);
+      expect(res.body).not.toContain("account_deleted");
+      expect(res.headers["retry-after"]).toBeUndefined();
+      // The limit is counted first, as for every login.
+      expect(rateLimitMock).toHaveBeenCalledOnce();
+      await app.close();
+    },
+  );
+
+  it("a deleted account is refused with a real token too", async () => {
+    ensurePersonMock.mockResolvedValue({
+      ok: false,
+      refusal: "account_deleted",
+      person: { id: PERSON.id, deletion: "pending" },
+    });
+    const app = await ownRouteApp();
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { authorization: `Bearer ${await rs256({ sub: LOGIN })}` },
+    });
+    expect(res.statusCode, res.body).toBe(401);
     await app.close();
   });
 

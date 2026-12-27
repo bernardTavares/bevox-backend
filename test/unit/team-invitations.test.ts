@@ -16,7 +16,9 @@
  *  - resend: the previous invitation revoked at Clerk (a failure there is
  *    recorded and the resend goes on), a new row; `not_invited` otherwise;
  *  - cancel: rows revoked, the membership deleted, Clerk revokes;
- *    `not_invited`, `in_use`, not found;
+ *    `not_invited`, `in_use`, not found; and its two halves on their own, for
+ *    a caller that cancels inside its own transaction (an account's
+ *    deletion): what is written there, and what is revoked at Clerk after;
  *  - no name or e-mail in a log line, an error or an audit event;
  *  - the pause Clerk's 429 puts on the lookups of logins does not hold an
  *    invitation, and an invitation's own 429 starts no pause.
@@ -73,8 +75,10 @@ import {
   type InvitationDeps,
   invitationReturnUrl,
   invite,
+  recordCancellation,
   recordInvitation,
   resend,
+  revokeCancelledAtClerk,
   teamAuthorRef,
 } from "@/modules/team/invitations.js";
 
@@ -630,6 +634,108 @@ describe("cancel", () => {
   it("an unknown membership: not found", async () => {
     repo.lockMembership.mockResolvedValue(null);
     expect((await refusal(cancel(ORG, MEMBERSHIP, STAFF, deps()))).code).toBe("NOT_FOUND");
+  });
+});
+
+describe("a cancellation inside a caller's transaction", () => {
+  const USER = { kind: "user", userId: MEMBERSHIP } as const;
+
+  it("recordCancellation writes in the transaction given, with the reason, and calls nothing outside", async () => {
+    repo.revokeOpenInvitations.mockResolvedValue([
+      { id: "row-1", clerk_invitation_id: "inv_test_1" },
+    ]);
+
+    const cancelled = await recordCancellation(
+      "other-tx" as never,
+      ORG,
+      { id: MEMBERSHIP, person_id: PERSON },
+      USER,
+      "account_deleted",
+    );
+
+    expect(cancelled).toEqual({
+      organizationId: ORG,
+      membershipId: MEMBERSHIP,
+      rows: [{ id: "row-1", clerk_invitation_id: "inv_test_1" }],
+    });
+    expect(repo.membershipHasPartnerPerson).toHaveBeenCalledWith("other-tx", MEMBERSHIP);
+    expect(repo.revokeOpenInvitations).toHaveBeenCalledWith("other-tx", MEMBERSHIP);
+    expect(repo.deleteMembership).toHaveBeenCalledWith("other-tx", ORG, MEMBERSHIP);
+    expect(repo.writeAuditEvent).toHaveBeenCalledExactlyOnceWith(
+      "other-tx",
+      {
+        organizationId: ORG,
+        entityType: "membership",
+        entityId: MEMBERSHIP,
+        action: "team.invitation_cancelled",
+        reason: "account_deleted",
+        before: { person_id: PERSON, status: "invited" },
+      },
+      USER,
+    );
+    // The membership is not locked again: the caller holds it.
+    expect(repo.lockMembership).not.toHaveBeenCalled();
+    expect(revokeInvitation).not.toHaveBeenCalled();
+    expectNoPersonalData();
+  });
+
+  it("a membership a partner's person points at: null, and nothing is written", async () => {
+    repo.membershipHasPartnerPerson.mockResolvedValue(true);
+    expect(
+      await recordCancellation(
+        "other-tx" as never,
+        ORG,
+        { id: MEMBERSHIP, person_id: PERSON },
+        USER,
+        null,
+      ),
+    ).toBeNull();
+    expect(repo.revokeOpenInvitations).not.toHaveBeenCalled();
+    expect(repo.deleteMembership).not.toHaveBeenCalled();
+    expect(repo.writeAuditEvent).not.toHaveBeenCalled();
+  });
+
+  it("revokeCancelledAtClerk revokes each row; a failure is recorded on its row and does not throw", async () => {
+    revokeInvitation
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new ClerkApiError("http_5xx"));
+
+    const result = await revokeCancelledAtClerk(
+      {
+        organizationId: ORG,
+        membershipId: MEMBERSHIP,
+        rows: [
+          { id: "row-1", clerk_invitation_id: "inv_test_1" },
+          { id: "row-2", clerk_invitation_id: "inv_test_2" },
+        ],
+      },
+      deps(),
+    );
+
+    expect(result).toEqual({
+      membershipId: MEMBERSHIP,
+      revoked: 1,
+      failed: [{ invitationId: "row-2", code: "http_5xx" }],
+    });
+    expect(repo.updateInvitation).toHaveBeenCalledExactlyOnceWith(expect.anything(), "row-2", {
+      status: "revoked",
+      errorCode: "http_5xx",
+    });
+    expect(lines).toHaveLength(1);
+    expectNoPersonalData();
+  });
+
+  it("revokeCancelledAtClerk without Clerk asks nothing", async () => {
+    const result = await revokeCancelledAtClerk(
+      {
+        organizationId: ORG,
+        membershipId: MEMBERSHIP,
+        rows: [{ id: "row-1", clerk_invitation_id: "inv_test_1" }],
+      },
+      deps("absent"),
+    );
+    expect(result).toEqual({ membershipId: MEMBERSHIP, revoked: 0, failed: [] });
+    expect(repo.updateInvitation).not.toHaveBeenCalled();
   });
 });
 

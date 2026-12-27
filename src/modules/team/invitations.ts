@@ -22,7 +22,11 @@
  *  - **Cancel** (`cancel`): only for an `invited` membership (409
  *    `not_invited` otherwise). Its open rows become `revoked`, the membership
  *    is deleted (it was never active), and the invitations Clerk took are
- *    revoked there. Audit event `team.invitation_cancelled`.
+ *    revoked there. Audit event `team.invitation_cancelled`. Its two halves
+ *    are also there on their own, for a caller that cancels inside its own
+ *    transaction with the membership already locked (the deletion of an
+ *    account): `recordCancellation` writes, and `revokeCancelledAtClerk`
+ *    calls Clerk after that caller's commit.
  *
  * A caller may add a check to each (`InviteAuthorization`,
  * `InvitationAuthorization`), run in the transaction with the membership
@@ -487,45 +491,64 @@ export interface CancelResult {
   failed: Array<{ invitationId: string; code: string }>;
 }
 
-/** Cancels the invitation of an `invited` membership: the membership goes. */
-export async function cancel(
-  organizationId: string,
-  membershipId: string,
-  author: InviteAuthor,
-  deps: InvitationDeps = defaultDeps(),
-  options: InvitationActionOptions = {},
-): Promise<CancelResult> {
-  const toRevoke = await getDb().transaction(async (tx) => {
-    const membership = await lockMembership(tx, organizationId, membershipId);
-    if (!membership) throw errors.notFound("Membership", membershipId);
-    if (membership.status !== "invited") {
-      throw errors.teamInvalidState("not_invited", { membership_id: membershipId });
-    }
-    if (options.authorize) await options.authorize(tx, membership);
-    if (await membershipHasPartnerPerson(tx, membershipId)) {
-      throw errors.teamInvalidState("in_use", { membership_id: membershipId });
-    }
-    const rows = await revokeOpenInvitations(tx, membershipId);
-    await deleteMembership(tx, organizationId, membershipId);
-    await writeAuditEvent(
-      tx,
-      {
-        organizationId,
-        entityType: "membership",
-        entityId: membershipId,
-        action: "team.invitation_cancelled",
-        ...(options.reason ? { reason: options.reason } : {}),
-        before: { person_id: membership.person_id, status: "invited" },
-      },
-      author,
-    );
-    return rows;
-  });
+/** A cancellation recorded in the database: what is left to revoke at Clerk after the commit. */
+export interface CancelledInvitation {
+  organizationId: string;
+  membershipId: string;
+  /** The invitation rows Clerk had taken, with Clerk's id of each. */
+  rows: Array<{ id: string; clerk_invitation_id: string }>;
+}
 
-  const result: CancelResult = { membershipId, revoked: 0, failed: [] };
+/**
+ * Records the cancellation of an `invited` membership in the caller's
+ * transaction: its open invitation rows become `revoked`, the membership is
+ * deleted (it was never active) and `team.invitation_cancelled` is written,
+ * with the reason when there is one. The caller holds the membership's row
+ * lock and knows it is `invited`. Nothing is asked of Clerk here:
+ * `revokeCancelledAtClerk` does it after the commit.
+ *
+ * Null, with nothing written, when a partner's person points at the
+ * membership: it cannot be deleted.
+ */
+export async function recordCancellation(
+  tx: TeamDbOrTx,
+  organizationId: string,
+  membership: Pick<LockedMembership, "id" | "person_id">,
+  author: InviteAuthor,
+  reason: string | null,
+): Promise<CancelledInvitation | null> {
+  if (await membershipHasPartnerPerson(tx, membership.id)) return null;
+  const rows = await revokeOpenInvitations(tx, membership.id);
+  await deleteMembership(tx, organizationId, membership.id);
+  await writeAuditEvent(
+    tx,
+    {
+      organizationId,
+      entityType: "membership",
+      entityId: membership.id,
+      action: "team.invitation_cancelled",
+      ...(reason ? { reason } : {}),
+      before: { person_id: membership.person_id, status: "invited" },
+    },
+    author,
+  );
+  return { organizationId, membershipId: membership.id, rows };
+}
+
+/**
+ * Revokes at Clerk the invitations of a cancellation already committed. A
+ * failure is recorded on its row (`error_code`) and logged with ids and the
+ * code; it never throws for Clerk, and the cancellation stands. Without
+ * Clerk configured, nothing is asked.
+ */
+export async function revokeCancelledAtClerk(
+  cancelled: CancelledInvitation,
+  deps: Pick<InvitationDeps, "clerk" | "log">,
+): Promise<CancelResult> {
+  const result: CancelResult = { membershipId: cancelled.membershipId, revoked: 0, failed: [] };
   if (deps.clerk === null) return result;
   const db = getDb();
-  for (const row of toRevoke) {
+  for (const row of cancelled.rows) {
     try {
       await deps.clerk.revokeInvitation(row.clerk_invitation_id);
       result.revoked += 1;
@@ -535,8 +558,8 @@ export async function cancel(
       result.failed.push({ invitationId: row.id, code });
       deps.log.warn(
         {
-          organization_id: organizationId,
-          membership_id: membershipId,
+          organization_id: cancelled.organizationId,
+          membership_id: cancelled.membershipId,
           invitation_id: row.id,
           code,
         },
@@ -545,4 +568,34 @@ export async function cancel(
     }
   }
   return result;
+}
+
+/** Cancels the invitation of an `invited` membership: the membership goes. */
+export async function cancel(
+  organizationId: string,
+  membershipId: string,
+  author: InviteAuthor,
+  deps: InvitationDeps = defaultDeps(),
+  options: InvitationActionOptions = {},
+): Promise<CancelResult> {
+  const cancelled = await getDb().transaction(async (tx) => {
+    const membership = await lockMembership(tx, organizationId, membershipId);
+    if (!membership) throw errors.notFound("Membership", membershipId);
+    if (membership.status !== "invited") {
+      throw errors.teamInvalidState("not_invited", { membership_id: membershipId });
+    }
+    if (options.authorize) await options.authorize(tx, membership);
+    const recorded = await recordCancellation(
+      tx,
+      organizationId,
+      membership,
+      author,
+      options.reason ?? null,
+    );
+    if (recorded === null) {
+      throw errors.teamInvalidState("in_use", { membership_id: membershipId });
+    }
+    return recorded;
+  });
+  return revokeCancelledAtClerk(cancelled, deps);
 }

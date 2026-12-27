@@ -85,7 +85,17 @@
  *      pauses every login's lookup; a failed lookup is remembered for a few
  *      seconds). A refused or failed lookup is answered again from the
  *      process's memory for a short time, without Clerk. Nothing is written
- *      on a refusal.
+ *      on a refusal;
+ *   4. a person whose account was deleted (the refusal `account_deleted`
+ *      of step 3, found before Clerk is asked anything): 401
+ *      `UNAUTHENTICATED`, as a login that is signed out, on every route of
+ *      this guard, with nothing of the person in the answer. Its token may
+ *      still verify for a moment, or for as long as the identity provider
+ *      has not deleted the login.
+ *
+ * On an organization route the same person is refused too: the membership
+ * read leaves a deleted person out, so it gets the one 403, even when
+ * somebody enabled its membership again.
  *
  * It sets `req.auth` and `req.loginPerson` (`{ id, name, email, language }`);
  * `req.user` stays unset.
@@ -491,6 +501,10 @@ export async function authenticateLogin(
   }
   // A failed read throws here and goes through untouched: a server error.
   const result = await ensureLoginPerson(req.auth.clerk_user_id, req.log);
+  // A deleted account is signed out for good, whatever its token still says.
+  if (!result.ok && result.refusal === "account_deleted") {
+    throw errors.unauthenticated("The account of this login was deleted");
+  }
   if (!result.ok) {
     // Only an unavailable provider tells a wait: until then it is not asked
     // again, for this login or (after its 429) for any.

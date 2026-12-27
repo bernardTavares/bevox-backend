@@ -16,6 +16,7 @@ import { listMemberships } from "@/modules/team/repository.js";
 import { errors } from "@/shared/errors.js";
 import { containsPattern } from "@/shared/like.js";
 
+import { OWNER_ACCOUNT_DELETED_REASON, type OrganizationStatusChangedBy } from "./policy.js";
 import type { OrganizationPatch, SettingsPatch } from "./schemas.js";
 
 const ORG_CACHE_NAMESPACE = "org";
@@ -41,7 +42,7 @@ export interface OrganizationRow {
   status: string;
   partner_id: string | null;
   external_id: string | null;
-  status_changed_by: "staff" | "partner" | null;
+  status_changed_by: OrganizationStatusChangedBy | null;
   status_changed_at: Date | null;
   status_reason: string | null;
 }
@@ -434,6 +435,65 @@ export async function updateOrganizationStatus(
      RETURNING ${ORG_SELECT}`,
   );
   return toOrganizationRow(res.rows[0]);
+}
+
+/**
+ * Locks the rows of these organizations until the caller's transaction ends,
+ * in the order of their ids, so that their status and their partner stay as
+ * they are read after it. The lock is the one an update of the row takes
+ * (`FOR NO KEY UPDATE`): another change of the organization waits, and a row
+ * that points at the organization (a message, an audit event, a membership)
+ * is still written. An id given twice is locked once; none asks nothing.
+ */
+export async function lockOrganizationRows(
+  db: OrganizationDbOrTx,
+  ids: readonly string[],
+): Promise<void> {
+  const unique = [...new Set(ids)].sort();
+  if (unique.length === 0) return;
+  await db.execute(
+    sql`SELECT id FROM organizations
+         WHERE id IN (${sql.join(
+           unique.map((id) => sql`${id}`),
+           sql`, `,
+         )})
+         ORDER BY id
+           FOR NO KEY UPDATE`,
+  );
+}
+
+/**
+ * Disables an organization whose only active owner's account was deleted,
+ * and records who is behind it, when, and the fixed reason. The statement
+ * repeats the rule (`disabledWhenLastOwnerLeaves`): only an organization
+ * with no partner that is `active` or `suspended` is written, whatever the
+ * caller decided. Returns the status it had, or null when nothing changed.
+ * Uncached; the caller invalidates after its commit.
+ */
+export async function disableOrganizationWithoutOwner(
+  db: OrganizationDbOrTx,
+  input: { id: string; changedBy: Extract<OrganizationStatusChangedBy, "user" | "system"> },
+): Promise<{ previous_status: string } | null> {
+  const res = await db.execute(
+    sql`WITH current AS (
+          SELECT id, status FROM organizations
+           WHERE id = ${input.id}
+             AND partner_id IS NULL
+             AND status IN ('active','suspended')
+             FOR NO KEY UPDATE
+        )
+        UPDATE organizations o
+           SET status = 'disabled',
+               status_changed_by = ${input.changedBy},
+               status_changed_at = now(),
+               status_reason = ${OWNER_ACCOUNT_DELETED_REASON},
+               updated_at = now()
+          FROM current c
+         WHERE o.id = c.id
+     RETURNING c.status AS previous_status`,
+  );
+  const row = res.rows[0] as { previous_status: unknown } | undefined;
+  return row ? { previous_status: String(row.previous_status) } : null;
 }
 
 const ORG_COLUMNS: Record<keyof OrganizationPatch, string> = {

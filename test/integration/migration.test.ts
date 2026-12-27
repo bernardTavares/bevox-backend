@@ -439,9 +439,11 @@ describe("0028 organizations, partner limit and partner history", () => {
     ]);
   });
 
-  it("status_changed_by is staff, partner or null", async () => {
+  it("status_changed_by is staff, partner, user, system or null", async () => {
     const org = await newOrganization();
-    for (const author of ["staff", "partner", null]) {
+    // 0044: `user` and `system` are an organization disabled because its only
+    // owner's account was deleted.
+    for (const author of ["staff", "partner", "user", "system", null]) {
       await pool.query(
         `UPDATE organizations
             SET status_changed_by = $2, status_changed_at = now(), status_reason = 'test'
@@ -449,9 +451,15 @@ describe("0028 organizations, partner limit and partner history", () => {
         [org, author],
       );
     }
-    await expect(
-      pool.query(`UPDATE organizations SET status_changed_by = 'system' WHERE id = $1`, [org]),
-    ).rejects.toMatchObject({ code: CHECK_VIOLATION });
+    for (const author of ["robot", "cli", "partner_person", ""]) {
+      await expect(
+        pool.query(`UPDATE organizations SET status_changed_by = $2 WHERE id = $1`, [org, author]),
+        author,
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "organizations_status_changed_by_check",
+      });
+    }
   });
 
   it("the unique index on partner and external id is partial: both not null", async () => {
@@ -5982,6 +5990,10 @@ describe("0036 team: people, access profiles and memberships", () => {
       clerk_user_id: nullable("text"),
       // 0043: the language the person chose, null until they choose.
       language: nullable("text"),
+      // 0044: a deleted account, who asked, and the provider's confirmation.
+      deleted_at: nullable(TIMESTAMP),
+      deletion_origin: nullable("text"),
+      provider_deleted_at: nullable(TIMESTAMP),
       created_at: required(TIMESTAMP, "now()"),
       updated_at: required(TIMESTAMP, "now()"),
     });
@@ -5989,7 +6001,8 @@ describe("0036 team: people, access profiles and memberships", () => {
   });
 
   it("a person needs a name of 1 to 200 characters", async () => {
-    expect(await checksOf("people")).toEqual(["people_name_check"]);
+    // 0044 added the check of who asked for a deletion.
+    expect(await checksOf("people")).toEqual(["people_deletion_origin_check", "people_name_check"]);
     await expect(newPerson({ name: null })).rejects.toMatchObject({ code: NOT_NULL_VIOLATION });
     for (const name of ["", "n".repeat(201)]) {
       await expect(newPerson({ name }), `${name.length} characters`).rejects.toMatchObject({
@@ -6037,8 +6050,10 @@ describe("0036 team: people, access profiles and memberships", () => {
     const login = await indexDef("people_clerk_user_id_uniq");
     expect(login.indisunique).toBe(true);
     expect(login.indexdef).toMatch(/\(clerk_user_id\) WHERE \(clerk_user_id IS NOT NULL\)/);
+    // 0044 added the index of the deleted accounts.
     expect(await indexNamesOf("people")).toEqual([
       "people_clerk_user_id_uniq",
+      "people_deleted_idx",
       "people_email_uniq",
       "people_pkey",
     ]);
@@ -6965,7 +6980,8 @@ describe("0038 and 0039 drop users and professionals.user_id, and require a part
 
       // Nothing of the team changed; the professional keeps its membership.
       // 0041 only adds memberships.revision, at 1; 0043 only adds
-      // people.language, null.
+      // people.language, null; 0044 only adds the three columns of a deleted
+      // account, null.
       const membershipsAfter = (
         await dropPool.query<Record<string, unknown>>(`SELECT * FROM memberships ORDER BY id`)
       ).rows;
@@ -6976,8 +6992,22 @@ describe("0038 and 0039 drop users and professionals.user_id, and require a part
         await dropPool.query<Record<string, unknown>>(`SELECT * FROM people ORDER BY id`)
       ).rows;
       expect(peopleAfter.map((p) => p["language"])).toEqual(teamBefore.people.map(() => null));
+      for (const column of ["deleted_at", "deletion_origin", "provider_deleted_at"]) {
+        expect(
+          peopleAfter.map((p) => p[column]),
+          column,
+        ).toEqual(teamBefore.people.map(() => null));
+      }
       expect({
-        people: peopleAfter.map(({ language: _language, ...rest }) => rest),
+        people: peopleAfter.map(
+          ({
+            language: _language,
+            deleted_at: _deletedAt,
+            deletion_origin: _deletionOrigin,
+            provider_deleted_at: _providerDeletedAt,
+            ...rest
+          }) => rest,
+        ),
         memberships: membershipsAfter.map(({ revision: _revision, ...rest }) => rest),
         links: (await dropPool.query(`SELECT id, membership_id FROM partner_people ORDER BY id`))
           .rows,
@@ -7290,7 +7320,19 @@ describe("0043 gives a person the language they choose", () => {
         await languagePool.query<Record<string, unknown>>(`SELECT * FROM people ORDER BY id`)
       ).rows;
       expect(peopleAfter.map((p) => p["language"])).toEqual([null, null]);
-      expect(peopleAfter.map(({ language: _language, ...rest }) => rest)).toEqual(peopleBefore);
+      // The migrator goes on to the latest migration: 0044's columns are
+      // there too, and are its own test's.
+      expect(
+        peopleAfter.map(
+          ({
+            language: _language,
+            deleted_at: _deletedAt,
+            deletion_origin: _deletionOrigin,
+            provider_deleted_at: _providerDeletedAt,
+            ...rest
+          }) => rest,
+        ),
+      ).toEqual(peopleBefore);
 
       // A language tag is stored as given, and null clears it.
       await languagePool.query(`UPDATE people SET language = 'pt-BR' WHERE id = $1`, [ids.ana]);
@@ -7308,6 +7350,194 @@ describe("0043 gives a person the language they choose", () => {
     } finally {
       rmSync(before, { recursive: true, force: true });
       await languagePool.end();
+    }
+  });
+});
+
+describe("0044 a deleted account, and an organization disabled for its owner's", () => {
+  const DELETION_TAG = "0044_account_deletion";
+  const DELETION_DB = "bevox_account_deletion_test";
+  const CHECK_VIOLATION = "23514";
+
+  it("adds the three columns of a deleted account to people, null and with no default", async () => {
+    const { rows } = await pool.query(
+      `SELECT column_name, data_type, is_nullable, column_default
+         FROM information_schema.columns
+        WHERE table_name = 'people'
+          AND column_name IN ('deleted_at', 'deletion_origin', 'provider_deleted_at')
+        ORDER BY column_name`,
+    );
+    expect(rows).toEqual([
+      {
+        column_name: "deleted_at",
+        data_type: "timestamp with time zone",
+        is_nullable: "YES",
+        column_default: null,
+      },
+      {
+        column_name: "deletion_origin",
+        data_type: "text",
+        is_nullable: "YES",
+        column_default: null,
+      },
+      {
+        column_name: "provider_deleted_at",
+        data_type: "timestamp with time zone",
+        is_nullable: "YES",
+        column_default: null,
+      },
+    ]);
+  });
+
+  it("who asked for a deletion is self, provider, operator or null", async () => {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO people (id, name) VALUES (uuid_generate_v7(), 'Origin Example') RETURNING id`,
+    );
+    const person = rows[0]!.id;
+    for (const origin of ["self", "provider", "operator", null]) {
+      await pool.query(`UPDATE people SET deletion_origin = $2 WHERE id = $1`, [person, origin]);
+    }
+    for (const origin of ["user", "system", "staff", ""]) {
+      await expect(
+        pool.query(`UPDATE people SET deletion_origin = $2 WHERE id = $1`, [person, origin]),
+        origin,
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "people_deletion_origin_check",
+      });
+    }
+    await pool.query(`DELETE FROM people WHERE id = $1`, [person]);
+  });
+
+  it("the index of the deleted accounts is partial: only rows with deleted_at", async () => {
+    const { rows } = await pool.query<{ indexdef: string; indisunique: boolean }>(
+      `SELECT i.indexdef, x.indisunique
+         FROM pg_indexes i
+         JOIN pg_class c ON c.relname = i.indexname
+         JOIN pg_index x ON x.indexrelid = c.oid
+        WHERE i.indexname = 'people_deleted_idx'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.indisunique).toBe(false);
+    expect(rows[0]!.indexdef).toMatch(/\(deleted_at\) WHERE \(deleted_at IS NOT NULL\)/);
+  });
+
+  it("keeps every person and every organization as it was, and opens the two new authors", async () => {
+    await pool.query(`CREATE DATABASE ${DELETION_DB}`);
+    const deletionPool = new pg.Pool({ connectionString: databaseUrl(DELETION_DB), max: 2 });
+    const before = migrationsBefore(DELETION_TAG);
+    try {
+      await migrate(drizzle(deletionPool), { migrationsFolder: before });
+      const ids = (
+        await deletionPool.query<Record<"ana" | "bruno" | "open" | "suspended", string>>(
+          `SELECT uuid_generate_v7() AS ana, uuid_generate_v7() AS bruno,
+                  uuid_generate_v7() AS open, uuid_generate_v7() AS suspended`,
+        )
+      ).rows[0]!;
+      await deletionPool.query(
+        `INSERT INTO people (id, name, email, clerk_user_id, language)
+         VALUES ($1, 'Ana Example', 'ana.deletion@example.com', 'user_test_deletion', 'pt-BR'),
+                ($2, 'Bruno Example', NULL, NULL, NULL)`,
+        [ids.ana, ids.bruno],
+      );
+      await deletionPool.query(
+        `INSERT INTO organizations
+           (id, name, business_name, niche, timezone, currency, locale, status,
+            status_changed_by, status_changed_at, status_reason)
+         VALUES ($1, 'Open Example', 'Open Example', 'clinic', 'America/Sao_Paulo', 'BRL',
+                 'pt-BR', 'active', NULL, NULL, NULL),
+                ($2, 'Suspended Example', 'Suspended Example', 'clinic', 'America/Sao_Paulo',
+                 'BRL', 'pt-BR', 'suspended', 'partner', now(), 'test')`,
+        [ids.open, ids.suspended],
+      );
+      // Before 0044 the two new authors are refused.
+      for (const author of ["user", "system"]) {
+        await expect(
+          deletionPool.query(`UPDATE organizations SET status_changed_by = $2 WHERE id = $1`, [
+            ids.open,
+            author,
+          ]),
+          author,
+        ).rejects.toMatchObject({ code: CHECK_VIOLATION });
+      }
+      const peopleBefore = (
+        await deletionPool.query<Record<string, unknown>>(`SELECT * FROM people ORDER BY id`)
+      ).rows;
+      expect(peopleBefore.every((p) => !("deleted_at" in p))).toBe(true);
+      const organizationsBefore = (
+        await deletionPool.query(`SELECT * FROM organizations ORDER BY id`)
+      ).rows;
+
+      // 0044 through the migrator.
+      await migrate(drizzle(deletionPool), { migrationsFolder: "./db/migrations" });
+
+      const peopleAfter = (
+        await deletionPool.query<Record<string, unknown>>(`SELECT * FROM people ORDER BY id`)
+      ).rows;
+      for (const person of peopleAfter) {
+        expect(person).toMatchObject({
+          deleted_at: null,
+          deletion_origin: null,
+          provider_deleted_at: null,
+        });
+      }
+      expect(
+        peopleAfter.map(
+          ({
+            deleted_at: _deletedAt,
+            deletion_origin: _deletionOrigin,
+            provider_deleted_at: _providerDeletedAt,
+            ...rest
+          }) => rest,
+        ),
+      ).toEqual(peopleBefore);
+      expect((await deletionPool.query(`SELECT * FROM organizations ORDER BY id`)).rows).toEqual(
+        organizationsBefore,
+      );
+
+      // After it: the two new authors are stored, the old ones still are,
+      // and anything else is still refused.
+      for (const author of ["user", "system", "staff", "partner", null]) {
+        await deletionPool.query(`UPDATE organizations SET status_changed_by = $2 WHERE id = $1`, [
+          ids.open,
+          author,
+        ]);
+      }
+      await expect(
+        deletionPool.query(`UPDATE organizations SET status_changed_by = 'robot' WHERE id = $1`, [
+          ids.open,
+        ]),
+      ).rejects.toMatchObject({
+        code: CHECK_VIOLATION,
+        constraint: "organizations_status_changed_by_check",
+      });
+      // A deleted account, as the application stores it.
+      await deletionPool.query(
+        `UPDATE people
+            SET name = 'account_deleted', email = NULL, language = NULL, deleted_at = now(),
+                deletion_origin = 'self'
+          WHERE id = $1`,
+        [ids.ana],
+      );
+      const { rows: deleted } = await deletionPool.query(
+        `SELECT name, email, clerk_user_id, deletion_origin, provider_deleted_at,
+                deleted_at IS NOT NULL AS marked
+           FROM people WHERE id = $1`,
+        [ids.ana],
+      );
+      expect(deleted).toEqual([
+        {
+          name: "account_deleted",
+          email: null,
+          clerk_user_id: "user_test_deletion",
+          deletion_origin: "self",
+          provider_deleted_at: null,
+          marked: true,
+        },
+      ]);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await deletionPool.end();
     }
   });
 });

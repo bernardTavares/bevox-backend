@@ -14,10 +14,16 @@
  *  - a partner's person's stored access is read in one statement, scoped by
  *    the person, its partner and its organization, and a stored access that
  *    cannot be read is a server error;
- *  - the identity provider updates a person and creates nothing; a deleted
- *    login disables memberships and deletes nothing;
+ *  - the identity provider updates a person and creates nothing, and never
+ *    a person whose account was deleted;
  *  - an embed grant finds or creates a person by e-mail and a membership,
- *    leaving one already there as it is.
+ *    leaving one already there as it is; the person found is held, so that a
+ *    deletion running at the same time is waited for and seen;
+ *  - a deleted account: its memberships are never a login's, the read of a
+ *    login's person gives it in a shape of its own (its id and where its
+ *    deletion stands), and the three statements of a deletion (the lock, the
+ *    erasure, the provider's confirmation) carry no name, e-mail or phone
+ *    out.
  */
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
@@ -25,8 +31,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PLATFORM_PROFILE_IDS } from "@/modules/team/platform-profiles.js";
 import {
-  disablePersonByClerkUser,
+  ACCOUNT_DELETED_PERSON_NAME,
+  confirmProviderDeletion,
+  erasePerson,
   findLocalUser,
+  findLoginPersonByClerkUser,
   findMembershipByClerkUser,
   findMembershipById,
   findMembershipWithProfileByClerkUser,
@@ -34,7 +43,10 @@ import {
   findOrCreatePersonByEmail,
   findPartnerPersonAccess,
   findPersonByClerkUser,
+  isDeletedLoginPerson,
   listMemberships,
+  lockLoginPerson,
+  lockPersonForDeletion,
   readStoredAccess,
   type TeamDbOrTx,
   updatePersonFromClerk,
@@ -99,6 +111,11 @@ describe("findMembershipByClerkUser", () => {
   it("is null when the login has no membership there", async () => {
     expect(await findMembershipByClerkUser(ORG, CLERK, handle)).toBeNull();
   });
+
+  it("never reads the membership of a person whose account was deleted", async () => {
+    await findMembershipByClerkUser(ORG, CLERK, handle);
+    expect(sent().sql).toMatch(/AND m.organization_id = \$2 AND p.deleted_at IS NULL LIMIT 1$/);
+  });
 });
 
 describe("findMembershipWithProfileByClerkUser", () => {
@@ -120,6 +137,11 @@ describe("findMembershipWithProfileByClerkUser", () => {
     expect(sql).toMatch(/WHERE p.clerk_user_id = \$1 AND m.organization_id = \$2/);
     expect(params).toEqual([CLERK, ORG]);
     expect(row).toEqual(membershipRow(stored));
+  });
+
+  it("never reads the membership of a person whose account was deleted", async () => {
+    await findMembershipWithProfileByClerkUser(ORG, CLERK, handle);
+    expect(sent().sql).toMatch(/AND m.organization_id = \$2 AND p.deleted_at IS NULL LIMIT 1$/);
   });
 
   it("gives back a stored access that cannot be read as it is, without an error", async () => {
@@ -356,37 +378,190 @@ describe("updatePersonFromClerk", () => {
   });
 });
 
-describe("disablePersonByClerkUser", () => {
-  it("disables every active membership, by system, and clears the login; deletes nothing", async () => {
-    execute
-      .mockResolvedValueOnce({ rows: [{ id: PERSON }] })
-      .mockResolvedValueOnce({ rows: [{ id: MEMBERSHIP_ID }, { id: PERSON }] })
-      .mockResolvedValueOnce({ rows: [] });
-
-    const result = await disablePersonByClerkUser(CLERK, db as never);
-
-    expect(result).toEqual({ person: true, disabled: 2 });
-    expect(execute).toHaveBeenCalledTimes(3);
-    expect(sent(0).sql).toMatch(/SELECT id FROM people WHERE clerk_user_id = \$1 FOR UPDATE/);
-    const disable = sent(1);
-    expect(disable.sql).toMatch(/^UPDATE memberships SET status = 'disabled'/);
-    expect(disable.sql).toContain("status_changed_by_type = 'system'");
-    expect(disable.sql).toContain("status_changed_by_id = NULL");
-    // A status change is a write: the revision goes up.
-    expect(disable.sql).toContain("revision = revision + 1");
-    // Only an active membership: an invitation not accepted yet is left alone.
-    expect(disable.sql).toMatch(/WHERE person_id = \$1 AND status = 'active'/);
-    expect(disable.params).toEqual([PERSON]);
-    expect(sent(2).sql).toMatch(/^UPDATE people SET clerk_user_id = NULL/);
-    for (let call = 0; call < 3; call++) expect(sent(call).sql).not.toMatch(/DELETE/);
+describe("updatePersonFromClerk, a deleted account", () => {
+  it("writes nothing to it, and says so", async () => {
+    execute.mockResolvedValue({ rows: [{ email_taken: null, account_deleted: true }] });
+    expect(
+      await updatePersonFromClerk(
+        { clerkUserId: CLERK, name: "New Name", email: "a@example.com" },
+        handle,
+      ),
+    ).toBe("account_deleted");
+    expect(execute).toHaveBeenCalledTimes(1);
   });
 
-  it("does nothing more when no person has the login", async () => {
-    expect(await disablePersonByClerkUser(CLERK, db as never)).toEqual({
-      person: false,
-      disabled: 0,
+  it("the update itself leaves a deleted row out, so one deleted meanwhile is not written", async () => {
+    await updatePersonFromClerk({ clerkUserId: CLERK, name: "N", email: null }, handle);
+    const { sql } = sent();
+    // On the row as it is when the update reaches it, not as it was read.
+    expect(sql).toMatch(/FROM target t WHERE p.id = t.id AND p.deleted_at IS NULL RETURNING/);
+    // A login with a person that was not updated is a deleted account.
+    expect(sql).toMatch(/FROM target t WHERE NOT EXISTS \(SELECT 1 FROM updated\)/);
+  });
+});
+
+describe("findLoginPersonByClerkUser and lockLoginPerson", () => {
+  const stored = { id: PERSON, name: "Test Person", email: "person@example.com", language: "en" };
+
+  it("the person of a login, as it always was when its account is not deleted", async () => {
+    execute.mockResolvedValue({
+      rows: [{ ...stored, deleted_at: null, provider_deleted_at: null }],
     });
+
+    expect(await findLoginPersonByClerkUser(CLERK, handle)).toEqual(stored);
+
+    const { sql, params } = sent();
+    expect(sql).toMatch(
+      /^SELECT id, name, email, language, deleted_at, provider_deleted_at FROM people WHERE clerk_user_id = \$1 LIMIT 1$/,
+    );
+    expect(params).toEqual([CLERK]);
+  });
+
+  it.each([
+    ["its login still to be deleted", { deleted_at: NOW, provider_deleted_at: null }, "pending"],
+    ["its login gone", { deleted_at: NOW, provider_deleted_at: NOW }, "deleted"],
+  ] as const)(
+    "a deleted account, %s: its id and where the deletion stands, nothing of what it was",
+    async (_name, columns, deletion) => {
+      execute.mockResolvedValue({
+        rows: [{ ...stored, name: ACCOUNT_DELETED_PERSON_NAME, email: null, ...columns }],
+      });
+      const found = await findLoginPersonByClerkUser(CLERK, handle);
+      expect(found).toEqual({ id: PERSON, deletion });
+      expect(found !== null && isDeletedLoginPerson(found)).toBe(true);
+    },
+  );
+
+  it("a person that is not deleted is never taken for a deleted one", async () => {
+    execute.mockResolvedValue({
+      rows: [{ ...stored, deleted_at: null, provider_deleted_at: null }],
+    });
+    const found = await findLoginPersonByClerkUser(CLERK, handle);
+    expect(found !== null && isDeletedLoginPerson(found)).toBe(false);
+  });
+
+  it("a row that does not say whether it is deleted is not read as a person", async () => {
+    execute.mockResolvedValue({ rows: [stored] });
+    await expect(findLoginPersonByClerkUser(CLERK, handle)).rejects.toMatchObject({
+      code: "INTERNAL",
+    });
+  });
+
+  it("the lock reads the same, by the person's id, for update", async () => {
+    execute.mockResolvedValue({
+      rows: [{ ...stored, deleted_at: NOW, provider_deleted_at: null }],
+    });
+    expect(await lockLoginPerson(handle, PERSON)).toEqual({ id: PERSON, deletion: "pending" });
+    const { sql, params } = sent();
+    expect(sql).toMatch(/FROM people WHERE id = \$1 FOR UPDATE$/);
+    expect(params).toEqual([PERSON]);
+
+    execute.mockResolvedValue({
+      rows: [{ ...stored, deleted_at: null, provider_deleted_at: null }],
+    });
+    expect(await lockLoginPerson(handle, PERSON)).toEqual(stored);
+  });
+});
+
+describe("lockPersonForDeletion", () => {
+  const row = { id: PERSON, has_login: true, deleted_at: null, provider_deleted_at: null };
+
+  it.each([
+    ["its id", { personId: PERSON }, /WHERE id = \$1 FOR UPDATE$/, PERSON],
+    ["its login", { clerkUserId: CLERK }, /WHERE clerk_user_id = \$1 FOR UPDATE$/, CLERK],
+  ] as const)("locks the person's row by %s", async (_name, target, where, param) => {
+    execute.mockResolvedValue({ rows: [row] });
+
+    expect(await lockPersonForDeletion(handle, target)).toEqual({
+      id: PERSON,
+      has_login: true,
+      deletion: null,
+    });
+
     expect(execute).toHaveBeenCalledTimes(1);
+    const { sql, params } = sent();
+    // Neither the name, the e-mail nor the phone leaves the database.
+    expect(sql).toMatch(
+      /^SELECT id, \(clerk_user_id IS NOT NULL\) AS has_login, deleted_at, provider_deleted_at FROM people/,
+    );
+    expect(sql).toMatch(where);
+    expect(params).toEqual([param]);
+  });
+
+  it("says where a deletion already made stands", async () => {
+    execute.mockResolvedValue({ rows: [{ ...row, deleted_at: NOW }] });
+    expect(await lockPersonForDeletion(handle, { personId: PERSON })).toMatchObject({
+      deletion: "pending",
+    });
+    execute.mockResolvedValue({ rows: [{ ...row, deleted_at: NOW, provider_deleted_at: NOW }] });
+    expect(await lockPersonForDeletion(handle, { personId: PERSON })).toMatchObject({
+      deletion: "deleted",
+    });
+  });
+
+  it("is null for no person, and an id that is not a UUID asks nothing", async () => {
+    expect(await lockPersonForDeletion(handle, { clerkUserId: CLERK })).toBeNull();
+    execute.mockClear();
+    expect(await lockPersonForDeletion(handle, { personId: "not-a-uuid" })).toBeNull();
+    expect(execute).not.toHaveBeenCalled();
+  });
+});
+
+describe("erasePerson", () => {
+  it.each([false, true])(
+    "erases the name, e-mail, phone and language and marks the deletion (confirmed: %s)",
+    async (providerConfirmed) => {
+      execute.mockResolvedValue({ rows: [{ id: PERSON }] });
+
+      expect(
+        await erasePerson(handle, { personId: PERSON, origin: "self", providerConfirmed }),
+      ).toBe(true);
+
+      expect(execute).toHaveBeenCalledTimes(1);
+      const { sql, params } = sent();
+      expect(sql).toMatch(
+        /^UPDATE people SET name = \$1, email = NULL, phone = NULL, language = NULL,/,
+      );
+      expect(sql).toContain("deleted_at = now()");
+      expect(sql).toMatch(
+        /provider_deleted_at = CASE WHEN \$\d+::boolean THEN now\(\) ELSE NULL END/,
+      );
+      // The login's id is not touched: it keeps the login from being linked
+      // or made a person again.
+      expect(sql).not.toContain("clerk_user_id");
+      // Only once: a person already deleted is left as it is.
+      expect(sql).toMatch(/WHERE id = \$\d+ AND deleted_at IS NULL RETURNING id$/);
+      expect(sql).not.toMatch(/DELETE/);
+      expect(params).toEqual([ACCOUNT_DELETED_PERSON_NAME, "self", providerConfirmed, PERSON]);
+    },
+  );
+
+  it("the reserved name is a value a person's name may hold", () => {
+    expect(ACCOUNT_DELETED_PERSON_NAME).toBe("account_deleted");
+    expect(ACCOUNT_DELETED_PERSON_NAME.length).toBeGreaterThanOrEqual(1);
+    expect(ACCOUNT_DELETED_PERSON_NAME.length).toBeLessThanOrEqual(200);
+  });
+
+  it("says when nothing was erased", async () => {
+    expect(
+      await erasePerson(handle, { personId: PERSON, origin: "operator", providerConfirmed: false }),
+    ).toBe(false);
+  });
+});
+
+describe("confirmProviderDeletion", () => {
+  it("records it once, only on a deleted account that has no confirmation yet", async () => {
+    execute.mockResolvedValue({ rows: [{ id: PERSON }] });
+    expect(await confirmProviderDeletion(handle, PERSON)).toBe(true);
+    const { sql, params } = sent();
+    expect(sql).toMatch(
+      /^UPDATE people SET provider_deleted_at = now\(\), updated_at = now\(\) WHERE id = \$1 AND deleted_at IS NOT NULL AND provider_deleted_at IS NULL RETURNING id$/,
+    );
+    expect(params).toEqual([PERSON]);
+  });
+
+  it("says when there was nothing to record", async () => {
+    expect(await confirmProviderDeletion(handle, PERSON)).toBe(false);
   });
 });
 
@@ -433,6 +608,51 @@ describe("findOrCreatePersonByEmail", () => {
     const { sql, params } = sent(1);
     expect(sql).toMatch(/SELECT id FROM people WHERE lower\(email\) = lower\(\$1\)/);
     expect(params).toEqual(["Person@Example.com"]);
+  });
+
+  it("holds the person found until the commit, so a deletion at the same time is waited for", async () => {
+    execute
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ id: "01890a5d-ac96-774b-bcce-b302099f30ff" }] });
+    await findOrCreatePersonByEmail(handle, {
+      id: PERSON,
+      name: "Test Person",
+      email: "person@example.com",
+      createdAt: NOW,
+    });
+    expect(sent(1).sql).toMatch(/WHERE lower\(email\) = lower\(\$1\) LIMIT 1 FOR KEY SHARE$/);
+  });
+
+  it("the person of the e-mail was deleted meanwhile: the e-mail is free, and a new person takes it", async () => {
+    execute
+      // The e-mail is taken: nothing inserted.
+      .mockResolvedValueOnce({ rows: [] })
+      // Its person lost the e-mail before it could be held.
+      .mockResolvedValueOnce({ rows: [] })
+      // The second insert takes it.
+      .mockResolvedValueOnce({ rows: [{ id: PERSON }] });
+    const id = await findOrCreatePersonByEmail(handle, {
+      id: PERSON,
+      name: "Test Person",
+      email: "person@example.com",
+      createdAt: NOW,
+    });
+    expect(id).toBe(PERSON);
+    expect(execute).toHaveBeenCalledTimes(3);
+    expect(sent(2).sql).toMatch(/^INSERT INTO people/);
+  });
+
+  it("gives up as a server fault when the person can be neither made nor found", async () => {
+    await expect(
+      findOrCreatePersonByEmail(handle, {
+        id: PERSON,
+        name: "Test Person",
+        email: "person@example.com",
+        createdAt: NOW,
+      }),
+    ).rejects.toMatchObject({ code: "INTERNAL" });
+    // Three tries, each an insert and a read.
+    expect(execute).toHaveBeenCalledTimes(6);
   });
 });
 
@@ -495,8 +715,9 @@ describe("updatePersonLanguage", () => {
       expect(await updatePersonLanguage(PERSON, language, handle)).toEqual(row);
 
       const { sql, params } = sent();
+      // Never on a deleted account: its language was erased with the rest.
       expect(sql).toMatch(
-        /^UPDATE people SET language = \$1, updated_at = now\(\) WHERE id = \$2 RETURNING id, name, email, language$/,
+        /^UPDATE people SET language = \$1, updated_at = now\(\) WHERE id = \$2 AND deleted_at IS NULL RETURNING id, name, email, language$/,
       );
       expect(params).toEqual([language, PERSON]);
     },

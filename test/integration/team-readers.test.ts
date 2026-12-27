@@ -11,8 +11,9 @@
  *    another organization's, none) and for a partner's person (its
  *    membership crossed with its token);
  *  - the identity provider's webhook: an update changes the person and
- *    creates nothing; a deletion disables the memberships and deletes
- *    nothing;
+ *    creates nothing; a deletion is the person's account deleted: its
+ *    memberships end, what identifies the person is erased, and the rows
+ *    and the authorship stay;
  *  - an embed grant links its person to a membership: a new person, an
  *    existing person by e-mail, an active membership already there left as
  *    it is, a disabled one refused with 404;
@@ -569,7 +570,7 @@ describe("the identity provider's webhook", () => {
     expect(rows).toEqual([{ name: "Renamed", email: "mine@example.com" }]);
   });
 
-  it("user.deleted disables every membership, clears the login, and keeps the rows and the authorship", async () => {
+  it("user.deleted ends every membership, erases the person, and keeps the rows and the authorship", async () => {
     const a = await seedMember(pool, { organizationId: orgA, role: "operator" });
     const b = await seedMember(pool, { organizationId: orgB, role: "admin" });
     const created = await call(
@@ -601,10 +602,51 @@ describe("the identity provider's webhook", () => {
         status_changed_by_id: null,
       },
     ]);
-    const { rows: people } = await pool.query(`SELECT clerk_user_id FROM people WHERE id = $1`, [
-      a.personId,
+    // The account is deleted, with the provider as its origin and already
+    // confirmed. The login's id stays on the row: it keeps the login from
+    // being linked or made a person again.
+    const { rows: people } = await pool.query(
+      `SELECT name, email, phone, language, clerk_user_id, deletion_origin,
+              deleted_at IS NOT NULL AS deleted, provider_deleted_at IS NOT NULL AS confirmed
+         FROM people WHERE id = $1`,
+      [a.personId],
+    );
+    expect(people).toEqual([
+      {
+        name: "account_deleted",
+        email: null,
+        phone: null,
+        language: null,
+        clerk_user_id: TEST_LOGIN_CLERK_USER,
+        deletion_origin: "provider",
+        deleted: true,
+        confirmed: true,
+      },
     ]);
-    expect(people).toEqual([{ clerk_user_id: null }]);
+    // Neither organization lost an owner to it: both are as they were.
+    const { rows: organizations } = await pool.query(
+      `SELECT status FROM organizations WHERE id = ANY($1::uuid[])`,
+      [[orgA, orgB]],
+    );
+    expect(organizations).toEqual([{ status: "active" }, { status: "active" }]);
+    // Each membership that ended has its event, by the system.
+    const { rows: events } = await pool.query(
+      `SELECT organization_id, entity_id, actor_type, actor_id, after_json
+         FROM audit_events WHERE action = 'team.member_account_deleted'
+        ORDER BY created_at, id`,
+    );
+    expect(events).toEqual(
+      [
+        [orgA, a.membershipId],
+        [orgB, b.membershipId],
+      ].map(([organization_id, entity_id]) => ({
+        organization_id,
+        entity_id,
+        actor_type: "system",
+        actor_id: null,
+        after_json: { status: "disabled", origin: "provider" },
+      })),
+    );
     const { rows: items } = await pool.query(
       `SELECT created_by_type, created_by_id FROM faq_items WHERE organization_id = $1`,
       [orgA],

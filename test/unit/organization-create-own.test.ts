@@ -296,6 +296,21 @@ describe("createOrganizationForLogin", () => {
     });
     expect(m.findOrCreateMembership).not.toHaveBeenCalled();
   });
+
+  it.each(["pending", "deleted"] as const)(
+    "a person whose account was deleted meanwhile (%s) creates nothing: 401",
+    async (deletion) => {
+      // The guard let the request in, and the deletion committed before the
+      // person's row was locked here.
+      m.lockLoginPerson.mockResolvedValue({ id: PERSON.id, deletion });
+      const signupGate = vi.fn(async () => true);
+      await expect(
+        createOrganizationForLogin(PERSON.id, INPUT, { signupGate }),
+      ).rejects.toMatchObject({ code: "UNAUTHENTICATED", httpStatus: 401 });
+      expect(signupGate).not.toHaveBeenCalled();
+      nothingWritten();
+    },
+  );
 });
 
 describe("mayLoginCreateOrganization", () => {

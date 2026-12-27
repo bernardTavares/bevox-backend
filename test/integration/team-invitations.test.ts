@@ -29,11 +29,12 @@
  *    creation still succeeds, and a resend sends it;
  *  - the partner's repeated creation (same `external_id`) invites nobody;
  *  - the webhook links a login by its verified primary e-mail and accepts no
- *    invitation, drops a repeated delivery by `svix-id`; a deleted login
- *    disables the memberships that were active and leaves an invitation not
- *    accepted yet as it is; a re-created account links again, its disabled
- *    memberships stay disabled and its open invitation can still be
- *    accepted by coming in.
+ *    invitation, drops a repeated delivery by `svix-id`; a deleted login is
+ *    its person's account deleted: the memberships that were active end, an
+ *    invitation not accepted yet is cancelled, and what identifies the
+ *    person is erased; the same e-mail in a new account is a new person,
+ *    which links to nothing of the old one and comes in only by a new
+ *    invitation.
  *
  * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
  * ephemeral ports and drives the server through `app.inject`. The fake Clerk
@@ -939,7 +940,7 @@ describe("the webhook", () => {
     });
   });
 
-  it("a deleted and re-created account links again to the same person, its memberships disabled", async () => {
+  it("a deleted and re-created account is not the same person: nothing links, and the old membership stays disabled", async () => {
     const organizationId = await seedOrganization("Example Clinic");
     await invitations.invite(organizationId, CLI, {
       name: "Example Person",
@@ -954,10 +955,18 @@ describe("the webhook", () => {
     // The person comes in and is a member, before its account is deleted.
     expect((await asLogin("user_test_first_account", organizationId)).statusCode).toBe(200);
     await signedWebhook("msg_test_deleted", "user.deleted", { id: "user_test_first_account" });
+    // The membership ended, and the deleted person keeps its login's id: it
+    // is what keeps that login from being linked or made a person again.
     expect((await membershipsOf(organizationId))[0]).toMatchObject({
       status: "disabled",
-      clerk_user_id: null,
+      status_changed_by_type: "system",
+      clerk_user_id: "user_test_first_account",
     });
+    const { rows: erased } = await pool.query(
+      `SELECT name, email, deletion_origin FROM people WHERE clerk_user_id = $1`,
+      ["user_test_first_account"],
+    );
+    expect(erased).toEqual([{ name: "account_deleted", email: null, deletion_origin: "provider" }]);
 
     const res = await signedWebhook(
       "msg_test_recreated",
@@ -965,17 +974,24 @@ describe("the webhook", () => {
       clerkUser("user_test_second_account", "recreated.person@example.com"),
     );
     expect(res.statusCode, res.body).toBe(200);
+    // Nobody has that e-mail any more: the event links nothing and makes
+    // nobody, and the old membership is not the new account's.
     const [membership] = await membershipsOf(organizationId);
     expect(membership).toMatchObject({
       status: "disabled",
-      clerk_user_id: "user_test_second_account",
+      clerk_user_id: "user_test_first_account",
     });
-    const { rows } = await pool.query(`SELECT count(*)::int AS n FROM people`);
-    expect(rows).toEqual([{ n: 1 }]);
+    const { rows } = await pool.query(
+      `SELECT count(*)::int AS n,
+              count(*) FILTER (WHERE clerk_user_id = 'user_test_second_account')::int AS linked
+         FROM people`,
+    );
+    expect(rows).toEqual([{ n: 1, linked: 0 }]);
     expect((await asLogin("user_test_second_account", organizationId)).statusCode).toBe(403);
+    expect((await asLogin("user_test_first_account", organizationId)).statusCode).toBe(403);
   });
 
-  it("a login deleted before it accepted: the invitation stays open, and the re-created account accepts it by coming in", async () => {
+  it("a login deleted before it accepted: the invitation is cancelled, and the same e-mail comes in only by a new one", async () => {
     const organizationId = await seedOrganization("Example Clinic");
     const invited = await invitations.invite(organizationId, CLI, {
       name: "Example Person",
@@ -987,30 +1003,49 @@ describe("the webhook", () => {
       "user.created",
       clerkUser("user_test_pending_first", "pending.person@example.com"),
     );
+    recorded.length = 0;
     const deleted = await signedWebhook("msg_test_pending_deleted", "user.deleted", {
       id: "user_test_pending_first",
     });
     expect(deleted.statusCode, deleted.body).toBe(200);
-    // Never a member, so nothing to disable: a membership is only ever
-    // disabled after it was active, and enabling one never stands for an
-    // acceptance the person did not give.
-    expect((await membershipsOf(organizationId))[0]).toMatchObject({
-      status: "invited",
-      clerk_user_id: null,
-    });
-    expect((await invitationsOf(invited.membershipId)).map((r) => r.status)).toEqual(["sent"]);
+    // The person never came in: its invitation is cancelled, as a cancel of
+    // the team does it. The membership goes, the row stays as the record,
+    // and Clerk is told.
+    expect(await membershipsOf(organizationId)).toEqual([]);
+    expect((await invitationsOf(invited.membershipId)).map((r) => r.status)).toEqual(["revoked"]);
+    expect(revokes()).toHaveLength(1);
+    const actions = await auditActions(organizationId);
+    expect(actions.filter((a) => a === "team.invitation_cancelled")).toHaveLength(1);
+    // Deleting an account never accepts an invitation.
+    expect(actions.filter((a) => a === "team.invitation_accepted")).toEqual([]);
 
+    // The same e-mail in a new account has no invitation waiting for it.
+    clerkUsers.set(
+      "user_test_pending_second",
+      clerkUser("user_test_pending_second", "pending.person@example.com"),
+    );
     await signedWebhook(
       "msg_test_pending_second",
       "user.created",
       clerkUser("user_test_pending_second", "pending.person@example.com"),
     );
+    expect((await asLogin("user_test_pending_second", organizationId)).statusCode).toBe(403);
+    expect(await membershipsOf(organizationId)).toEqual([]);
+
+    // Whoever invited can invite the e-mail again: a new person, which the
+    // new account accepts by coming in.
+    await flushRedis();
+    const again = await invitations.invite(organizationId, CLI, {
+      name: "Example Person",
+      email: "pending.person@example.com",
+      profileKeyOrId: "admin",
+    });
+    expect(again.personId).not.toBe(invited.personId);
+    expect((await asLogin("user_test_pending_second", organizationId)).statusCode).toBe(200);
     expect((await membershipsOf(organizationId))[0]).toMatchObject({
-      status: "invited",
+      status: "active",
       clerk_user_id: "user_test_pending_second",
     });
-    expect((await asLogin("user_test_pending_second", organizationId)).statusCode).toBe(200);
-    expect((await membershipsOf(organizationId))[0]).toMatchObject({ status: "active" });
     expect(
       (await auditActions(organizationId)).filter((a) => a === "team.invitation_accepted"),
     ).toHaveLength(1);

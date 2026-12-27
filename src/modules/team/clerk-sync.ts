@@ -16,12 +16,22 @@
  *      here. A person is never created here: a person and a membership come
  *      from an invitation, not from the identity provider. Without a
  *      verified primary e-mail, nothing is linked.
- *  - `user.deleted`: every active membership of the person is disabled, by
- *    `system`, and the person loses its login (`disablePersonByClerkUser`).
- *    An invitation not accepted yet stays as it is. Nothing is deleted: what
- *    the person authored keeps pointing at its memberships. A re-created
- *    account with the same e-mail links again to the same person, and its
- *    memberships stay `disabled`.
+ *    An event about the login of a person whose account was deleted changes
+ *    nothing and links nothing: an event that arrives late must not give the
+ *    person its name and e-mail back.
+ *  - `user.deleted`: the person's account is deleted, by the one core of a
+ *    deletion (`deleteAccount`, `account-deletion.ts`), with the provider as
+ *    its origin and `system` as its author:
+ *    - the person had not asked here: the whole deletion. Its invitations
+ *      are cancelled, its memberships end, an organization it was the only
+ *      owner of is disabled (never a partner's), and its name, e-mail and
+ *      phone are erased. Nobody confirmed anything: the login is already
+ *      gone;
+ *    - the person's account was already deleted here: the provider's
+ *      confirmation is recorded when it was missing, and nothing else;
+ *    - no person has the login: nothing.
+ *    A failure goes through, so that the delivery is tried again. A new
+ *    account with the same e-mail is a new login and a new person.
  *  - any other event: nothing.
  *
  * A log line says what happened with the event type, the outcome and counts:
@@ -30,37 +40,42 @@
 
 import type { FastifyBaseLogger } from "fastify";
 
+import { type AccountDeletionResult, deleteAccount } from "@/modules/team/account-deletion.js";
 import { primaryEmailOf, readClerkUser } from "@/modules/team/clerk-client.js";
 import type { LinkResult } from "@/modules/team/invitations.repository.js";
 import { linkLoginByVerifiedEmail } from "@/modules/team/login-link.js";
-import {
-  disablePersonByClerkUser,
-  type PersonUpdateOutcome,
-  updatePersonFromClerk,
-} from "@/modules/team/repository.js";
+import { type PersonUpdateOutcome, updatePersonFromClerk } from "@/modules/team/repository.js";
 
 /** The longest name a person can have (`people_name_check`). */
 const NAME_MAX = 200;
 
 export interface ClerkSyncDeps {
   updatePerson: typeof updatePersonFromClerk;
-  disablePerson: (clerkUserId: string) => ReturnType<typeof disablePersonByClerkUser>;
+  /** The deletion of the account of this login's person, with the provider as its origin. */
+  deleteAccount: (clerkUserId: string) => Promise<AccountDeletionResult>;
   link: (clerkUserId: string, email: string, name: string | null) => Promise<LinkResult>;
 }
 
 const defaultDeps: ClerkSyncDeps = {
   updatePerson: (input) => updatePersonFromClerk(input),
-  disablePerson: (clerkUserId) => disablePersonByClerkUser(clerkUserId),
+  deleteAccount: (clerkUserId) => deleteAccount({ origin: "provider", clerkUserId }),
   link: (clerkUserId, email, name) => linkLoginByVerifiedEmail(clerkUserId, email, name),
 };
 
 /** What an event did. */
 export type ClerkSyncOutcome =
-  | PersonUpdateOutcome
+  | Exclude<PersonUpdateOutcome, "account_deleted">
   | "linked"
   | "not_linked"
   | "not_verified"
-  | "disabled"
+  /** `user.deleted`: the person's account was deleted by this event. */
+  | "account_deleted"
+  /** `user.deleted`: the account was deleted here before; the provider's confirmation was recorded. */
+  | "deletion_confirmed"
+  /** `user.deleted`: the account was deleted and confirmed before; nothing to do. */
+  | "already_deleted"
+  /** An event about the login of a deleted account: nothing was written. */
+  | "ignored_account_deleted"
   | "ignored_event"
   | "ignored_without_id";
 
@@ -97,21 +112,43 @@ export async function applyClerkUserEvent(
   }
 
   if (type === "user.deleted") {
-    const result = await deps.disablePerson(clerkUserId);
-    if (!result.person) {
+    const result = await deps.deleteAccount(clerkUserId);
+    if (result.outcome === "no_person") {
       log.info({ event_type: type }, "clerk-sync: no person has this login; ignored");
       return "no_person";
     }
+    if (result.outcome === "already_deleted") {
+      log.info(
+        { event_type: type, person_id: result.personId },
+        result.providerConfirmed
+          ? "clerk-sync: the deletion of the person's account was confirmed"
+          : "clerk-sync: the person's account was already deleted; ignored",
+      );
+      return result.providerConfirmed ? "deletion_confirmed" : "already_deleted";
+    }
     log.info(
-      { event_type: type, memberships_disabled: result.disabled },
-      "clerk-sync: the person's memberships were disabled",
+      {
+        event_type: type,
+        person_id: result.personId,
+        memberships_ended: result.membershipsEnded,
+        organizations_disabled: result.organizationsDisabled.length,
+        invitations_cancelled: result.invitationsCancelled,
+      },
+      "clerk-sync: the person's account was deleted",
     );
-    return "disabled";
+    return "account_deleted";
   }
 
   const email = clerkUserVerifiedEmail(data);
   const name = clerkUserName(data);
   const outcome = await deps.updatePerson({ clerkUserId, name, email });
+  if (outcome === "account_deleted") {
+    log.info(
+      { event_type: type },
+      "clerk-sync: the login's account was deleted; the event changed nothing",
+    );
+    return "ignored_account_deleted";
+  }
   if (outcome === "email_taken") {
     log.warn(
       { event_type: type },

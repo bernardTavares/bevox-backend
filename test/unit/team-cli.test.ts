@@ -14,13 +14,30 @@ import {
   TEAM_USAGE,
   type TeamCliDeps,
 } from "@/modules/team/cli.js";
+import type { AccountDeletionResult } from "@/modules/team/account-deletion.js";
 import { errors } from "@/shared/errors.js";
 
 const ORG = "01890a5d-ac96-774b-bcce-b302099a8057";
 const MEMBERSHIP = "01890a5d-ac96-774b-bcce-b302099a8058";
 const PROFILE = "01890a5d-ac96-774b-bcce-b302099a8059";
 const INVITATION = "01890a5d-ac96-774b-bcce-b302099a805a";
+const PERSON = "01890a5d-ac96-774b-bcce-b302099a805b";
 const EMAIL = "invitee@example.com";
+
+function deletion(over: Partial<AccountDeletionResult> = {}): AccountDeletionResult {
+  return {
+    outcome: "deleted",
+    personId: PERSON,
+    state: "pending",
+    origin: "operator",
+    membershipsEnded: 2,
+    organizationsDisabled: [ORG],
+    invitationsCancelled: 1,
+    invitationsKept: 0,
+    providerConfirmed: false,
+    ...over,
+  };
+}
 
 function ok(argv: string[]) {
   const parsed = parseTeamCommand(argv);
@@ -68,6 +85,7 @@ function fakeDeps(over: Partial<TeamCliDeps> = {}): TeamCliDeps {
         invitation_status: "sent",
       },
     ]),
+    deleteAccount: vi.fn(async () => ({ email: EMAIL, result: deletion() })),
     ...over,
   };
 }
@@ -160,6 +178,30 @@ describe("parseTeamCommand", () => {
     expect(text).not.toContain("not-an-address");
   });
 
+  it("delete-account: a person by its id or by its e-mail, exactly one of the two", () => {
+    expect(ok(["delete-account", "--person", PERSON])).toEqual({
+      kind: "delete-account",
+      target: { personId: PERSON },
+    });
+    expect(ok(["delete-account", "--email", ` ${EMAIL} `])).toEqual({
+      kind: "delete-account",
+      target: { email: EMAIL },
+    });
+    expect(usage(["delete-account"])).toContain("exactly one of --person and --email");
+    expect(usage(["delete-account", "--person", PERSON, "--email", EMAIL])).toContain(
+      "exactly one of --person and --email",
+    );
+    expect(usage(["delete-account", "--person", "not-a-uuid"])).toContain(
+      "--person must be a person UUID",
+    );
+    // The e-mail is never echoed back.
+    const bad = usage(["delete-account", "--email", "not-an-address"]);
+    expect(bad).toContain("--email must be an e-mail address");
+    expect(bad).not.toContain("not-an-address");
+    expect(usage(["delete-account", "--person", PERSON, "--org", ORG])).toContain("Usage:");
+    expect(TEAM_USAGE).toContain("pnpm team delete-account");
+  });
+
   it("the usage text names every subcommand and the exit codes", () => {
     for (const sub of ["invite", "resend", "cancel", "show"]) {
       expect(TEAM_USAGE).toContain(`pnpm team ${sub}`);
@@ -212,6 +254,90 @@ describe("runTeamCli", () => {
       `${MEMBERSHIP}  invited  owner  profile owner  invitation sent  i***@example.com`,
     );
     expect(r.out).not.toContain(EMAIL);
+  });
+
+  it("delete-account: exit 0, what ended and what was disabled, the e-mail masked", async () => {
+    const deps = fakeDeps();
+    const r = await runCli(["delete-account", "--email", EMAIL], deps);
+    expect(r.code).toBe(0);
+    expect(deps.deleteAccount).toHaveBeenCalledExactlyOnceWith({ email: EMAIL });
+    expect(r.out.split("\n")).toEqual([
+      `[team] person ${PERSON} (i***@example.com): account deleted; login at the identity provider: still to be deleted`,
+      "[team]   memberships ended: 2; invitations cancelled: 1; invitations kept: 0",
+      `[team]   organization ${ORG} disabled: its only owner's account was deleted`,
+    ]);
+    expect(r.out + r.err).not.toContain(EMAIL);
+  });
+
+  it("delete-account: a person without a login, or whose login is gone, has nothing left there", async () => {
+    const r = await runCli(
+      ["delete-account", "--person", PERSON],
+      fakeDeps({
+        deleteAccount: async () => ({
+          email: null,
+          result: deletion({
+            state: "deleted",
+            organizationsDisabled: [],
+            membershipsEnded: 0,
+            invitationsCancelled: 0,
+            invitationsKept: 1,
+          }),
+        }),
+      }),
+    );
+    expect(r.code).toBe(0);
+    expect(r.out.split("\n")).toEqual([
+      `[team] person ${PERSON} (-): account deleted; login at the identity provider: gone`,
+      "[team]   memberships ended: 0; invitations cancelled: 0; invitations kept: 1",
+    ]);
+  });
+
+  it("delete-account: an account already deleted is said so, exit 0, nothing more", async () => {
+    const r = await runCli(
+      ["delete-account", "--person", PERSON],
+      fakeDeps({
+        deleteAccount: async () => ({
+          email: null,
+          result: deletion({
+            outcome: "already_deleted",
+            state: "deleted",
+            membershipsEnded: 0,
+            organizationsDisabled: [],
+            invitationsCancelled: 0,
+          }),
+        }),
+      }),
+    );
+    expect(r.code).toBe(0);
+    expect(r.out).toBe(
+      `[team] person ${PERSON}: the account was already deleted; login at the identity provider: gone`,
+    );
+  });
+
+  it("delete-account: no such person is exit 1, and the e-mail is not printed", async () => {
+    const notFound = await runCli(
+      ["delete-account", "--email", EMAIL],
+      fakeDeps({
+        deleteAccount: async () => {
+          throw errors.notFound("Person");
+        },
+      }),
+    );
+    expect(notFound.code).toBe(1);
+    expect(notFound.err).toContain("[team] NOT_FOUND:");
+    expect(notFound.out + notFound.err).not.toContain(EMAIL);
+
+    const gone = await runCli(
+      ["delete-account", "--person", PERSON],
+      fakeDeps({
+        deleteAccount: async () => ({
+          email: null,
+          result: deletion({ outcome: "no_person", personId: null, state: null }),
+        }),
+      }),
+    );
+    expect(gone.code).toBe(1);
+    expect(gone.err).toBe("[team] NOT_FOUND: Person not found");
   });
 
   it("a refusal of the service: exit 1 with its code", async () => {

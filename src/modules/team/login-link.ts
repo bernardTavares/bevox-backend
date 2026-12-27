@@ -10,10 +10,10 @@
  *    written but the person's name, when the login has one at Clerk: it is
  *    the person's own, and the stored one was typed by whoever invited it.
  *    No membership changes, whatever its status: the invited ones wait for
- *    the person to come in, and a deleted and re-created Clerk account with
- *    the same e-mail links again to the same person and gets nothing back.
- *    The webhook (`clerk-sync.ts`) calls it with the event's primary e-mail
- *    when it is verified.
+ *    the person to come in. A person whose account was deleted has no e-mail
+ *    any more, so nothing links to it: a new account with the same e-mail is
+ *    a new person. The webhook (`clerk-sync.ts`) calls it with the event's
+ *    primary e-mail when it is verified.
  *  - `linkLoginAtFirstUse`: the login guard (`src/plugins/clerk-auth.ts`)
  *    calls it when a verified login token has no membership in the
  *    organization of the request. When no person has the login yet, it asks
@@ -37,7 +37,11 @@
  *    memory for a short time (`clerk-lookup-memory.ts`: ten seconds for an
  *    unverified e-mail), and answered from there without Clerk: the routes'
  *    per-login rate limit alone let each such login cost a call to Clerk on
- *    every request.
+ *    every request. A login whose person's account was deleted has that
+ *    person still, while its row keeps the login: the answer is the refusal
+ *    `account_deleted`, with the person's id and where its deletion stands,
+ *    and the guard turns it into a 401. It is never looked up at Clerk
+ *    again, so it cannot become a new person.
  *  - **Clerk's 429 pauses every lookup**, on both doors: no login is looked
  *    up by this process until Clerk's `Retry-After` has passed, at most a
  *    minute (`clerkLookupMemory.pause`). On the login's own routes the
@@ -83,8 +87,11 @@ import {
 } from "@/modules/team/invitations.repository.js";
 import {
   createPersonForLogin,
+  type DeletedLoginPersonRow,
   findLoginPersonByClerkUser,
   findPersonByClerkUser,
+  isDeletedLoginPerson,
+  type LoginPersonLookup,
   type LoginPersonRow,
   type TeamDbOrTx,
 } from "@/modules/team/repository.js";
@@ -284,11 +291,17 @@ export function personNameFromClerk(user: ClerkUser, email: string): string {
 /** How a login's person was found or made. */
 export type LoginPersonOutcome = "existing" | "linked" | "created";
 
-/** Why a login gets no person: what the login guard answers. */
+/** Why a login gets no person from Clerk's lookup: what the login guard answers. */
 export type LoginPersonRefusal = "clerk_unavailable" | "email_not_verified" | "login_conflict";
 
 export type LoginPersonResult =
   | { ok: true; outcome: LoginPersonOutcome; person: LoginPersonRow }
+  /**
+   * The login's person had its account deleted: the login is that person's
+   * still, and it is nobody's person on any route. Nothing was asked of
+   * Clerk and nothing written.
+   */
+  | { ok: false; refusal: "account_deleted"; person: DeletedLoginPersonRow }
   | {
       ok: false;
       refusal: LoginPersonRefusal;
@@ -303,7 +316,7 @@ export type LoginPersonResult =
 /** What `ensureLoginPerson` reads and writes; tests give their own. */
 export interface LoginPersonDeps {
   clerk: ClerkClient | null;
-  findPerson: (clerkUserId: string) => Promise<LoginPersonRow | null>;
+  findPerson: (clerkUserId: string) => Promise<LoginPersonLookup | null>;
   link: (clerkUserId: string, email: string, name: string | null) => Promise<LinkResult>;
   create: (input: {
     id: string;
@@ -334,7 +347,10 @@ const LOGIN_PERSON_ATTEMPTS = 2;
  * The person of a login, at the login's own routes (no organization), made
  * when there is none yet, in this order:
  *
- *  1. the login has a person: it goes on, Clerk is not asked;
+ *  1. the login has a person: it goes on, Clerk is not asked. A person
+ *     whose account was deleted is the refusal `account_deleted`, at once
+ *     and every time: Clerk is not asked, and nothing links the login or
+ *     makes it a person again;
  *  2. otherwise, what this process remembers of the login's last lookup
  *     (`clerk-lookup-memory.ts`) is answered again, without Clerk, while it
  *     holds; and while Clerk's 429 pauses the lookups, `clerk_unavailable`
@@ -369,7 +385,7 @@ export async function ensureLoginPerson(
   deps: LoginPersonDeps = defaultLoginPersonDeps(),
 ): Promise<LoginPersonResult> {
   const existing = await deps.findPerson(clerkUserId);
-  if (existing) return { ok: true, outcome: "existing", person: existing };
+  if (existing) return found("existing", existing);
 
   if (deps.clerk === null) {
     log.warn({ code: "not_configured" }, "team: Clerk is not configured for a first login");
@@ -417,6 +433,8 @@ export async function ensureLoginPerson(
   const settled = async (outcome: LoginPersonOutcome): Promise<LoginPersonResult> => {
     const person = await deps.findPerson(clerkUserId);
     if (!person) throw errors.internal("team: the person of a login could not be read");
+    // Deleted while this request was settling it: the deletion stands.
+    if (isDeletedLoginPerson(person)) return found(outcome, person);
     // The login has its person: an old refusal of it takes no room any more.
     deps.memory.forget(clerkUserId);
     if (outcome !== "existing") {
@@ -449,12 +467,19 @@ export async function ensureLoginPerson(
         // Another request created this login's person first; or an
         // invitation wrote the e-mail meanwhile, and the link is tried again.
         const winner = await deps.findPerson(clerkUserId);
-        if (winner) return { ok: true, outcome: "existing", person: winner };
+        if (winner) return found("existing", winner);
         break;
       }
     }
   }
   throw errors.internal("team: the person of a first login could not be settled");
+}
+
+/** The answer for a person found: the person, or the refusal of a deleted account. */
+function found(outcome: LoginPersonOutcome, person: LoginPersonLookup): LoginPersonResult {
+  return isDeletedLoginPerson(person)
+    ? { ok: false, refusal: "account_deleted", person }
+    : { ok: true, outcome, person };
 }
 
 /**

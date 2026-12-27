@@ -458,6 +458,40 @@ describe("ensureLoginPerson", () => {
     expect(lines).toEqual([]);
   });
 
+  it.each(["pending", "deleted"] as const)(
+    "a login whose person's account was deleted (%s): refused as that, nothing asked, linked or made",
+    async (deletion) => {
+      findPerson.mockResolvedValue({ id: PERSON, deletion });
+      // The login is that person's still, so it is never looked up again and
+      // cannot become a new person while the row keeps the login.
+      expect(await ensureLoginPerson(LOGIN, log, personDeps())).toEqual({
+        ok: false,
+        refusal: "account_deleted",
+        person: { id: PERSON, deletion },
+      });
+      expect(getUser).not.toHaveBeenCalled();
+      expect(linkPerson).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      expect(lines).toEqual([]);
+    },
+  );
+
+  it("a person deleted while its first login was being settled is refused as that too", async () => {
+    getUser.mockResolvedValue(user());
+    // Another request had the login first; by the time this one reads the
+    // person again, its account was deleted.
+    linkPerson.mockResolvedValue(linked({ outcome: "login_taken", person_id: PERSON }));
+    findPerson
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: PERSON, deletion: "pending" });
+    expect(await ensureLoginPerson(LOGIN, log, personDeps())).toEqual({
+      ok: false,
+      refusal: "account_deleted",
+      person: { id: PERSON, deletion: "pending" },
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it("no person of that e-mail: one is created with Clerk's name, the e-mail and the login", async () => {
     getUser.mockResolvedValue({ ...user(), firstName: "Ana", lastName: "Example" });
     findPerson.mockResolvedValueOnce(null).mockResolvedValueOnce({ ...PERSON_ROW, id: NEW_ID });
