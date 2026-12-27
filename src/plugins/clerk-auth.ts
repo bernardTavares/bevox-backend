@@ -46,21 +46,59 @@
  * Its core, `authenticateClerkLogin`, is also the login path of
  * `requireOrganizationActor()` (organization-actor plugin), so every
  * organization route checks a login's membership in this one place.
+ *
+ * The login's own routes (`/api/v1/me`), which have no organization, use
+ * `app.requireLogin()` instead, in this order:
+ *
+ *   1. the login: the token verified exactly as above (RS256 only, through
+ *      the JWKS, issuer and authorized parties when configured), or the test
+ *      seam with `x-test-clerk-user`. No organization is asked and no
+ *      membership is read: a token's organization claim is ignored. A partner
+ *      key, an embed access token and a staff token are refused with the same
+ *      401 before anything is verified (this door is the login's only);
+ *   2. the per-login rate limit, when the route gives one (scope `login`, by
+ *      the login's id), before anything is asked of Clerk;
+ *   3. the person of the login (`ensureLoginPerson`,
+ *      `src/modules/team/login-link.ts`): found, linked to the person of its
+ *      verified e-mail, or created. No verified primary e-mail: 403
+ *      `FORBIDDEN` with `details.reason` `email_not_verified`; the person of
+ *      that e-mail has another login: 409 `CONFLICT` with `details.reason`
+ *      `login_conflict`; Clerk not configured or failing: 502
+ *      `UPSTREAM_UNAVAILABLE`. Nothing is written on a refusal.
+ *
+ * It sets `req.auth` and `req.loginPerson` (`{ id, name, email, language }`);
+ * `req.user` stays unset.
  */
 
 import fp from "fastify-plugin";
-import { createRemoteJWKSet, jwtVerify, type JWTPayload, type JWTVerifyOptions } from "jose";
+import {
+  createRemoteJWKSet,
+  decodeJwt,
+  decodeProtectedHeader,
+  jwtVerify,
+  type JWTPayload,
+  type JWTVerifyOptions,
+} from "jose";
 import type {
   FastifyInstance,
   FastifyPluginAsync,
+  FastifyReply,
   FastifyRequest,
   preHandlerHookHandler,
 } from "fastify";
 
 import { env } from "@/config/env.js";
-import { acceptInvitationAtLogin, linkLoginAtFirstUse } from "@/modules/team/login-link.js";
+import { EMBED_AUDIENCE } from "@/modules/embed/access-token.js";
+import { looksLikePartnerKey } from "@/modules/partners/keys.js";
+import {
+  acceptInvitationAtLogin,
+  ensureLoginPerson,
+  type LoginPersonRefusal,
+  linkLoginAtFirstUse,
+} from "@/modules/team/login-link.js";
 import { findMembershipByClerkUser } from "@/modules/team/repository.js";
-import { errors } from "@/shared/errors.js";
+import { enforceRateLimit, type RateLimitConfig } from "@/plugins/rate-limit.js";
+import { type AppError, errors } from "@/shared/errors.js";
 
 interface ClerkAuth {
   clerk_user_id: string;
@@ -271,14 +309,114 @@ export async function authenticateClerkLogin(req: FastifyRequest): Promise<void>
   await admitToOrganization(req, req.auth);
 }
 
+// ---------------------------------------------------------------------------
+// The login's own routes: no organization
+// ---------------------------------------------------------------------------
+
+/** The one refusal of a credential that is not a Bevox login, on the login's own routes. */
+const NOT_A_LOGIN = "This route takes a Bevox login only";
+
+/** The scope of the per-login rate limit of the login's own routes. */
+const LOGIN_RATE_LIMIT_SCOPE = "login";
+
+export interface RequireLoginOptions {
+  /** The per-login rate limit, consumed after the token and before the person. */
+  limit?: RateLimitConfig;
+  /** The limit's own scope, when a route needs a tighter one apart (default `login`). */
+  limitScope?: string;
+}
+
+/**
+ * Whether the bearer value can be a Bevox login token: an RS256 JWT that does
+ * not claim the embed audience. Decoding only, nothing trusted: it only
+ * keeps a partner key, an embed access token (HS256) and a staff token
+ * (HS256) away from the verifier. A value that cannot be decoded is no login.
+ */
+function looksLikeLoginToken(token: string): boolean {
+  if (looksLikePartnerKey(token)) return false;
+  try {
+    if (decodeProtectedHeader(token).alg !== "RS256") return false;
+    const aud = decodeJwt(token).aud;
+    return !(aud === EMBED_AUDIENCE || (Array.isArray(aud) && aud.includes(EMBED_AUDIENCE)));
+  } catch {
+    return false;
+  }
+}
+
+/** The login of a request to the login's own routes (step 1 above), or the 401. */
+async function authenticateLoginToken(req: FastifyRequest): Promise<ClerkAuth> {
+  // The test seam, only with TEST_AUTH_BYPASS_ENABLED (see
+  // `authenticateClerkLogin`): here `x-test-clerk-user` alone opens it, since
+  // these routes read no organization.
+  if (isTestAuthBypassEnabled()) {
+    const user = headerValue(req, "x-test-clerk-user");
+    if (user !== undefined) return { clerk_user_id: user, role: "member" };
+  }
+  const header = req.headers.authorization;
+  if (typeof header !== "string" || !header.startsWith("Bearer ")) {
+    throw errors.unauthenticated("Missing Bearer token");
+  }
+  const token = header.slice("Bearer ".length).trim();
+  if (token.length === 0) throw errors.unauthenticated("Empty Bearer token");
+  if (!looksLikeLoginToken(token)) throw errors.unauthenticated(NOT_A_LOGIN);
+  const auth = await verifyClerkJwt(token);
+  // The organization claim means nothing here.
+  return { clerk_user_id: auth.clerk_user_id, role: auth.role };
+}
+
+/** The answer to a login that gets no person. `details` carries a code only. */
+function loginPersonRefusal(refusal: LoginPersonRefusal): AppError {
+  switch (refusal) {
+    case "email_not_verified":
+      return errors.forbidden("The login's e-mail is not verified", { reason: refusal });
+    case "login_conflict":
+      return errors.conflict("The person of the login's e-mail has another login", {
+        reason: refusal,
+      });
+    case "clerk_unavailable":
+      return errors.upstreamUnavailable();
+  }
+}
+
+/**
+ * The guard of the login's own routes (see the file's comment): the login,
+ * the per-login rate limit, then the person of the login. Sets `req.auth`
+ * and `req.loginPerson`.
+ */
+export async function authenticateLogin(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  options: RequireLoginOptions = {},
+): Promise<void> {
+  req.auth = await authenticateLoginToken(req);
+  if (options.limit) {
+    await enforceRateLimit(
+      reply,
+      { scope: options.limitScope ?? LOGIN_RATE_LIMIT_SCOPE, id: req.auth.clerk_user_id },
+      options.limit,
+    );
+  }
+  // A failed read throws here and goes through untouched: a server error.
+  const result = await ensureLoginPerson(req.auth.clerk_user_id, req.log);
+  if (!result.ok) throw loginPersonRefusal(result.refusal);
+  req.loginPerson = result.person;
+}
+
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.decorateRequest("auth", undefined);
   app.decorateRequest("user", undefined);
   app.decorateRequest("loginAccess", undefined);
+  app.decorateRequest("loginPerson", undefined);
 
   app.decorate("requireClerkAuth", (): preHandlerHookHandler => {
     return async (req) => {
       await authenticateClerkLogin(req);
+    };
+  });
+
+  app.decorate("requireLogin", (options: RequireLoginOptions = {}): preHandlerHookHandler => {
+    return async (req, reply) => {
+      await authenticateLogin(req, reply, options);
     };
   });
 };

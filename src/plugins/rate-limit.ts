@@ -141,6 +141,26 @@ function applyHeaders(reply: FastifyReply, r: RateLimitResult): void {
   void reply.header("x-ratelimit-scope", r.scope);
 }
 
+/**
+ * Consumes one request of `cfg` for this scope and id, sets the
+ * `X-RateLimit-*` headers, and throws the 429 (with `Retry-After`) when the
+ * window is full. The core of `requireRateLimit()`, also called by a guard
+ * that needs the limit between two of its own steps (`requireLogin()`, after
+ * the token and before anything is asked of Clerk).
+ */
+export async function enforceRateLimit(
+  reply: FastifyReply,
+  target: { scope: string; id: string },
+  cfg: RateLimitConfig,
+): Promise<void> {
+  const result = await consumeToken(target.id, target.scope, cfg);
+  applyHeaders(reply, result);
+  if (!result.allowed) {
+    void reply.header("retry-after", String(Math.max(1, result.retryAfter)));
+    throw errors.rateLimited(result.retryAfter, result.scope);
+  }
+}
+
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   // Register Lua script at plugin boot (idempotent via internal flag).
   ensureScriptRegistered();
@@ -148,13 +168,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
     const cfg = opts.limit ?? DEFAULT_RATE_LIMIT;
     const resolve = opts.resolveScope ?? defaultScope;
     return async (req, reply) => {
-      const { scope, id } = resolve(req);
-      const result = await consumeToken(id, scope, cfg);
-      applyHeaders(reply, result);
-      if (!result.allowed) {
-        void reply.header("retry-after", String(Math.max(1, result.retryAfter)));
-        throw errors.rateLimited(result.retryAfter, result.scope);
-      }
+      await enforceRateLimit(reply, resolve(req), cfg);
     };
   });
 };

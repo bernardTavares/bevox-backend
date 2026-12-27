@@ -1,20 +1,100 @@
-import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+/**
+ * Unit — the login guards of src/plugins/clerk-auth.ts:
+ *
+ *  - `requireClerkAuth()`: the test seam is honored only with
+ *    TEST_AUTH_BYPASS_ENABLED (the organization's membership is read without
+ *    a database);
+ *  - `requireLogin()`, for the login's own routes (no organization): the
+ *    token verified as today (RS256 only, through the JWKS) or the test seam
+ *    with `x-test-clerk-user`; a partner key, an embed access token and a
+ *    staff token answer 401 and nothing else runs; then the per-login rate
+ *    limit, then the person of the login (`ensureLoginPerson`), set as
+ *    `req.loginPerson`; its refusals: 403 `email_not_verified`, 409
+ *    `login_conflict`, 502 `UPSTREAM_UNAVAILABLE`. No membership is read.
+ *
+ * The JWKS is a local RSA key pair (jose's `createRemoteJWKSet` replaced);
+ * the person and the rate limit are mocked. Every key and token is made in
+ * the test and every value is synthetic.
+ */
+import { generateKeyPairSync, randomBytes } from "node:crypto";
+
+import { afterEach, beforeAll, beforeEach, describe, it, expect, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
+import type * as joseTypes from "jose";
+
+import { __resetEnvCacheForTests } from "@/config/env.js";
 import clerkAuth from "@/plugins/clerk-auth.js";
 import { errorHandler } from "@/bootstrap/error-handler.js";
-import type { MembershipRow } from "@/modules/team/repository.js";
+import type { LoginPersonResult } from "@/modules/team/login-link.js";
+import { issuePartnerKey } from "@/modules/partners/keys.js";
+import type { LoginPersonRow, MembershipRow } from "@/modules/team/repository.js";
+import { errors } from "@/shared/errors.js";
+
+const trusted = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  publicKeyEncoding: { type: "spki", format: "pem" },
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+});
+
+// A key the JWKS does not serve.
+const untrusted = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  publicKeyEncoding: { type: "spki", format: "pem" },
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+});
 
 // The login's membership, read without a database: an active one in the
-// organization asked, for whichever login asks.
-const { findMembershipMock } = vi.hoisted(() => ({
+// organization asked, for whichever login asks. The person of a login and
+// the rate limit, mocked.
+const { findMembershipMock, ensurePersonMock, rateLimitMock } = vi.hoisted(() => ({
   findMembershipMock:
     vi.fn<(organizationId: string, clerkUserId: string) => Promise<MembershipRow | null>>(),
+  ensurePersonMock: vi.fn<(clerkUserId: string) => Promise<LoginPersonResult>>(),
+  rateLimitMock:
+    vi.fn<
+      (
+        reply: unknown,
+        target: { scope: string; id: string },
+        cfg: { max: number; windowSeconds: number },
+      ) => Promise<void>
+    >(),
 }));
 
 vi.mock("@/modules/team/repository.js", () => ({
   findMembershipByClerkUser: (organizationId: string, clerkUserId: string) =>
     findMembershipMock(organizationId, clerkUserId),
 }));
+
+vi.mock("@/modules/team/login-link.js", () => ({
+  ensureLoginPerson: (clerkUserId: string) => ensurePersonMock(clerkUserId),
+  linkLoginAtFirstUse: async () => "not_configured",
+  acceptInvitationAtLogin: async () => false,
+}));
+
+vi.mock("@/plugins/rate-limit.js", () => ({
+  enforceRateLimit: (
+    reply: unknown,
+    target: { scope: string; id: string },
+    cfg: { max: number; windowSeconds: number },
+  ) => rateLimitMock(reply, target, cfg),
+}));
+
+// The JWKS: the trusted public key for any header.
+vi.mock("jose", async () => {
+  const actual = await vi.importActual<typeof joseTypes>("jose");
+  return {
+    ...actual,
+    createRemoteJWKSet: () => async () => actual.importSPKI(trusted.publicKey, "RS256"),
+  };
+});
+
+beforeAll(() => {
+  // The JWKS is mocked; the address only has to be set. verifyClerkJwt reads
+  // the configuration, which needs these two to parse.
+  process.env.CLERK_JWKS_URL = "https://example.clerk.test/.well-known/jwks.json";
+  process.env.DATABASE_URL ??= "postgres://test:test@localhost:5432/test";
+  process.env.REDIS_URL ??= "redis://localhost:6379";
+});
 
 function activeMembership(organizationId: string): MembershipRow {
   return {
@@ -171,6 +251,306 @@ describe("clerk-auth preHandler — test-seam guard", () => {
       url: "/x",
     });
     expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+});
+
+describe("requireLogin() — the login's own routes, without an organization", () => {
+  const originalFlag = process.env.TEST_AUTH_BYPASS_ENABLED;
+  const LOGIN = "user_test_own_routes";
+  const PERSON: LoginPersonRow = {
+    id: "00000000-0000-7000-8000-0000000000a1",
+    name: "Example Person",
+    email: "person@example.com",
+    language: null,
+  };
+  const LIMIT = { max: 60, windowSeconds: 60 };
+
+  async function rs256(
+    payload: Record<string, unknown>,
+    privateKey = trusted.privateKey,
+  ): Promise<string> {
+    const { SignJWT, importPKCS8 } = await import("jose");
+    const key = await importPKCS8(privateKey, "RS256");
+    const now = Math.floor(Date.now() / 1000);
+    return new SignJWT({ iat: now, exp: now + 300, ...payload })
+      .setProtectedHeader({ alg: "RS256", typ: "JWT" })
+      .sign(key);
+  }
+
+  async function hs256(payload: Record<string, unknown>): Promise<string> {
+    const { SignJWT } = await import("jose");
+    const now = Math.floor(Date.now() / 1000);
+    return new SignJWT({ iat: now, exp: now + 300, ...payload })
+      .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+      .sign(randomBytes(32));
+  }
+
+  async function ownRouteApp(): Promise<FastifyInstance> {
+    const app = await buildApp();
+    app.get("/api/v1/me", { preHandler: [app.requireLogin({ limit: LIMIT })] }, async (req) => ({
+      auth: req.auth,
+      person: req.loginPerson,
+      user: req.user ?? null,
+    }));
+    return app;
+  }
+
+  beforeEach(() => {
+    delete process.env.TEST_AUTH_BYPASS_ENABLED;
+    findMembershipMock.mockReset();
+    ensurePersonMock.mockReset();
+    ensurePersonMock.mockResolvedValue({ ok: true, outcome: "existing", person: PERSON });
+    rateLimitMock.mockReset();
+    rateLimitMock.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    if (originalFlag === undefined) delete process.env.TEST_AUTH_BYPASS_ENABLED;
+    else process.env.TEST_AUTH_BYPASS_ENABLED = originalFlag;
+  });
+
+  it("a valid login token: the login's person, no organization asked, no membership read", async () => {
+    const app = await ownRouteApp();
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { authorization: `Bearer ${await rs256({ sub: LOGIN })}` },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({
+      auth: { clerk_user_id: LOGIN, role: "member" },
+      person: PERSON,
+      user: null,
+    });
+    expect(ensurePersonMock).toHaveBeenCalledExactlyOnceWith(LOGIN);
+    expect(rateLimitMock).toHaveBeenCalledOnce();
+    expect(rateLimitMock.mock.calls[0]![1]).toEqual({ scope: "login", id: LOGIN });
+    expect(rateLimitMock.mock.calls[0]![2]).toEqual(LIMIT);
+    expect(findMembershipMock).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("an organization claim in the token changes nothing: no membership is read", async () => {
+    const app = await ownRouteApp();
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: {
+        authorization: `Bearer ${await rs256({ sub: LOGIN, organization_id: "00000000-0000-7000-8000-000000000123" })}`,
+      },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(findMembershipMock).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("the test seam: x-test-clerk-user names the login, only with the flag", async () => {
+    process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+    const app = await ownRouteApp();
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { "x-test-clerk-user": LOGIN },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toMatchObject({ auth: { clerk_user_id: LOGIN }, person: PERSON });
+
+    // The organization header alone does not open this seam.
+    const orgOnly = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { "x-test-clerk-organization": "00000000-0000-7000-8000-000000000123" },
+    });
+    expect(orgOnly.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it("the test seam without the flag: 401, nothing else runs", async () => {
+    const app = await ownRouteApp();
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { "x-test-clerk-user": LOGIN },
+    });
+    expect(res.statusCode).toBe(401);
+    expect(ensurePersonMock).not.toHaveBeenCalled();
+    expect(rateLimitMock).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("no token, an empty one or one that is not a JWT: 401", async () => {
+    const app = await ownRouteApp();
+    for (const authorization of [undefined, "Bearer ", "Bearer not-a-token", "Basic abc"]) {
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/me",
+        headers: authorization === undefined ? {} : { authorization },
+      });
+      expect(res.statusCode, String(authorization)).toBe(401);
+    }
+    expect(ensurePersonMock).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("a token signed by another key, or expired: 401, and nothing else runs", async () => {
+    const app = await ownRouteApp();
+    const past = Math.floor(Date.now() / 1000) - 600;
+    for (const [name, token] of [
+      ["another key", await rs256({ sub: LOGIN }, untrusted.privateKey)],
+      ["expired", await rs256({ sub: LOGIN, iat: past, exp: past + 60 })],
+      ["no login id", await rs256({})],
+    ] as const) {
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/me",
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(res.statusCode, name).toBe(401);
+    }
+    expect(rateLimitMock).not.toHaveBeenCalled();
+    expect(ensurePersonMock).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("the issuer and the authorized party, when configured, are checked here too", async () => {
+    process.env.CLERK_ISSUER = "https://issuer.example.com";
+    process.env.CLERK_AUTHORIZED_PARTIES = "https://app.example.com";
+    __resetEnvCacheForTests();
+    const app = await ownRouteApp();
+    const good = { sub: LOGIN, iss: "https://issuer.example.com", azp: "https://app.example.com" };
+    try {
+      for (const [name, payload, status] of [
+        ["both right", good, 200],
+        ["another issuer", { ...good, iss: "https://other.example.com" }, 401],
+        ["another party", { ...good, azp: "https://other.example.com" }, 401],
+        ["neither", { sub: LOGIN }, 401],
+      ] as const) {
+        const res = await app.inject({
+          method: "GET",
+          url: "/api/v1/me",
+          headers: { authorization: `Bearer ${await rs256(payload)}` },
+        });
+        expect(res.statusCode, name).toBe(status);
+      }
+      expect(ensurePersonMock).toHaveBeenCalledOnce();
+    } finally {
+      delete process.env.CLERK_ISSUER;
+      delete process.env.CLERK_AUTHORIZED_PARTIES;
+      __resetEnvCacheForTests();
+      await app.close();
+    }
+  });
+
+  it("a partner key, an embed access token and a staff token: 401, and nothing else runs", async () => {
+    process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+    const app = await ownRouteApp();
+    const partnerKey = issuePartnerKey().key;
+    const embedToken = await hs256({
+      aud: "bevox-embed",
+      sub: "00000000-0000-7000-8000-0000000000b1",
+    });
+    const staffToken = await hs256({
+      sub: "00000000-0000-7000-8000-0000000000c1",
+      role: "bevox_admin",
+    });
+    // Even an RS256 token that claims the embed audience is not a login.
+    const embedShaped = await rs256({ sub: LOGIN, aud: "bevox-embed" });
+    for (const [name, value] of [
+      ["partner key", partnerKey],
+      ["embed access token", embedToken],
+      ["staff token", staffToken],
+      ["RS256 with the embed audience", embedShaped],
+    ] as const) {
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/me",
+        headers: { authorization: `Bearer ${value}` },
+      });
+      expect(res.statusCode, name).toBe(401);
+      expect(res.json().error.code, name).toBe("UNAUTHENTICATED");
+      expect(res.body, name).not.toContain(value);
+    }
+    expect(ensurePersonMock).not.toHaveBeenCalled();
+    expect(rateLimitMock).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("the rate limit comes after the token and before the person: a 429 asks nothing of Clerk", async () => {
+    process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+    rateLimitMock.mockRejectedValue(errors.rateLimited(30, "login"));
+    const app = await ownRouteApp();
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { "x-test-clerk-user": LOGIN },
+    });
+    expect(res.statusCode).toBe(429);
+    expect(ensurePersonMock).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("without a limit given, none is applied", async () => {
+    process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+    const app = await buildApp();
+    app.get("/own", { preHandler: [app.requireLogin()] }, async (req) => req.loginPerson);
+    const res = await app.inject({
+      method: "GET",
+      url: "/own",
+      headers: { "x-test-clerk-user": LOGIN },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(rateLimitMock).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("a route's own limit scope is counted apart, still by the login", async () => {
+    process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+    const app = await buildApp();
+    app.get(
+      "/own",
+      { preHandler: [app.requireLogin({ limit: LIMIT, limitScope: "login_tighter" })] },
+      async (req) => req.loginPerson,
+    );
+    await app.inject({ method: "GET", url: "/own", headers: { "x-test-clerk-user": LOGIN } });
+    expect(rateLimitMock.mock.calls[0]![1]).toEqual({ scope: "login_tighter", id: LOGIN });
+    await app.close();
+  });
+
+  it("each refusal of the person, with its reason and nothing else", async () => {
+    process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+    const app = await ownRouteApp();
+    const cases = [
+      ["email_not_verified", 403, "FORBIDDEN", { reason: "email_not_verified" }],
+      ["login_conflict", 409, "CONFLICT", { reason: "login_conflict" }],
+      ["clerk_unavailable", 502, "UPSTREAM_UNAVAILABLE", undefined],
+    ] as const;
+    for (const [refusal, status, code, details] of cases) {
+      ensurePersonMock.mockResolvedValueOnce({ ok: false, refusal });
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/me",
+        headers: { "x-test-clerk-user": LOGIN },
+      });
+      expect(res.statusCode, refusal).toBe(status);
+      const error = res.json().error as { code: string; details?: unknown };
+      expect(error.code, refusal).toBe(code);
+      expect(error.details, refusal).toEqual(details);
+      expect(res.body, refusal).not.toContain(LOGIN);
+    }
+    await app.close();
+  });
+
+  it("a failed read of the person is a server error, never a pass", async () => {
+    process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+    ensurePersonMock.mockRejectedValue(new Error("database down"));
+    const app = await ownRouteApp();
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { "x-test-clerk-user": LOGIN },
+    });
+    expect(res.statusCode).toBe(500);
     await app.close();
   });
 });

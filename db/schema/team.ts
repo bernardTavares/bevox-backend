@@ -4,8 +4,9 @@
  *
  *  - `people`: one row per human on the platform, whatever the organizations
  *    they are in: a name (1 to 200 characters), an optional e-mail and phone,
- *    and the identity provider's id of their login (`clerk_user_id`, ADR-013)
- *    once they have one. No organization. One person per e-mail on the
+ *    the identity provider's id of their login (`clerk_user_id`, ADR-013)
+ *    once they have one, and the language they chose (`language`, null until
+ *    they choose). No organization. One person per e-mail on the
  *    platform, ignoring case (`people_email_uniq`, on `lower(email)`), and one
  *    per login (`people_clerk_user_id_uniq`); both are partial unique indexes
  *    that leave the rows without one free.
@@ -91,6 +92,10 @@ export const people = pgTable(
     // The identity provider's id of the person's login (ADR-013), once there
     // is one.
     clerkUserId: text("clerk_user_id"),
+    // The language the person chose for the screens, a language tag such as
+    // `pt-BR` or `en`, checked by the application as an organization's
+    // locale is; null while the person has not chosen (migration 0043).
+    language: text("language"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },

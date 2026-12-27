@@ -9,6 +9,16 @@
  *    remembered (longer on a 429 with Retry-After); a remembered lookup does
  *    not ask Clerk again; a cache that fails does not stop it; a database
  *    error goes through;
+ *  - `ensureLoginPerson` (the login's own routes): a login with a person
+ *    goes on without Clerk; otherwise Clerk is asked every time (no
+ *    remembered lookup); Clerk not configured or failing is
+ *    `clerk_unavailable`; no verified primary e-mail is
+ *    `email_not_verified`, nothing written; a person of that e-mail without
+ *    a login is linked by the same function as today; no person of that
+ *    e-mail: one is created with Clerk's name (or the e-mail's local part,
+ *    at most 200 characters); the person of that e-mail with another login
+ *    is `login_conflict`; a request that loses a race to another reads the
+ *    winner's person;
  *  - `linkLoginByVerifiedEmail` and `acceptInvitationAtLogin`: the
  *    repository's linking and activation, with one `team.invitation_accepted`
  *    audit event per membership activated, by `system`;
@@ -38,11 +48,15 @@ vi.mock("@/shared/audit-trail.js", () => ({
 
 import {
   acceptInvitationAtLogin,
+  ensureLoginPerson,
   type FirstUseDeps,
   LOGIN_LOOKUP_CACHE_SECONDS,
   linkLoginAtFirstUse,
   linkLoginByVerifiedEmail,
+  type LoginPersonDeps,
+  personNameFromClerk,
 } from "@/modules/team/login-link.js";
+import type { LoginPersonRow } from "@/modules/team/repository.js";
 
 const LOGIN = "user_test_first_use";
 const EMAIL = "linked@example.com";
@@ -275,5 +289,240 @@ describe("acceptInvitationAtLogin", () => {
     acceptRepoMock.mockResolvedValue(null);
     expect(await acceptInvitationAtLogin(ORG, MEMBERSHIP, PERSON)).toBe(false);
     expect(auditMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("personNameFromClerk", () => {
+  const named = (firstName: string | null, lastName: string | null): ClerkUser => ({
+    ...user(),
+    firstName,
+    lastName,
+  });
+
+  it("is the first and last names, trimmed and joined", () => {
+    expect(personNameFromClerk(named(" Ana ", " Example "), EMAIL)).toBe("Ana Example");
+    expect(personNameFromClerk(named("Ana", null), EMAIL)).toBe("Ana");
+    expect(personNameFromClerk(named(null, "Example"), EMAIL)).toBe("Example");
+  });
+
+  it("without a name, the part of the e-mail before the @", () => {
+    expect(personNameFromClerk(named(null, null), EMAIL)).toBe("linked");
+    expect(personNameFromClerk(named("  ", " "), "a.b@example.com")).toBe("a.b");
+  });
+
+  it("is at most 200 characters, counted as characters", () => {
+    const long = "\u00e9".repeat(150);
+    const name = personNameFromClerk(named(long, long), EMAIL);
+    expect(Array.from(name)).toHaveLength(200);
+    expect(personNameFromClerk(named(null, null), `${"x".repeat(250)}@example.com`)).toBe(
+      "x".repeat(200),
+    );
+  });
+});
+
+describe("ensureLoginPerson", () => {
+  const PERSON_ROW: LoginPersonRow = {
+    id: PERSON,
+    name: "Example Person",
+    email: EMAIL,
+    language: null,
+  };
+  const NEW_ID = "00000000-0000-7000-8000-0000000000e1";
+
+  let findPerson: ReturnType<typeof vi.fn<LoginPersonDeps["findPerson"]>>;
+  let linkPerson: ReturnType<typeof vi.fn<LoginPersonDeps["link"]>>;
+  let create: ReturnType<typeof vi.fn<LoginPersonDeps["create"]>>;
+
+  function personDeps(over: Partial<LoginPersonDeps> = {}): LoginPersonDeps {
+    return {
+      clerk: { getUser, createInvitation: vi.fn(), revokeInvitation: vi.fn() },
+      findPerson,
+      link: linkPerson,
+      create,
+      newId: () => NEW_ID,
+      ...over,
+    };
+  }
+
+  beforeEach(() => {
+    findPerson = vi.fn<LoginPersonDeps["findPerson"]>().mockResolvedValue(null);
+    linkPerson = vi
+      .fn<LoginPersonDeps["link"]>()
+      .mockResolvedValue(linked({ outcome: "no_person", person_id: null, activated: [] }));
+    create = vi.fn<LoginPersonDeps["create"]>().mockResolvedValue(true);
+  });
+
+  it("a login that has a person goes on: Clerk is not asked, nothing is written", async () => {
+    findPerson.mockResolvedValue(PERSON_ROW);
+    expect(await ensureLoginPerson(LOGIN, log, personDeps())).toEqual({
+      ok: true,
+      outcome: "existing",
+      person: PERSON_ROW,
+    });
+    expect(getUser).not.toHaveBeenCalled();
+    expect(linkPerson).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    expect(lines).toEqual([]);
+  });
+
+  it("no person of that e-mail: one is created with Clerk's name, the e-mail and the login", async () => {
+    getUser.mockResolvedValue({ ...user(), firstName: "Ana", lastName: "Example" });
+    findPerson.mockResolvedValueOnce(null).mockResolvedValueOnce({ ...PERSON_ROW, id: NEW_ID });
+    const result = await ensureLoginPerson(LOGIN, log, personDeps());
+    expect(result).toEqual({ ok: true, outcome: "created", person: { ...PERSON_ROW, id: NEW_ID } });
+    expect(linkPerson).toHaveBeenCalledExactlyOnceWith(LOGIN, EMAIL);
+    expect(create).toHaveBeenCalledExactlyOnceWith({
+      id: NEW_ID,
+      name: "Ana Example",
+      email: EMAIL,
+      clerkUserId: LOGIN,
+    });
+    // One log line, with the person's id and the outcome only.
+    expect(lines).toHaveLength(1);
+    expect(lines[0]![0]).toEqual({ person_id: NEW_ID, outcome: "created" });
+    expectNoEmailLogged();
+    expect(JSON.stringify(lines)).not.toContain("Ana");
+  });
+
+  it("a person of that e-mail without a login is linked, by the same function as today", async () => {
+    linkPerson.mockResolvedValue(linked());
+    findPerson.mockResolvedValueOnce(null).mockResolvedValueOnce(PERSON_ROW);
+    expect(await ensureLoginPerson(LOGIN, log, personDeps())).toEqual({
+      ok: true,
+      outcome: "linked",
+      person: PERSON_ROW,
+    });
+    expect(create).not.toHaveBeenCalled();
+    expect(lines[0]![0]).toEqual({ person_id: PERSON, outcome: "linked" });
+    expectNoEmailLogged();
+  });
+
+  it("Clerk is asked again on the next request: no lookup is remembered", async () => {
+    getUser.mockResolvedValue(user("unverified"));
+    const d = personDeps();
+    await ensureLoginPerson(LOGIN, log, d);
+    await ensureLoginPerson(LOGIN, log, d);
+    expect(getUser).toHaveBeenCalledTimes(2);
+  });
+
+  it("an unverified or missing primary e-mail: email_not_verified, nothing written", async () => {
+    for (const u of [user("unverified"), user(null), user("verified", "idn_missing")]) {
+      getUser.mockResolvedValueOnce(u);
+      expect(await ensureLoginPerson(LOGIN, log, personDeps())).toEqual({
+        ok: false,
+        refusal: "email_not_verified",
+      });
+    }
+    expect(linkPerson).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    expectNoEmailLogged();
+  });
+
+  it("a verified e-mail that is not the primary one never counts", async () => {
+    const secondary = {
+      id: "idn_2",
+      emailAddress: "secondary@example.com",
+      verificationStatus: "verified",
+    };
+    const unverifiedPrimary = user("unverified");
+    const noPrimary = { ...user(), primaryEmailAddressId: null };
+    for (const u of [unverifiedPrimary, noPrimary]) {
+      getUser.mockResolvedValueOnce({ ...u, emailAddresses: [...u.emailAddresses, secondary] });
+      expect(await ensureLoginPerson(LOGIN, log, personDeps())).toEqual({
+        ok: false,
+        refusal: "email_not_verified",
+      });
+    }
+    expect(linkPerson).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    expect(JSON.stringify(lines)).not.toContain("secondary@example.com");
+  });
+
+  it("Clerk not configured: clerk_unavailable, nothing asked", async () => {
+    expect(await ensureLoginPerson(LOGIN, log, personDeps({ clerk: null }))).toEqual({
+      ok: false,
+      refusal: "clerk_unavailable",
+    });
+    expect(lines.at(-1)![0]).toEqual({ code: "not_configured" });
+  });
+
+  for (const code of ["http_5xx", "rate_limited", "timeout", "http_4xx"] as const) {
+    it(`Clerk failing (${code}): clerk_unavailable, the code logged, nothing written`, async () => {
+      getUser.mockRejectedValue(new ClerkApiError(code, code === "rate_limited" ? 30 : null));
+      expect(await ensureLoginPerson(LOGIN, log, personDeps())).toEqual({
+        ok: false,
+        refusal: "clerk_unavailable",
+      });
+      expect(lines.at(-1)![0]).toEqual({ code });
+      expect(linkPerson).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+    });
+  }
+
+  it("the person of that e-mail has another login: login_conflict, nothing written", async () => {
+    linkPerson.mockResolvedValue(linked({ outcome: "person_has_other_login", activated: [] }));
+    expect(await ensureLoginPerson(LOGIN, log, personDeps())).toEqual({
+      ok: false,
+      refusal: "login_conflict",
+    });
+    expect(create).not.toHaveBeenCalled();
+    expect(lines.at(-1)![0]).toEqual({ outcome: "login_conflict" });
+  });
+
+  it("another request linked it first (already linked, or the login taken): its person", async () => {
+    for (const outcome of ["already_linked", "login_taken"] as const) {
+      linkPerson.mockResolvedValueOnce(linked({ outcome, activated: [] }));
+      findPerson.mockResolvedValueOnce(null).mockResolvedValueOnce(PERSON_ROW);
+      expect(await ensureLoginPerson(LOGIN, log, personDeps()), outcome).toEqual({
+        ok: true,
+        outcome: "existing",
+        person: PERSON_ROW,
+      });
+    }
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("another request created it first: the insert writes nothing, and the winner's person is read", async () => {
+    create.mockResolvedValue(false);
+    findPerson.mockResolvedValueOnce(null).mockResolvedValueOnce(PERSON_ROW);
+    expect(await ensureLoginPerson(LOGIN, log, personDeps())).toEqual({
+      ok: true,
+      outcome: "existing",
+      person: PERSON_ROW,
+    });
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  it("an invitation wrote the e-mail meanwhile: the insert writes nothing, and the link is tried again", async () => {
+    create.mockResolvedValue(false);
+    linkPerson
+      .mockResolvedValueOnce(linked({ outcome: "no_person", person_id: null, activated: [] }))
+      .mockResolvedValueOnce(linked());
+    findPerson
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(PERSON_ROW);
+    expect(await ensureLoginPerson(LOGIN, log, personDeps())).toEqual({
+      ok: true,
+      outcome: "linked",
+      person: PERSON_ROW,
+    });
+    expect(linkPerson).toHaveBeenCalledTimes(2);
+  });
+
+  it("nothing settles after the second try: a server error, never a pass", async () => {
+    create.mockResolvedValue(false);
+    await expect(ensureLoginPerson(LOGIN, log, personDeps())).rejects.toMatchObject({
+      code: "INTERNAL",
+    });
+    expect(linkPerson).toHaveBeenCalledTimes(2);
+  });
+
+  it("a database error goes through", async () => {
+    findPerson.mockRejectedValue(new Error("database down"));
+    await expect(ensureLoginPerson(LOGIN, log, personDeps())).rejects.toThrow("database down");
+    findPerson.mockResolvedValue(null);
+    linkPerson.mockRejectedValue(new Error("database down"));
+    await expect(ensureLoginPerson(LOGIN, log, personDeps())).rejects.toThrow("database down");
   });
 });

@@ -14917,6 +14917,100 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Who am I
+         * @description The person of the login, the memberships it sees (`active`; `invited` with an open
+         *     invitation; `disabled`; never one in a deleted organization), by organization name, with
+         *     the effective access of each active one, and whether creating its own organization would
+         *     be accepted now. Reading changes no membership.
+         *     At the login's first call, its person is made (see the `me` tag): linked to the person of
+         *     its verified e-mail, or created; no membership is created here.
+         *     Who may call: a Bevox login only. Per-login rate limit (429).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Who the login is */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Me"];
+                    };
+                };
+                /**
+                 * @description No login token, or one that does not verify; also a partner key, an embed access token
+                 *     and a staff token (`UNAUTHENTICATED`)
+                 */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description A first login whose primary e-mail the identity provider did not verify (`FORBIDDEN`,
+                 *     `details.reason` `email_not_verified`); nothing is written
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description A first login whose e-mail is the person of another login (`CONFLICT`,
+                 *     `details.reason` `login_conflict`); nothing is written
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+                /**
+                 * @description A first login, and the identity provider could not be asked (down, rate limiting, or
+                 *     not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/organizations/{organization_id}/team/me": {
         parameters: {
             query?: never;
@@ -20177,6 +20271,57 @@ export interface components {
             professional_id: string;
             /** @description Why. Trimmed; blank is refused. Recorded with the change. */
             reason: string;
+        };
+        /**
+         * @description The person of the login. `email` is null for a person without one (an
+         *     older case: a person made at a first login always has one);
+         *     `language` is the language the person chose for the screens (a
+         *     language tag such as `pt-BR`), null until they choose.
+         */
+        MePerson: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            email: string | null;
+            language: string | null;
+        };
+        /**
+         * @description A membership the login sees: an `active` one; an `invited` one with an
+         *     open invitation (entering the organization accepts it); a `disabled`
+         *     one, so that a screen can name the organization. `role` is the
+         *     membership's effective role. `access` is its effective access (the
+         *     same shape and the same computation as `team/me`), only for an
+         *     `active` membership; null for the others.
+         */
+        MeMembership: {
+            /** Format: uuid */
+            membership_id: string;
+            /** @enum {string} */
+            status: "invited" | "active" | "disabled";
+            /** @enum {string} */
+            role: "owner" | "admin" | "operator" | "professional_viewer";
+            profile: components["schemas"]["TeamProfileRef"];
+            business_function: string | null;
+            /** @description The organization of the membership. A deleted organization is never shown. */
+            organization: {
+                /** Format: uuid */
+                id: string;
+                name: string;
+                /** @enum {string} */
+                status: "active" | "suspended" | "disabled";
+            };
+            access: components["schemas"]["TeamAccess"] | null;
+        };
+        /**
+         * @description Who the login is: its person, the memberships it sees (by organization
+         *     name), and `can_create_organization`, whether creating its own
+         *     organization would be accepted now (only a person with no membership
+         *     at all, in any status, in an organization that is not deleted).
+         */
+        Me: {
+            person: components["schemas"]["MePerson"];
+            memberships: components["schemas"]["MeMembership"][];
+            can_create_organization: boolean;
         };
     };
     responses: {

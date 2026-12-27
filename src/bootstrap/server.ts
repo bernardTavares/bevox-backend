@@ -72,6 +72,7 @@ import { staffFaqStarterSetRoutes } from "@/modules/faq/starter-sets.staff.route
 import { teamRoutes } from "@/modules/team/routes.js";
 import { staffTeamRoutes } from "@/modules/team/staff.routes.js";
 import { staffPeopleRoutes } from "@/modules/team/people.staff.routes.js";
+import { meRoutes } from "@/modules/me/routes.js";
 import { embedServiceRoutes } from "@/modules/embed/service.routes.js";
 import { calendarRoutes } from "@/modules/calendar/routes.js";
 import { waitlistRoutes } from "@/modules/calendar/waitlist/routes.js";
@@ -259,6 +260,9 @@ export async function buildServer(): Promise<FastifyInstance> {
   // The staff's search for a person by exact e-mail or id, across the
   // organizations (a platform route).
   await app.register(staffPeopleRoutes);
+  // A login's own routes, without an organization: "who am I", with the
+  // person of a first login made there.
+  await app.register(meRoutes);
   // Embedded access: a partner's server asks for a one-time grant (partner key).
   await app.register(partnerEmbedRoutes);
   // A partner's server creates and manages its own organizations (partner key).

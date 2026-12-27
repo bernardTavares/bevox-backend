@@ -26,6 +26,9 @@
  *  - `findPersonForStaff`, `listPersonMemberships`: the staff's search for a
  *    person, by exact e-mail (ignoring case) or id, and its memberships in
  *    every organization.
+ *  - `listLoginMemberships`: a login's own read (`GET /api/v1/me`): the
+ *    person's memberships in the organizations that are not deleted, each
+ *    with its organization's status and whether it has an open invitation.
  *
  * **The team's lock.** A change that can take the last active owner away
  * (disable, cancel, an update that changes the role) takes a transaction
@@ -605,5 +608,70 @@ export async function listPersonMemberships(
     business_function: textOrNull(r["business_function"]),
     adjustments: r["adjustments"],
     profile: profileOf(r),
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// A login's own memberships, across the organizations (`GET /api/v1/me`)
+// ---------------------------------------------------------------------------
+
+/** An organization's status, as a login's own read shows it (a deleted one is never read). */
+export type LoginOrganizationStatus = "active" | "suspended" | "disabled";
+
+/** One membership of the person, in an organization that is not deleted. */
+export interface LoginMembershipRow {
+  membership_id: string;
+  role: OrganizationRole;
+  status: MembershipStatus;
+  business_function: string | null;
+  /** As stored: checked by `validateAdjustments` before it is used. */
+  adjustments: unknown;
+  profile: TeamProfileRow;
+  organization_id: string;
+  organization_name: string;
+  organization_status: LoginOrganizationStatus;
+  /** Whether the membership has an open invitation (`sent`, `not_sent` or `failed`). */
+  open_invitation: boolean;
+}
+
+/**
+ * Every membership of the person, whatever its status, in every organization
+ * that is not deleted, by organization name, each with whether it has an open
+ * invitation. A read only: nothing is locked or written. Which of them a
+ * login sees is the caller's rule.
+ */
+export async function listLoginMemberships(
+  personId: string,
+  db: TeamDbOrTx = getDb(),
+): Promise<LoginMembershipRow[]> {
+  const res = await db.execute(
+    sql`SELECT m.id AS membership_id, m.role, m.status, m.business_function, m.adjustments,
+               ap.id AS profile_id, ap.key AS profile_key, ap.name AS profile_name,
+               ap.role AS profile_role, ap.modules AS profile_modules,
+               o.id AS organization_id, o.name AS organization_name,
+               o.status AS organization_status,
+               EXISTS (
+                 SELECT 1 FROM membership_invitations mi
+                  WHERE mi.membership_id = m.id
+                    AND mi.status IN ('sent','not_sent','failed')
+               ) AS open_invitation
+          FROM memberships m
+          JOIN organizations o ON o.id = m.organization_id
+          JOIN access_profiles ap ON ap.id = m.profile_id
+         WHERE m.person_id = ${personId}
+           AND o.status <> 'deleted'
+         ORDER BY lower(o.name) ASC, o.id ASC`,
+  );
+  return (res.rows as Array<Record<string, unknown>>).map((r) => ({
+    membership_id: String(r["membership_id"]),
+    role: r["role"] as OrganizationRole,
+    status: r["status"] as MembershipStatus,
+    business_function: textOrNull(r["business_function"]),
+    adjustments: r["adjustments"],
+    profile: profileOf(r),
+    organization_id: String(r["organization_id"]),
+    organization_name: String(r["organization_name"]),
+    organization_status: String(r["organization_status"]) as LoginOrganizationStatus,
+    open_invitation: r["open_invitation"] === true,
   }));
 }

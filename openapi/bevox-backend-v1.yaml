@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.26.0
+  version: 1.27.0
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -191,6 +191,29 @@ tags:
       `team.profile_created`, `team.profile_updated`, `team.profile_deleted`
       with the profile's own fields) hold ids, the values of the access and
       counts only.
+  - name: me
+    description: |
+      A Bevox login's own routes, without an organization in the path
+      (`/api/v1/me`): who the login is, which organizations it is in, and
+      with what access in each. Only a Bevox login (`clerkBearer`) opens
+      them: a partner key, an embed access token and a staff token answer
+      401. Every request counts against a per-login rate limit (429).
+
+      The person of a login is made at its first call to one of these
+      routes, when it has none yet: the backend asks the identity provider
+      for the user, whose primary e-mail must be verified there (otherwise
+      403 `FORBIDDEN` with `details.reason` `email_not_verified`, nothing
+      written). A person with that e-mail and no login gets the login, and
+      its open invitations are accepted, as at the first entry into an
+      organization; when nobody has that e-mail, the person is created with
+      the provider's name (or the part of the e-mail before the `@`), the
+      e-mail and the login, and no membership. The person of that e-mail
+      with another login is 409 `CONFLICT` with `details.reason`
+      `login_conflict`. When the provider cannot be asked (down, rate
+      limiting, or not configured on the server) the answer is 502
+      `UPSTREAM_UNAVAILABLE`. After the first call these routes no longer
+      depend on the provider. Errors carry ids and codes only, never an
+      e-mail or a name.
 components:
   securitySchemes:
     clerkBearer:
@@ -5285,6 +5308,74 @@ components:
           minLength: 1
           maxLength: 500
           description: Why. Trimmed; blank is refused. Recorded with the change.
+    MePerson:
+      type: object
+      description: |
+        The person of the login. `email` is null for a person without one (an
+        older case: a person made at a first login always has one);
+        `language` is the language the person chose for the screens (a
+        language tag such as `pt-BR`), null until they choose.
+      required: [id, name, email, language]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: [string, "null"] }
+        language: { type: [string, "null"] }
+    MeMembership:
+      type: object
+      description: |
+        A membership the login sees: an `active` one; an `invited` one with an
+        open invitation (entering the organization accepts it); a `disabled`
+        one, so that a screen can name the organization. `role` is the
+        membership's effective role. `access` is its effective access (the
+        same shape and the same computation as `team/me`), only for an
+        `active` membership; null for the others.
+      required: [membership_id, status, role, profile, business_function, organization, access]
+      additionalProperties: false
+      properties:
+        membership_id: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [invited, active, disabled]
+        role:
+          type: string
+          enum: [owner, admin, operator, professional_viewer]
+        profile:
+          $ref: "#/components/schemas/TeamProfileRef"
+        business_function: { type: [string, "null"] }
+        organization:
+          type: object
+          description: The organization of the membership. A deleted organization is never shown.
+          required: [id, name, status]
+          additionalProperties: false
+          properties:
+            id: { type: string, format: uuid }
+            name: { type: string }
+            status:
+              type: string
+              enum: [active, suspended, disabled]
+        access:
+          oneOf:
+            - $ref: "#/components/schemas/TeamAccess"
+            - type: "null"
+    Me:
+      type: object
+      description: |
+        Who the login is: its person, the memberships it sees (by organization
+        name), and `can_create_organization`, whether creating its own
+        organization would be accepted now (only a person with no membership
+        at all, in any status, in an organization that is not deleted).
+      required: [person, memberships, can_create_organization]
+      additionalProperties: false
+      properties:
+        person:
+          $ref: "#/components/schemas/MePerson"
+        memberships:
+          type: array
+          items:
+            $ref: "#/components/schemas/MeMembership"
+        can_create_organization: { type: boolean }
   responses:
     BadRequest:
       description: Input inválido
@@ -15284,6 +15375,60 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "429": { $ref: "#/components/responses/TooManyRequests" }
+  /api/v1/me:
+    get:
+      tags: [me]
+      summary: Who am I
+      description: |
+        The person of the login, the memberships it sees (`active`; `invited` with an open
+        invitation; `disabled`; never one in a deleted organization), by organization name, with
+        the effective access of each active one, and whether creating its own organization would
+        be accepted now. Reading changes no membership.
+        At the login's first call, its person is made (see the `me` tag): linked to the person of
+        its verified e-mail, or created; no membership is created here.
+        Who may call: a Bevox login only. Per-login rate limit (429).
+      security:
+        - clerkBearer: []
+      responses:
+        "200":
+          description: Who the login is
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "401":
+          description: |
+            No login token, or one that does not verify; also a partner key, an embed access token
+            and a staff token (`UNAUTHENTICATED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: |
+            A first login whose primary e-mail the identity provider did not verify (`FORBIDDEN`,
+            `details.reason` `email_not_verified`); nothing is written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            A first login whose e-mail is the person of another login (`CONFLICT`,
+            `details.reason` `login_conflict`); nothing is written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "502":
+          description: |
+            A first login, and the identity provider could not be asked (down, rate limiting, or
+            not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /api/v1/organizations/{organization_id}/team/me:
     get:
       tags: [team]

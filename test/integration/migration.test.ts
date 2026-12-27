@@ -5980,6 +5980,8 @@ describe("0036 team: people, access profiles and memberships", () => {
       email: nullable("text"),
       phone: nullable("text"),
       clerk_user_id: nullable("text"),
+      // 0043: the language the person chose, null until they choose.
+      language: nullable("text"),
       created_at: required(TIMESTAMP, "now()"),
       updated_at: required(TIMESTAMP, "now()"),
     });
@@ -6962,15 +6964,20 @@ describe("0038 and 0039 drop users and professionals.user_id, and require a part
       expect(required).toEqual([{ is_nullable: "NO" }]);
 
       // Nothing of the team changed; the professional keeps its membership.
-      // 0041 only adds memberships.revision, at 1.
+      // 0041 only adds memberships.revision, at 1; 0043 only adds
+      // people.language, null.
       const membershipsAfter = (
         await dropPool.query<Record<string, unknown>>(`SELECT * FROM memberships ORDER BY id`)
       ).rows;
       expect(membershipsAfter.map((m) => m["revision"])).toEqual(
         teamBefore.memberships.map(() => 1),
       );
+      const peopleAfter = (
+        await dropPool.query<Record<string, unknown>>(`SELECT * FROM people ORDER BY id`)
+      ).rows;
+      expect(peopleAfter.map((p) => p["language"])).toEqual(teamBefore.people.map(() => null));
       expect({
-        people: (await dropPool.query(`SELECT * FROM people ORDER BY id`)).rows,
+        people: peopleAfter.map(({ language: _language, ...rest }) => rest),
         memberships: membershipsAfter.map(({ revision: _revision, ...rest }) => rest),
         links: (await dropPool.query(`SELECT id, membership_id FROM partner_people ORDER BY id`))
           .rows,
@@ -7241,6 +7248,66 @@ describe("0042 gives the platform profiles owner and admin the module team", () 
     } finally {
       rmSync(before, { recursive: true, force: true });
       await modulePool.end();
+    }
+  });
+});
+
+describe("0043 gives a person the language they choose", () => {
+  const LANGUAGE_TAG = "0043_people_language";
+  const LANGUAGE_DB = "bevox_people_language_test";
+
+  it("adds people.language, text and null, with no default, and keeps every person as it was", async () => {
+    const { rows: column } = await pool.query(
+      `SELECT data_type, is_nullable, column_default FROM information_schema.columns
+        WHERE table_name = 'people' AND column_name = 'language'`,
+    );
+    expect(column).toEqual([{ data_type: "text", is_nullable: "YES", column_default: null }]);
+
+    await pool.query(`CREATE DATABASE ${LANGUAGE_DB}`);
+    const languagePool = new pg.Pool({ connectionString: databaseUrl(LANGUAGE_DB), max: 2 });
+    const before = migrationsBefore(LANGUAGE_TAG);
+    try {
+      await migrate(drizzle(languagePool), { migrationsFolder: before });
+      const ids = (
+        await languagePool.query<Record<"ana" | "bruno", string>>(
+          `SELECT uuid_generate_v7() AS ana, uuid_generate_v7() AS bruno`,
+        )
+      ).rows[0]!;
+      await languagePool.query(
+        `INSERT INTO people (id, name, email, clerk_user_id)
+         VALUES ($1, 'Ana Example', 'ana.language@example.com', 'user_test_language'),
+                ($2, 'Bruno Example', NULL, NULL)`,
+        [ids.ana, ids.bruno],
+      );
+      const peopleBefore = (
+        await languagePool.query<Record<string, unknown>>(`SELECT * FROM people ORDER BY id`)
+      ).rows;
+      expect(peopleBefore.every((p) => !("language" in p))).toBe(true);
+
+      // 0043 through the migrator.
+      await migrate(drizzle(languagePool), { migrationsFolder: "./db/migrations" });
+      const peopleAfter = (
+        await languagePool.query<Record<string, unknown>>(`SELECT * FROM people ORDER BY id`)
+      ).rows;
+      expect(peopleAfter.map((p) => p["language"])).toEqual([null, null]);
+      expect(peopleAfter.map(({ language: _language, ...rest }) => rest)).toEqual(peopleBefore);
+
+      // A language tag is stored as given, and null clears it.
+      await languagePool.query(`UPDATE people SET language = 'pt-BR' WHERE id = $1`, [ids.ana]);
+      const { rows: chosen } = await languagePool.query(
+        `SELECT language FROM people WHERE id = $1`,
+        [ids.ana],
+      );
+      expect(chosen).toEqual([{ language: "pt-BR" }]);
+      await languagePool.query(`UPDATE people SET language = NULL WHERE id = $1`, [ids.ana]);
+      const { rows: cleared } = await languagePool.query(
+        `SELECT language FROM people WHERE id = $1`,
+        [ids.ana],
+      );
+      expect(cleared).toEqual([{ language: null }]);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await languagePool.end();
     }
   });
 });

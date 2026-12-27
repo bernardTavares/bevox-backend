@@ -15,7 +15,11 @@
 import "fastify";
 import type { preHandlerHookHandler } from "fastify";
 
-import type { LocalUserRow, PartnerPersonAccess } from "@/modules/team/repository.js";
+import type {
+  LocalUserRow,
+  LoginPersonRow,
+  PartnerPersonAccess,
+} from "@/modules/team/repository.js";
 import type { OrgActor } from "@/plugins/organization-actor.js";
 import type { LoginAccess } from "@/plugins/organization-role.js";
 
@@ -41,6 +45,12 @@ declare module "fastify" {
      * route did not run the login path.
      */
     user?: LocalUserRow | null;
+    /**
+     * The person of the login, on the login's own routes (`requireLogin()`,
+     * no organization): `{ id, name, email, language }`. Always set once that
+     * guard lets a request through; `undefined` elsewhere.
+     */
+    loginPerson?: LoginPersonRow;
     /**
      * What the login guard read of the login's membership, kept so that the
      * organization role guard does not read it again in the same request.
@@ -89,6 +99,18 @@ declare module "fastify" {
      * an active membership in the organization of the request).
      */
     requireClerkAuth: () => preHandlerHookHandler;
+    /**
+     * The guard of the login's own routes (`/api/v1/me`), which have no
+     * organization: a Bevox login only (401 for anything else, a partner
+     * key, an embed access token and a staff token included), then the
+     * per-login rate limit when given, then the person of the login (403
+     * `email_not_verified`, 409 `login_conflict`, 502 when Clerk cannot be
+     * asked); sets `req.auth` and `req.loginPerson`.
+     */
+    requireLogin: (opts?: {
+      limit?: { max: number; windowSeconds: number };
+      limitScope?: string;
+    }) => preHandlerHookHandler;
     /**
      * A Bevox login, a partner's person with an embed access token, or a
      * partner key on a route with `:organization_id` of one of the partner's

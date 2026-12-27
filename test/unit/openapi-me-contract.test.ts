@@ -1,0 +1,174 @@
+/**
+ * Contract test of the login's own routes (`/api/v1/me`, src/modules/me)
+ * against openapi/bevox-backend-v1.yaml.
+ *
+ *  - every route of the module (`ME_ROUTES`) is declared with its method, and
+ *    no `/api/v1/me` path is declared that no route serves;
+ *  - each one lists the login only (`clerkBearer`): no partner key, no embed
+ *    access token, no staff token;
+ *  - each one answers its success with a `Me*` component, and declares the
+ *    401, the 429 of the per-login limit, and the refusals of the person of a
+ *    first login: 403 `email_not_verified`, 409 `login_conflict`, 502
+ *    `UPSTREAM_UNAVAILABLE`;
+ *  - the `Me*` components are closed (`additionalProperties: false`), and no
+ *    `/api/v1/me` path answers a free object;
+ *  - the contract's version 1.27.0;
+ *  - compile time: the zod wire formats of src/modules/me/schemas.ts and the
+ *    contract's components describe the same types.
+ *
+ * Text and regex only: the repository has no YAML parser dependency.
+ */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { describe, expect, it } from "vitest";
+import type { z } from "zod";
+
+import { ME_ROUTES } from "@/modules/me/routes.js";
+import type { MeMembershipSchema, MePersonSchema, MeSchema } from "@/modules/me/schemas.js";
+import type { components, paths } from "@/types/api.js";
+
+const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
+const yaml = readFileSync(resolve(root, "openapi/bevox-backend-v1.yaml"), "utf8");
+const yamlLines = yaml.split("\n");
+
+/** The text of one path item: from its line to the next path or top-level key. */
+function pathBlock(path: string): string | null {
+  const start = yamlLines.findIndex((line) => line === `  ${path}:`);
+  if (start === -1) return null;
+  let end = yamlLines.length;
+  for (let i = start + 1; i < yamlLines.length; i++) {
+    if (/^ {2}\/\S/.test(yamlLines[i]!) || /^\S/.test(yamlLines[i]!)) {
+      end = i;
+      break;
+    }
+  }
+  return yamlLines.slice(start, end).join("\n");
+}
+
+/** The text of one operation of a path item, or null. */
+function operationBlock(path: string, method: string): string | null {
+  const block = pathBlock(path);
+  if (block === null) return null;
+  const lines = block.split("\n");
+  const start = lines.findIndex((line) => line === `    ${method.toLowerCase()}:`);
+  if (start === -1) return null;
+  const end = lines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
+  return lines.slice(start, end === -1 ? lines.length : end).join("\n");
+}
+
+/** The text of one answer of an operation, or null. */
+function answerBlock(operation: string, status: string): string | null {
+  const lines = operation.split("\n");
+  const start = lines.findIndex((line) => line.startsWith(`        "${status}":`));
+  if (start === -1) return null;
+  const end = lines.findIndex((line, i) => i > start && /^ {0,8}\S/.test(line));
+  return lines.slice(start, end === -1 ? lines.length : end).join("\n");
+}
+
+/** The text of one component schema. */
+function componentBlock(name: string): string {
+  const start = yamlLines.findIndex((line) => line === `    ${name}:`);
+  expect(start, name).toBeGreaterThan(-1);
+  const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
+  return yamlLines.slice(start, end).join("\n");
+}
+
+const label = (r: (typeof ME_ROUTES)[number]) => `${r.method} ${r.path}`;
+
+describe("openapi contract — the login's own routes", () => {
+  it("has the routes to check", () => {
+    expect(ME_ROUTES.map(label)).toEqual(["GET /api/v1/me"]);
+  });
+
+  it("is contract 1.27.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.27\.0$/m);
+  });
+
+  it("declares every route with its method, and no /api/v1/me path that no route serves", () => {
+    for (const r of ME_ROUTES) {
+      expect(operationBlock(r.path, r.method), label(r)).not.toBeNull();
+    }
+    const served = new Set<string>(ME_ROUTES.map((r) => r.path));
+    const declared = yamlLines
+      .filter((line) => /^ {2}\/api\/v1\/me(\/|:)/.test(line))
+      .map((line) => line.trim().replace(/:$/, ""));
+    expect(declared.length).toBeGreaterThan(0);
+    expect(declared.filter((path) => !served.has(path))).toEqual([]);
+  });
+
+  it("lists the login only", () => {
+    for (const r of ME_ROUTES) {
+      const operation = operationBlock(r.path, r.method) ?? "";
+      expect(operation, label(r)).toContain("- clerkBearer: []");
+      for (const other of ["embedAccess", "partnerKey", "staffBearer", "embedService"]) {
+        expect(operation, `${label(r)} ${other}`).not.toContain(`- ${other}: []`);
+      }
+      expect(operation, label(r)).toMatch(/^ {6}tags: \[me\]$/m);
+    }
+  });
+
+  it("answers its success with a Me component, and declares the refusals of a first login", () => {
+    for (const r of ME_ROUTES) {
+      const name = label(r);
+      const operation = operationBlock(r.path, r.method) ?? "";
+      expect(answerBlock(operation, "200") ?? "", name).toMatch(
+        /\$ref: "#\/components\/schemas\/Me[A-Za-z]*"/,
+      );
+      expect(answerBlock(operation, "401") ?? "", name).toContain("partner key");
+      expect(answerBlock(operation, "403") ?? "", name).toContain("`email_not_verified`");
+      expect(answerBlock(operation, "409") ?? "", name).toContain("`login_conflict`");
+      expect(answerBlock(operation, "429"), name).toContain(
+        '$ref: "#/components/responses/TooManyRequests"',
+      );
+      expect(answerBlock(operation, "502") ?? "", name).toContain("UPSTREAM_UNAVAILABLE");
+      // The GET has no body and no Idempotency-Key.
+      if (r.method === "GET") {
+        expect(operation, name).not.toMatch(/^ {6}requestBody:/m);
+        expect(operation, name).not.toContain('$ref: "#/components/parameters/IdempotencyKey"');
+      }
+    }
+  });
+
+  it("answers no free object on any /api/v1/me path, and its components are closed", () => {
+    for (const r of ME_ROUTES) {
+      expect(pathBlock(r.path) ?? "", r.path).not.toContain("additionalProperties: true");
+    }
+    for (const name of ["Me", "MePerson", "MeMembership"]) {
+      const block = componentBlock(name);
+      expect(block, name).toContain("additionalProperties: false");
+      expect(block, name).not.toContain("additionalProperties: true");
+    }
+    // The organization of a membership is closed too, and the access reuses TeamAccess.
+    const membership = componentBlock("MeMembership");
+    expect(membership.match(/additionalProperties: false/g)).toHaveLength(2);
+    expect(membership).toContain('$ref: "#/components/schemas/TeamAccess"');
+    expect(membership).toContain('$ref: "#/components/schemas/TeamProfileRef"');
+  });
+});
+
+// ----- Compile time: `pnpm typecheck` fails when a format drifts. -----
+
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+type Expect<T extends true> = T;
+/** Resolves intersections, so two spellings of one shape compare equal. */
+type Flat<T> = T extends readonly (infer U)[]
+  ? Flat<U>[]
+  : T extends object
+    ? { [K in keyof T]: Flat<T[K]> }
+    : T;
+type Same<A, B> = Equal<Flat<A>, Flat<B>>;
+type Api = components["schemas"];
+
+type Json<T> = T extends { content: { "application/json": infer B } } ? B : never;
+
+type MeAnswer = Json<paths["/api/v1/me"]["get"]["responses"]["200"]>;
+
+export type MeContractAssertions = [
+  Expect<Same<Api["MePerson"], z.infer<typeof MePersonSchema>>>,
+  Expect<Same<Api["MeMembership"], z.infer<typeof MeMembershipSchema>>>,
+  Expect<Same<Api["Me"], z.infer<typeof MeSchema>>>,
+  Expect<Same<MeAnswer, Api["Me"]>>,
+];

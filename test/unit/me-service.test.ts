@@ -1,0 +1,162 @@
+/**
+ * Unit — "who am I" for a login (src/modules/me/service.ts):
+ *
+ *  - which memberships a login sees: `active`, `disabled`, and `invited`
+ *    only with an open invitation (coming in accepts it); the read already
+ *    leaves deleted organizations out;
+ *  - the access: the effective access of the membership (profile, then its
+ *    adjustments), by the team's function, only for an `active` one; null
+ *    for the others;
+ *  - `can_create_organization`: only a person with no membership at all, in
+ *    any status (an `invited` one without an open invitation counts too);
+ *  - the order is the read's (by organization name), and the read writes
+ *    nothing.
+ *
+ * The module's repository is mocked: no database.
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { LoginMembershipRow } from "@/modules/team/members.repository.js";
+import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
+import type { LoginPersonRow } from "@/modules/team/repository.js";
+
+const { readMock } = vi.hoisted(() => ({
+  readMock: vi.fn<(personId: string) => Promise<LoginMembershipRow[]>>(),
+}));
+
+vi.mock("@/modules/me/repository.js", () => ({
+  readLoginMemberships: (personId: string) => readMock(personId),
+}));
+
+import { getMe, isShownToLogin, mayCreateOrganization } from "@/modules/me/service.js";
+
+const PERSON: LoginPersonRow = {
+  id: "00000000-0000-7000-8000-0000000000a1",
+  name: "Example Person",
+  email: "person@example.com",
+  language: "pt-BR",
+};
+
+const owner = PLATFORM_PROFILES.find((p) => p.key === "owner")!;
+const reception = PLATFORM_PROFILES.find((p) => p.key === "reception")!;
+
+let seq = 0;
+function membership(over: Partial<LoginMembershipRow> = {}): LoginMembershipRow {
+  seq += 1;
+  return {
+    membership_id: `00000000-0000-7000-8000-00000000b0${String(seq).padStart(2, "0")}`,
+    role: "owner",
+    status: "active",
+    business_function: null,
+    adjustments: {},
+    profile: {
+      id: owner.id,
+      key: owner.key,
+      name: owner.name,
+      role: owner.role,
+      modules: owner.modules.map((m) => ({ module: m.module, hidden: [...m.hidden] })),
+    },
+    organization_id: `00000000-0000-7000-8000-00000000c0${String(seq).padStart(2, "0")}`,
+    organization_name: `Organization ${seq}`,
+    organization_status: "active",
+    open_invitation: false,
+    ...over,
+  };
+}
+
+beforeEach(() => {
+  readMock.mockReset();
+  seq = 0;
+});
+
+describe("isShownToLogin", () => {
+  it("shows active and disabled memberships, and invited ones only with an open invitation", () => {
+    expect(isShownToLogin(membership({ status: "active" }))).toBe(true);
+    expect(isShownToLogin(membership({ status: "disabled" }))).toBe(true);
+    expect(isShownToLogin(membership({ status: "invited", open_invitation: true }))).toBe(true);
+    expect(isShownToLogin(membership({ status: "invited", open_invitation: false }))).toBe(false);
+  });
+});
+
+describe("mayCreateOrganization", () => {
+  it("only a person with no membership at all, whatever the status", () => {
+    expect(mayCreateOrganization([])).toBe(true);
+    for (const status of ["active", "invited", "disabled"] as const) {
+      expect(mayCreateOrganization([membership({ status })]), status).toBe(false);
+    }
+  });
+});
+
+describe("getMe", () => {
+  it("a person with no membership: no memberships, and may create an organization", async () => {
+    readMock.mockResolvedValue([]);
+    expect(await getMe(PERSON)).toEqual({
+      person: PERSON,
+      memberships: [],
+      canCreateOrganization: true,
+    });
+    expect(readMock).toHaveBeenCalledExactlyOnceWith(PERSON.id);
+  });
+
+  it("the effective access only for an active membership, by the team's function", async () => {
+    const active = membership({
+      status: "active",
+      adjustments: { remove_modules: ["diagnostic"], hide: ["faq.import"] },
+    });
+    const disabled = membership({ status: "disabled" });
+    const invited = membership({ status: "invited", open_invitation: true });
+    readMock.mockResolvedValue([active, disabled, invited]);
+    const view = await getMe(PERSON);
+    expect(view.canCreateOrganization).toBe(false);
+    expect(view.memberships.map((m) => m.membership)).toEqual([active, disabled, invited]);
+    expect(view.memberships[0]!.access).toEqual({
+      role: "owner",
+      modules: [
+        { module: "faq", hidden: ["faq.import"] },
+        { module: "team", hidden: [] },
+      ],
+    });
+    expect(view.memberships[1]!.access).toBeNull();
+    expect(view.memberships[2]!.access).toBeNull();
+  });
+
+  it("an adjustment of the role changes the access, as the team's function says", async () => {
+    const lowered = membership({
+      role: "operator",
+      profile: {
+        id: reception.id,
+        key: reception.key,
+        name: reception.name,
+        role: reception.role,
+        modules: reception.modules.map((m) => ({ module: m.module, hidden: [...m.hidden] })),
+      },
+      adjustments: { role: "professional_viewer" },
+    });
+    readMock.mockResolvedValue([lowered]);
+    const [only] = (await getMe(PERSON)).memberships;
+    // `faq` needs operator: a professional viewer keeps only `diagnostic`.
+    expect(only!.access).toEqual({
+      role: "professional_viewer",
+      modules: [{ module: "diagnostic", hidden: [] }],
+    });
+  });
+
+  it("an invited membership without an open invitation is not shown, and still counts", async () => {
+    readMock.mockResolvedValue([membership({ status: "invited", open_invitation: false })]);
+    expect(await getMe(PERSON)).toEqual({
+      person: PERSON,
+      memberships: [],
+      canCreateOrganization: false,
+    });
+  });
+
+  it("stored adjustments that cannot be read are a server fault, never an access", async () => {
+    readMock.mockResolvedValue([membership({ adjustments: { role: "emperor" } })]);
+    await expect(getMe(PERSON)).rejects.toMatchObject({ code: "INTERNAL" });
+  });
+
+  it("a failed read goes through", async () => {
+    readMock.mockRejectedValue(new Error("database down"));
+    await expect(getMe(PERSON)).rejects.toThrow("database down");
+  });
+});

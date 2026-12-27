@@ -302,6 +302,13 @@
       "when": 1797636634677,
       "tag": "0042_team_module_in_profiles",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1798379859474,
+      "tag": "0043_people_language",
+      "breakpoints": true
     }
   ]
 }

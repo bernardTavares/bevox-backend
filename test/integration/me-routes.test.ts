@@ -1,0 +1,813 @@
+/**
+ * Integration test — a login's own routes (`GET /api/v1/me`) and the person
+ * of a first login, against a real Postgres and Redis, with Clerk replaced by
+ * a local `node:http` server:
+ *
+ *  - a new login with a verified e-mail: its person is created (Clerk's name,
+ *    the e-mail, the login; no membership), `can_create_organization` is
+ *    true, and a second read neither asks Clerk nor creates another person;
+ *    without a name at Clerk, the part of the e-mail before the `@`;
+ *  - two first requests at once make one person; an invited person's two
+ *    first requests accept the invitation once; two logins with one e-mail
+ *    at once make one person, and the other login is refused;
+ *  - the invited person of that e-mail (no login yet): linked, its
+ *    invitation accepted, its membership active with its access, the audit
+ *    event of the acceptance, and no new person;
+ *  - an unverified primary e-mail (whatever other address is verified): 403 `email_not_verified`, nothing written; once
+ *    Clerk says verified, the next request passes at once (no remembered
+ *    lookup on this door);
+ *  - the person of that e-mail with another login: 409 `login_conflict`,
+ *    nothing written;
+ *  - Clerk failing, and Clerk not configured: 502, nothing written; the next
+ *    attempt passes;
+ *  - the memberships a login sees: active (with the effective access, its
+ *    adjustments included), invited with an open invitation, disabled; not an
+ *    invited one without an open invitation, nor one in a deleted
+ *    organization; by organization name, each with its organization's
+ *    status; reading changes no membership;
+ *  - one login never reads another's person or memberships, whatever the
+ *    request carries;
+ *  - with no active membership, only the declared fields of the
+ *    organization (id, name, status) and no access;
+ *  - a partner key, an embed access token, a staff token and no credential:
+ *    401;
+ *  - the per-login rate limit: 429 for that login only.
+ *
+ * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
+ * ephemeral ports and drives the server through `app.inject`. The fake Clerk
+ * listens on 127.0.0.1 on a port of its own and records every request. The
+ * Bevox login comes through its test seam (`x-test-clerk-user`, honored only
+ * with TEST_AUTH_BYPASS_ENABLED=true). Every key and secret is obviously
+ * fake and every value synthetic.
+ *
+ * Run: pnpm vitest run --config vitest.integration.config.ts test/integration/me-routes.test.ts
+ */
+import { randomBytes } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+
+import { drizzle } from "drizzle-orm/node-postgres";
+import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { SignJWT } from "jose";
+import pg from "pg";
+import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+
+import type { FastifyInstance, LightMyRequestResponse } from "fastify";
+
+import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
+
+import { clearTeam, seedMember, setMemberAdjustments } from "./helpers/team.js";
+
+const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
+const PG_DB = "bevox_backend_test";
+const PG_USER = "bevox";
+const PG_PASSWORD = "bevox_test_password";
+const REDIS_IMAGE = "redis:7-alpine";
+
+// Obviously fake values.
+const CLERK_KEY = "sk_test_fake_key_not_real";
+const STAFF_PASSWORD = "correct horse battery staple";
+
+// ----- The fake Clerk -----
+
+interface RecordedRequest {
+  method: string;
+  path: string;
+}
+
+/** How the fake Clerk answers a user read. */
+let clerkMode: "ok" | "fail500" = "ok";
+const recorded: RecordedRequest[] = [];
+/** The users the fake Clerk knows, by login id. */
+const clerkUsers = new Map<string, Record<string, unknown>>();
+let clerkServer: Server;
+let clerkBaseUrl = "";
+
+function clerkUser(
+  id: string,
+  email: string,
+  options: { status?: string; firstName?: string | null; lastName?: string | null } = {},
+): Record<string, unknown> {
+  return {
+    object: "user",
+    id,
+    first_name: options.firstName === undefined ? "Example" : options.firstName,
+    last_name: options.lastName === undefined ? "Person" : options.lastName,
+    primary_email_address_id: `idn_${id}`,
+    email_addresses: [
+      {
+        id: `idn_${id}`,
+        object: "email_address",
+        email_address: email,
+        verification: { status: options.status ?? "verified", strategy: "email_code" },
+      },
+    ],
+    public_metadata: {},
+  };
+}
+
+function send(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+function handleClerk(req: IncomingMessage, res: ServerResponse): void {
+  const path = (req.url ?? "").split("?")[0]!;
+  recorded.push({ method: req.method ?? "", path });
+  if (req.headers.authorization !== `Bearer ${CLERK_KEY}`) {
+    send(res, 401, { errors: [{ code: "authentication_invalid" }] });
+    return;
+  }
+  if (clerkMode === "fail500") {
+    send(res, 500, { errors: [{ code: "internal_clerk_error" }] });
+    return;
+  }
+  const user = /^\/v1\/users\/([^/]+)$/.exec(path);
+  if (req.method === "GET" && user) {
+    const found = clerkUsers.get(decodeURIComponent(user[1]!));
+    if (found) send(res, 200, found);
+    else send(res, 404, { errors: [{ code: "resource_not_found" }] });
+    return;
+  }
+  send(res, 404, { errors: [{ code: "resource_not_found" }] });
+}
+
+const userGets = (login: string) =>
+  recorded.filter((r) => r.method === "GET" && r.path === `/v1/users/${login}`);
+
+// ----- The server -----
+
+let pgContainer: StartedTestContainer;
+let redisContainer: StartedTestContainer;
+let pool: pg.Pool;
+let app: FastifyInstance;
+let flushRedis: () => Promise<unknown>;
+let resetEnv: () => void;
+let issuePartnerKey: () => { key: string };
+let staffToken = "";
+
+beforeAll(async () => {
+  clerkServer = createServer((req, res) => {
+    try {
+      handleClerk(req, res);
+    } catch {
+      send(res, 500, {});
+    }
+  });
+  await new Promise<void>((resolve) => clerkServer.listen(0, "127.0.0.1", resolve));
+  clerkBaseUrl = `http://127.0.0.1:${(clerkServer.address() as AddressInfo).port}`;
+
+  pgContainer = await new GenericContainer(PG_IMAGE)
+    .withEnvironment({ POSTGRES_DB: PG_DB, POSTGRES_USER: PG_USER, POSTGRES_PASSWORD: PG_PASSWORD })
+    .withExposedPorts(5432)
+    .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
+    .withStartupTimeout(90_000)
+    .start();
+  redisContainer = await new GenericContainer(REDIS_IMAGE)
+    .withExposedPorts(6379)
+    .withWaitStrategy(Wait.forLogMessage(/Ready to accept connections/))
+    .withStartupTimeout(60_000)
+    .start();
+
+  const dbUrl = `postgresql://${PG_USER}:${PG_PASSWORD}@${pgContainer.getHost()}:${pgContainer.getMappedPort(5432)}/${PG_DB}`;
+  const redisUrl = `redis://${redisContainer.getHost()}:${redisContainer.getMappedPort(6379)}`;
+  process.env.NODE_ENV = "test";
+  process.env.DATABASE_URL = dbUrl;
+  process.env.REDIS_URL = redisUrl;
+  process.env.LOG_LEVEL = "warn";
+  process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+  delete process.env.CLERK_JWKS_URL;
+  process.env.CLERK_SECRET_KEY = CLERK_KEY;
+  process.env.CLERK_API_BASE_URL = clerkBaseUrl;
+  process.env.STAFF_JWT_SECRET = "test-staff-jwt-secret-please-rotate-in-prod";
+  process.env.STAFF_JWT_ACCESS_TTL = "900";
+  process.env.STAFF_REFRESH_TTL_DAYS = "7";
+  process.env.BCRYPT_COST = "4";
+
+  pool = new pg.Pool({ connectionString: dbUrl, max: 4 });
+  await migrate(drizzle(pool), { migrationsFolder: "./db/migrations" });
+
+  const { buildServer } = await import("@/bootstrap/server.js");
+  const { initDb } = await import("@/db/client.js");
+  await initDb();
+  app = await buildServer();
+  await app.ready();
+
+  const { getRedis } = await import("@/lib/redis.js");
+  flushRedis = () => getRedis().flushdb();
+  const { __resetEnvCacheForTests } = await import("@/config/env.js");
+  resetEnv = __resetEnvCacheForTests;
+  ({ issuePartnerKey } = await import("@/modules/partners/keys.js"));
+
+  const { hashStaffPassword } = await import("@/plugins/staff-auth.js");
+  const { uuidv7 } = await import("@/shared/uuid.js");
+  const email = "admin@bevox.test";
+  await pool.query(
+    `INSERT INTO staff_accounts (id, email, full_name, password_hash, role, mfa_secret, active)
+     VALUES ($1,$2,'Staff admin',$3,'bevox_admin','',true)`,
+    [uuidv7(), email, await hashStaffPassword(STAFF_PASSWORD)],
+  );
+  const session = await app.inject({
+    method: "POST",
+    url: "/api/v1/staff/sessions",
+    payload: { email, password: STAFF_PASSWORD },
+  });
+  expect(session.statusCode, session.body).toBe(200);
+  staffToken = (session.json() as { access_token: string }).access_token;
+}, 180_000);
+
+beforeEach(() => {
+  clerkMode = "ok";
+  recorded.length = 0;
+  clerkUsers.clear();
+});
+
+afterEach(async () => {
+  await clearTeam(pool);
+  await pool.query(`DELETE FROM audit_events`);
+  await pool.query(`DELETE FROM organization_settings`);
+  await pool.query(`DELETE FROM organizations`);
+  await flushRedis();
+});
+
+afterAll(async () => {
+  await app?.close();
+  const { closeDb } = await import("@/db/client.js");
+  await closeDb();
+  const { closeQueues } = await import("@/lib/queues.js");
+  await closeQueues();
+  const { closeRedis } = await import("@/lib/redis.js");
+  await closeRedis();
+  await pool?.end();
+  await pgContainer?.stop();
+  await redisContainer?.stop();
+  await new Promise<void>((resolve) => clerkServer?.close(() => resolve()));
+});
+
+// ----- Helpers -----
+
+function me(login: string): Promise<LightMyRequestResponse> {
+  return app.inject({ method: "GET", url: "/api/v1/me", headers: { "x-test-clerk-user": login } });
+}
+
+async function seedOrganization(name: string, status = "active"): Promise<string> {
+  const { rows } = await pool.query<{ id: string }>(
+    `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale, status)
+     VALUES (gen_uuid_v7(), $1, $1, 'clinic', 'America/Sao_Paulo', 'BRL', 'pt-BR',
+             $2::organization_status)
+     RETURNING id`,
+    [name, status],
+  );
+  return rows[0]!.id;
+}
+
+async function seedInvitation(
+  membershipId: string,
+  organizationId: string,
+  status: string,
+): Promise<string> {
+  const { rows } = await pool.query<{ id: string }>(
+    `INSERT INTO membership_invitations
+            (id, membership_id, organization_id, clerk_invitation_id, status, invited_by_type)
+     VALUES (gen_uuid_v7(), $1, $2, 'inv_test_seeded', $3, 'system')
+     RETURNING id`,
+    [membershipId, organizationId, status],
+  );
+  return rows[0]!.id;
+}
+
+async function peopleWith(where: string, value: string): Promise<Array<Record<string, unknown>>> {
+  const { rows } = await pool.query<Record<string, unknown>>(
+    `SELECT id, name, email, clerk_user_id, language FROM people WHERE ${where}`,
+    [value],
+  );
+  return rows;
+}
+
+const ownerProfile = PLATFORM_PROFILES.find((p) => p.key === "owner")!;
+
+// ----- The person of a first login -----
+
+describe("GET /api/v1/me — the person of a first login", () => {
+  it("a new login with a verified e-mail: its person is created, with no membership, once", async () => {
+    const login = "user_test_new_login";
+    clerkUsers.set(login, clerkUser(login, "new.person@example.com", { firstName: "Ana" }));
+
+    const first = await me(login);
+    expect(first.statusCode, first.body).toBe(200);
+    const created = await peopleWith("clerk_user_id = $1", login);
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({
+      name: "Ana Person",
+      email: "new.person@example.com",
+      language: null,
+    });
+    expect(first.json()).toEqual({
+      person: {
+        id: created[0]!["id"],
+        name: "Ana Person",
+        email: "new.person@example.com",
+        language: null,
+      },
+      memberships: [],
+      can_create_organization: true,
+    });
+    expect(userGets(login)).toHaveLength(1);
+    const { rows: memberships } = await pool.query(`SELECT id FROM memberships`);
+    expect(memberships).toEqual([]);
+    // The person of a login without an organization has no audit event.
+    const { rows: events } = await pool.query(`SELECT id FROM audit_events`);
+    expect(events).toEqual([]);
+
+    // The second read: the same person, Clerk not asked again.
+    const second = await me(login);
+    expect(second.statusCode, second.body).toBe(200);
+    expect(second.json()).toEqual(first.json());
+    expect(userGets(login)).toHaveLength(1);
+    expect(await peopleWith("lower(email) = lower($1)", "new.person@example.com")).toHaveLength(1);
+  });
+
+  it("without a name at Clerk: the part of the e-mail before the @", async () => {
+    const login = "user_test_no_name";
+    clerkUsers.set(
+      login,
+      clerkUser(login, "first.last@example.com", { firstName: null, lastName: null }),
+    );
+    const res = await me(login);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json().person.name).toBe("first.last");
+  });
+
+  it("two first requests at once make one person", async () => {
+    const login = "user_test_concurrent";
+    clerkUsers.set(login, clerkUser(login, "concurrent@example.com"));
+    const [a, b] = await Promise.all([me(login), me(login)]);
+    expect(a.statusCode, a.body).toBe(200);
+    expect(b.statusCode, b.body).toBe(200);
+    expect(a.json().person.id).toBe(b.json().person.id);
+    expect(await peopleWith("clerk_user_id = $1", login)).toHaveLength(1);
+    expect(await peopleWith("lower(email) = lower($1)", "concurrent@example.com")).toHaveLength(1);
+  });
+
+  it("an invited person's two first requests at once: linked once, one acceptance", async () => {
+    const login = "user_test_invited_twice";
+    const organizationId = await seedOrganization("Org Invited Twice");
+    const invited = await seedMember(pool, {
+      organizationId,
+      role: "operator",
+      status: "invited",
+      email: "invited.twice@example.com",
+      clerkUserId: null,
+    });
+    await seedInvitation(invited.membershipId, organizationId, "sent");
+    clerkUsers.set(login, clerkUser(login, "invited.twice@example.com"));
+
+    const answers = await Promise.all([me(login), me(login)]);
+    for (const res of answers) {
+      expect(res.statusCode, res.body).toBe(200);
+      expect(res.json().person.id).toBe(invited.personId);
+      expect(res.json().memberships).toMatchObject([
+        { membership_id: invited.membershipId, status: "active" },
+      ]);
+    }
+    const { rows: events } = await pool.query(`SELECT action FROM audit_events`);
+    expect(events).toEqual([{ action: "team.invitation_accepted" }]);
+  });
+
+  it("two logins with one e-mail at once: one person, and the other login is refused", async () => {
+    const logins = ["user_test_same_email_a", "user_test_same_email_b"];
+    for (const login of logins) clerkUsers.set(login, clerkUser(login, "same@example.com"));
+    const answers = await Promise.all(logins.map((login) => me(login)));
+    expect(answers.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+    const winner = logins[answers.findIndex((r) => r.statusCode === 200)];
+    expect(answers.find((r) => r.statusCode === 409)!.json().error.details).toEqual({
+      reason: "login_conflict",
+    });
+    expect(await peopleWith("lower(email) = lower($1)", "same@example.com")).toMatchObject([
+      { clerk_user_id: winner },
+    ]);
+  });
+
+  it("the invited person of that e-mail: linked, the invitation accepted, the membership active", async () => {
+    const login = "user_test_invited";
+    const organizationId = await seedOrganization("Org Invited");
+    const invited = await seedMember(pool, {
+      organizationId,
+      role: "owner",
+      status: "invited",
+      email: "invited.owner@example.com",
+      name: "Invited Owner",
+      clerkUserId: null,
+    });
+    const invitationId = await seedInvitation(invited.membershipId, organizationId, "sent");
+    // Clerk spells the address in capitals: the person is found ignoring case.
+    clerkUsers.set(login, clerkUser(login, "Invited.Owner@Example.com"));
+
+    const res = await me(login);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({
+      person: {
+        id: invited.personId,
+        name: "Invited Owner",
+        email: "invited.owner@example.com",
+        language: null,
+      },
+      memberships: [
+        {
+          membership_id: invited.membershipId,
+          status: "active",
+          role: "owner",
+          profile: { id: ownerProfile.id, key: "owner", name: ownerProfile.name },
+          business_function: null,
+          organization: { id: organizationId, name: "Org Invited", status: "active" },
+          access: { role: "owner", modules: ["diagnostic", "faq", "team"], hidden: [] },
+        },
+      ],
+      can_create_organization: false,
+    });
+
+    const people = await peopleWith("lower(email) = lower($1)", "invited.owner@example.com");
+    expect(people).toEqual([
+      {
+        id: invited.personId,
+        name: "Invited Owner",
+        email: "invited.owner@example.com",
+        clerk_user_id: login,
+        language: null,
+      },
+    ]);
+    const { rows: membership } = await pool.query(
+      `SELECT status, status_changed_by_type FROM memberships WHERE id = $1`,
+      [invited.membershipId],
+    );
+    expect(membership).toEqual([{ status: "active", status_changed_by_type: "system" }]);
+    const { rows: invitation } = await pool.query(
+      `SELECT status FROM membership_invitations WHERE id = $1`,
+      [invitationId],
+    );
+    expect(invitation).toEqual([{ status: "accepted" }]);
+    const { rows: events } = await pool.query(
+      `SELECT organization_id, entity_id, action, actor_type FROM audit_events`,
+    );
+    expect(events).toEqual([
+      {
+        organization_id: organizationId,
+        entity_id: invited.membershipId,
+        action: "team.invitation_accepted",
+        actor_type: "system",
+      },
+    ]);
+  });
+
+  it("an unverified e-mail: 403 email_not_verified, nothing written; verified, it passes at once", async () => {
+    const login = "user_test_unverified";
+    clerkUsers.set(login, clerkUser(login, "unverified@example.com", { status: "unverified" }));
+
+    const refused = await me(login);
+    expect(refused.statusCode, refused.body).toBe(403);
+    expect(refused.json().error).toMatchObject({
+      code: "FORBIDDEN",
+      details: { reason: "email_not_verified" },
+    });
+    expect(refused.body).not.toContain("unverified@example.com");
+    expect(await peopleWith("clerk_user_id = $1", login)).toEqual([]);
+    expect(await peopleWith("lower(email) = lower($1)", "unverified@example.com")).toEqual([]);
+
+    // No lookup is remembered on this door: the next request asks Clerk again.
+    clerkUsers.set(login, clerkUser(login, "unverified@example.com"));
+    const passed = await me(login);
+    expect(passed.statusCode, passed.body).toBe(200);
+    expect(userGets(login)).toHaveLength(2);
+  });
+
+  it("an unverified primary e-mail with a verified second one: 403, and the second one's person is not reached", async () => {
+    const login = "user_test_secondary";
+    const organizationId = await seedOrganization("Org Secondary");
+    const invited = await seedMember(pool, {
+      organizationId,
+      role: "owner",
+      status: "invited",
+      email: "secondary@example.com",
+      clerkUserId: null,
+    });
+    await seedInvitation(invited.membershipId, organizationId, "sent");
+    const user = clerkUser(login, "primary@example.com", { status: "unverified" });
+    (user["email_addresses"] as unknown[]).push({
+      id: `idn_${login}_2`,
+      object: "email_address",
+      email_address: "secondary@example.com",
+      verification: { status: "verified", strategy: "email_code" },
+    });
+    clerkUsers.set(login, user);
+
+    const res = await me(login);
+    expect(res.statusCode, res.body).toBe(403);
+    expect(res.json().error.details).toEqual({ reason: "email_not_verified" });
+    expect(await peopleWith("clerk_user_id = $1", login)).toEqual([]);
+    const { rows } = await pool.query(`SELECT status FROM memberships WHERE id = $1`, [
+      invited.membershipId,
+    ]);
+    expect(rows).toEqual([{ status: "invited" }]);
+  });
+
+  it("the person of that e-mail has another login: 409 login_conflict, nothing written", async () => {
+    const login = "user_test_conflict";
+    await pool.query(
+      `INSERT INTO people (id, name, email, clerk_user_id)
+       VALUES (gen_uuid_v7(), 'Other Login', 'taken@example.com', 'user_test_other_login')`,
+    );
+    clerkUsers.set(login, clerkUser(login, "taken@example.com"));
+
+    const res = await me(login);
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json().error).toMatchObject({
+      code: "CONFLICT",
+      details: { reason: "login_conflict" },
+    });
+    expect(res.body).not.toContain("taken@example.com");
+    expect(await peopleWith("clerk_user_id = $1", login)).toEqual([]);
+    expect(await peopleWith("lower(email) = lower($1)", "taken@example.com")).toMatchObject([
+      { clerk_user_id: "user_test_other_login" },
+    ]);
+  });
+
+  it("Clerk failing: 502, nothing written; the next attempt passes", async () => {
+    const login = "user_test_clerk_down";
+    clerkUsers.set(login, clerkUser(login, "clerk.down@example.com"));
+    clerkMode = "fail500";
+    const refused = await me(login);
+    expect(refused.statusCode, refused.body).toBe(502);
+    expect(refused.json().error.code).toBe("UPSTREAM_UNAVAILABLE");
+    expect(await peopleWith("clerk_user_id = $1", login)).toEqual([]);
+
+    clerkMode = "ok";
+    const passed = await me(login);
+    expect(passed.statusCode, passed.body).toBe(200);
+  });
+
+  it("Clerk not configured: 502, nothing asked and nothing written", async () => {
+    const login = "user_test_no_clerk";
+    clerkUsers.set(login, clerkUser(login, "no.clerk@example.com"));
+    delete process.env.CLERK_SECRET_KEY;
+    resetEnv();
+    try {
+      const res = await me(login);
+      expect(res.statusCode, res.body).toBe(502);
+      expect(res.json().error.code).toBe("UPSTREAM_UNAVAILABLE");
+      expect(recorded).toEqual([]);
+      expect(await peopleWith("clerk_user_id = $1", login)).toEqual([]);
+    } finally {
+      process.env.CLERK_SECRET_KEY = CLERK_KEY;
+      resetEnv();
+    }
+  });
+});
+
+// ----- The memberships a login sees -----
+
+describe("GET /api/v1/me — the memberships", () => {
+  it("active, invited with an open invitation and disabled, by organization name; nothing changes", async () => {
+    const login = "user_test_member";
+    const alpha = await seedOrganization("Org Alpha");
+    const bravo = await seedOrganization("org bravo", "suspended");
+    const charlie = await seedOrganization("Org Charlie");
+    const delta = await seedOrganization("Org Delta", "disabled");
+    const echo = await seedOrganization("Org Echo", "deleted");
+
+    const active = await seedMember(pool, {
+      organizationId: alpha,
+      role: "owner",
+      email: "member@example.com",
+      name: "Member Person",
+      clerkUserId: login,
+    });
+    await setMemberAdjustments(pool, active.membershipId, {
+      remove_modules: ["diagnostic"],
+      hide: ["faq.import"],
+    });
+    const invitedOpen = await seedMember(pool, {
+      organizationId: bravo,
+      role: "operator",
+      status: "invited",
+      clerkUserId: login,
+    });
+    await seedInvitation(invitedOpen.membershipId, bravo, "failed");
+    const invitedClosed = await seedMember(pool, {
+      organizationId: charlie,
+      role: "admin",
+      status: "invited",
+      clerkUserId: login,
+    });
+    await seedInvitation(invitedClosed.membershipId, charlie, "revoked");
+    const disabled = await seedMember(pool, {
+      organizationId: delta,
+      role: "admin",
+      status: "disabled",
+      clerkUserId: login,
+    });
+    await seedMember(pool, { organizationId: echo, role: "owner", clerkUserId: login });
+    const before = (await pool.query(`SELECT * FROM memberships ORDER BY id`)).rows;
+    const invitationsBefore = (await pool.query(`SELECT * FROM membership_invitations ORDER BY id`))
+      .rows;
+
+    const res = await me(login);
+    expect(res.statusCode, res.body).toBe(200);
+    const body = res.json() as {
+      person: Record<string, unknown>;
+      memberships: Array<Record<string, unknown>>;
+      can_create_organization: boolean;
+    };
+    expect(body.person).toEqual({
+      id: active.personId,
+      name: "Member Person",
+      email: "member@example.com",
+      language: null,
+    });
+    expect(body.can_create_organization).toBe(false);
+    expect(body.memberships.map((m) => m["membership_id"])).toEqual([
+      active.membershipId,
+      invitedOpen.membershipId,
+      disabled.membershipId,
+    ]);
+    expect(body.memberships[0]).toMatchObject({
+      status: "active",
+      role: "owner",
+      organization: { id: alpha, name: "Org Alpha", status: "active" },
+      access: { role: "owner", modules: ["faq", "team"], hidden: ["faq.import"] },
+    });
+    expect(body.memberships[1]).toMatchObject({
+      status: "invited",
+      role: "operator",
+      profile: { key: "reception" },
+      organization: { id: bravo, name: "org bravo", status: "suspended" },
+      access: null,
+    });
+    expect(body.memberships[2]).toMatchObject({
+      status: "disabled",
+      organization: { id: delta, name: "Org Delta", status: "disabled" },
+      access: null,
+    });
+    // The person was already linked: Clerk was not asked.
+    expect(recorded).toEqual([]);
+    // Reading changes no membership and no invitation.
+    expect((await pool.query(`SELECT * FROM memberships ORDER BY id`)).rows).toEqual(before);
+    expect((await pool.query(`SELECT * FROM membership_invitations ORDER BY id`)).rows).toEqual(
+      invitationsBefore,
+    );
+  });
+
+  it("one login never reads another's person or memberships, whatever the request carries", async () => {
+    const shared = await seedOrganization("Org Shared");
+    const onlyB = await seedOrganization("Org Only B");
+    const a = await seedMember(pool, {
+      organizationId: shared,
+      role: "operator",
+      email: "login.a@example.com",
+      name: "Login A",
+      clerkUserId: "user_test_a",
+    });
+    const b = await seedMember(pool, {
+      organizationId: shared,
+      role: "owner",
+      email: "login.b@example.com",
+      name: "Login B",
+      clerkUserId: "user_test_b",
+    });
+    const bElsewhere = await seedMember(pool, {
+      organizationId: onlyB,
+      role: "owner",
+      clerkUserId: "user_test_b",
+    });
+
+    const plain = await me("user_test_a");
+    expect(plain.statusCode, plain.body).toBe(200);
+    expect(plain.json().person.id).toBe(a.personId);
+    expect(plain.json().memberships.map((m: { membership_id: string }) => m.membership_id)).toEqual(
+      [a.membershipId],
+    );
+    // Naming the other person or organization changes nothing.
+    const pointed = await app.inject({
+      method: "GET",
+      url: `/api/v1/me?person_id=${b.personId}&organization_id=${onlyB}&email=login.b@example.com`,
+      headers: { "x-test-clerk-user": "user_test_a", "x-test-clerk-organization": onlyB },
+    });
+    expect(pointed.statusCode, pointed.body).toBe(200);
+    expect(pointed.json()).toEqual(plain.json());
+    for (const other of [b.personId, b.membershipId, bElsewhere.membershipId, onlyB, "login.b@"]) {
+      expect(pointed.body).not.toContain(other);
+    }
+
+    const second = await me("user_test_b");
+    expect(second.json().person.id).toBe(b.personId);
+    expect(
+      second.json().memberships.map((m: { membership_id: string }) => m.membership_id),
+    ).toEqual([bElsewhere.membershipId, b.membershipId]);
+  });
+
+  it("no active membership: the organization's id, name and status only, and no access", async () => {
+    const login = "user_test_disabled_only";
+    const org = await seedOrganization("Org Without Access");
+    const member = await seedMember(pool, {
+      organizationId: org,
+      role: "admin",
+      status: "disabled",
+      email: "disabled.only@example.com",
+      clerkUserId: login,
+    });
+    const res = await me(login);
+    expect(res.statusCode, res.body).toBe(200);
+    const adminProfile = PLATFORM_PROFILES.find((p) => p.key === "admin")!;
+    expect(res.json().can_create_organization).toBe(false);
+    expect(res.json().memberships).toEqual([
+      {
+        membership_id: member.membershipId,
+        status: "disabled",
+        role: "admin",
+        profile: { id: adminProfile.id, key: "admin", name: adminProfile.name },
+        business_function: null,
+        organization: { id: org, name: "Org Without Access", status: "active" },
+        access: null,
+      },
+    ]);
+  });
+
+  it("only a membership in a deleted organization: none shown, and the person may create", async () => {
+    const login = "user_test_deleted_only";
+    const gone = await seedOrganization("Org Gone", "deleted");
+    await seedMember(pool, { organizationId: gone, role: "owner", clerkUserId: login });
+    const res = await me(login);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toMatchObject({ memberships: [], can_create_organization: true });
+  });
+
+  it("an invited membership without an open invitation is not shown, and still counts", async () => {
+    const login = "user_test_closed_only";
+    const org = await seedOrganization("Org Closed");
+    await seedMember(pool, {
+      organizationId: org,
+      role: "admin",
+      status: "invited",
+      clerkUserId: login,
+    });
+    const res = await me(login);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toMatchObject({ memberships: [], can_create_organization: false });
+  });
+});
+
+// ----- Who may call -----
+
+describe("GET /api/v1/me — who may call", () => {
+  async function hs256(payload: Record<string, unknown>): Promise<string> {
+    const now = Math.floor(Date.now() / 1000);
+    return new SignJWT({ iat: now, exp: now + 300, ...payload })
+      .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+      .sign(randomBytes(32));
+  }
+
+  it("a partner key, an embed access token, a staff token and no credential: 401", async () => {
+    const credentials: Array<[string, Record<string, string>]> = [
+      ["partner key", { authorization: `Bearer ${issuePartnerKey().key}` }],
+      [
+        "embed access token",
+        {
+          authorization: `Bearer ${await hs256({ aud: "bevox-embed", sub: "00000000-0000-7000-8000-0000000000b1" })}`,
+        },
+      ],
+      ["staff token", { authorization: `Bearer ${staffToken}` }],
+      ["nothing", {}],
+      ["not a token", { authorization: "Bearer not-a-token" }],
+    ];
+    for (const [name, headers] of credentials) {
+      const res = await app.inject({ method: "GET", url: "/api/v1/me", headers });
+      expect(res.statusCode, name).toBe(401);
+      expect(res.json().error.code, name).toBe("UNAUTHENTICATED");
+    }
+    expect(recorded).toEqual([]);
+    const { rows } = await pool.query(`SELECT id FROM people`);
+    expect(rows).toEqual([]);
+  });
+
+  it("the per-login rate limit: 429 for that login only", async () => {
+    const login = "user_test_limited";
+    const other = "user_test_not_limited";
+    await pool.query(
+      `INSERT INTO people (id, name, email, clerk_user_id)
+       VALUES (gen_uuid_v7(), 'Limited', 'limited@example.com', $1),
+              (gen_uuid_v7(), 'Not Limited', 'not.limited@example.com', $2)`,
+      [login, other],
+    );
+    const { ME_RATE_LIMIT } = await import("@/modules/me/routes.js");
+    for (let i = 0; i < ME_RATE_LIMIT.max; i++) {
+      const res = await me(login);
+      expect(res.statusCode, `request ${i + 1}`).toBe(200);
+    }
+    const limited = await me(login);
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers["x-ratelimit-scope"]).toBe("login");
+    expect(Number(limited.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+    const fine = await me(other);
+    expect(fine.statusCode, fine.body).toBe(200);
+  });
+});

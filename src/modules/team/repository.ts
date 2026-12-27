@@ -19,7 +19,10 @@
  *    disabled (`disablePersonByClerkUser`): nothing is deleted, so authorship
  *    stays valid;
  *  - an embed grant makes sure its person has a person and a membership
- *    (`findOrCreatePersonByEmail`, `findOrCreateMembership`).
+ *    (`findOrCreatePersonByEmail`, `findOrCreateMembership`);
+ *  - the login's own routes (`/api/v1/me`) read the person of a login with
+ *    its language (`findLoginPersonByClerkUser`) and, at a first login whose
+ *    e-mail no person has, create it (`createPersonForLogin`).
  *
  * No function here logs, and none puts a name, an e-mail or a phone in an
  * error.
@@ -152,6 +155,56 @@ export async function findPersonByClerkUser(
          LIMIT 1`,
   );
   return (res.rows[0] as PersonRow | undefined) ?? null;
+}
+
+/** The person of a login, as the login's own routes carry it (`req.loginPerson`). */
+export interface LoginPersonRow {
+  id: string;
+  name: string;
+  email: string | null;
+  /** The language the person chose; null while they have not. */
+  language: string | null;
+}
+
+/** The person with this login, with its language, or null. */
+export async function findLoginPersonByClerkUser(
+  clerkUserId: string,
+  db: TeamDbOrTx = getDb(),
+): Promise<LoginPersonRow | null> {
+  const res = await db.execute(
+    sql`SELECT id, name, email, language
+          FROM people
+         WHERE clerk_user_id = ${clerkUserId}
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    id: String(row["id"]),
+    name: String(row["name"]),
+    email: row["email"] === null || row["email"] === undefined ? null : String(row["email"]),
+    language:
+      row["language"] === null || row["language"] === undefined ? null : String(row["language"]),
+  };
+}
+
+/**
+ * A new person for a login: `id`, `name`, `email` and the login, when no
+ * person has this e-mail (ignoring case) and none has this login. Returns
+ * whether it was written: false when either unique index already holds one
+ * (another request created or linked it first), and nothing is written then.
+ */
+export async function createPersonForLogin(
+  input: { id: string; name: string; email: string; clerkUserId: string },
+  db: TeamDbOrTx = getDb(),
+): Promise<boolean> {
+  const res = await db.execute(
+    sql`INSERT INTO people (id, name, email, clerk_user_id)
+        VALUES (${input.id}, ${input.name}, ${input.email}, ${input.clerkUserId})
+        ON CONFLICT DO NOTHING
+     RETURNING id`,
+  );
+  return res.rows.length > 0;
 }
 
 /** The memberships of an organization, the oldest first. */
