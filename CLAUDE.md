@@ -1301,7 +1301,10 @@ próprio login, em `src/modules/me/`.
   pelo autor `system`, com o último convite `sent` `accepted` e o evento
   `team.invitation_accepted`. Só aquele: os convites da pessoa em outras
   organizações continuam abertos até ela entrar em cada uma. Vale igual
-  para quem acabou de ser ligado e para quem já tinha login. Nada mais
+  para quem acabou de ser ligado e para quem já tinha login. De vários
+  pedidos do mesmo login ao mesmo tempo (a página que segue o convite manda
+  mais de um), só um ativa o vínculo; os outros o leem de novo e passam
+  também. Nada mais
   aceita um convite por um login: nem ligar, nem `GET /api/v1/me`, nem o
   webhook, nem alguém da organização (vínculo `invited` não se liga nem se
   desliga). A outra porta é a do parceiro, que apresenta a pessoa ali

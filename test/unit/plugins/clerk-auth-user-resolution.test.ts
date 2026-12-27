@@ -242,15 +242,17 @@ describe("clerk-auth: the login's membership in the path's organization", () => 
   });
 
   it("no membership: linked, but the invitation here is not open any more: refused", async () => {
-    findMembershipMock
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce(membership({ status: "invited" }));
+    // Read once without a person, then invited, and still invited when it is
+    // read again after the acceptance that did not happen.
+    findMembershipMock.mockResolvedValue(membership({ status: "invited" }));
+    findMembershipMock.mockResolvedValueOnce(null);
     linkMock.mockResolvedValue("linked");
     acceptMock.mockResolvedValue(false);
     await build();
     const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_new_login" });
     expect(res.statusCode).toBe(403);
     expect(errorOf(res).message).toBe(REFUSAL);
+    expect(findMembershipMock).toHaveBeenCalledTimes(3);
   });
 
   it("no membership: linked, and no invitation in this organization: refused, nothing accepted", async () => {
@@ -293,6 +295,44 @@ describe("clerk-auth: the login's membership in the path's organization", () => 
       profile_modules: [{ module: "faq", hidden: ["faq.import"] }],
       adjustments,
     });
+  });
+
+  it("an invitation another request of the login accepted a moment ago: read again and let in", async () => {
+    // Two requests of the login at once: this one read the membership while
+    // it was invited, and the other accepted it first.
+    findMembershipMock
+      .mockResolvedValueOnce(membership({ status: "invited" }))
+      .mockResolvedValueOnce(membership({ status: "active" }));
+    acceptMock.mockResolvedValue(false);
+    await build();
+    const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_clerk_user" });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(acceptMock).toHaveBeenCalledOnce();
+    expect(findMembershipMock).toHaveBeenCalledTimes(2);
+    expect((res.json() as { access: { status: string } }).access.status).toBe("active");
+  });
+
+  it("an invitation that is not open, read again and still invited: refused", async () => {
+    findMembershipMock.mockResolvedValue(membership({ status: "invited" }));
+    acceptMock.mockResolvedValue(false);
+    await build();
+    const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_clerk_user" });
+    expect(res.statusCode).toBe(403);
+    expect(errorOf(res).message).toBe(REFUSAL);
+    expect(acceptMock).toHaveBeenCalledOnce();
+    // Read once more, and no further.
+    expect(findMembershipMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("an invitation gone between the two reads (cancelled): refused", async () => {
+    findMembershipMock
+      .mockResolvedValueOnce(membership({ status: "invited" }))
+      .mockResolvedValueOnce(null);
+    acceptMock.mockResolvedValue(false);
+    await build();
+    const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_clerk_user" });
+    expect(res.statusCode).toBe(403);
+    expect(linkMock).not.toHaveBeenCalled();
   });
 
   it("an invited membership of another organization is not accepted here", async () => {

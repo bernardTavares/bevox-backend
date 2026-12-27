@@ -700,6 +700,47 @@ describe("GET /api/v1/me — the person of a first login", () => {
     expect(await membershipState(inAlpha)).toMatchObject({ status: "invited" });
   });
 
+  it("several requests at once into the organization, as the page after an invitation sends: all let in, one acceptance", async () => {
+    for (let round = 0; round < 6; round++) {
+      const login = `user_test_invited_at_once_${round}`;
+      const email = `invited.at.once.${round}@example.com`;
+      const organizationId = await seedOrganization(`Org At Once ${round}`);
+      const invited = await seedMember(pool, {
+        organizationId,
+        role: "operator",
+        status: "invited",
+        email,
+        clerkUserId: null,
+      });
+      await seedInvitation(invited.membershipId, organizationId, "sent");
+      clerkUsers.set(login, clerkUser(login, email));
+      // An odd round starts with the login already linked (the page read
+      // GET /api/v1/me first); an even one links in the same requests.
+      if (round % 2 === 1) expect((await me(login)).statusCode).toBe(200);
+
+      const answers = await Promise.all([
+        enter(login, organizationId),
+        enter(login, organizationId),
+        enter(login, organizationId),
+        enter(login, organizationId),
+      ]);
+      expect(
+        answers.map((r) => r.statusCode),
+        `round ${round}`,
+      ).toEqual([200, 200, 200, 200]);
+      expect(await membershipState(invited.membershipId)).toEqual({
+        status: "active",
+        invitations: ["accepted"],
+      });
+      const { rows: events } = await pool.query(
+        `SELECT action FROM audit_events WHERE organization_id = $1`,
+        [organizationId],
+      );
+      expect(events, `round ${round}`).toEqual([{ action: "team.invitation_accepted" }]);
+      expect(await peopleWith("lower(email) = lower($1)", email)).toHaveLength(1);
+    }
+  });
+
   it("an invitation cancelled, or no longer open, gives nothing", async () => {
     const login = "user_test_invited_closed";
     const email = "invited.closed@example.com";

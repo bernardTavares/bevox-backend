@@ -49,7 +49,8 @@
  * one of the organization of the request only: the person's invitations to
  * other organizations stay open until it comes into each. An `invited`
  * membership without an open invitation, and a `disabled` one, are refused
- * as before.
+ * as before. Of several requests of the login at once only one activates
+ * the membership; the others read it again and are let in too.
  *
  * `req.user` is then that membership, `{ id, organization_id, role, email,
  * name }`: `id` is the membership's id, the login's author id in that
@@ -306,10 +307,19 @@ async function admitToOrganization(req: FastifyRequest, auth: ClerkAuth): Promis
   if (
     membership &&
     membership.organization_id === organizationId &&
-    membership.status === "invited" &&
-    (await acceptInvitationAtLogin(organizationId, membership.membership_id, membership.person_id))
+    membership.status === "invited"
   ) {
-    membership = { ...membership, status: "active" };
+    if (
+      await acceptInvitationAtLogin(organizationId, membership.membership_id, membership.person_id)
+    ) {
+      membership = { ...membership, status: "active" };
+    } else {
+      // Not accepted by this request. Another request of the same login may
+      // have accepted it a moment ago: the page that follows an invitation
+      // sends several at once, and only one of them activates. Read again
+      // before refusing; without an open invitation it is still `invited`.
+      membership = await findMembershipWithProfileByClerkUser(organizationId, auth.clerk_user_id);
+    }
   }
   if (
     !membership ||
