@@ -53,6 +53,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { SignJWT } from "jose";
 import pg from "pg";
+import pino from "pino";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
@@ -141,6 +142,9 @@ const userGets = (login: string) =>
 
 // ----- The server -----
 
+/** The lines the app logged in the case (level `warn` and above). */
+const logLines: string[] = [];
+
 let pgContainer: StartedTestContainer;
 let redisContainer: StartedTestContainer;
 let pool: pg.Pool;
@@ -196,6 +200,10 @@ beforeAll(async () => {
   await initDb();
   app = await buildServer();
   await app.ready();
+  // Every line the app logs goes to `logLines` instead of stdout.
+  (app.log as unknown as Record<symbol, unknown>)[pino.symbols.streamSym] = {
+    write: (line: string) => void logLines.push(line),
+  };
 
   const { getRedis } = await import("@/lib/redis.js");
   flushRedis = () => getRedis().flushdb();
@@ -224,6 +232,7 @@ beforeEach(() => {
   clerkMode = "ok";
   recorded.length = 0;
   clerkUsers.clear();
+  logLines.length = 0;
 });
 
 afterEach(async () => {
@@ -778,6 +787,72 @@ describe("GET /api/v1/me — the person of a first login", () => {
     expect(await peopleWith("lower(email) = lower($1)", "taken@example.com")).toMatchObject([
       { clerk_user_id: "user_test_other_login" },
     ]);
+  });
+
+  it("a query that fails logs the database's code and names, and nothing of the person", async () => {
+    // A name the database refuses (a NUL character), on the two writes of a
+    // first login that carry the person: the creation, and the link.
+    const created = "user_test_query_fails_created";
+    clerkUsers.set(
+      created,
+      clerkUser(created, "query.fails.created@example.com", { firstName: "Secret\u0000Name" }),
+    );
+    const linked = "user_test_query_fails_linked";
+    const organizationId = await seedOrganization("Org Query Fails");
+    await seedMember(pool, {
+      organizationId,
+      role: "operator",
+      status: "invited",
+      email: "query.fails.linked@example.com",
+      name: "Typed By The Inviter",
+      clerkUserId: null,
+    });
+    clerkUsers.set(
+      linked,
+      clerkUser(linked, "query.fails.linked@example.com", { lastName: "Secret\u0000Surname" }),
+    );
+
+    for (const [login, email] of [
+      [created, "query.fails.created@example.com"],
+      [linked, "query.fails.linked@example.com"],
+    ] as const) {
+      logLines.length = 0;
+      const res = await me(login);
+      expect(res.statusCode, res.body).toBe(500);
+      expect(res.json().error).toMatchObject({
+        code: "INTERNAL",
+        message: "Internal server error",
+      });
+
+      const logged = logLines.join("");
+      for (const personal of [email, login, "Secret", "Surname", "Typed By", "Example"]) {
+        expect(logged, personal).not.toContain(personal);
+      }
+      // Neither the statement nor its parameters.
+      expect(logged).not.toContain("Failed query");
+      expect(logged).not.toContain("params");
+      expect(logged.toLowerCase()).not.toContain("people (id");
+
+      // What an operator needs: the class, the SQLSTATE, where it was thrown.
+      const line = logLines
+        .map((l) => JSON.parse(l))
+        .find((l) => l.msg?.startsWith("request failed"));
+      expect(line).toMatchObject({
+        level: 50,
+        code: "INTERNAL",
+        status: 500,
+        err: {
+          type: "DrizzleQueryError",
+          // invalid byte sequence for the encoding
+          sqlstate: "22021",
+          cause: { type: "DatabaseError", code: "22021" },
+        },
+      });
+      expect(line.err.message).toBeUndefined();
+      expect(line.err.stack).toMatch(/^DrizzleQueryError\n\s+at /);
+      // Nothing was written.
+      expect(await peopleWith("clerk_user_id = $1", login)).toEqual([]);
+    }
   });
 
   it("Clerk failing: 502, nothing written; the next attempt passes", async () => {

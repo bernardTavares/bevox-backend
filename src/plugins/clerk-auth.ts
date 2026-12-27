@@ -105,7 +105,7 @@ import {
 } from "@/modules/team/login-link.js";
 import { findMembershipWithProfileByClerkUser } from "@/modules/team/repository.js";
 import { enforceRateLimit, type RateLimitConfig } from "@/plugins/rate-limit.js";
-import { type AppError, errors } from "@/shared/errors.js";
+import { AppError, errors } from "@/shared/errors.js";
 
 interface ClerkAuth {
   clerk_user_id: string;
@@ -165,9 +165,13 @@ export async function verifyClerkJwt(token: string): Promise<ClerkAuth> {
     const verified = await jwtVerify(token, getJwks(), options);
     payload = verified.payload;
   } catch (err) {
-    throw errors.unauthenticated(
-      `Clerk JWT verification failed: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    // The library's error is kept as the cause, for the log to name its class
+    // and code; its message is not repeated to the caller.
+    throw new AppError({
+      code: "UNAUTHENTICATED",
+      message: "Clerk JWT verification failed",
+      cause: err,
+    });
   }
 
   // The authorized party: when the parties are configured, the token must

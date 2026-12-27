@@ -9,6 +9,7 @@ import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
 import { getRedis } from "@/lib/redis.js";
+import { errorSummary } from "@/shared/error-log.js";
 
 export interface HealthCheckResult {
   ok: boolean;
@@ -25,7 +26,9 @@ export async function timed<T>(fn: () => Promise<T>): Promise<HealthCheckResult>
     return {
       ok: false,
       latencyMs: Date.now() - start,
-      error: err instanceof Error ? err.message : String(err),
+      // The class and codes only: the answer is read without a credential,
+      // and the client's message may name a host or carry a statement.
+      error: errorSummary(err),
     };
   }
 }

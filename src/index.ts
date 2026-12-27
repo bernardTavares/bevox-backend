@@ -16,13 +16,14 @@
 // http/fastify/pg serem importados (SDK auto-instrumenta no boot).
 import "./instrument.js";
 
-import { env } from "@/config/env.js";
+import { env, EnvValidationError } from "@/config/env.js";
 import { buildServer } from "@/bootstrap/server.js";
 import { closeDb, initDb } from "@/db/client.js";
 import { closeQueues } from "@/lib/queues.js";
 import { closeRedis } from "@/lib/redis.js";
 import { installShutdownHandlers, registerShutdownHook } from "@/shared/shutdown.js";
 import { captureException, initTelemetry, shutdownTelemetry } from "@/shared/telemetry.js";
+import { errorForLog } from "@/shared/error-log.js";
 
 async function main(): Promise<void> {
   // Telemetria precisa iniciar ANTES de qualquer trabalho da app — auto
@@ -48,7 +49,7 @@ async function main(): Promise<void> {
   // Captura unhandled rejections para Sentry (no-op sem DSN).
   process.on("unhandledRejection", (reason) => {
     captureException(reason, { kind: "unhandledRejection" });
-    app.log.error({ err: reason }, "unhandledRejection");
+    app.log.error({ err: errorForLog(reason) }, "unhandledRejection");
   });
 
   await app.listen({ port: cfg.PORT, host: "0.0.0.0" });
@@ -56,6 +57,12 @@ async function main(): Promise<void> {
 
 main().catch((err: unknown) => {
   captureException(err, { kind: "main_bootstrap" });
-  console.error("[bevox-backend] fatal:", err);
+  // A configuration error is this code's own text and names variables only;
+  // anything else may be the database's or the cache's, and is said by its
+  // class and codes.
+  console.error(
+    "[bevox-backend] fatal:",
+    err instanceof EnvValidationError ? err.message : JSON.stringify(errorForLog(err)),
+  );
   process.exit(1);
 });

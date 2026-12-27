@@ -13,6 +13,8 @@
  * desce primeiro.
  */
 
+import { errorSummary } from "./error-log.js";
+
 type ShutdownHook = () => Promise<void> | void;
 
 interface RegisteredHook {
@@ -62,7 +64,7 @@ export async function shutdown(
       ]);
       logger(`[shutdown] ${name} ok (${Date.now() - start}ms)`);
     } catch (err) {
-      logger(`[shutdown] ${name} falhou: ${err instanceof Error ? err.message : String(err)}`);
+      logger(`[shutdown] ${name} falhou: ${errorSummary(err)}`);
     }
   }
 

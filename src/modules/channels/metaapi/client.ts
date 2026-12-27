@@ -87,6 +87,7 @@ export async function metaApiFetch(path: string, opts: FetchOpts): Promise<Respo
 }
 
 import type { MetaApiSendBody } from "./send-message-intent.js";
+import { errorSummary } from "@/shared/error-log.js";
 
 export type MetaApiErrorCode =
   | "META_UNAVAILABLE"
@@ -166,7 +167,7 @@ export async function sendMessage(input: {
     return {
       status: "error",
       code: "UNKNOWN",
-      message: (err as Error).message ?? "network error",
+      message: errorSummary(err),
     };
   }
 

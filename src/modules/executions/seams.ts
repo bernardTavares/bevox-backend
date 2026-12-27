@@ -23,6 +23,7 @@ import {
   metaapiOutboundRetriesTotal,
   metaapiOutboundLatencySeconds,
 } from "@/shared/metrics.js";
+import { errorSummary } from "@/shared/error-log.js";
 
 const RETRY_DELAYS_MS = [1000, 2000, 4000];
 const RETRYABLE_CODES = new Set(["META_UNAVAILABLE", "RATE_LIMITED", "INTERNAL", "UNKNOWN"]);
@@ -541,7 +542,7 @@ export async function deliverToChannel(input: {
             conversation_id: input.conversationId,
             organization_id: input.organizationId,
             provider_message_id: lastResult.provider_message_id,
-            err: err instanceof Error ? err.message : String(err),
+            err: errorSummary(err),
           },
           "metaapi.outbound.message_record_persist_failed",
         );

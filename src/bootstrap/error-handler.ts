@@ -13,11 +13,16 @@
  * A `RATE_LIMITED` error also says when to try again in the `Retry-After`
  * header, from its own `details.retry_after_seconds`, unless whoever refused
  * the request already set the header (the rate-limit plugin does).
+ *
+ * The log line of a failed request never carries an error's message, only
+ * what `errorForLog` says of it (`src/shared/error-log.ts`): the driver's
+ * message of a failed query is the statement and its parameters.
  */
 
 import type { FastifyError, FastifyReply, FastifyRequest } from "fastify";
 import { ZodError } from "zod";
 
+import { errorForLog } from "@/shared/error-log.js";
 import { type AppError, type ErrorCode, isAppError } from "@/shared/errors.js";
 
 interface ErrorPayload {
@@ -173,10 +178,14 @@ export async function errorHandler(
   const isError = mapped.status >= 500 || (isAppError(err) && err.forceLogError);
   const logFn = isError ? request.log.error.bind(request.log) : request.log.warn.bind(request.log);
   // A refused request is logged by its kind only: the framework's error text
-  // may quote the body.
+  // may quote the body. Any other error is logged by its class, its codes,
+  // the database's names and the frames of its stack (`errorForLog`), never
+  // by its message: a failed query's is the statement with every parameter,
+  // a person's name and e-mail among them. An AppError's own message is the
+  // line's text below.
   const cause = isRefusedRequest(err)
     ? { refused: (err as { code?: string }).code ?? err.name }
-    : { err };
+    : { err: errorForLog(err) };
   logFn(
     {
       ...cause,

@@ -25,6 +25,7 @@ import {
   paymentsReconcileSkippedConcurrentTotal,
   paymentsReconcileStuckCount,
 } from "@/shared/metrics.js";
+import { errorForLog } from "@/shared/error-log.js";
 
 /**
  * Canonical advisory_xact_lock key for the payment-intent reconcile worker.
@@ -151,7 +152,7 @@ export async function reconcileStuckIntents(): Promise<void> {
         okCount++;
       } catch (err) {
         log.error(
-          { err, chargeId: row.id, worker: "intent" },
+          { err: errorForLog(err), chargeId: row.id, worker: "intent" },
           "reconcile.intent: stripe retrieve / DB update failed",
         );
         failCount++;
@@ -261,7 +262,7 @@ export async function reconcileStuckRefunds(): Promise<void> {
         okCount++;
       } catch (err) {
         log.error(
-          { err, refundId: row.id, worker: "refund" },
+          { err: errorForLog(err), refundId: row.id, worker: "refund" },
           "reconcile.refund: stripe retrieve / DB update failed",
         );
         failCount++;

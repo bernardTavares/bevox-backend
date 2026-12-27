@@ -33,6 +33,7 @@ import {
   readPaymentAccountPolicy,
   setPaymentAccountPolicy,
 } from "./service.js";
+import { errorForLog } from "@/shared/error-log.js";
 
 const uuid = z.string().uuid();
 const orgParam = z.object({ organization_id: uuid });
@@ -79,7 +80,10 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
           await reconcileFromStripe(acct);
         }
       } catch (e) {
-        logger().warn({ orgId: organization_id, err: e }, "payment reconcile-on-read skipped");
+        logger().warn(
+          { orgId: organization_id, err: errorForLog(e) },
+          "payment reconcile-on-read skipped",
+        );
       }
     }
     const fresh = await repo.getByOrg(organization_id);
@@ -334,7 +338,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         await reconcileFromStripe(acct);
       }
     } catch (e) {
-      logger().warn({ orgId: org, err: e }, "connect-return reconcile skipped");
+      logger().warn({ orgId: org, err: errorForLog(e) }, "connect-return reconcile skipped");
     }
     return reply.redirect(env().PAYMENTS_ONBOARDING_RETURN_URL);
   });

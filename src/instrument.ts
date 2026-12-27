@@ -12,6 +12,9 @@
  *   (dev/test). Em prod o DSN vem do secret store SOPS via apply.
  * - sendDefaultPii=false → LGPD: coletar IP/user-agent exige base legal + DPA.
  * - tracesSampleRate=0.1 → 10% das transações (barato; ajustável).
+ * - beforeSend → every error of an event is said by its class and codes
+ *   (`scrubErrorEvent`, `src/shared/error-log.ts`, which imports nothing of
+ *   the app): its message may carry a query's parameters.
  *
  * Init de processo restante (OpenTelemetry) + helpers (captureException,
  * Sentry.close) vivem em `@/shared/telemetry.ts`.
@@ -19,9 +22,14 @@
 
 import * as Sentry from "@sentry/node";
 
+import { scrubErrorEvent } from "./shared/error-log.js";
+
 Sentry.init({
   dsn: process.env.SENTRY_DSN,
   environment: process.env.NODE_ENV,
   sendDefaultPii: false,
   tracesSampleRate: 0.1,
+  // No error's message leaves with an event: only its class and codes. The
+  // database driver's message is the statement with every parameter.
+  beforeSend: (event, hint) => scrubErrorEvent(event, hint.originalException),
 });

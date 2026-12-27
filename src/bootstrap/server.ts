@@ -89,6 +89,7 @@ import {
 } from "@/integration/harness-callbacks.repository.js";
 
 import { registerOpenApiDocs } from "@/bootstrap/openapi-docs.js";
+import { errorForLog } from "@/shared/error-log.js";
 
 export async function buildServer(): Promise<FastifyInstance> {
   const cfg = env();
@@ -325,7 +326,7 @@ export async function buildServer(): Promise<FastifyInstance> {
       });
       app.log.info({ ...result }, "metaapi.subscription.bootstrap");
     } catch (err) {
-      app.log.error({ err }, "metaapi.subscription.bootstrap_failed");
+      app.log.error({ err: errorForLog(err) }, "metaapi.subscription.bootstrap_failed");
       // Non-fatal: backend boots; health-check surfaces the gap.
     }
   });

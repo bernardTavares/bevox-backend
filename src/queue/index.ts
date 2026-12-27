@@ -76,6 +76,7 @@ import { handleIngestionEvent, type IngestionEventJob } from "@/modules/orchestr
 import { handleTimeoutScan } from "@/modules/orchestration/timeout.js";
 import { logger } from "@/shared/logger.js";
 import { captureException, shutdownTelemetry } from "@/shared/telemetry.js";
+import { errorForLog } from "@/shared/error-log.js";
 
 const TIMEOUT_QUEUE = "bevox.timeout.scan";
 const EXPIRY_QUEUE = "bevox.approval.expiry";
@@ -335,10 +336,10 @@ async function main(): Promise<void> {
 
   for (const w of workers) {
     w.on("failed", (job, err) => {
-      log.error({ worker: w.name, jobId: job?.id, err }, "worker job failed");
+      log.error({ worker: w.name, jobId: job?.id, err: errorForLog(err) }, "worker job failed");
     });
     w.on("error", (err) => {
-      log.error({ worker: w.name, err }, "worker connection error");
+      log.error({ worker: w.name, err: errorForLog(err) }, "worker connection error");
       captureException(err, { kind: "worker_error", worker: w.name });
     });
   }
@@ -368,12 +369,12 @@ async function main(): Promise<void> {
     try {
       await closeDb();
     } catch (e) {
-      log.error({ err: e }, "closeDb failed during shutdown");
+      log.error({ err: errorForLog(e) }, "closeDb failed during shutdown");
     }
     try {
       await shutdownTelemetry();
     } catch (e) {
-      log.error({ err: e }, "shutdownTelemetry failed during shutdown");
+      log.error({ err: errorForLog(e) }, "shutdownTelemetry failed during shutdown");
     }
     process.exit(0);
   };
@@ -383,6 +384,6 @@ async function main(): Promise<void> {
 
 main().catch((err: unknown) => {
   captureException(err, { kind: "worker_bootstrap" });
-  logger().error({ err }, "worker fatal");
+  logger().error({ err: errorForLog(err) }, "worker fatal");
   process.exit(1);
 });
