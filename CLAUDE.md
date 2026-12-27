@@ -375,10 +375,12 @@ plataforma. O escopo continua sendo a organização (regra
   pessoa não tem mais é 403 com `details.module`, mesmo que o token o
   traga. Por isso **baixar** o acesso de alguém vale no pedido seguinte,
   e **subir** vale na próxima entrada embutida (um token novo). Token
-  assinado antes de `hidden` existir continua lido, sem ele. Nas demais
-  rotas o backend não confere papel nem módulo: quem limita as rotas por
-  módulo é o servidor de embutido. O backend não esconde parte nenhuma:
-  só a entrega em `hidden`.
+  assinado antes de `hidden` existir continua lido, sem ele. O login da
+  Bevox passa pelo mesmo guarda nessas rotas, julgado pelo acesso do
+  vínculo dele, sem pedido nenhum a cruzar (seção 16). Nas demais rotas o
+  backend não confere papel nem módulo de ninguém: as da pessoa de um
+  parceiro, quem limita por módulo é o servidor de embutido. O backend não
+  esconde parte nenhuma: só a entrega em `hidden`.
 - **Segredos:** a chave do parceiro, o código, o token de acesso e os dois
   segredos do embutido nunca vão para log, mensagem de erro, linha de
   banco (só o SHA-256 da chave e do código) nem resposta, fora a única que
@@ -539,10 +541,11 @@ dos conjuntos iniciais, que são da plataforma e não de uma organização
   (`manage_starter`: ver os conjuntos ativos e aplicar um). A leitura
   "FAQ pronta" pede `operator`, como toda leitura. O serviço confere de
   novo o que a rota já conferiu. O papel de quem chama vem do guarda de
-  papel: para o login, o vínculo dele na organização (papel efetivo e
-  estado `active`), lido a cada pedido; para a pessoa de um parceiro, o
-  acesso guardado no vínculo dela cruzado com o que o token pede, com o
-  módulo `faq` entre os módulos (seções 13 e 16).
+  papel, que lê o vínculo a cada pedido: para o login, o estado `active`,
+  o papel efetivo guardado e o módulo `faq` no acesso efetivo do vínculo;
+  para a pessoa de um parceiro, o acesso guardado no vínculo dela cruzado
+  com o que o token pede, com o módulo `faq` entre os módulos (seções 13
+  e 16).
 - **Rotas:** declaradas uma vez em `route-table.ts` (`FAQ_ROUTES`) e
   montadas duas vezes, por `routes.ts` (organização) e `staff.routes.ts`
   (staff). Rota nova entra na tabela, nunca num montador só. Detalhe na
@@ -1155,14 +1158,16 @@ próprio login, em `src/modules/me/`.
   de novo. As partes escondidas não mudam com o pedido do parceiro. A
   saída tem ordem fixa: a mesma entrada dá sempre a mesma saída.
   `validateAdjustments` é o esquema dos ajustes, conferido antes de
-  gravar.
+  gravar. É este acesso que diz se o login ou a pessoa de um parceiro tem
+  o módulo de uma rota.
 - **O login:** é a pessoa cujo `clerk_user_id` é o do login, e o lugar
   dela numa organização é o vínculo ali. **O id desse vínculo é o autor
   do login**: o `*_by_id` de tipo `user` da FAQ e o `actor_id` de
   `audit_events`. Os tipos de autor não mudaram. `GET …/users` responde
   os mesmos campos, um por vínculo, o mais antigo primeiro, com o id do
-  vínculo. A ponte de pagamentos (`getMembershipIdByClerkId`) devolve o
-  id do vínculo ou nulo.
+  vínculo, a qualquer login com vínculo `active` ali: não passa pelo
+  guarda de papel. A ponte de pagamentos (`getMembershipIdByClerkId`)
+  devolve o id do vínculo ou nulo.
 - **A organização do login é a do caminho, e o vínculo decide**
   (`authenticateClerkLogin`, `src/plugins/clerk-auth.ts`, o miolo de
   `requireClerkAuth()` e do login em `requireOrganizationActor()`): toda
@@ -1181,10 +1186,10 @@ próprio login, em `src/modules/me/`.
   `POST /api/v1/customers/:id/facts`, `GET /api/v1/customers/:id/export`
   e `GET /api/v1/realtime`; ali a organização é a do token, com o mesmo
   vínculo `active` conferido, e sem ela o login é recusado (403).
-  `req.user` é o vínculo ativo (nunca nulo depois do guarda); o que foi
-  lido fica no pedido (`req.loginAccess`) e o guarda de papel o reusa,
-  sem ler de novo. O guarda de papel ainda exige que o papel efetivo
-  guardado alcance o mínimo da rota. Conferências opcionais do token:
+  `req.user` é o vínculo ativo (nunca nulo depois do guarda). A mesma
+  leitura traz o papel e os módulos do perfil e os ajustes, como estão
+  guardados, e fica no pedido (`req.loginAccess`): o guarda de papel a
+  reusa, sem ler de novo. Conferências opcionais do token:
   `CLERK_ISSUER` (o `iss` tem de ser esse) e `CLERK_AUTHORIZED_PARTIES`
   (origens separadas por vírgula; o `azp` tem de existir e ser uma
   delas); sem elas, nada muda. No modo de teste
@@ -1192,6 +1197,21 @@ próprio login, em `src/modules/me/`.
   (padrão `test_clerk_user`) e `x-test-clerk-organization` faz as vezes
   da `organization_id` do token; o vínculo é conferido como num token de
   verdade.
+- **O papel e o módulo do login** (`requireOrganizationRole()`,
+  `src/plugins/organization-role.ts`), nas rotas da FAQ e do time, nesta
+  ordem: o papel efetivo guardado alcança o mínimo da rota (senão 403 com
+  `details.required_role`); depois, o módulo da rota está no acesso
+  efetivo do vínculo, o mesmo que `GET …/team/me` mostra (senão 403 com
+  `details.module`). Para a pessoa de um parceiro a ordem é a outra, o
+  módulo e depois o papel. As duas são de propósito: o login que o papel
+  recusa recebe sempre `required_role`, tenha ou não o módulo. Rota de
+  nenhum módulo (`module: null`) confere só o papel. **O acesso guardado é
+  lido pelo guarda do login, e dos guardas só o de papel o confere**, na
+  rota de um módulo e depois do papel (`readStoredAccess`, a mesma função
+  da pessoa de um parceiro): perfil ou ajustes que não se leem são ali
+  erro de servidor, nunca passagem nem 403, e não derrubam a rota que não
+  olha o acesso. As leituras que mostram um acesso (`GET …/team/me`,
+  `GET /api/v1/me`) o conferem no serviço, também com erro de servidor.
 - **Convites** (`invitations.ts`, pelos convites de aplicação do Clerk,
   ADR-013): convidar acha ou cria a pessoa do e-mail (sem diferença de
   maiúsculas) e cria um vínculo `invited` com o perfil dado (chave da
@@ -1211,10 +1231,15 @@ próprio login, em `src/modules/me/`.
   (cancelado ou trocado por um reenvio) e `accepted`. O banco é uma
   transação; o Clerk é chamado depois do commit e a linha é atualizada.
   Em todo caso o vínculo fica `invited` e a ação dá certo: o reenvio
-  tenta de novo. O Clerk recebe o e-mail e, em `public_metadata`, só o
-  id do vínculo. Auditoria: `team.member_invited`,
-  `team.invitation_resent`, `team.invitation_cancelled` e
-  `team.invitation_accepted`, só com ids.
+  tenta de novo. O Clerk recebe o e-mail, em `public_metadata` só o id do
+  vínculo e, com `CLERK_INVITE_REDIRECT_URL` configurada, esse endereço
+  com o id da organização do convite no parâmetro `organization_id`, no
+  lugar de um que já estivesse nele (`invitationReturnUrl`). Vale para
+  todo convite: a rota, o reenvio, a linha de comando e o dono na criação.
+  O parâmetro serve à página que abre o link; o backend não o lê de volta
+  para aceitar um convite, e o endereço não vai para log. Auditoria:
+  `team.member_invited`, `team.invitation_resent`,
+  `team.invitation_cancelled` e `team.invitation_accepted`, só com ids.
 - **O dono na criação de uma organização** (seção 14): nas portas de
   staff, do parceiro e da linha de comando, a mesma gravação do convite, com
   o perfil da plataforma `owner`, na transação da criação. Na porta do
@@ -1303,11 +1328,13 @@ próprio login, em `src/modules/me/`.
   primeira entrada e ninguém se cadastra: o login sem pessoa recebe 502 nas
   rotas do próprio login), `CLERK_API_BASE_URL` (padrão
   `https://api.clerk.com`; aponta para um Clerk falso em teste),
-  `CLERK_INVITE_REDIRECT_URL` (onde o link do convite cai, enviado como
-  `redirect_url`; sem ela, a página do Clerk), `CLERK_ISSUER` e
-  `CLERK_AUTHORIZED_PARTIES` (acima). O cliente (`clerk-client.ts`) usa
-  `fetch` puro, sem SDK, com 10 s por chamada, e reduz toda falha a um
-  código curto: chave, URL e resposta nunca chegam a um erro.
+  `CLERK_INVITE_REDIRECT_URL` (onde o link do convite cai, a página
+  `/invite` do app do cliente, enviada como `redirect_url` com o
+  `organization_id` acrescentado; sem ela, a página do Clerk),
+  `CLERK_ISSUER` e `CLERK_AUTHORIZED_PARTIES` (acima). O cliente
+  (`clerk-client.ts`) usa `fetch` puro, sem SDK, com 10 s por chamada, e
+  reduz toda falha a um código curto: chave, URL e resposta nunca chegam a
+  um erro.
 - **A passagem dos dados e o id herdado** (`0037_team_move_people.sql`,
   migration de dados escrita à mão, sem mudança de esquema): grava os
   quatro perfis da plataforma; cada e-mail entre os `users` vira uma
@@ -1380,9 +1407,10 @@ moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
   | `GET /professionals` | `admin` | `team.agenda` |
   | `PUT` e `DELETE /members/:membership_id/professional` | `admin` | `team.agenda` |
 
-  Toda rota, menos `me`, é do módulo `team`: a pessoa de um parceiro só a
-  alcança quando recebeu o módulo. A parte é só uma marca: quem esconde a
-  parte é o console; o guarda confere o módulo e o papel.
+  Toda rota, menos `me`, é do módulo `team`: o login e a pessoa de um
+  parceiro só a alcançam com o módulo no acesso efetivo. A parte é só uma
+  marca: quem esconde a parte é o console; o guarda confere o módulo e o
+  papel.
 - **`me`:** todo membro lê o próprio vínculo e o acesso efetivo dele,
   seja o que for que recebeu (o guarda de papel recebe `module: null` e
   confere só o papel). Para a pessoa de um parceiro, o acesso é o
@@ -1494,12 +1522,16 @@ moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
   `staff.` na frente da ação, o id do staff e o motivo.
 - **Respostas:** a lista, o cartão e a busca do staff levam nome, e-mail e
   telefone: são os dados do time, lidos por quem o gere. As rotas do próprio
-  login levam o nome e o e-mail da própria pessoa, a ela mesma. Nada além
-  delas (log, erro, evento) os leva. A lista dos profissionais não é o time: leva
-  só o nome do profissional, nunca o e-mail nem o telefone dele.
-- **Contrato:** OpenAPI 1.27.0, componentes `Team*` (e `TeamStaff*`, com
+  login levam o nome e o e-mail da própria pessoa, a ela mesma. A rota
+  antiga `GET …/users` leva o nome e o e-mail de todos os vínculos **sem o
+  guarda de papel**: não pede papel nem módulo, só o vínculo `active` do
+  login. Nada além delas (log, erro, evento) os leva. A lista dos
+  profissionais não é o time: leva só o nome do profissional, nunca o
+  e-mail nem o telefone dele.
+- **Contrato:** OpenAPI 1.28.0, componentes `Team*` (e `TeamStaff*`, com
   `reason`) e `StaffPerson*`, nos dois prefixos, e `Me*`, das rotas do
   próprio login. `test/unit/openapi-team-contract.test.ts` lê `TEAM_ROUTES` e
   `test/unit/openapi-me-contract.test.ts`, `ME_ROUTES`. `GET
   …/users` está marcada como obsoleta (`deprecated`): use
-  `GET …/team/members`; ela responde como sempre.
+  `GET …/team/members`; ela responde como sempre, sem papel mínimo nem
+  módulo.

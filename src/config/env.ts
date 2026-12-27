@@ -137,8 +137,9 @@ const baseSchema = z.object({
     (v) => (typeof v === "string" && v.trim().length === 0 ? undefined : v),
     z.url({ protocol: /^https?$/ }).default("https://api.clerk.com"),
   ),
-  // Where the invitation's link lands (Clerk's `redirect_url`); the page must
-  // run the sign-up. Unset: Clerk's own sign-up page.
+  // Where the invitation's link lands (Clerk's `redirect_url`, sent with the
+  // organization's id added as `organization_id`); the page must run the
+  // sign-up. Unset: Clerk's own sign-up page.
   CLERK_INVITE_REDIRECT_URL: optionalHttpUrl,
 
   // Staff auth — autenticação de staff Bevox (HS256, painel staff — ADR-013).

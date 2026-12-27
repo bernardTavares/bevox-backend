@@ -25,15 +25,15 @@
  * | PUT    /members/:membership_id/professional | admin               | team.agenda   | 200 the card            |
  * | DELETE /members/:membership_id/professional | admin               | team.agenda   | 200 the card            |
  *
- * Every route but `me` belongs to the module `team`: a partner's person
- * reaches it only when it was given that module (the role guard). The part
- * (`part`) says which hideable part of the module a route serves; it is the
- * console's to hide, and no guard checks it: the role guard checks the
- * module and the role only, as for the other routes of the team. `me` is of
- * no module (`skipModule`): every member reads its own membership, whatever
- * it was given, so the organization mount declares it to the role guard with
- * `module: null`. It is not mounted for the staff (`organizationOnly`): the
- * staff has no membership.
+ * Every route but `me` belongs to the module `team`: a Bevox login and a
+ * partner's person reach it only with that module in their effective access
+ * (the role guard). The part (`part`) says which hideable part of the module
+ * a route serves; it is the console's to hide, and no guard checks it: the
+ * role guard checks the module and the role only, as for the other routes of
+ * the team. `me` is of no module (`skipModule`): every member reads its own
+ * membership, whatever it was given, so the organization mount declares it to
+ * the role guard with `module: null`. It is not mounted for the staff
+ * (`organizationOnly`): the staff has no membership.
  *
  * On the staff side the four reads (the list, a member's card, the profiles
  * and the professionals) are open to the three staff roles
@@ -126,7 +126,7 @@ export interface TeamRoute {
   handle(ctx: TeamRouteContext): Promise<{ status: 200 | 201; body: unknown }>;
 }
 
-/** The module a partner's person must have been given to reach these routes. */
+/** The module a login and a partner's person must have been given to reach these routes, but `me`. */
 export const TEAM_MODULE = "team";
 
 /** The hideable parts of the module `team` (`MODULE_CATALOG`). */

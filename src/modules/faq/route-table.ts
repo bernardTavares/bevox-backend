@@ -265,7 +265,7 @@ export interface FaqRoute {
   handle(ctx: FaqRouteContext): Promise<{ status: 200 | 201 | 202; body: unknown }>;
 }
 
-/** The module a partner's person must have been given to reach these routes. */
+/** The module a login and a partner's person must have been given to reach these routes. */
 export const FAQ_MODULE = "faq";
 
 /** The import's body limit: 4 MiB (the server's default is 1 MiB). */
