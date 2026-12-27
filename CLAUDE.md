@@ -377,7 +377,8 @@ plataforma. O escopo continua sendo a organização (regra
   e **subir** vale na próxima entrada embutida (um token novo). Token
   assinado antes de `hidden` existir continua lido, sem ele. O login da
   Bevox passa pelo mesmo guarda nessas rotas, julgado pelo acesso do
-  vínculo dele, sem pedido nenhum a cruzar (seção 16). Nas demais rotas o
+  vínculo dele, sem pedido nenhum a cruzar (seção 16), e na lista antiga
+  `GET …/users`, que só ele alcança. Nas demais rotas o
   backend não confere papel nem módulo de ninguém: as da pessoa de um
   parceiro, quem limita por módulo é o servidor de embutido. O backend não
   esconde parte nenhuma: só a entrega em `hidden`.
@@ -1165,9 +1166,9 @@ próprio login, em `src/modules/me/`.
   do login**: o `*_by_id` de tipo `user` da FAQ e o `actor_id` de
   `audit_events`. Os tipos de autor não mudaram. `GET …/users` responde
   os mesmos campos, um por vínculo, o mais antigo primeiro, com o id do
-  vínculo, a qualquer login com vínculo `active` ali: não passa pelo
-  guarda de papel. A ponte de pagamentos (`getMembershipIdByClerkId`)
-  devolve o id do vínculo ou nulo.
+  vínculo, só ao login que alcança a lista do time (papel `admin` e módulo
+  `team`, no guarda de papel). A ponte de pagamentos
+  (`getMembershipIdByClerkId`) devolve o id do vínculo ou nulo.
 - **A organização do login é a do caminho, e o vínculo decide**
   (`authenticateClerkLogin`, `src/plugins/clerk-auth.ts`, o miolo de
   `requireClerkAuth()` e do login em `requireOrganizationActor()`): toda
@@ -1198,8 +1199,9 @@ próprio login, em `src/modules/me/`.
   da `organization_id` do token; o vínculo é conferido como num token de
   verdade.
 - **O papel e o módulo do login** (`requireOrganizationRole()`,
-  `src/plugins/organization-role.ts`), nas rotas da FAQ e do time, nesta
-  ordem: o papel efetivo guardado alcança o mínimo da rota (senão 403 com
+  `src/plugins/organization-role.ts`), nas rotas da FAQ e do time e na
+  lista antiga `GET …/users` (do módulo `team`), nesta ordem: o papel
+  efetivo guardado alcança o mínimo da rota (senão 403 com
   `details.required_role`); depois, o módulo da rota está no acesso
   efetivo do vínculo, o mesmo que `GET …/team/me` mostra (senão 403 com
   `details.module`). Para a pessoa de um parceiro a ordem é a outra, o
@@ -1523,9 +1525,9 @@ moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
 - **Respostas:** a lista, o cartão e a busca do staff levam nome, e-mail e
   telefone: são os dados do time, lidos por quem o gere. As rotas do próprio
   login levam o nome e o e-mail da própria pessoa, a ela mesma. A rota
-  antiga `GET …/users` leva o nome e o e-mail de todos os vínculos **sem o
-  guarda de papel**: não pede papel nem módulo, só o vínculo `active` do
-  login. Nada além delas (log, erro, evento) os leva. A lista dos
+  antiga `GET …/users` leva o nome e o e-mail de todos os vínculos e por
+  isso pede o que a lista do time pede: o papel `admin` e o módulo `team`.
+  Nada além delas (log, erro, evento) os leva. A lista dos
   profissionais não é o time: leva só o nome do profissional, nunca o
   e-mail nem o telefone dele.
 - **Contrato:** OpenAPI 1.28.0, componentes `Team*` (e `TeamStaff*`, com
@@ -1533,5 +1535,5 @@ moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
   próprio login. `test/unit/openapi-team-contract.test.ts` lê `TEAM_ROUTES` e
   `test/unit/openapi-me-contract.test.ts`, `ME_ROUTES`. `GET
   …/users` está marcada como obsoleta (`deprecated`): use
-  `GET …/team/members`; ela responde como sempre, sem papel mínimo nem
-  módulo.
+  `GET …/team/members`; ela responde os campos de sempre, só ao login, com
+  o papel e o módulo daquela lista.

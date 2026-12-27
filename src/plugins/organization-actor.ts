@@ -43,7 +43,8 @@
  * Routes switch to this guard one by one; every other route keeps
  * `requireClerkAuth()`. `requireOrganizationScope()` reads the organization
  * from `req.orgActor` first. Which kinds a route serves is the route's own
- * check, after this guard.
+ * check, after this guard; a route of the login alone asks for
+ * `{ loginOnly: true }`, and the other two credentials are not even tried.
  *
  * The credential lookup, its touch, the organization's owner and a partner's
  * person's stored access are options so that unit tests run without a
@@ -101,6 +102,16 @@ export interface OrgActor {
 export interface OrganizationOwner {
   partner_id: string | null;
   status: string;
+}
+
+/** What a route asks of the guard. */
+export interface OrganizationActorRequirement {
+  /**
+   * Only a Bevox login: a partner key and an embed access token are not
+   * tried, and get the 401 the login path gives whatever is not a login.
+   * Default: every kind.
+   */
+  loginOnly?: boolean;
 }
 
 export interface OrganizationActorOptions {
@@ -175,6 +186,25 @@ async function authenticatePartnerActor(
   };
 }
 
+/**
+ * The login path: the core admits the login only with an active membership in
+ * the organization of the request (the path's; the token's claim only on a
+ * route without one) and sets `req.user` to that membership.
+ */
+async function authenticateLoginActor(req: FastifyRequest): Promise<void> {
+  await authenticateClerkLogin(req);
+  const auth = req.auth;
+  const user = req.user;
+  // The core sets both whenever it returns; checked to keep the type honest.
+  if (!auth || !user) throw errors.unauthenticated("Authentication required");
+  req.orgActor = {
+    kind: "bevox_user",
+    organization_id: user.organization_id,
+    role: auth.role,
+    actor_id: user.id,
+  };
+}
+
 async function authenticate(
   req: FastifyRequest,
   reply: FastifyReply,
@@ -210,20 +240,7 @@ async function authenticate(
     return;
   }
 
-  // The login: the core admits it only with an active membership in the
-  // organization of the request (the path's; the token's claim only on a
-  // route without one) and sets `req.user` to that membership.
-  await authenticateClerkLogin(req);
-  const auth = req.auth;
-  const user = req.user;
-  // The core sets both whenever it returns; checked to keep the type honest.
-  if (!auth || !user) throw errors.unauthenticated("Authentication required");
-  req.orgActor = {
-    kind: "bevox_user",
-    organization_id: user.organization_id,
-    role: auth.role,
-    actor_id: user.id,
-  };
+  await authenticateLoginActor(req);
 }
 
 const plugin: FastifyPluginAsync<OrganizationActorOptions> = async (
@@ -240,11 +257,15 @@ const plugin: FastifyPluginAsync<OrganizationActorOptions> = async (
   app.decorateRequest("orgActor", undefined);
   app.decorateRequest("partnerPersonAccess", undefined);
 
-  app.decorate("requireOrganizationActor", (): preHandlerHookHandler => {
-    return async (req, reply) => {
-      await authenticate(req, reply, partnerPath, readPartnerPersonAccess);
-    };
-  });
+  app.decorate(
+    "requireOrganizationActor",
+    (requirement: OrganizationActorRequirement = {}): preHandlerHookHandler => {
+      if (requirement.loginOnly === true) return authenticateLoginActor;
+      return async (req, reply) => {
+        await authenticate(req, reply, partnerPath, readPartnerPersonAccess);
+      };
+    },
+  );
 };
 
 export default fp(plugin, {

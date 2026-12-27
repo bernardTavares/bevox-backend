@@ -117,9 +117,10 @@ declare module "fastify" {
      * A Bevox login, a partner's person with an embed access token, or a
      * partner key on a route with `:organization_id` of one of the partner's
      * organizations (401 if none; 404 for an organization not the
-     * partner's); sets `req.orgActor`. Used route by route.
+     * partner's); sets `req.orgActor`. Used route by route. With
+     * `loginOnly`, a Bevox login only (401 for the other two).
      */
-    requireOrganizationActor: () => preHandlerHookHandler;
+    requireOrganizationActor: (requirement?: { loginOnly?: boolean }) => preHandlerHookHandler;
     /** Staff HS256 auth preHandler enforcing global roles. */
     requireStaff: (opts?: {
       roles?: Array<"bevox_admin" | "bevox_support" | "bevox_observer">;

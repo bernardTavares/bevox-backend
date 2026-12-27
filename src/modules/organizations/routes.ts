@@ -17,10 +17,13 @@
  * | PATCH the organization             | yes         | no (403)         | yes         |
  * | GET/PATCH settings                 | yes         | no (403)         | yes         |
  * | GET onboarding, POST advance       | yes         | no (403)         | yes         |
- * | GET users                          | yes (requireClerkAuth only)                  |
+ * | GET users                          | yes, `admin`| no (401)         | no (401)    |
  *
  * A Bevox login and a partner's person get in only with an active membership
- * in the organization (the login guard and the actor guard check it).
+ * in the organization (the login guard and the actor guard check it). The
+ * users list answers the team's names and e-mails, so it also asks what the
+ * team's list asks: the role `admin` and the module `team`
+ * (requireOrganizationRole).
  *
  * Every write passes its author (the user or the partner with its key's
  * prefix) to the service, which records it in the audit trail. The
@@ -29,6 +32,7 @@
 
 import type { FastifyInstance, FastifyPluginAsync, FastifyRequest } from "fastify";
 
+import { TEAM_MODULE } from "@/modules/team/route-table.js";
 import { errors } from "@/shared/errors.js";
 
 import type { OrganizationAuthor } from "./policy.js";
@@ -83,8 +87,14 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   // A Bevox login or a partner; a partner's person gets 403.
   const read = { preHandler: [actor, userOrPartnerOnly, scope] };
   const write = { preHandler: [actor, userOrPartnerOnly, scope, app.requireIdempotency()] };
-  // The users list keeps the Bevox login only.
-  const loginRead = { preHandler: [app.requireClerkAuth(), scope] };
+  // The users list: a Bevox login only, with what the team's list asks.
+  const teamLoginRead = {
+    preHandler: [
+      app.requireOrganizationActor({ loginOnly: true }),
+      scope,
+      app.requireOrganizationRole({ minimum: "admin", module: TEAM_MODULE }),
+    ],
+  };
 
   app.get("/api/v1/organizations/:organization_id", readByAnyActor, async (req, reply) => {
     const { organization_id } = organizationIdParamSchema.parse(req.params);
@@ -109,7 +119,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
     return reply.status(200).send(await patchSettings(organization_id, patch, authorOf(req)));
   });
 
-  app.get("/api/v1/organizations/:organization_id/users", loginRead, async (req, reply) => {
+  app.get("/api/v1/organizations/:organization_id/users", teamLoginRead, async (req, reply) => {
     const { organization_id } = organizationIdParamSchema.parse(req.params);
     return reply.status(200).send(await fetchUsers(organization_id));
   });

@@ -35,7 +35,7 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
 import type * as PartnerService from "@/modules/partners/service.js";
 
-import { clearTeam, seedMember } from "./helpers/team.js";
+import { clearTeam, seedMember, setMemberAdjustments } from "./helpers/team.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
@@ -818,13 +818,48 @@ describe("the staff mount", () => {
 // ----- The legacy list -----
 
 describe("GET …/users", () => {
+  const usersUrl = (org: string) => `/api/v1/organizations/${org}/users`;
+
   it("answers as it did: one item per membership, the oldest first", async () => {
     const { org, owner } = await withOwner();
     const admin = await seedLogin(org, "admin", ADMIN_LOGIN);
-    const res = await call("GET", `/api/v1/organizations/${org}/users`, asLogin(org, OWNER_LOGIN));
+    const res = await call("GET", usersUrl(org), asLogin(org, OWNER_LOGIN));
     expect(res.statusCode, res.body).toBe(200);
     const body = res.json() as { items: Array<Record<string, unknown>> };
     expect(body.items.map((u) => u["id"])).toEqual([owner, admin]);
     expect(Object.keys(body.items[0]!).sort()).toEqual(["email", "id", "name", "role", "status"]);
+  });
+
+  it("asks what the team's list asks: the role admin, then the module team", async () => {
+    const { org } = await withOwner();
+    await seedLogin(org, "operator", OPERATOR_LOGIN);
+    await seedLogin(org, "professional_viewer", PROFESSIONAL_LOGIN);
+    const admin = await seedLogin(org, "admin", ADMIN_LOGIN);
+
+    for (const login of [OPERATOR_LOGIN, PROFESSIONAL_LOGIN]) {
+      const res = await call("GET", usersUrl(org), asLogin(org, login));
+      expect(res.statusCode, res.body).toBe(403);
+      expect(errorOf(res)).toMatchObject({ code: "FORBIDDEN" });
+      expect(errorOf(res).details).toEqual({ required_role: "admin" });
+      expect(res.body).not.toContain("@example.com");
+    }
+
+    expect((await call("GET", usersUrl(org), asLogin(org, ADMIN_LOGIN))).statusCode).toBe(200);
+    await setMemberAdjustments(pool, admin, { remove_modules: ["team"] });
+    const refused = await call("GET", usersUrl(org), asLogin(org, ADMIN_LOGIN));
+    expect(refused.statusCode, refused.body).toBe(403);
+    expect(errorOf(refused).details).toEqual({ module: "team" });
+  });
+
+  it("stays a login's only: a partner's key and its person are not authenticated here", async () => {
+    const { org } = await withOwner();
+    const p = await partnerOwning(org);
+    const person = await personToken(p, org, "admin", ["team"]);
+    expect((await call("GET", teamUrl(org, "/members"), bearer(person))).statusCode).toBe(200);
+    for (const token of [p.key, person]) {
+      const res = await call("GET", usersUrl(org), bearer(token));
+      expect(res.statusCode, res.body).toBe(401);
+      expect(errorOf(res).code).toBe("UNAUTHENTICATED");
+    }
   });
 });

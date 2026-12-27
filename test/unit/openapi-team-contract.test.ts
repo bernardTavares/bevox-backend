@@ -363,6 +363,10 @@ describe("openapi contract — team routes", () => {
     const operation = operationBlock("/api/v1/organizations/{organization_id}/users", "GET") ?? "";
     expect(operation).toMatch(/^ {6}deprecated: true$/m);
     expect(operation).toContain("`GET /api/v1/organizations/{organization_id}/team/members`");
+    // It answers the team's names and e-mails, so it asks what that list asks.
+    expect(operation).toContain("organization role `admin`");
+    expect(operation).toContain("`details.required_role`");
+    expect(operation).toContain("`details.module`");
   });
 
   it("declares the team formats as closed components", () => {

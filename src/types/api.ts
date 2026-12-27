@@ -3817,8 +3817,11 @@ export interface paths {
          * @deprecated
          * @description Deprecated: use `GET /api/v1/organizations/{organization_id}/team/members`,
          *     which pages the memberships with their profile, status, revision and
-         *     latest invitation. This route answers as it always did.
-         *     Who may call: a Bevox login only.
+         *     latest invitation. This route answers the same fields as always.
+         *     Who may call: a Bevox login only, with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it) and the `team` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it), as for that list. The role is
+         *     checked first.
          */
         get: {
             parameters: {
@@ -3843,8 +3846,9 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 /**
-                 * @description Another organization in the path (`FORBIDDEN`), or the organization
-                 *     is disabled (`ORGANIZATION_DISABLED`)
+                 * @description The login's role is below `admin` (`details.required_role`), or it does not have
+                 *     the `team` module (`details.module`), or another organization is in the path
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
                  */
                 403: {
                     headers: {
