@@ -14427,9 +14427,10 @@ export interface paths {
                     };
                 };
                 /**
-                 * @description TEAM_INVALID_STATE: `already_member` (the person is `active` or `disabled` there), or
+                 * @description TEAM_INVALID_STATE: `already_member` (the person is `active` or `disabled` there),
                  *     `owner_only` (only an owner, the partner key or staff bevox_admin invites with the role
-                 *     `owner`, or invites again a person invited as an owner)
+                 *     `owner`, or invites again a person invited as an owner), or `owner_needs_team` (the
+                 *     profile and the adjustments would give the role `owner` without the `team` module)
                  */
                 409: {
                     headers: {
@@ -14604,7 +14605,9 @@ export interface paths {
                  * @description TEAM_VERSION_CONFLICT: `base_revision` is not the membership's revision
                  *     (`details.current_revision`); TEAM_INVALID_STATE: `owner_only` (only an owner touches an
                  *     owner or gives the role `owner`), `last_owner` (the change takes the role `owner` from the
-                 *     organization's last active owner)
+                 *     organization's last active owner), `owner_needs_team` (the new profile or adjustments
+                 *     would leave the membership with the role `owner` and without the `team` module; a
+                 *     change that leaves both as they are stored is not judged)
                  */
                 409: {
                     headers: {
@@ -15730,7 +15733,9 @@ export interface paths {
                  *     (`details.current_revision`); TEAM_INVALID_STATE: `platform_profile` (a platform profile is
                  *     read only), `name_taken`, `owner_only` (only an owner changes a profile an owner follows, or
                  *     to or from the role `owner`), `last_owner` (the change takes the role `owner` from the
-                 *     organization's last active owner)
+                 *     organization's last active owner), `owner_needs_team` (the new role or modules would
+                 *     leave a membership that follows the profile with the role `owner` and without the `team`
+                 *     module; `details.membership_id` names the first one)
                  */
                 409: {
                     headers: {
@@ -16146,9 +16151,10 @@ export interface paths {
                     };
                 };
                 /**
-                 * @description TEAM_INVALID_STATE: `already_member` (the person is `active` or `disabled` there), or
+                 * @description TEAM_INVALID_STATE: `already_member` (the person is `active` or `disabled` there),
                  *     `owner_only` (only an owner, the partner key or staff bevox_admin invites with the role
-                 *     `owner`, or invites again a person invited as an owner)
+                 *     `owner`, or invites again a person invited as an owner), or `owner_needs_team` (the
+                 *     profile and the adjustments would give the role `owner` without the `team` module)
                  */
                 409: {
                     headers: {
@@ -16295,7 +16301,9 @@ export interface paths {
                  * @description TEAM_VERSION_CONFLICT: `base_revision` is not the membership's revision
                  *     (`details.current_revision`); TEAM_INVALID_STATE: `owner_only` (only an owner touches an
                  *     owner or gives the role `owner`), `last_owner` (the change takes the role `owner` from the
-                 *     organization's last active owner)
+                 *     organization's last active owner), `owner_needs_team` (the new profile or adjustments
+                 *     would leave the membership with the role `owner` and without the `team` module; a
+                 *     change that leaves both as they are stored is not judged)
                  */
                 409: {
                     headers: {
@@ -16986,7 +16994,9 @@ export interface paths {
                  *     (`details.current_revision`); TEAM_INVALID_STATE: `platform_profile` (a platform profile is
                  *     read only), `name_taken`, `owner_only` (only an owner changes a profile an owner follows, or
                  *     to or from the role `owner`), `last_owner` (the change takes the role `owner` from the
-                 *     organization's last active owner)
+                 *     organization's last active owner), `owner_needs_team` (the new role or modules would
+                 *     leave a membership that follows the profile with the role `owner` and without the `team`
+                 *     module; `details.membership_id` names the first one)
                  */
                 409: {
                     headers: {

@@ -19,7 +19,7 @@
  *    staff token only, and no `Idempotency-Key`;
  *  - the refusals of the writes, the list's filters, the professionals'
  *    filter and their answer without an e-mail or a phone, the contract's
- *    version 1.28.0 and the legacy list of users, deprecated;
+ *    version 1.29.0 and the legacy list of users, deprecated;
  *  - compile time: the zod wire formats of src/modules/team/schemas.ts and
  *    the contract's components describe the same types.
  *
@@ -137,8 +137,8 @@ describe("openapi contract — team routes", () => {
     expect(TEAM_ROUTES.filter((r) => r.organizationOnly).map(label)).toEqual(["GET /me"]);
   });
 
-  it("is contract 1.28.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.28\.0$/m);
+  it("is contract 1.29.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.29\.0$/m);
   });
 
   it("declares nothing under the staff prefix that only the organization has", () => {
@@ -357,6 +357,27 @@ describe("openapi contract — team routes", () => {
     for (const reason of TEAM_REFUSAL_REASONS) {
       expect(tag, reason).toContain(`\`${reason}\``);
     }
+  });
+
+  it("names owner_needs_team on the writes of an access, in both prefixes, and on no other", () => {
+    const writesOfAccess = new Set([
+      "POST /members",
+      "PATCH /members/:membership_id",
+      "PATCH /profiles/:profile_id",
+    ]);
+    for (const [prefix, routes] of [
+      [ORGANIZATION_PREFIX, TEAM_ROUTES],
+      [STAFF_PREFIX, TEAM_STAFF_MOUNTED],
+    ] as const) {
+      for (const r of routes.filter((route) => route.write)) {
+        const operation = operationBlock(`${prefix}${contractPath(r.path)}`, r.method) ?? "";
+        const conflict = answerBlock(operation, "409") ?? "";
+        const name = `${prefix} ${label(r)}`;
+        if (writesOfAccess.has(label(r))) expect(conflict, name).toContain("`owner_needs_team`");
+        else expect(conflict, name).not.toContain("owner_needs_team");
+      }
+    }
+    expect([...writesOfAccess].every((l) => TEAM_ROUTES.some((r) => label(r) === l))).toBe(true);
   });
 
   it("marks the legacy list of users deprecated, pointing at the team's list", () => {

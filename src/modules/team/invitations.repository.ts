@@ -8,10 +8,13 @@
  */
 
 import { sql, type SQL } from "drizzle-orm";
+import { z } from "zod";
 
 import { getDb } from "@/db/client.js";
 import type { TeamDbOrTx } from "@/modules/team/repository.js";
 import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
+import { errors } from "@/shared/errors.js";
+import { isModuleName, type ModuleName } from "@/shared/module-catalog.js";
 import { isOrganizationRole, type OrganizationRole } from "@/shared/organization-roles.js";
 
 type Db = ReturnType<typeof getDb>;
@@ -26,11 +29,16 @@ export interface TeamAuthorRef {
   id: string | null;
 }
 
-/** A profile a membership can follow: its id and role. */
+/** A profile a membership can follow: its id, its role and its modules. */
 export interface InviteProfile {
   id: string;
   role: OrganizationRole;
+  /** The modules the catalog knows, as the platform profile or the stored row has them. */
+  modules: Array<{ module: ModuleName; hidden: string[] }>;
 }
+
+/** A profile's stored modules, read leniently: a module the catalog does not know is left out. */
+const storedModulesSchema = z.array(z.object({ module: z.string(), hidden: z.array(z.string()) }));
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -48,19 +56,34 @@ export async function resolveInviteProfile(
   lock: "share" | null = null,
 ): Promise<InviteProfile | null> {
   const platform = PLATFORM_PROFILES.find((p) => p.key === profileKeyOrId);
-  if (platform) return { id: platform.id, role: platform.role };
+  if (platform) {
+    return {
+      id: platform.id,
+      role: platform.role,
+      modules: platform.modules.map((entry) => ({
+        module: entry.module,
+        hidden: [...entry.hidden],
+      })),
+    };
+  }
   if (!UUID.test(profileKeyOrId)) return null;
   const res = await db.execute(
-    sql`SELECT id, role FROM access_profiles
+    sql`SELECT id, role, modules FROM access_profiles
          WHERE id = ${profileKeyOrId}
            AND (organization_id = ${organizationId} OR organization_id IS NULL)
          LIMIT 1${lock === "share" ? sql` FOR SHARE` : sql``}`,
   );
-  const row = res.rows[0] as { id: unknown; role: unknown } | undefined;
+  const row = res.rows[0] as { id: unknown; role: unknown; modules: unknown } | undefined;
   if (!row) return null;
   const role = String(row.role);
   if (!isOrganizationRole(role)) return null;
-  return { id: String(row.id), role };
+  const stored = storedModulesSchema.safeParse(row.modules);
+  if (!stored.success) throw errors.internal("team: a stored access profile cannot be read");
+  const modules: InviteProfile["modules"] = [];
+  for (const entry of stored.data) {
+    if (isModuleName(entry.module)) modules.push({ module: entry.module, hidden: entry.hidden });
+  }
+  return { id: String(row.id), role, modules };
 }
 
 /** Whether the organization exists and is not deleted. */

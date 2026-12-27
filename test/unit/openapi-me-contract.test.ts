@@ -16,7 +16,7 @@
  *    and 403 `signup_not_released`;
  *  - the `Me*` components are closed (`additionalProperties: false`), and no
  *    `/api/v1/me` path answers a free object;
- *  - the contract's version 1.28.0;
+ *  - the contract's version 1.29.0;
  *  - compile time: the zod wire formats of src/modules/me/schemas.ts and the
  *    contract's components describe the same types.
  *
@@ -100,8 +100,8 @@ describe("openapi contract — the login's own routes", () => {
     ]);
   });
 
-  it("is contract 1.28.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.28\.0$/m);
+  it("is contract 1.29.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.29\.0$/m);
   });
 
   it("declares every route with its method, and no /api/v1/me path that no route serves", () => {

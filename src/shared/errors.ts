@@ -256,9 +256,10 @@ export const errors = {
    * themselves), `profile_in_use` (a profile some membership follows),
    * `name_taken` (another profile of the organization has the name, ignoring
    * case), `platform_profile` (a platform profile is not changed nor deleted
-   * by an organization) and `professional_linked` (the professional is linked
-   * to another membership). Ids only in the details: never a name or an
-   * e-mail.
+   * by an organization), `professional_linked` (the professional is linked
+   * to another membership) and `owner_needs_team` (the write would leave a
+   * membership with the role `owner` without the module `team`). Ids only in
+   * the details: never a name or an e-mail.
    */
   teamInvalidState: (
     reason:
@@ -272,7 +273,8 @@ export const errors = {
       | "profile_in_use"
       | "name_taken"
       | "platform_profile"
-      | "professional_linked",
+      | "professional_linked"
+      | "owner_needs_team",
     details: Record<string, unknown> = {},
   ) =>
     new AppError({

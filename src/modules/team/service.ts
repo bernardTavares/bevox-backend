@@ -13,7 +13,13 @@
  *  - for a disable, a cancel and an update that changes the effective role,
  *    `wouldLeaveNoOwner` with the organization's active owners counted under
  *    the team's lock (`lockActiveOwners`, an advisory lock of the
- *    organization taken after the membership's row lock): 409 `last_owner`.
+ *    organization taken after the membership's row lock): 409 `last_owner`;
+ *  - for an update that changes the profile or the adjustments,
+ *    `ownerWithoutTeam` with the new ones: 409 `owner_needs_team` when the
+ *    membership would be an owner without the module `team`, whoever writes
+ *    (a member, a partner key, staff). A write that leaves the access as it
+ *    is stored is not judged, so a membership already in that state can still
+ *    be changed otherwise, and repaired.
  *
  * Then, in this order, what each change needs: a write on a membership takes
  * `base_revision`, the `revision` the caller read (409
@@ -100,6 +106,7 @@ import type {
 import {
   effectiveRoleOf,
   mayChangeMember,
+  ownerWithoutTeam,
   type TeamActor,
   type TeamChange,
   teamRefusalError,
@@ -368,11 +375,14 @@ export async function updateMember(
     if (patch.base_revision !== current.revision) {
       throw errors.teamVersionConflict(membershipId, current.revision);
     }
-    const unchanged =
-      profile.id === current.profile_id &&
-      canonicalJson(adjustments) === canonicalJson(stored) &&
-      businessFunction === current.business_function;
-    if (unchanged) return;
+    const accessUnchanged =
+      profile.id === current.profile_id && canonicalJson(adjustments) === canonicalJson(stored);
+    if (accessUnchanged && businessFunction === current.business_function) return;
+    // Only a write of the access is judged: a membership already stored as an
+    // owner without the module keeps taking the other writes, and its repair.
+    if (!accessUnchanged && ownerWithoutTeam({ profile, adjustments })) {
+      throw teamRefusalError("owner_needs_team", { membership_id: membershipId });
+    }
     if (role !== current.role) await checkOwners(tx, organizationId, target, change);
 
     await writeMember(tx, organizationId, membershipId, {

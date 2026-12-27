@@ -8,9 +8,12 @@
  *    `invited` there is a resend. Otherwise an `invited` membership is
  *    created with the profile given (a platform key or a profile of the
  *    organization), the adjustments given (none by default, checked by
- *    `validateAdjustments`) and the role of its effective access. Then the
- *    invitation is sent and a row records it. Audit event
- *    `team.member_invited`.
+ *    `validateAdjustments`) and the role of its effective access. A profile
+ *    and adjustments that give the role `owner` without the module `team`
+ *    are refused (409 `owner_needs_team`, `ownerWithoutTeam`), for every
+ *    author and for the owner named at an organization's creation, which is
+ *    recorded here too. Then the invitation is sent and a row records it.
+ *    Audit event `team.member_invited`.
  *  - **Resend** (`resend`): only for an `invited` membership (409
  *    `not_invited` otherwise). The previous invitation Clerk took is revoked
  *    there (a failure to revoke is recorded on its row and does not stop the
@@ -72,6 +75,7 @@ import {
 } from "@/modules/team/invitations.repository.js";
 import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
 import { findOrCreatePersonByEmail, type TeamDbOrTx } from "@/modules/team/repository.js";
+import { ownerWithoutTeam } from "@/modules/team/team-policy.js";
 import { type AuditAuthor, writeAuditEvent } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
@@ -299,6 +303,11 @@ export async function recordInvitation(
       ? role
       : effectiveAccess({ profile: { role: held.role, modules: [] }, adjustments }).role;
   if (authorize) await authorize(tx, null, newRole);
+  // Nobody is invited as an owner without the module `team`, whoever invites
+  // (a route, the command line, the owner at an organization's creation).
+  if (ownerWithoutTeam({ profile: held, adjustments })) {
+    throw errors.teamInvalidState("owner_needs_team", { profile_id: held.id });
+  }
   const membershipId = uuidv7();
   await insertInvitedMembership(tx, {
     id: membershipId,

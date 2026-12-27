@@ -11,7 +11,9 @@
  *  - every acceptance bumps the membership's `revision`, whichever door;
  *  - a partner's presentation is changed by the partner at the time given,
  *    and accepts every open invitation (`sent`, `not_sent`, `failed`), only
- *    for an `invited` membership of the organization given.
+ *    for an `invited` membership of the organization given;
+ *  - the profile of an invitation comes with its modules: the platform's
+ *    from the code, an organization's from its row.
  */
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
@@ -21,6 +23,7 @@ import {
   acceptInvitedMembership,
   acceptInvitedMembershipByPartner,
   linkLoginToPersonByEmail,
+  resolveInviteProfile,
 } from "@/modules/team/invitations.repository.js";
 import type { TeamDbOrTx } from "@/modules/team/repository.js";
 
@@ -134,5 +137,55 @@ describe("acceptInvitedMembership (a login), unchanged", () => {
     expect(sql).toContain("WHERE mi.status = 'sent'");
     expect(params).toEqual(expect.arrayContaining(["system", null]));
     expect(params).not.toContain(PARTNER);
+  });
+});
+
+describe("resolveInviteProfile", () => {
+  const PROFILE = "01890a5d-ac96-774b-bcce-b302099f5004";
+
+  it("a platform key: its id, role and modules, without a read", async () => {
+    const owner = await resolveInviteProfile(handle, ORG, "owner");
+    expect(owner).toMatchObject({ role: "owner" });
+    expect(owner!.modules.map((entry) => entry.module)).toEqual(["diagnostic", "faq", "team"]);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("a profile of the organization: the stored role and the modules the catalog knows", async () => {
+    execute.mockResolvedValue({
+      rows: [
+        {
+          id: PROFILE,
+          role: "owner",
+          modules: [
+            { module: "faq", hidden: ["faq.import"] },
+            { module: "gone", hidden: [] },
+          ],
+        },
+      ],
+    });
+    await expect(resolveInviteProfile(handle, ORG, PROFILE, "share")).resolves.toEqual({
+      id: PROFILE,
+      role: "owner",
+      modules: [{ module: "faq", hidden: ["faq.import"] }],
+    });
+    const { sql, params } = sent();
+    expect(sql).toContain("SELECT id, role, modules FROM access_profiles");
+    expect(sql).toContain("FOR SHARE");
+    expect(params).toEqual(expect.arrayContaining([PROFILE, ORG]));
+  });
+
+  it("stored modules that cannot be read are a server fault, never a profile without modules", async () => {
+    execute.mockResolvedValue({ rows: [{ id: PROFILE, role: "owner", modules: "team" }] });
+    await expect(resolveInviteProfile(handle, ORG, PROFILE)).rejects.toMatchObject({
+      code: "INTERNAL",
+    });
+  });
+
+  it("null for an unknown profile or a role that is none", async () => {
+    execute.mockResolvedValue({ rows: [] });
+    await expect(resolveInviteProfile(handle, ORG, PROFILE)).resolves.toBeNull();
+    await expect(resolveInviteProfile(handle, ORG, "superuser")).resolves.toBeNull();
+    execute.mockResolvedValue({ rows: [{ id: PROFILE, role: "root", modules: [] }] });
+    await expect(resolveInviteProfile(handle, ORG, PROFILE)).resolves.toBeNull();
   });
 });

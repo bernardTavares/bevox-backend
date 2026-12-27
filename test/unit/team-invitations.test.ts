@@ -86,6 +86,12 @@ const EMAIL = "invited@example.com";
 const REDIRECT = "https://console.example.com/sign-up";
 const STAFF = { kind: "staff", staffId: STAFF_ID, role: "bevox_admin" } as const;
 const CLI = { kind: "cli" } as const;
+/** The modules of the platform's owner and admin profiles. */
+const FULL_MODULES = [
+  { module: "diagnostic", hidden: [] },
+  { module: "faq", hidden: [] },
+  { module: "team", hidden: [] },
+];
 
 const lines: unknown[][] = [];
 let createInvitation: ReturnType<typeof vi.fn<ClerkClient["createInvitation"]>>;
@@ -139,11 +145,11 @@ beforeEach(() => {
   repo.organizationExists.mockResolvedValue(true);
   repo.resolveInviteProfile.mockImplementation(async (_db, _org, key: string) =>
     key === "admin"
-      ? { id: "01a28651-b950-7b9f-952b-4428731dd7e8", role: "admin" }
+      ? { id: "01a28651-b950-7b9f-952b-4428731dd7e8", role: "admin", modules: FULL_MODULES }
       : key === "owner"
-        ? { id: "01a28651-b94f-7f5c-84ca-60fcfddfad8b", role: "owner" }
+        ? { id: "01a28651-b94f-7f5c-84ca-60fcfddfad8b", role: "owner", modules: FULL_MODULES }
         : key === ORG_PROFILE
-          ? { id: ORG_PROFILE, role: "operator" }
+          ? { id: ORG_PROFILE, role: "operator", modules: [{ module: "faq", hidden: [] }] }
           : null,
   );
   repo.findOrCreatePersonByEmail.mockResolvedValue(PERSON);
@@ -237,7 +243,7 @@ describe("invite", () => {
   it("a profile of the organization is held (FOR SHARE) for a new membership, and its role is the one held", async () => {
     repo.resolveInviteProfile.mockImplementation(async (_db, _org, key: string, lock?: string) =>
       key === ORG_PROFILE
-        ? { id: ORG_PROFILE, role: lock === "share" ? "admin" : "operator" }
+        ? { id: ORG_PROFILE, role: lock === "share" ? "admin" : "operator", modules: [] }
         : null,
     );
     await invite(ORG, CLI, { name: NAME, email: EMAIL, profileKeyOrId: ORG_PROFILE }, deps());
@@ -734,6 +740,151 @@ describe("the caller's checks, the adjustments and the reason", () => {
       details: { reason: "not_invited" },
     });
     expect(authorize).not.toHaveBeenCalled();
+  });
+});
+
+describe("an owner always has the team module", () => {
+  const OWNER_NO_TEAM = "00000000-0000-7000-8000-0000000000e2";
+  const nothingWritten = () => {
+    expect(repo.insertInvitedMembership).not.toHaveBeenCalled();
+    expect(repo.insertInvitation).not.toHaveBeenCalled();
+    expect(repo.writeAuditEvent).not.toHaveBeenCalled();
+    expect(createInvitation).not.toHaveBeenCalled();
+  };
+
+  beforeEach(() => {
+    const known = repo.resolveInviteProfile.getMockImplementation()!;
+    repo.resolveInviteProfile.mockImplementation(async (db, org, key: string, lock) =>
+      key === OWNER_NO_TEAM
+        ? { id: OWNER_NO_TEAM, role: "owner", modules: [{ module: "faq", hidden: [] }] }
+        : known(db, org, key, lock),
+    );
+  });
+
+  it("owner_needs_team: no invitation as an owner whose adjustments take the module out", async () => {
+    for (const author of [STAFF, CLI]) {
+      const e = await refusal(
+        invite(
+          ORG,
+          author,
+          {
+            name: NAME,
+            email: EMAIL,
+            profileKeyOrId: "owner",
+            adjustments: { remove_modules: ["team"] },
+          },
+          deps(),
+        ),
+      );
+      expect(e, author.kind).toMatchObject({
+        code: "TEAM_INVALID_STATE",
+        details: { reason: "owner_needs_team" },
+      });
+    }
+    nothingWritten();
+  });
+
+  it("nor with a profile of the organization that is an owner's without the module", async () => {
+    const e = await refusal(
+      invite(ORG, CLI, { name: NAME, email: EMAIL, profileKeyOrId: OWNER_NO_TEAM }, deps()),
+    );
+    expect(e.details?.["reason"]).toBe("owner_needs_team");
+    // The profile is judged as it is held, not as it was first read.
+    expect(repo.resolveInviteProfile).toHaveBeenLastCalledWith("tx", ORG, OWNER_NO_TEAM, "share");
+    nothingWritten();
+  });
+
+  it("nor the role owner by adjustment over a profile without the module", async () => {
+    const e = await refusal(
+      invite(
+        ORG,
+        STAFF,
+        { name: NAME, email: EMAIL, profileKeyOrId: ORG_PROFILE, adjustments: { role: "owner" } },
+        deps(),
+      ),
+    );
+    expect(e.details?.["reason"]).toBe("owner_needs_team");
+    nothingWritten();
+  });
+
+  it("the caller's check comes first", async () => {
+    const refused = new Error("refused");
+    await expect(
+      invite(
+        ORG,
+        STAFF,
+        { name: NAME, email: EMAIL, profileKeyOrId: OWNER_NO_TEAM },
+        deps(),
+        null,
+        async () => {
+          throw refused;
+        },
+      ),
+    ).rejects.toBe(refused);
+  });
+
+  it("an owner with the module is invited: the profile's, or added by the adjustments", async () => {
+    await invite(
+      ORG,
+      STAFF,
+      {
+        name: NAME,
+        email: EMAIL,
+        profileKeyOrId: "owner",
+        adjustments: { hide: ["team.profiles"] },
+      },
+      deps(),
+    );
+    await invite(
+      ORG,
+      STAFF,
+      {
+        name: NAME,
+        email: EMAIL,
+        profileKeyOrId: OWNER_NO_TEAM,
+        adjustments: { add_modules: ["team"] },
+      },
+      deps(),
+    );
+    expect(repo.insertInvitedMembership).toHaveBeenCalledTimes(2);
+  });
+
+  it("the owner at creation is the same recording, in the caller's transaction", async () => {
+    const e = await refusal(
+      recordInvitation(
+        "creation-tx" as never,
+        ORG,
+        CLI,
+        {
+          name: NAME,
+          email: EMAIL,
+          profileKeyOrId: "owner",
+          adjustments: { remove_modules: ["team"] },
+        },
+        new Date("2026-01-02T03:04:05.000Z"),
+      ),
+    );
+    expect(e.details?.["reason"]).toBe("owner_needs_team");
+    nothingWritten();
+  });
+
+  it("a resend does not touch the access: an invited owner already in that state is not blocked", async () => {
+    repo.lockPersonMembership.mockResolvedValue(locked());
+    await invite(
+      ORG,
+      STAFF,
+      {
+        name: NAME,
+        email: EMAIL,
+        profileKeyOrId: "owner",
+        adjustments: { remove_modules: ["team"] },
+      },
+      deps(),
+    );
+    repo.lockMembership.mockResolvedValue(locked());
+    await resend(ORG, MEMBERSHIP, STAFF, deps());
+    expect(repo.insertInvitation).toHaveBeenCalledTimes(2);
+    expect(repo.insertInvitedMembership).not.toHaveBeenCalled();
   });
 });
 
