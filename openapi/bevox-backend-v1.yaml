@@ -195,7 +195,8 @@ tags:
     description: |
       A Bevox login's own routes, without an organization in the path
       (`/api/v1/me`): who the login is, which organizations it is in, and
-      with what access in each; and the language its person chose. Only a
+      with what access in each; the language its person chose; and the
+      creation of its own organization, with its person as the owner. Only a
       Bevox login (`clerkBearer`) opens them: a partner key, an embed access token and a staff token answer
       401. Every request counts against a per-login rate limit (429).
 
@@ -3412,7 +3413,8 @@ components:
         suggested:
           type: boolean
           description: |
-            The set's niche is the organization's, compared trimmed and ignoring case.
+            The set's niche is the organization's, compared trimmed and ignoring case. Never
+            for an organization whose niche is still `to_be_defined`.
     FaqStarterSetList:
       type: object
       description: |
@@ -5386,6 +5388,70 @@ components:
       additionalProperties: false
       properties:
         language: { type: [string, "null"], minLength: 2, maxLength: 12 }
+    MeOrganizationCreate:
+      type: object
+      description: |
+        The login's own organization: its name, time zone, currency and
+        locale, all required, with no default. The business name takes the
+        name.
+      required: [name, timezone, currency, locale]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200, description: Not blank. }
+        timezone:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: An IANA time zone, such as America/Sao_Paulo.
+        currency:
+          type: string
+          description: An ISO 4217 currency code, such as BRL.
+        locale:
+          type: string
+          minLength: 2
+          maxLength: 12
+          description: A locale tag, such as pt-BR.
+    MeOrganizationCreated:
+      type: object
+      description: |
+        The organization created, as `GET
+        /api/v1/organizations/{organization_id}` answers it, and the id of
+        the active membership of the login's person, its owner.
+      required: [organization, membership_id]
+      additionalProperties: false
+      properties:
+        organization:
+          type: object
+          required:
+            - id
+            - name
+            - business_name
+            - legal_name
+            - niche
+            - timezone
+            - currency
+            - locale
+            - onboarding_stage
+            - ai_mode
+            - status
+          additionalProperties: false
+          properties:
+            id: { type: string, format: uuid }
+            name: { type: string }
+            business_name: { type: string }
+            legal_name: { type: [string, "null"] }
+            niche:
+              type: string
+              description: |
+                The reserved value `to_be_defined`: the niche was not asked. A
+                screen shows its own words for it, never this text.
+            timezone: { type: string }
+            currency: { type: string }
+            locale: { type: string }
+            onboarding_stage: { type: string }
+            ai_mode: { type: string }
+            status: { type: string }
+        membership_id: { type: string, format: uuid }
   responses:
     BadRequest:
       description: Input inválido
@@ -15487,6 +15553,79 @@ paths:
           description: |
             A first login whose e-mail is the person of another login (`CONFLICT`,
             `details.reason` `login_conflict`); nothing is written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "502":
+          description: |
+            A first login, and the identity provider could not be asked (down, rate limiting, or
+            not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/me/organizations:
+    post:
+      tags: [me]
+      summary: Create the login's own organization
+      description: |
+        Creates an active organization whose owner is the login's own person: its membership is
+        `active` at once, with the platform profile Owner. The name, the time zone, the currency
+        and the locale are all required and have no default. The niche is not asked: it is stored
+        as the reserved value `to_be_defined`, until an edit of the organization replaces it.
+        One organization per sign-up for now: only a person with no membership at all, in any
+        status, in an organization that is not deleted (what `can_create_organization` of
+        `GET /api/v1/me` says); otherwise 409.
+        The record of an `Idempotency-Key` is kept per person: a retry with the same key gets the
+        first answer. Of two requests sent at once, even with the same key, one creates and the
+        other may get the 409; `GET /api/v1/me` then shows the organization.
+        Audit events in the new organization: `organization.created` and
+        `team.member_registered_by_signup`, by the new membership.
+        Who may call: a Bevox login only. A per-login rate limit of its own (5 per minute, 429).
+      security:
+        - clerkBearer: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MeOrganizationCreate"
+      responses:
+        "201":
+          description: The organization created, and the id of its owner's membership
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeOrganizationCreated"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401":
+          description: |
+            No login token, or one that does not verify; also a partner key, an embed access token
+            and a staff token (`UNAUTHENTICATED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: |
+            Creating an organization is not open to this person yet (`FORBIDDEN`,
+            `details.reason` `signup_not_released`); or a first login whose primary e-mail the
+            identity provider did not verify (`FORBIDDEN`, `details.reason`
+            `email_not_verified`); nothing is written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            The person already has a membership in an organization that is not deleted
+            (`CONFLICT`, `details.reason` `already_has_organization`); or a first login whose
+            e-mail is the person of another login (`CONFLICT`, `details.reason`
+            `login_conflict`); nothing is written
           content:
             application/json:
               schema:

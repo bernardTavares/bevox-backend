@@ -1,7 +1,8 @@
 /**
  * The rules of an organization's lifecycle that need no database: who is
- * acting, the check of a creation's input, and who may change a status to
- * what. Pure functions; `lifecycle.ts` re-exports them and applies them.
+ * acting, the check of a creation's input, whether a login may create its
+ * own organization, and who may change a status to what. Pure functions;
+ * `lifecycle.ts` applies them, and re-exports the ones its callers need.
  */
 
 import { errors } from "@/shared/errors.js";
@@ -14,6 +15,15 @@ export type OrganizationAuthor =
   | { kind: "partner"; partnerId: string; credentialPrefix: string }
   | { kind: "user"; userId: string | null }
   | { kind: "cli" };
+
+/**
+ * The reserved niche of an organization whose kind of business nobody has
+ * said yet: a login that creates its own is not asked for it. The niche is
+ * free text and required, so this is a value like any other in the table;
+ * whoever reads a niche to decide something treats it as none, and a screen
+ * shows words of its own for it. An edit of the organization replaces it.
+ */
+export const NICHE_TO_BE_DEFINED = "to_be_defined";
 
 export interface CreateOrganizationInput {
   name: string;
@@ -97,6 +107,17 @@ export function checkCreateOrganizationInput(
     externalId: v.externalId ?? null,
     owner: v.owner ?? null,
   };
+}
+
+/**
+ * Pure: whether a login's person may create its own organization, by its
+ * memberships in the organizations that are not deleted
+ * (`listLoginMemberships`). One organization per sign-up for now: only a
+ * person with no membership at all, whatever its status. The creation and
+ * the `can_create_organization` of `GET /api/v1/me` both ask here.
+ */
+export function mayLoginCreateOrganization(memberships: readonly unknown[]): boolean {
+  return memberships.length === 0;
 }
 
 /** Whether the author is staff with one of these roles. */

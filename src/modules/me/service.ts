@@ -13,19 +13,28 @@
  *    then its adjustments), computed by the team's function
  *    (`effectiveAccess`), only for an `active` membership; null for the
  *    others.
- *  - **Creating an organization** (`mayCreateOrganization`): one per sign-up
- *    for now, so only a person with no membership at all, in any status, in
- *    an organization that is not deleted. An `invited` membership without an
- *    open invitation is not shown and still counts.
+ *  - **Whether it may create an organization**: the creation's own rule
+ *    (`mayLoginCreateOrganization`, `src/modules/organizations/policy.ts`):
+ *    one per sign-up for now, so only a person with no membership at all, in
+ *    any status, in an organization that is not deleted. An `invited`
+ *    membership without an open invitation is not shown and still counts.
  *
  * Reading never changes a membership: accepting an invitation is entering
  * the organization, as today.
+ *
+ * The creation itself (`createOwnOrganization`, `POST
+ * /api/v1/me/organizations`) is the organizations module's
+ * (`createOrganizationForLogin`): its rules, its transaction, its audit
+ * events and its sign-up gate are there.
  *
  * And the language of the person (`changeLanguage`, `PATCH /api/v1/me`): a
  * preference of the login's own person, not a write in an organization, so
  * it has no audit event.
  */
 
+import { createOrganizationForLogin } from "@/modules/organizations/lifecycle.js";
+import { mayLoginCreateOrganization } from "@/modules/organizations/policy.js";
+import type { OrganizationRow } from "@/modules/organizations/repository.js";
 import type { LoginMembershipRow } from "@/modules/team/members.repository.js";
 import { type EffectiveAccess, effectiveAccess } from "@/modules/team/access.js";
 import type { LoginPersonRow } from "@/modules/team/repository.js";
@@ -33,6 +42,7 @@ import { storedAdjustments } from "@/modules/team/service.js";
 import { errors } from "@/shared/errors.js";
 
 import { readLoginMemberships, writeLoginLanguage } from "./repository.js";
+import type { MeOrganizationCreate } from "./schemas.js";
 
 /** One membership a login sees, with its effective access when it is active. */
 export interface MeMembershipView {
@@ -47,21 +57,18 @@ export interface MeView {
   canCreateOrganization: boolean;
 }
 
+/** The organization a login created, and the id of its owner's membership. */
+export interface MeOrganizationCreatedView {
+  organization: OrganizationRow;
+  membershipId: string;
+}
+
 /** Whether a login sees this membership of its own (see the file's comment). */
 export function isShownToLogin(
   row: Pick<LoginMembershipRow, "status" | "open_invitation">,
 ): boolean {
   if (row.status === "active" || row.status === "disabled") return true;
   return row.status === "invited" && row.open_invitation;
-}
-
-/**
- * Whether the person may create its own organization: only with no
- * membership at all, whatever its status, in an organization that is not
- * deleted.
- */
-export function mayCreateOrganization(memberships: readonly LoginMembershipRow[]): boolean {
-  return memberships.length === 0;
 }
 
 function accessOf(row: LoginMembershipRow): EffectiveAccess | null {
@@ -80,8 +87,16 @@ export async function getMe(person: LoginPersonRow): Promise<MeView> {
     memberships: rows
       .filter(isShownToLogin)
       .map((membership) => ({ membership, access: accessOf(membership) })),
-    canCreateOrganization: mayCreateOrganization(rows),
+    canCreateOrganization: mayLoginCreateOrganization(rows),
   };
+}
+
+/** Creates the organization of the login's own person, which becomes its active owner. */
+export async function createOwnOrganization(
+  person: LoginPersonRow,
+  body: MeOrganizationCreate,
+): Promise<MeOrganizationCreatedView> {
+  return createOrganizationForLogin(person.id, body);
 }
 
 /** Sets the language of the login's own person (null clears it), and returns it as stored. */

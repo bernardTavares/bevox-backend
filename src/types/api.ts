@@ -15096,6 +15096,118 @@ export interface paths {
         };
         trace?: never;
     };
+    "/api/v1/me/organizations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create the login's own organization
+         * @description Creates an active organization whose owner is the login's own person: its membership is
+         *     `active` at once, with the platform profile Owner. The name, the time zone, the currency
+         *     and the locale are all required and have no default. The niche is not asked: it is stored
+         *     as the reserved value `to_be_defined`, until an edit of the organization replaces it.
+         *     One organization per sign-up for now: only a person with no membership at all, in any
+         *     status, in an organization that is not deleted (what `can_create_organization` of
+         *     `GET /api/v1/me` says); otherwise 409.
+         *     The record of an `Idempotency-Key` is kept per person: a retry with the same key gets the
+         *     first answer. Of two requests sent at once, even with the same key, one creates and the
+         *     other may get the 409; `GET /api/v1/me` then shows the organization.
+         *     Audit events in the new organization: `organization.created` and
+         *     `team.member_registered_by_signup`, by the new membership.
+         *     Who may call: a Bevox login only. A per-login rate limit of its own (5 per minute, 429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MeOrganizationCreate"];
+                };
+            };
+            responses: {
+                /** @description The organization created, and the id of its owner's membership */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MeOrganizationCreated"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                /**
+                 * @description No login token, or one that does not verify; also a partner key, an embed access token
+                 *     and a staff token (`UNAUTHENTICATED`)
+                 */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description Creating an organization is not open to this person yet (`FORBIDDEN`,
+                 *     `details.reason` `signup_not_released`); or a first login whose primary e-mail the
+                 *     identity provider did not verify (`FORBIDDEN`, `details.reason`
+                 *     `email_not_verified`); nothing is written
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The person already has a membership in an organization that is not deleted
+                 *     (`CONFLICT`, `details.reason` `already_has_organization`); or a first login whose
+                 *     e-mail is the person of another login (`CONFLICT`, `details.reason`
+                 *     `login_conflict`); nothing is written
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+                /**
+                 * @description A first login, and the identity provider could not be asked (down, rate limiting, or
+                 *     not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/organizations/{organization_id}/team/me": {
         parameters: {
             query?: never;
@@ -19061,7 +19173,10 @@ export interface components {
             language: string;
             description: string;
             item_count: number;
-            /** @description The set's niche is the organization's, compared trimmed and ignoring case. */
+            /**
+             * @description The set's niche is the organization's, compared trimmed and ignoring case. Never
+             *     for an organization whose niche is still `to_be_defined`.
+             */
             suggested: boolean;
         };
         /**
@@ -20415,6 +20530,48 @@ export interface components {
          */
         MeLanguageUpdate: {
             language: string | null;
+        };
+        /**
+         * @description The login's own organization: its name, time zone, currency and
+         *     locale, all required, with no default. The business name takes the
+         *     name.
+         */
+        MeOrganizationCreate: {
+            /** @description Not blank. */
+            name: string;
+            /** @description An IANA time zone, such as America/Sao_Paulo. */
+            timezone: string;
+            /** @description An ISO 4217 currency code, such as BRL. */
+            currency: string;
+            /** @description A locale tag, such as pt-BR. */
+            locale: string;
+        };
+        /**
+         * @description The organization created, as `GET
+         *     /api/v1/organizations/{organization_id}` answers it, and the id of
+         *     the active membership of the login's person, its owner.
+         */
+        MeOrganizationCreated: {
+            organization: {
+                /** Format: uuid */
+                id: string;
+                name: string;
+                business_name: string;
+                legal_name: string | null;
+                /**
+                 * @description The reserved value `to_be_defined`: the niche was not asked. A
+                 *     screen shows its own words for it, never this text.
+                 */
+                niche: string;
+                timezone: string;
+                currency: string;
+                locale: string;
+                onboarding_stage: string;
+                ai_mode: string;
+                status: string;
+            };
+            /** Format: uuid */
+            membership_id: string;
         };
     };
     responses: {

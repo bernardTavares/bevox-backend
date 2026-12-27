@@ -6,12 +6,14 @@
  *    no `/api/v1/me` path is declared that no route serves;
  *  - each one lists the login only (`clerkBearer`): no partner key, no embed
  *    access token, no staff token;
- *  - each one answers its success with a `Me*` component, and declares the
- *    401, the 429 of the per-login limit, and the refusals of the person of a
- *    first login: 403 `email_not_verified`, 409 `login_conflict`, 502
- *    `UPSTREAM_UNAVAILABLE`;
+ *  - each one answers its success (201 for the creation, 200 for the others)
+ *    with a `Me*` component, and declares the 401, the 429 of the per-login
+ *    limit, and the refusals of the person of a first login: 403
+ *    `email_not_verified`, 409 `login_conflict`, 502 `UPSTREAM_UNAVAILABLE`;
  *  - a write requires the `Idempotency-Key` header and takes a `Me*` body,
  *    with its 400; a read has neither;
+ *  - the creation declares its own refusals: 409 `already_has_organization`
+ *    and 403 `signup_not_released`;
  *  - the `Me*` components are closed (`additionalProperties: false`), and no
  *    `/api/v1/me` path answers a free object;
  *  - the contract's version 1.27.0;
@@ -31,6 +33,8 @@ import { ME_ROUTES } from "@/modules/me/routes.js";
 import type {
   MeLanguageUpdateSchema,
   MeMembershipSchema,
+  MeOrganizationCreatedSchema,
+  MeOrganizationCreateSchema,
   MePersonSchema,
   MeSchema,
 } from "@/modules/me/schemas.js";
@@ -82,11 +86,18 @@ function componentBlock(name: string): string {
   return yamlLines.slice(start, end).join("\n");
 }
 
+/** The success of each route: a creation is 201. */
+const success = (r: (typeof ME_ROUTES)[number]) => (r.method === "POST" ? "201" : "200");
+
 const label = (r: (typeof ME_ROUTES)[number]) => `${r.method} ${r.path}`;
 
 describe("openapi contract — the login's own routes", () => {
   it("has the routes to check", () => {
-    expect(ME_ROUTES.map(label)).toEqual(["GET /api/v1/me", "PATCH /api/v1/me"]);
+    expect(ME_ROUTES.map(label)).toEqual([
+      "GET /api/v1/me",
+      "PATCH /api/v1/me",
+      "POST /api/v1/me/organizations",
+    ]);
   });
 
   it("is contract 1.27.0", () => {
@@ -120,9 +131,11 @@ describe("openapi contract — the login's own routes", () => {
     for (const r of ME_ROUTES) {
       const name = label(r);
       const operation = operationBlock(r.path, r.method) ?? "";
-      expect(answerBlock(operation, "200") ?? "", name).toMatch(
+      expect(answerBlock(operation, success(r)) ?? "", name).toMatch(
         /\$ref: "#\/components\/schemas\/Me[A-Za-z]*"/,
       );
+      // One success only.
+      expect(operation.match(/^ {8}"2\d\d":/gm), name).toHaveLength(1);
       expect(answerBlock(operation, "401") ?? "", name).toContain("partner key");
       expect(answerBlock(operation, "403") ?? "", name).toContain("`email_not_verified`");
       expect(answerBlock(operation, "409") ?? "", name).toContain("`login_conflict`");
@@ -144,15 +157,39 @@ describe("openapi contract — the login's own routes", () => {
     }
   });
 
+  it("the creation declares its own refusals", () => {
+    const operation = operationBlock("/api/v1/me/organizations", "POST") ?? "";
+    expect(answerBlock(operation, "403") ?? "").toContain("`signup_not_released`");
+    expect(answerBlock(operation, "409") ?? "").toContain("`already_has_organization`");
+  });
+
+  it("the creation takes four required fields, and the reserved niche is documented", () => {
+    const create = componentBlock("MeOrganizationCreate");
+    expect(create).toContain("required: [name, timezone, currency, locale]");
+    expect(create).not.toMatch(/^ {8}niche:/m);
+    expect(create).not.toContain("default:");
+    expect(componentBlock("MeOrganizationCreated")).toContain("`to_be_defined`");
+  });
+
   it("answers no free object on any /api/v1/me path, and its components are closed", () => {
     for (const r of ME_ROUTES) {
       expect(pathBlock(r.path) ?? "", r.path).not.toContain("additionalProperties: true");
     }
-    for (const name of ["Me", "MePerson", "MeMembership", "MeLanguageUpdate"]) {
+    for (const name of [
+      "Me",
+      "MePerson",
+      "MeMembership",
+      "MeLanguageUpdate",
+      "MeOrganizationCreate",
+      "MeOrganizationCreated",
+    ]) {
       const block = componentBlock(name);
       expect(block, name).toContain("additionalProperties: false");
       expect(block, name).not.toContain("additionalProperties: true");
     }
+    // The organization created is closed too.
+    const created = componentBlock("MeOrganizationCreated");
+    expect(created.match(/additionalProperties: false/g)).toHaveLength(2);
     // The organization of a membership is closed too, and the access reuses TeamAccess.
     const membership = componentBlock("MeMembership");
     expect(membership.match(/additionalProperties: false/g)).toHaveLength(2);
@@ -179,6 +216,8 @@ type Json<T> = T extends { content: { "application/json": infer B } } ? B : neve
 
 type LanguageBody = Json<paths["/api/v1/me"]["patch"]["requestBody"]>;
 type LanguageAnswer = Json<paths["/api/v1/me"]["patch"]["responses"]["200"]>;
+type CreateBody = Json<paths["/api/v1/me/organizations"]["post"]["requestBody"]>;
+type CreateAnswer = Json<paths["/api/v1/me/organizations"]["post"]["responses"]["201"]>;
 type MeAnswer = Json<paths["/api/v1/me"]["get"]["responses"]["200"]>;
 
 export type MeContractAssertions = [
@@ -189,4 +228,8 @@ export type MeContractAssertions = [
   Expect<Same<Api["MeLanguageUpdate"], z.infer<typeof MeLanguageUpdateSchema>>>,
   Expect<Same<LanguageBody, Api["MeLanguageUpdate"]>>,
   Expect<Same<LanguageAnswer, Api["MePerson"]>>,
+  Expect<Same<Api["MeOrganizationCreate"], z.infer<typeof MeOrganizationCreateSchema>>>,
+  Expect<Same<CreateBody, Api["MeOrganizationCreate"]>>,
+  Expect<Same<Api["MeOrganizationCreated"], z.infer<typeof MeOrganizationCreatedSchema>>>,
+  Expect<Same<CreateAnswer, Api["MeOrganizationCreated"]>>,
 ];

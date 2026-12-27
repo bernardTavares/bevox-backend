@@ -11,10 +11,13 @@
  *    any status (an `invited` one without an open invitation counts too);
  *  - the order is the read's (by organization name), and the read writes
  *    nothing;
+ *  - `createOwnOrganization`: asks the organizations module for the
+ *    creation, with the login's own person and the four fields, and no way
+ *    to give another sign-up gate;
  *  - `changeLanguage`: writes the language of the login's own person, null
  *    included, and answers the person as stored.
  *
- * The module's repository is mocked: no database.
+ * The module's repository and the creation are mocked: no database.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -22,7 +25,8 @@ import type { LoginMembershipRow } from "@/modules/team/members.repository.js";
 import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
 import type { LoginPersonRow } from "@/modules/team/repository.js";
 
-const { readMock, writeMock } = vi.hoisted(() => ({
+const { readMock, writeMock, createMock } = vi.hoisted(() => ({
+  createMock: vi.fn(),
   readMock: vi.fn<(personId: string) => Promise<LoginMembershipRow[]>>(),
   writeMock: vi.fn<(personId: string, language: string | null) => Promise<LoginPersonRow | null>>(),
 }));
@@ -31,12 +35,15 @@ vi.mock("@/modules/me/repository.js", () => ({
   readLoginMemberships: (personId: string) => readMock(personId),
   writeLoginLanguage: (personId: string, language: string | null) => writeMock(personId, language),
 }));
+vi.mock("@/modules/organizations/lifecycle.js", () => ({
+  createOrganizationForLogin: createMock,
+}));
 
 import {
   changeLanguage,
+  createOwnOrganization,
   getMe,
   isShownToLogin,
-  mayCreateOrganization,
 } from "@/modules/me/service.js";
 
 const PERSON: LoginPersonRow = {
@@ -76,6 +83,7 @@ function membership(over: Partial<LoginMembershipRow> = {}): LoginMembershipRow 
 beforeEach(() => {
   readMock.mockReset();
   writeMock.mockReset();
+  createMock.mockReset();
   seq = 0;
 });
 
@@ -85,15 +93,6 @@ describe("isShownToLogin", () => {
     expect(isShownToLogin(membership({ status: "disabled" }))).toBe(true);
     expect(isShownToLogin(membership({ status: "invited", open_invitation: true }))).toBe(true);
     expect(isShownToLogin(membership({ status: "invited", open_invitation: false }))).toBe(false);
-  });
-});
-
-describe("mayCreateOrganization", () => {
-  it("only a person with no membership at all, whatever the status", () => {
-    expect(mayCreateOrganization([])).toBe(true);
-    for (const status of ["active", "invited", "disabled"] as const) {
-      expect(mayCreateOrganization([membership({ status })]), status).toBe(false);
-    }
   });
 });
 
@@ -168,6 +167,28 @@ describe("getMe", () => {
   it("a failed read goes through", async () => {
     readMock.mockRejectedValue(new Error("database down"));
     await expect(getMe(PERSON)).rejects.toThrow("database down");
+  });
+});
+
+describe("createOwnOrganization", () => {
+  const body = {
+    name: "Example Organization",
+    timezone: "America/Sao_Paulo",
+    currency: "BRL",
+    locale: "pt-BR",
+  };
+
+  it("creates for the login's own person, with the fields given and nothing else", async () => {
+    const created = { organization: { id: "org" }, membershipId: "membership" };
+    createMock.mockResolvedValue(created);
+    expect(await createOwnOrganization(PERSON, body)).toBe(created);
+    // No third argument: the sign-up gate is not this module's to choose.
+    expect(createMock).toHaveBeenCalledExactlyOnceWith(PERSON.id, body);
+  });
+
+  it("a refusal goes through", async () => {
+    createMock.mockRejectedValue(new Error("refused"));
+    await expect(createOwnOrganization(PERSON, body)).rejects.toThrow("refused");
   });
 });
 

@@ -1,8 +1,14 @@
 /**
  * The lifecycle of an organization, whatever the way in (staff routes, a
- * partner's key, the command line): create one, and change its status. Every
- * change writes its audit event in the same transaction (`audit.ts`). The
- * audited edits of an existing organization are in `service.ts`.
+ * partner's key, the command line, a login's own creation): create one, and
+ * change its status. Every change writes its audit event in the same
+ * transaction (`audit.ts`). The audited edits of an existing organization are
+ * in `service.ts`.
+ *
+ * Two functions create, over one core (`insertAudited`: the row and its
+ * `organization.created`), and differ in the owner: `createOrganization`
+ * (staff, partner, command line) may invite one, and
+ * `createOrganizationForLogin` makes the login's own person the active owner.
  *
  * The pure rules (the author, the check of a creation's input, who may change
  * a status) live in `policy.ts` and are re-exported here.
@@ -15,6 +21,10 @@ import {
   type PendingInvitation,
   recordInvitation,
 } from "@/modules/team/invitations.js";
+import { listLoginMemberships } from "@/modules/team/members.repository.js";
+import { PLATFORM_PROFILE_IDS } from "@/modules/team/platform-profiles.js";
+import { findOrCreateMembership, lockLoginPerson } from "@/modules/team/repository.js";
+import { writeAuditEvent } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
@@ -23,9 +33,12 @@ import {
   checkCreateOrganizationInput,
   checkStatusReason,
   mayChangeStatus,
+  mayLoginCreateOrganization,
+  NICHE_TO_BE_DEFINED,
   ORGANIZATION_STATUS_TARGETS,
   statusChangeAction,
   statusChangedByOf,
+  type CheckedCreateOrganizationInput,
   type CreateOrganizationInput,
   type OrganizationAuthor,
   type OrganizationStatusTarget,
@@ -38,8 +51,10 @@ import {
   lockPartnerForCreation,
   readOrganization,
   updateOrganizationStatus,
+  type OrganizationDbOrTx,
   type OrganizationRow,
 } from "./repository.js";
+import { openSignupGate, type SignupGate } from "./signup-gate.js";
 
 export {
   checkCreateOrganizationInput,
@@ -73,6 +88,34 @@ function createdFields(row: OrganizationRow): Record<string, unknown> {
     partner_id: row.partner_id,
     external_id: row.external_id,
   };
+}
+
+/**
+ * The core of every creation: inserts the active organization and writes its
+ * `organization.created` by the author, in the caller's transaction. Null,
+ * with nothing written, when the insert did nothing (the partner's
+ * identifier is taken).
+ */
+async function insertAudited(
+  tx: OrganizationDbOrTx,
+  values: CheckedCreateOrganizationInput,
+  author: OrganizationAuthor,
+  reason: string | null,
+): Promise<OrganizationRow | null> {
+  const organization = await insertOrganization(tx, { id: uuidv7(), ...values });
+  if (!organization) return null;
+  await writeOrganizationAudit(
+    tx,
+    {
+      organizationId: organization.id,
+      action: "organization.created",
+      reason,
+      before: null,
+      after: createdFields(organization),
+    },
+    author,
+  );
+  return organization;
 }
 
 /** What the creation's transaction leaves: the organization, and the owner's invitation to send. */
@@ -144,7 +187,7 @@ export async function createOrganization(
       }
     }
 
-    const organization = await insertOrganization(tx, { id: uuidv7(), ...checked });
+    const organization = await insertAudited(tx, checked, author, reasonText);
     if (!organization) {
       // Only the (partner, external id) index can make the insert do nothing.
       const existing =
@@ -155,17 +198,6 @@ export async function createOrganization(
       return alreadyCreated(existing);
     }
 
-    await writeOrganizationAudit(
-      tx,
-      {
-        organizationId: organization.id,
-        action: "organization.created",
-        reason: reasonText,
-        before: null,
-        after: createdFields(organization),
-      },
-      author,
-    );
     // The owner: an invited membership with the platform profile `owner` and
     // its invitation row, in this transaction; Clerk is called after it.
     const pending =
@@ -184,6 +216,107 @@ export async function createOrganization(
 
   if (outcome.pending) await deliverInvitation(outcome.pending, invitationDeps);
   return { organization: outcome.organization, created: outcome.created };
+}
+
+/** What a login gives to create its own organization: nothing has a hidden default. */
+export interface OwnOrganizationInput {
+  name: string;
+  timezone: string;
+  currency: string;
+  locale: string;
+}
+
+/** What the creation by a login asks; only a test gives its own. */
+export interface OwnOrganizationDeps {
+  signupGate: SignupGate;
+}
+
+/**
+ * Creates an active organization whose active owner is the person of a
+ * login, in one transaction. The person and its login are already known
+ * (`requireLogin()`); no partner, no invitation and no call to Clerk.
+ *
+ * - The input is checked first, as in every creation; the niche is not
+ *   asked: it is the reserved `NICHE_TO_BE_DEFINED`.
+ * - The person's row is locked for the transaction, before its memberships
+ *   are read, so two creations by one person run one after the other, and a
+ *   membership another transaction is making is waited for and seen.
+ * - The sign-up gate (`signup-gate.ts`): refused, 403 `FORBIDDEN` with
+ *   `details.reason` `signup_not_released`.
+ * - One organization per sign-up (`mayLoginCreateOrganization`): refused,
+ *   409 `CONFLICT` with `details.reason` `already_has_organization`.
+ * - The owner's membership is `active`, with the platform profile `owner`.
+ *   Its id is made first: it is the author (`user`) of everything here.
+ * - Two audit events: `organization.created`, and
+ *   `team.member_registered_by_signup` with ids and codes only (never a
+ *   name or an e-mail).
+ *
+ * A refusal writes nothing.
+ */
+export async function createOrganizationForLogin(
+  personId: string,
+  input: OwnOrganizationInput,
+  deps: OwnOrganizationDeps = { signupGate: openSignupGate },
+): Promise<{ organization: OrganizationRow; membershipId: string }> {
+  const membershipId = uuidv7();
+  const author: OrganizationAuthor = { kind: "user", userId: membershipId };
+  const { owner: _owner, ...checked } = checkCreateOrganizationInput(
+    {
+      name: input.name,
+      niche: NICHE_TO_BE_DEFINED,
+      timezone: input.timezone,
+      currency: input.currency,
+      locale: input.locale,
+    },
+    author,
+  );
+
+  const organization = await getDb().transaction(async (tx) => {
+    const person = await lockLoginPerson(tx, personId);
+    // The guard has just read this person, and no person is ever deleted.
+    if (!person) throw errors.internal("organizations: the login's person is no longer there");
+    if (!(await deps.signupGate(tx, person))) {
+      throw errors.forbidden("Creating an organization is not open to this person yet", {
+        reason: "signup_not_released",
+      });
+    }
+    if (!mayLoginCreateOrganization(await listLoginMemberships(person.id, tx))) {
+      throw errors.conflict("The person already has a membership in an organization", {
+        reason: "already_has_organization",
+      });
+    }
+
+    const created = await insertAudited(tx, checked, author, null);
+    if (!created) throw errors.internal("organization insert did nothing");
+    await findOrCreateMembership(tx, {
+      id: membershipId,
+      personId: person.id,
+      organizationId: created.id,
+      role: "owner",
+      author: { type: "user", id: membershipId },
+      createdAt: new Date(),
+    });
+    await writeAuditEvent(
+      tx,
+      {
+        organizationId: created.id,
+        entityType: "membership",
+        entityId: membershipId,
+        action: "team.member_registered_by_signup",
+        before: null,
+        after: {
+          person_id: person.id,
+          membership_id: membershipId,
+          profile_id: PLATFORM_PROFILE_IDS.owner,
+          role: "owner",
+          status: "active",
+        },
+      },
+      author,
+    );
+    return created;
+  });
+  return { organization, membershipId };
 }
 
 /**

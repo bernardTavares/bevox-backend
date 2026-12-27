@@ -22,8 +22,9 @@
  *    (`findOrCreatePersonByEmail`, `findOrCreateMembership`);
  *  - the login's own routes (`/api/v1/me`) read the person of a login with
  *    its language (`findLoginPersonByClerkUser`), change that language
- *    (`updatePersonLanguage`) and, at a first login whose e-mail no person
- *    has, create the person (`createPersonForLogin`).
+ *    (`updatePersonLanguage`), lock the person while it creates its own
+ *    organization (`lockLoginPerson`) and, at a first login whose e-mail no
+ *    person has, create the person (`createPersonForLogin`).
  *
  * No function here logs, and none puts a name, an e-mail or a phone in an
  * error.
@@ -188,6 +189,24 @@ export async function findLoginPersonByClerkUser(
           FROM people
          WHERE clerk_user_id = ${clerkUserId}
          LIMIT 1`,
+  );
+  return loginPersonOf(res.rows[0] as Record<string, unknown> | undefined);
+}
+
+/**
+ * The person, its row locked until the end of the transaction (`FOR
+ * UPDATE`); null when unknown. A new membership references the person's row,
+ * so none can be made for it, by any door, while the lock is held.
+ */
+export async function lockLoginPerson(
+  db: TeamDbOrTx,
+  personId: string,
+): Promise<LoginPersonRow | null> {
+  const res = await db.execute(
+    sql`SELECT id, name, email, language
+          FROM people
+         WHERE id = ${personId}
+           FOR UPDATE`,
   );
   return loginPersonOf(res.rows[0] as Record<string, unknown> | undefined);
 }

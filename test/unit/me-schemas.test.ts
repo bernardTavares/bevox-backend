@@ -10,12 +10,24 @@
  *    pass is a server fault;
  *  - `toMePerson`: the person alone, as the language change answers it;
  *  - `MeLanguageUpdateSchema`: only `language`, required, a language tag of 2
- *    to 12 characters or null.
+ *    to 12 characters or null;
+ *  - `MeOrganizationCreateSchema`: the name, the time zone, the currency and
+ *    the locale, all required, and nothing else;
+ *  - `toMeOrganizationCreated`: the organization as its own routes answer
+ *    it, and the owner's membership id.
  */
 import { describe, expect, it } from "vitest";
 
-import { MeLanguageUpdateSchema, MeSchema, toMe, toMePerson } from "@/modules/me/schemas.js";
+import {
+  MeLanguageUpdateSchema,
+  MeOrganizationCreateSchema,
+  MeSchema,
+  toMe,
+  toMeOrganizationCreated,
+  toMePerson,
+} from "@/modules/me/schemas.js";
 import type { MeView } from "@/modules/me/service.js";
+import type { OrganizationRow } from "@/modules/organizations/repository.js";
 import type { LoginMembershipRow } from "@/modules/team/members.repository.js";
 import type { LoginPersonRow } from "@/modules/team/repository.js";
 
@@ -210,5 +222,96 @@ describe("MeLanguageUpdateSchema", () => {
     expect(accepts(undefined)).toBe(false);
     expect(accepts(null)).toBe(false);
     expect(accepts("en")).toBe(false);
+  });
+});
+
+describe("MeOrganizationCreateSchema", () => {
+  const BODY = {
+    name: "Example Organization",
+    timezone: "America/Sao_Paulo",
+    currency: "BRL",
+    locale: "pt-BR",
+  };
+  const accepts = (body: unknown) => MeOrganizationCreateSchema.safeParse(body).success;
+
+  it("takes the four fields as given", () => {
+    expect(MeOrganizationCreateSchema.parse(BODY)).toEqual(BODY);
+  });
+
+  it.each(["name", "timezone", "currency", "locale"] as const)(
+    "%s is required: nothing has a hidden default",
+    (field) => {
+      expect(accepts({ ...BODY, [field]: undefined })).toBe(false);
+      expect(accepts({ ...BODY, [field]: null })).toBe(false);
+      expect(accepts({ ...BODY, [field]: "" })).toBe(false);
+    },
+  );
+
+  it.each([
+    ["name", "   "],
+    ["name", "n".repeat(201)],
+    ["timezone", "Nowhere/City"],
+    ["currency", "REAL"],
+    ["locale", "pt_BR"],
+  ])("refuses %s %j", (field, value) => {
+    expect(accepts({ ...BODY, [field]: value })).toBe(false);
+  });
+
+  it.each(["niche", "owner", "partner_id", "external_id", "person_id", "status"])(
+    "refuses %s: the body is strict",
+    (field) => {
+      expect(accepts({ ...BODY, [field]: "to_be_defined" })).toBe(false);
+    },
+  );
+});
+
+describe("toMeOrganizationCreated", () => {
+  const ORGANIZATION: OrganizationRow = {
+    id: "00000000-0000-7000-8000-0000000000c1",
+    name: "Example Organization",
+    business_name: "Example Organization",
+    legal_name: null,
+    niche: "to_be_defined",
+    timezone: "America/Sao_Paulo",
+    currency: "BRL",
+    locale: "pt-BR",
+    onboarding_stage: "welcome",
+    ai_mode: "copilot",
+    status: "active",
+    partner_id: null,
+    external_id: null,
+    status_changed_by: null,
+    status_changed_at: null,
+    status_reason: null,
+  };
+  const membershipId = "00000000-0000-7000-8000-0000000000b1";
+
+  it("the organization as its own routes answer it, and the owner's membership", () => {
+    expect(toMeOrganizationCreated({ organization: ORGANIZATION, membershipId })).toEqual({
+      organization: {
+        id: ORGANIZATION.id,
+        name: "Example Organization",
+        business_name: "Example Organization",
+        legal_name: null,
+        niche: "to_be_defined",
+        timezone: "America/Sao_Paulo",
+        currency: "BRL",
+        locale: "pt-BR",
+        onboarding_stage: "welcome",
+        ai_mode: "copilot",
+        status: "active",
+      },
+      membership_id: membershipId,
+    });
+  });
+
+  it("a shape that does not pass is a server fault", () => {
+    const organization = { ...ORGANIZATION, name: null as never };
+    expect(() => toMeOrganizationCreated({ organization, membershipId })).toThrow(
+      expect.objectContaining({ code: "INTERNAL" }),
+    );
+    expect(() =>
+      toMeOrganizationCreated({ organization: ORGANIZATION, membershipId: null as never }),
+    ).toThrow(expect.objectContaining({ code: "INTERNAL" }));
   });
 });

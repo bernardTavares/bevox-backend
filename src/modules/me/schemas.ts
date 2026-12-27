@@ -1,5 +1,6 @@
 /**
- * Wire formats of the login's own routes (`/api/v1/me`).
+ * Wire formats of the login's own routes (`/api/v1/me`,
+ * `/api/v1/me/organizations`).
  *
  *  - `MePersonSchema`: the person of the login, `{ id, name, email,
  *    language }`; `email` is null for a person without one (an older case:
@@ -16,14 +17,26 @@
  *    language tag checked as an organization's locale is, or null to clear
  *    it. The answer is the person (`MePersonSchema`).
  *
- * `toMe` and `toMePerson` end in a parse: only the declared keys leave, and a
+ *  - `MeOrganizationCreateSchema`: the strict body of `POST
+ *    /api/v1/me/organizations`: the name, the time zone, the currency and the
+ *    locale, all required and checked as in every creation; the niche is not
+ *    asked (`NICHE_TO_BE_DEFINED`).
+ *  - `MeOrganizationCreatedSchema`: its answer, the organization as `GET
+ *    /api/v1/organizations/{organization_id}` answers it, and the id of the
+ *    owner's membership.
+ *
+ * The `to*` functions end in a parse: only the declared keys leave, and a
  * shape that does not pass is a server fault. The same shapes are the `Me*` components
  * of openapi/bevox-backend-v1.yaml; test/unit/openapi-me-contract.test.ts
  * keeps the two in step.
  */
 import { z } from "zod";
 
-import { organizationCreateFields } from "@/modules/organizations/schemas.js";
+import {
+  organizationCreateFields,
+  organizationViewSchema,
+  toOrganizationView,
+} from "@/modules/organizations/schemas.js";
 import type { LoginPersonRow } from "@/modules/team/repository.js";
 import {
   TEAM_MEMBER_STATUSES,
@@ -34,7 +47,7 @@ import {
 import { errors } from "@/shared/errors.js";
 import { ORGANIZATION_ROLES } from "@/shared/organization-roles.js";
 
-import type { MeView } from "./service.js";
+import type { MeOrganizationCreatedView, MeView } from "./service.js";
 
 /** The statuses of an organization a login sees (a deleted one is never shown). */
 export const ME_ORGANIZATION_STATUSES = ["active", "suspended", "disabled"] as const;
@@ -77,6 +90,21 @@ export const MeLanguageUpdateSchema = z.strictObject({
 });
 export type MeLanguageUpdate = z.infer<typeof MeLanguageUpdateSchema>;
 
+export const MeOrganizationCreateSchema = z.strictObject({
+  name: organizationCreateFields.name,
+  timezone: organizationCreateFields.timezone,
+  currency: organizationCreateFields.currency,
+  locale: organizationCreateFields.locale,
+});
+export type MeOrganizationCreate = z.infer<typeof MeOrganizationCreateSchema>;
+
+export const MeOrganizationCreatedSchema = z.strictObject({
+  organization: organizationViewSchema,
+  /** The active membership of the login's person, as the owner. */
+  membership_id: z.string(),
+});
+export type MeOrganizationCreated = z.infer<typeof MeOrganizationCreatedSchema>;
+
 function parseOrFault<S extends z.ZodType>(schema: S, value: unknown, what: string): z.output<S> {
   const result = schema.safeParse(value);
   if (!result.success) throw errors.internal(`me: unexpected ${what} shape`);
@@ -117,5 +145,13 @@ export function toMe(view: MeView): Me {
       can_create_organization: view.canCreateOrganization,
     },
     "me",
+  );
+}
+
+export function toMeOrganizationCreated(view: MeOrganizationCreatedView): MeOrganizationCreated {
+  return parseOrFault(
+    MeOrganizationCreatedSchema,
+    { organization: toOrganizationView(view.organization), membership_id: view.membershipId },
+    "organization created",
   );
 }

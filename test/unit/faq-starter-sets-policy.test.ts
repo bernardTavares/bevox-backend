@@ -5,7 +5,8 @@
  * and 501), the repeated question refused with its positions and no text,
  * the strict bodies with their reason, the language tag, the filters of the
  * list, the comparison that finds a change that changes nothing, and the
- * answers built with only their declared keys. No database here.
+ * answers built with only their declared keys, and no suggestion for an
+ * organization whose niche is still to be defined. No database here.
  */
 import { describe, expect, it } from "vitest";
 
@@ -21,6 +22,7 @@ import {
   sameStarterSetItems,
   starterSetChanges,
   starterSetSnapshot,
+  suggestStarterSets,
   type FaqStarterSetFields,
   type FaqStarterSetItemFields,
 } from "@/modules/faq/starter-sets-policy.js";
@@ -33,6 +35,7 @@ import {
   toStaffFaqStarterSetPage,
   toStaffFaqStarterSetSummary,
 } from "@/modules/faq/starter-sets.schemas.js";
+import { NICHE_TO_BE_DEFINED } from "@/modules/organizations/policy.js";
 
 const SET = "01890a5d-ac96-774b-bcce-b302099ad000";
 const ISO = "2026-01-02T03:04:05.000Z";
@@ -383,6 +386,30 @@ describe("a change that changes nothing", () => {
       { ...items[0]!, questionKey: "do you open on sundays?" } as FaqStarterSetItemFields,
     ]);
     expect(snapshot).toEqual({ revision: 3, ...fields, items });
+  });
+});
+
+describe("suggestStarterSets, for a niche still to be defined", () => {
+  const sets = [
+    { id: "a", niche: "bakery" },
+    { id: "b", niche: "to_be_defined" },
+    { id: "c", niche: " To_Be_Defined " },
+  ];
+
+  it("counts as no niche: nothing is suggested, not even a set with the same text", () => {
+    for (const niche of [NICHE_TO_BE_DEFINED, ` ${NICHE_TO_BE_DEFINED.toUpperCase()} `]) {
+      expect(suggestStarterSets(niche, sets), niche).toEqual(
+        sets.map((set) => ({ ...set, suggested: false })),
+      );
+    }
+  });
+
+  it("a defined niche is still suggested its sets", () => {
+    expect(suggestStarterSets("Bakery", sets).map((s) => s.suggested)).toEqual([
+      true,
+      false,
+      false,
+    ]);
   });
 });
 
