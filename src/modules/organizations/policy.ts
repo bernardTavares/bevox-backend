@@ -113,11 +113,26 @@ export function checkCreateOrganizationInput(
  * Pure: whether a login's person may create its own organization, by its
  * memberships in the organizations that are not deleted
  * (`listLoginMemberships`). One organization per sign-up for now: only a
- * person with no membership at all, whatever its status. The creation and
- * the `can_create_organization` of `GET /api/v1/me` both ask here.
+ * person that is not, and never was, an active member of one.
+ *
+ *  - an `active` membership counts;
+ *  - a `disabled` one counts when the person was once active there
+ *    (`ever_active`): leaving, or being taken out, does not open a second
+ *    sign-up;
+ *  - an `invited` one never counts, with an open invitation or not: whoever
+ *    knows an address can invite it, and an invitation the person has not
+ *    accepted must not decide what the person may do. Nor does an invitation
+ *    disabled before it was ever accepted.
+ *
+ * The creation and the `can_create_organization` of `GET /api/v1/me` both
+ * ask here.
  */
-export function mayLoginCreateOrganization(memberships: readonly unknown[]): boolean {
-  return memberships.length === 0;
+export function mayLoginCreateOrganization(
+  memberships: ReadonlyArray<{ status: string; ever_active: boolean }>,
+): boolean {
+  return !memberships.some(
+    (m) => m.status === "active" || (m.status === "disabled" && m.ever_active),
+  );
 }
 
 /** Whether the author is staff with one of these roles. */

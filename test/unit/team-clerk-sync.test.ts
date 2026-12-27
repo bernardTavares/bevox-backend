@@ -5,11 +5,11 @@
  *  - a created or updated login updates its person's name and its verified
  *    primary e-mail (not the first address, not an unverified one);
  *  - a login with no person is linked to the person of its verified primary
- *    e-mail (the linking function is injected); an unverified one links
- *    nothing; a person is never created;
+ *    e-mail, with the event's name (the linking function is injected, and
+ *    accepts no invitation); an unverified one links nothing; a person is
+ *    never created;
  *  - a deleted login disables the person's memberships and deletes nothing;
- *    the same account re-created links again, and what was disabled is not
- *    activated (the linking function activates only invited memberships);
+ *    the same account re-created links again, and no membership changes;
  *  - no log line carries a name or an e-mail.
  */
 import type { FastifyBaseLogger } from "fastify";
@@ -61,18 +61,7 @@ function userData(
 }
 
 function linkResult(over: Partial<LinkResult> = {}): LinkResult {
-  return {
-    outcome: "linked",
-    person_id: PERSON_ID,
-    activated: [
-      {
-        membership_id: "00000000-0000-7000-8000-0000000000b1",
-        organization_id: "00000000-0000-7000-8000-0000000000c1",
-        invitation_id: null,
-      },
-    ],
-    ...over,
-  };
+  return { outcome: "linked", person_id: PERSON_ID, ...over };
 }
 
 /** No log line carries the name or the e-mail of the event. */
@@ -164,13 +153,22 @@ describe("user.created and user.updated, a login with no person", () => {
     );
 
     expect(outcome).toBe("linked");
-    expect(link).toHaveBeenCalledWith(CLERK, EMAIL);
-    expect(lines.at(-1)![0]).toEqual({
-      event_type: "user.created",
-      person_id: PERSON_ID,
-      memberships_activated: 1,
-    });
+    // With the name of the event: it is the person's own.
+    expect(link).toHaveBeenCalledWith(CLERK, EMAIL, `${NAME_FIRST} ${NAME_LAST}`);
+    // Linking accepts no invitation: the line counts none.
+    expect(lines.at(-1)![0]).toEqual({ event_type: "user.created", person_id: PERSON_ID });
     expectNoPersonalData();
+  });
+
+  it("an event without a name links without one: the stored name stays", async () => {
+    updatePerson.mockResolvedValue("no_person");
+    link.mockResolvedValue(linkResult());
+    await applyClerkUserEvent(
+      { type: "user.created", data: userData({ first_name: null, last_name: "" }) },
+      log,
+      deps,
+    );
+    expect(link).toHaveBeenCalledWith(CLERK, EMAIL, null);
   });
 
   it("an unverified primary e-mail links nothing", async () => {
@@ -200,7 +198,7 @@ describe("user.created and user.updated, a login with no person", () => {
 
   it("no person with the e-mail: ignored, and no person is created", async () => {
     updatePerson.mockResolvedValue("no_person");
-    link.mockResolvedValue(linkResult({ outcome: "no_person", person_id: null, activated: [] }));
+    link.mockResolvedValue(linkResult({ outcome: "no_person", person_id: null }));
 
     const outcome = await applyClerkUserEvent(
       { type: "user.created", data: userData() },
@@ -215,7 +213,7 @@ describe("user.created and user.updated, a login with no person", () => {
 
   it("the person of the e-mail has another login: not linked, logged by outcome only", async () => {
     updatePerson.mockResolvedValue("no_person");
-    link.mockResolvedValue(linkResult({ outcome: "person_has_other_login", activated: [] }));
+    link.mockResolvedValue(linkResult({ outcome: "person_has_other_login" }));
 
     const outcome = await applyClerkUserEvent(
       { type: "user.created", data: userData() },
@@ -239,8 +237,8 @@ describe("user.created and user.updated, a login with no person", () => {
 
     // The new account has another login id; its person has no login now.
     updatePerson.mockResolvedValue("no_person");
-    // The linking activates only invited memberships: the two disabled stay.
-    link.mockResolvedValue(linkResult({ activated: [] }));
+    // The linking touches no membership: the two disabled stay.
+    link.mockResolvedValue(linkResult());
     const outcome = await applyClerkUserEvent(
       { type: "user.created", data: userData({ id: "user_test_recreated" }) },
       log,
@@ -248,12 +246,8 @@ describe("user.created and user.updated, a login with no person", () => {
     );
 
     expect(outcome).toBe("linked");
-    expect(link).toHaveBeenCalledWith("user_test_recreated", EMAIL);
-    expect(lines.at(-1)![0]).toEqual({
-      event_type: "user.created",
-      person_id: PERSON_ID,
-      memberships_activated: 0,
-    });
+    expect(link).toHaveBeenCalledWith("user_test_recreated", EMAIL, `${NAME_FIRST} ${NAME_LAST}`);
+    expect(lines.at(-1)![0]).toEqual({ event_type: "user.created", person_id: PERSON_ID });
   });
 });
 

@@ -163,6 +163,37 @@ describe("openapi contract — the login's own routes", () => {
     expect(answerBlock(operation, "409") ?? "").toContain("`already_has_organization`");
   });
 
+  it("says that an invitation is accepted only by coming in, and never decides the creation", () => {
+    const flat = (text: string) => text.replace(/\s+/g, " ");
+    // Reading accepts nothing, and an invitation not accepted never counts.
+    const read = flat(operationBlock("/api/v1/me", "GET") ?? "");
+    expect(read).toContain("accepts no invitation");
+    expect(read).toContain("`disabled` where the person was once active");
+    const me = flat(componentBlock("Me"));
+    expect(me).toContain("An invitation the person has not accepted never makes it false");
+    expect(me).not.toContain("no membership at all");
+    const creation = flat(operationBlock("/api/v1/me/organizations", "POST") ?? "");
+    expect(creation).toContain("An invitation the person has not accepted does not count");
+    expect(creation).not.toContain("no membership at all");
+    // The 409 no longer says that nothing at all is written: a first call
+    // has linked the login before the refusal.
+    const conflict = flat(
+      answerBlock(
+        creation.length > 0 ? (operationBlock("/api/v1/me/organizations", "POST") ?? "") : "",
+        "409",
+      ) ?? "",
+    );
+    expect(conflict).toContain("No organization and no membership is written");
+    expect(conflict).toContain("has still been linked to its person");
+    // The tags: linking is not accepting.
+    const tags = flat(yaml.slice(yaml.indexOf("  - name: team\n"), yaml.indexOf("components:\n")));
+    expect(tags).toContain(
+      "An invitation is accepted only by the person coming into the organization that sent it",
+    );
+    expect(tags).toContain("none of its invitations is accepted by that");
+    expect(tags).not.toContain("its open invitations are accepted");
+  });
+
   it("the creation takes four required fields, and the reserved niche is documented", () => {
     const create = componentBlock("MeOrganizationCreate");
     expect(create).toContain("required: [name, timezone, currency, locale]");

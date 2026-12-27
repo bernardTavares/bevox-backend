@@ -19,9 +19,12 @@
  *    at most 200 characters); the person of that e-mail with another login
  *    is `login_conflict`; a request that loses a race to another reads the
  *    winner's person;
- *  - `linkLoginByVerifiedEmail` and `acceptInvitationAtLogin`: the
- *    repository's linking and activation, with one `team.invitation_accepted`
- *    audit event per membership activated, by `system`;
+ *  - `linkLoginByVerifiedEmail`: the repository's linking, with the name the
+ *    login has at the identity provider, and no acceptance: linking a login
+ *    activates no membership;
+ *  - `acceptInvitationAtLogin`: the repository's activation of one
+ *    membership, with its `team.invitation_accepted` audit event, by
+ *    `system`;
  *  - no log line carries the e-mail.
  *
  * The repository and the audit trail are mocked; the Clerk client, the cache
@@ -30,7 +33,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ClerkApiError, type ClerkClient, type ClerkUser } from "@/modules/team/clerk-client.js";
-import type { LinkResult } from "@/modules/team/invitations.repository.js";
+import type { ActivatedMembership, LinkResult } from "@/modules/team/invitations.repository.js";
 
 const { linkRepoMock, acceptRepoMock, auditMock } = vi.hoisted(() => ({
   linkRepoMock: vi.fn(),
@@ -48,6 +51,7 @@ vi.mock("@/shared/audit-trail.js", () => ({
 
 import {
   acceptInvitationAtLogin,
+  clerkPersonName,
   ensureLoginPerson,
   type FirstUseDeps,
   LOGIN_LOOKUP_CACHE_SECONDS,
@@ -82,12 +86,7 @@ function user(status: string | null = "verified", primary = "idn_1"): ClerkUser 
 }
 
 function linked(over: Partial<LinkResult> = {}): LinkResult {
-  return {
-    outcome: "linked",
-    person_id: PERSON,
-    activated: [{ membership_id: MEMBERSHIP, organization_id: ORG, invitation_id: INVITATION }],
-    ...over,
-  };
+  return { outcome: "linked", person_id: PERSON, ...over };
 }
 
 let getUser: ReturnType<typeof vi.fn<ClerkClient["getUser"]>>;
@@ -151,14 +150,22 @@ describe("linkLoginAtFirstUse", () => {
   it("a verified primary e-mail links the login to the person of that e-mail", async () => {
     expect(await linkLoginAtFirstUse(LOGIN, log, deps())).toBe("linked");
     expect(getUser).toHaveBeenCalledExactlyOnceWith(LOGIN);
-    expect(link).toHaveBeenCalledExactlyOnceWith(LOGIN, EMAIL);
+    // No name at the identity provider: none is given, and the stored one stays.
+    expect(link).toHaveBeenCalledExactlyOnceWith(LOGIN, EMAIL, null);
     expect(remembered).toEqual([]);
-    expect(lines[0]![0]).toEqual({ person_id: PERSON, memberships_activated: 1 });
+    expect(lines[0]![0]).toEqual({ person_id: PERSON });
     expectNoEmailLogged();
   });
 
+  it("the person takes the name its own login has at the identity provider", async () => {
+    getUser.mockResolvedValue({ ...user(), firstName: " Ana ", lastName: "Example" });
+    expect(await linkLoginAtFirstUse(LOGIN, log, deps())).toBe("linked");
+    expect(link).toHaveBeenCalledExactlyOnceWith(LOGIN, EMAIL, "Ana Example");
+    expect(JSON.stringify(lines)).not.toContain("Ana");
+  });
+
   it("linked by another request first (already linked) counts as linked", async () => {
-    link.mockResolvedValue(linked({ outcome: "already_linked", activated: [] }));
+    link.mockResolvedValue(linked({ outcome: "already_linked" }));
     expect(await linkLoginAtFirstUse(LOGIN, log, deps())).toBe("linked");
   });
 
@@ -184,7 +191,7 @@ describe("linkLoginAtFirstUse", () => {
 
   for (const outcome of ["no_person", "person_has_other_login", "login_taken"] as const) {
     it(`the repository says ${outcome}: not linked, remembered, logged by outcome only`, async () => {
-      link.mockResolvedValue(linked({ outcome, activated: [] }));
+      link.mockResolvedValue(linked({ outcome }));
       expect(await linkLoginAtFirstUse(LOGIN, log, deps())).toBe("not_linked");
       expect(remembered).toHaveLength(1);
       expect(lines.at(-1)![0]).toEqual({ outcome });
@@ -237,17 +244,49 @@ describe("linkLoginAtFirstUse", () => {
 });
 
 describe("linkLoginByVerifiedEmail", () => {
-  it("links through the repository and audits each membership activated, by system", async () => {
-    linkRepoMock.mockImplementation(
-      async (_input: unknown, onActivated: (tx: unknown, r: LinkResult) => Promise<void>) => {
-        const result = linked();
-        await onActivated("tx", result);
-        return result;
+  it("links through the repository, with the login's name, and accepts nothing", async () => {
+    linkRepoMock.mockResolvedValue(linked());
+    const result = await linkLoginByVerifiedEmail(LOGIN, EMAIL, "Ana Example");
+    expect(result).toEqual({ outcome: "linked", person_id: PERSON });
+    expect(linkRepoMock).toHaveBeenCalledExactlyOnceWith({
+      clerkUserId: LOGIN,
+      email: EMAIL,
+      name: "Ana Example",
+    });
+    // Linking is not entering an organization: no membership is activated
+    // here, so there is no acceptance to record.
+    expect(acceptRepoMock).not.toHaveBeenCalled();
+    expect(auditMock).not.toHaveBeenCalled();
+  });
+
+  it("without a name, the repository is given none", async () => {
+    linkRepoMock.mockResolvedValue(linked());
+    await linkLoginByVerifiedEmail(LOGIN, EMAIL);
+    expect(linkRepoMock.mock.calls[0]![0]).toEqual({
+      clerkUserId: LOGIN,
+      email: EMAIL,
+      name: null,
+    });
+  });
+});
+
+describe("acceptInvitationAtLogin", () => {
+  it("activates through the repository and audits it", async () => {
+    acceptRepoMock.mockImplementation(
+      async (
+        _input: unknown,
+        onActivated: (tx: unknown, a: ActivatedMembership) => Promise<void>,
+      ) => {
+        const a = { membership_id: MEMBERSHIP, organization_id: ORG, invitation_id: INVITATION };
+        await onActivated("tx", a);
+        return a;
       },
     );
-    const result = await linkLoginByVerifiedEmail(LOGIN, EMAIL);
-    expect(result.outcome).toBe("linked");
-    expect(linkRepoMock.mock.calls[0]![0]).toEqual({ clerkUserId: LOGIN, email: EMAIL });
+    expect(await acceptInvitationAtLogin(ORG, MEMBERSHIP, PERSON)).toBe(true);
+    expect(acceptRepoMock.mock.calls[0]![0]).toEqual({
+      organizationId: ORG,
+      membershipId: MEMBERSHIP,
+    });
     expect(auditMock).toHaveBeenCalledExactlyOnceWith(
       "tx",
       {
@@ -262,33 +301,30 @@ describe("linkLoginByVerifiedEmail", () => {
     );
     expect(JSON.stringify(auditMock.mock.calls)).not.toContain(EMAIL);
   });
-});
-
-describe("acceptInvitationAtLogin", () => {
-  it("activates through the repository and audits it", async () => {
-    acceptRepoMock.mockImplementation(
-      async (
-        _input: unknown,
-        onActivated: (tx: unknown, a: LinkResult["activated"][number]) => Promise<void>,
-      ) => {
-        const a = { membership_id: MEMBERSHIP, organization_id: ORG, invitation_id: INVITATION };
-        await onActivated("tx", a);
-        return a;
-      },
-    );
-    expect(await acceptInvitationAtLogin(ORG, MEMBERSHIP, PERSON)).toBe(true);
-    expect(acceptRepoMock.mock.calls[0]![0]).toEqual({
-      organizationId: ORG,
-      membershipId: MEMBERSHIP,
-    });
-    expect(auditMock).toHaveBeenCalledOnce();
-    expect(auditMock.mock.calls[0]![1]).toMatchObject({ action: "team.invitation_accepted" });
-  });
 
   it("nothing activated (no open invitation): false, no audit", async () => {
     acceptRepoMock.mockResolvedValue(null);
     expect(await acceptInvitationAtLogin(ORG, MEMBERSHIP, PERSON)).toBe(false);
     expect(auditMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("clerkPersonName", () => {
+  const named = (firstName: string | null, lastName: string | null): ClerkUser => ({
+    ...user(),
+    firstName,
+    lastName,
+  });
+
+  it("is the first and last names, trimmed and joined, at most 200 characters", () => {
+    expect(clerkPersonName(named(" Ana ", " Example "))).toBe("Ana Example");
+    expect(clerkPersonName(named(null, "Example"))).toBe("Example");
+    expect(Array.from(clerkPersonName(named("\u00e9".repeat(250), null))!)).toHaveLength(200);
+  });
+
+  it("is null without a name: the e-mail is never used for it", () => {
+    expect(clerkPersonName(named(null, null))).toBeNull();
+    expect(clerkPersonName(named("  ", " "))).toBeNull();
   });
 });
 
@@ -348,7 +384,7 @@ describe("ensureLoginPerson", () => {
     findPerson = vi.fn<LoginPersonDeps["findPerson"]>().mockResolvedValue(null);
     linkPerson = vi
       .fn<LoginPersonDeps["link"]>()
-      .mockResolvedValue(linked({ outcome: "no_person", person_id: null, activated: [] }));
+      .mockResolvedValue(linked({ outcome: "no_person", person_id: null }));
     create = vi.fn<LoginPersonDeps["create"]>().mockResolvedValue(true);
   });
 
@@ -370,7 +406,7 @@ describe("ensureLoginPerson", () => {
     findPerson.mockResolvedValueOnce(null).mockResolvedValueOnce({ ...PERSON_ROW, id: NEW_ID });
     const result = await ensureLoginPerson(LOGIN, log, personDeps());
     expect(result).toEqual({ ok: true, outcome: "created", person: { ...PERSON_ROW, id: NEW_ID } });
-    expect(linkPerson).toHaveBeenCalledExactlyOnceWith(LOGIN, EMAIL);
+    expect(linkPerson).toHaveBeenCalledExactlyOnceWith(LOGIN, EMAIL, "Ana Example");
     expect(create).toHaveBeenCalledExactlyOnceWith({
       id: NEW_ID,
       name: "Ana Example",
@@ -384,7 +420,7 @@ describe("ensureLoginPerson", () => {
     expect(JSON.stringify(lines)).not.toContain("Ana");
   });
 
-  it("a person of that e-mail without a login is linked, by the same function as today", async () => {
+  it("a person of that e-mail without a login is linked, by the same function as the other doors", async () => {
     linkPerson.mockResolvedValue(linked());
     findPerson.mockResolvedValueOnce(null).mockResolvedValueOnce(PERSON_ROW);
     expect(await ensureLoginPerson(LOGIN, log, personDeps())).toEqual({
@@ -395,6 +431,21 @@ describe("ensureLoginPerson", () => {
     expect(create).not.toHaveBeenCalled();
     expect(lines[0]![0]).toEqual({ person_id: PERSON, outcome: "linked" });
     expectNoEmailLogged();
+  });
+
+  it("the linked person takes the name of its own login; without one, the stored name stays", async () => {
+    linkPerson.mockResolvedValue(linked());
+    getUser.mockResolvedValueOnce({ ...user(), firstName: "Ana", lastName: "Example" });
+    findPerson.mockResolvedValueOnce(null).mockResolvedValueOnce(PERSON_ROW);
+    await ensureLoginPerson(LOGIN, log, personDeps());
+    expect(linkPerson).toHaveBeenLastCalledWith(LOGIN, EMAIL, "Ana Example");
+
+    // No name at the identity provider: not the part of the e-mail before
+    // the @, which is only for a person made here.
+    findPerson.mockResolvedValueOnce(null).mockResolvedValueOnce(PERSON_ROW);
+    await ensureLoginPerson(LOGIN, log, personDeps());
+    expect(linkPerson).toHaveBeenLastCalledWith(LOGIN, EMAIL, null);
+    expect(JSON.stringify(lines)).not.toContain("Ana");
   });
 
   it("Clerk is asked again on the next request: no lookup is remembered", async () => {
@@ -460,7 +511,7 @@ describe("ensureLoginPerson", () => {
   }
 
   it("the person of that e-mail has another login: login_conflict, nothing written", async () => {
-    linkPerson.mockResolvedValue(linked({ outcome: "person_has_other_login", activated: [] }));
+    linkPerson.mockResolvedValue(linked({ outcome: "person_has_other_login" }));
     expect(await ensureLoginPerson(LOGIN, log, personDeps())).toEqual({
       ok: false,
       refusal: "login_conflict",
@@ -471,7 +522,7 @@ describe("ensureLoginPerson", () => {
 
   it("another request linked it first (already linked, or the login taken): its person", async () => {
     for (const outcome of ["already_linked", "login_taken"] as const) {
-      linkPerson.mockResolvedValueOnce(linked({ outcome, activated: [] }));
+      linkPerson.mockResolvedValueOnce(linked({ outcome }));
       findPerson.mockResolvedValueOnce(null).mockResolvedValueOnce(PERSON_ROW);
       expect(await ensureLoginPerson(LOGIN, log, personDeps()), outcome).toEqual({
         ok: true,
@@ -496,7 +547,7 @@ describe("ensureLoginPerson", () => {
   it("an invitation wrote the e-mail meanwhile: the insert writes nothing, and the link is tried again", async () => {
     create.mockResolvedValue(false);
     linkPerson
-      .mockResolvedValueOnce(linked({ outcome: "no_person", person_id: null, activated: [] }))
+      .mockResolvedValueOnce(linked({ outcome: "no_person", person_id: null }))
       .mockResolvedValueOnce(linked());
     findPerson
       .mockResolvedValueOnce(null)

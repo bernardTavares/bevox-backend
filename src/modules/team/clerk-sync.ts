@@ -10,15 +10,18 @@
  *      and without a verified primary e-mail the stored one stays.
  *    - A login with no person yet is linked, by that verified e-mail, to the
  *      person who has it (`linkLoginByVerifiedEmail`, the same function as at
- *      first login): only a person without a login, and its `invited`
- *      memberships become `active`. A person is never created here: a person
- *      and a membership come from an invitation, not from the identity
- *      provider. Without a verified primary e-mail, nothing is linked.
- *  - `user.deleted`: every membership of the person is disabled, by
+ *      first login): only a person without a login, which takes the event's
+ *      name. No membership changes: an event of the identity provider is not
+ *      the person coming into an organization, so no invitation is accepted
+ *      here. A person is never created here: a person and a membership come
+ *      from an invitation, not from the identity provider. Without a
+ *      verified primary e-mail, nothing is linked.
+ *  - `user.deleted`: every active membership of the person is disabled, by
  *    `system`, and the person loses its login (`disablePersonByClerkUser`).
- *    Nothing is deleted: what the person authored keeps pointing at its
- *    memberships. A re-created account with the same e-mail links again to
- *    the same person, and its memberships stay `disabled`.
+ *    An invitation not accepted yet stays as it is. Nothing is deleted: what
+ *    the person authored keeps pointing at its memberships. A re-created
+ *    account with the same e-mail links again to the same person, and its
+ *    memberships stay `disabled`.
  *  - any other event: nothing.
  *
  * A log line says what happened with the event type, the outcome and counts:
@@ -42,13 +45,13 @@ const NAME_MAX = 200;
 export interface ClerkSyncDeps {
   updatePerson: typeof updatePersonFromClerk;
   disablePerson: (clerkUserId: string) => ReturnType<typeof disablePersonByClerkUser>;
-  link: (clerkUserId: string, email: string) => Promise<LinkResult>;
+  link: (clerkUserId: string, email: string, name: string | null) => Promise<LinkResult>;
 }
 
 const defaultDeps: ClerkSyncDeps = {
   updatePerson: (input) => updatePersonFromClerk(input),
   disablePerson: (clerkUserId) => disablePersonByClerkUser(clerkUserId),
-  link: (clerkUserId, email) => linkLoginByVerifiedEmail(clerkUserId, email),
+  link: (clerkUserId, email, name) => linkLoginByVerifiedEmail(clerkUserId, email, name),
 };
 
 /** What an event did. */
@@ -107,7 +110,8 @@ export async function applyClerkUserEvent(
   }
 
   const email = clerkUserVerifiedEmail(data);
-  const outcome = await deps.updatePerson({ clerkUserId, name: clerkUserName(data), email });
+  const name = clerkUserName(data);
+  const outcome = await deps.updatePerson({ clerkUserId, name, email });
   if (outcome === "email_taken") {
     log.warn(
       { event_type: type },
@@ -125,14 +129,10 @@ export async function applyClerkUserEvent(
     );
     return "not_verified";
   }
-  const linked = await deps.link(clerkUserId, email);
+  const linked = await deps.link(clerkUserId, email, name);
   if (linked.outcome === "linked" || linked.outcome === "already_linked") {
     log.info(
-      {
-        event_type: type,
-        person_id: linked.person_id,
-        memberships_activated: linked.activated.length,
-      },
+      { event_type: type, person_id: linked.person_id },
       "clerk-sync: the login was linked to its person",
     );
     return "linked";

@@ -34,11 +34,14 @@
  *
  * Before refusing, two things can give the login its membership
  * (`src/modules/team/login-link.ts`): a login with no person yet is linked
- * to the person of its verified primary e-mail at Clerk, which activates that
- * person's invited memberships (then the membership is read again); and a
- * login whose own membership here is `invited` with an open invitation
- * accepts it by coming in. An `invited` membership without an open
- * invitation, and a `disabled` one, are refused as before.
+ * to the person of its verified primary e-mail at Clerk, which changes no
+ * membership (then the membership is read again); and a login whose own
+ * membership here is `invited` with an open invitation accepts it by coming
+ * in. That is the only way a login accepts an invitation, and it accepts the
+ * one of the organization of the request only: the person's invitations to
+ * other organizations stay open until it comes into each. An `invited`
+ * membership without an open invitation, and a `disabled` one, are refused
+ * as before.
  *
  * `req.user` is then that membership, `{ id, organization_id, role, email,
  * name }`: `id` is the membership's id, the login's author id in that
@@ -63,7 +66,8 @@
  *      the login's id), before anything is asked of Clerk;
  *   3. the person of the login (`ensureLoginPerson`,
  *      `src/modules/team/login-link.ts`): found, linked to the person of its
- *      verified e-mail, or created. No verified primary e-mail: 403
+ *      verified e-mail (no invitation of that person is accepted by it), or
+ *      created. No verified primary e-mail: 403
  *      `FORBIDDEN` with `details.reason` `email_not_verified`; the person of
  *      that e-mail has another login: 409 `CONFLICT` with `details.reason`
  *      `login_conflict`; Clerk not configured or failing: 502
@@ -224,8 +228,9 @@ async function admitToOrganization(req: FastifyRequest, auth: ClerkAuth): Promis
   // never a pass and never a 403.
   let membership = await findMembershipWithProfileByClerkUser(organizationId, auth.clerk_user_id);
   // No membership: maybe the login has no person yet. Linking by the login's
-  // verified e-mail at Clerk (team/login-link.ts) may give it one, with its
-  // invited memberships active; then the membership is read again.
+  // verified e-mail at Clerk (team/login-link.ts) may give it one. Linking
+  // changes no membership: the one read again is still `invited` when the
+  // person was invited here.
   if (!membership) {
     const outcome = await linkLoginAtFirstUse(auth.clerk_user_id, req.log);
     if (outcome === "linked") {
@@ -233,7 +238,7 @@ async function admitToOrganization(req: FastifyRequest, auth: ClerkAuth): Promis
     }
   }
   // The login's own person invited here, with an open invitation: coming in
-  // accepts it.
+  // accepts it, and only it. Nothing else accepts an invitation for a login.
   if (
     membership &&
     membership.organization_id === organizationId &&

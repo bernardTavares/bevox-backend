@@ -28,7 +28,8 @@
  *    every organization.
  *  - `listLoginMemberships`: a login's own read (`GET /api/v1/me`): the
  *    person's memberships in the organizations that are not deleted, each
- *    with its organization's status and whether it has an open invitation.
+ *    with its organization's status, whether it has an open invitation and
+ *    whether the person was ever an active member there.
  *
  * **The team's lock.** A change that can take the last active owner away
  * (disable, cancel, an update that changes the role) takes a transaction
@@ -632,13 +633,36 @@ export interface LoginMembershipRow {
   organization_status: LoginOrganizationStatus;
   /** Whether the membership has an open invitation (`sent`, `not_sent` or `failed`). */
   open_invitation: boolean;
+  /**
+   * Whether the person is or once was an active member there: true for an
+   * `active` membership, false for an `invited` one, and for a `disabled`
+   * one, whether it was active before (see `listLoginMemberships`).
+   */
+  ever_active: boolean;
 }
 
 /**
  * Every membership of the person, whatever its status, in every organization
  * that is not deleted, by organization name, each with whether it has an open
- * invitation. A read only: nothing is locked or written. Which of them a
- * login sees is the caller's rule.
+ * invitation and whether the person was ever an active member there. A read
+ * only: nothing is locked or written. Which of them a login sees, and which
+ * count, are the caller's rules.
+ *
+ * **Whether a `disabled` membership was ever active** is read from what its
+ * invitation left, since the membership's row does not say what it was
+ * before:
+ *
+ *  - no invitation row at all: it was never an invitation (the partner's
+ *    door, the person's own sign-up, a membership brought from `users`), so
+ *    it was made active;
+ *  - an invitation row `accepted`, or the audit event
+ *    `team.invitation_accepted` of the membership: the invitation was
+ *    accepted. Every acceptance writes the event in its own transaction, and
+ *    has since invitations exist; the row alone would miss an acceptance
+ *    whose invitation was never sent (`not_sent`, `failed`);
+ *  - otherwise it was disabled while still an invitation, which only a login
+ *    deleted at the identity provider did, before that stopped touching
+ *    invitations (`disablePersonByClerkUser`).
  */
 export async function listLoginMemberships(
   personId: string,
@@ -654,7 +678,25 @@ export async function listLoginMemberships(
                  SELECT 1 FROM membership_invitations mi
                   WHERE mi.membership_id = m.id
                     AND mi.status IN ('sent','not_sent','failed')
-               ) AS open_invitation
+               ) AS open_invitation,
+               CASE
+                 WHEN m.status = 'active' THEN true
+                 WHEN m.status = 'invited' THEN false
+                 ELSE NOT EXISTS (
+                        SELECT 1 FROM membership_invitations mi WHERE mi.membership_id = m.id
+                      )
+                      OR EXISTS (
+                        SELECT 1 FROM membership_invitations mi
+                         WHERE mi.membership_id = m.id AND mi.status = 'accepted'
+                      )
+                      OR EXISTS (
+                        SELECT 1 FROM audit_events ae
+                         WHERE ae.entity_type = 'membership'
+                           AND ae.entity_id = m.id
+                           AND ae.organization_id = m.organization_id
+                           AND ae.action = 'team.invitation_accepted'
+                      )
+               END AS ever_active
           FROM memberships m
           JOIN organizations o ON o.id = m.organization_id
           JOIN access_profiles ap ON ap.id = m.profile_id
@@ -673,5 +715,6 @@ export async function listLoginMemberships(
     organization_name: String(r["organization_name"]),
     organization_status: String(r["organization_status"]) as LoginOrganizationStatus,
     open_invitation: r["open_invitation"] === true,
+    ever_active: r["ever_active"] === true,
   }));
 }

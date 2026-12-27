@@ -1,14 +1,16 @@
 /**
  * Linking a Clerk login to its person by the login's verified e-mail, and
- * accepting an invitation when its person comes in.
+ * accepting an invitation when its person comes in. They are two things:
+ * **linking accepts nothing**, and an invitation is accepted only by the
+ * person coming into the organization that sent it.
  *
  *  - `linkLoginByVerifiedEmail`: the one function that links. The login
  *    becomes the person's with that e-mail (ignoring case), only when that
- *    person has no login and no other person has this one; every `invited`
- *    membership of the person becomes `active` (by `system`), and the latest
- *    `sent` invitation of each `accepted`. One transaction, with an audit
- *    event `team.invitation_accepted` per membership activated. `disabled`
- *    memberships stay disabled: a deleted and re-created Clerk account with
+ *    person has no login and no other person has this one. Nothing else is
+ *    written but the person's name, when the login has one at Clerk: it is
+ *    the person's own, and the stored one was typed by whoever invited it.
+ *    No membership changes, whatever its status: the invited ones wait for
+ *    the person to come in, and a deleted and re-created Clerk account with
  *    the same e-mail links again to the same person and gets nothing back.
  *    The webhook (`clerk-sync.ts`) calls it with the event's primary e-mail
  *    when it is verified.
@@ -16,7 +18,9 @@
  *    calls it when a verified login token has no membership in the
  *    organization of the request. When no person has the login yet, it asks
  *    Clerk for the user (`GET /v1/users/{id}`) and links by the primary
- *    e-mail when Clerk verified it. Each lookup that did not link is
+ *    e-mail when Clerk verified it; the guard then reads the membership
+ *    again and, when it is `invited` there, accepts that one invitation
+ *    (`acceptInvitationAtLogin`). Each lookup that did not link is
  *    remembered per login for `LOGIN_LOOKUP_CACHE_SECONDS` in Redis (longer
  *    when Clerk answers 429 with `Retry-After`), so a refused login does not
  *    call Clerk on every request. Without `CLERK_SECRET_KEY` nothing is asked
@@ -24,16 +28,19 @@
  *  - `ensureLoginPerson`: the login's own routes (`/api/v1/me`, no
  *    organization; `requireLogin()` in `src/plugins/clerk-auth.ts`) make
  *    sure the login has its person: linked by the same function when a
- *    person has its verified e-mail and no login, created when nobody has
- *    that e-mail. It does not use the remembered lookup above; those routes
+ *    person has its verified e-mail and no login (its invitations stay
+ *    `invited`), created when nobody has that e-mail. It does not use the
+ *    remembered lookup above; those routes
  *    have a per-login rate limit instead. It says why there is no person
  *    (Clerk unavailable, no verified e-mail, the e-mail's person has another
  *    login); the guard turns that into the refusal.
- *  - `acceptInvitationAtLogin`: a login whose person is already linked comes
- *    into an organization where its membership is `invited` with an open
- *    invitation (`sent`, `not_sent`, `failed`): the membership becomes
- *    `active`, by `system`, and the latest `sent` invitation `accepted`.
- *    An `invited` membership without an open invitation stays as it is.
+ *  - `acceptInvitationAtLogin`: a login whose person is linked (just now or
+ *    before) comes into an organization where its membership is `invited`
+ *    with an open invitation (`sent`, `not_sent`, `failed`): that membership
+ *    becomes `active`, by `system`, and the latest `sent` invitation
+ *    `accepted`, with the audit event `team.invitation_accepted`. Only that
+ *    one: the person's invitations to other organizations stay open. An
+ *    `invited` membership without an open invitation stays as it is.
  *
  * Nothing here refuses a request: the guard decides with what it reads
  * after. A failure is a log line with ids and a short code only, never the
@@ -78,36 +85,37 @@ const LOOKUP_KEY_PREFIX = "team:clerk-lookup:";
 
 type Log = Pick<FastifyBaseLogger, "info" | "warn">;
 
-/** Writes `team.invitation_accepted` for each membership activated, in the linking transaction. */
+/** Writes `team.invitation_accepted` for the membership activated, in its transaction. */
 async function auditActivated(
   tx: TeamDbOrTx,
   personId: string,
-  activated: ActivatedMembership[],
+  a: ActivatedMembership,
 ): Promise<void> {
-  for (const a of activated) {
-    await writeAuditEvent(
-      tx,
-      {
-        organizationId: a.organization_id,
-        entityType: "membership",
-        entityId: a.membership_id,
-        action: "team.invitation_accepted",
-        before: { status: "invited" },
-        after: { status: "active", person_id: personId, invitation_id: a.invitation_id },
-      },
-      { kind: "system" },
-    );
-  }
+  await writeAuditEvent(
+    tx,
+    {
+      organizationId: a.organization_id,
+      entityType: "membership",
+      entityId: a.membership_id,
+      action: "team.invitation_accepted",
+      before: { status: "invited" },
+      after: { status: "active", person_id: personId, invitation_id: a.invitation_id },
+    },
+    { kind: "system" },
+  );
 }
 
-/** Links the login to the person of this verified e-mail (see the file's comment). */
+/**
+ * Links the login to the person of this verified e-mail, and gives the
+ * person the name the login has at the identity provider, when there is one
+ * (see the file's comment). No membership changes: there is nothing to audit.
+ */
 export async function linkLoginByVerifiedEmail(
   clerkUserId: string,
   email: string,
+  name: string | null = null,
 ): Promise<LinkResult> {
-  return linkLoginToPersonByEmail({ clerkUserId, email }, async (tx, result) => {
-    if (result.person_id !== null) await auditActivated(tx, result.person_id, result.activated);
-  });
+  return linkLoginToPersonByEmail({ clerkUserId, email, name });
 }
 
 /** What a first use did. */
@@ -125,7 +133,7 @@ export type FirstUseOutcome =
 export interface FirstUseDeps {
   clerk: ClerkClient | null;
   hasPerson: (clerkUserId: string) => Promise<boolean>;
-  link: (clerkUserId: string, email: string) => Promise<LinkResult>;
+  link: (clerkUserId: string, email: string, name: string | null) => Promise<LinkResult>;
   cache: {
     has(key: string): Promise<boolean>;
     remember(key: string, seconds: number): Promise<void>;
@@ -185,10 +193,10 @@ export async function linkLoginAtFirstUse(
     } else if (!primary.verified) {
       outcome = "not_verified";
     } else {
-      const linked = await deps.link(clerkUserId, primary.email);
+      const linked = await deps.link(clerkUserId, primary.email, clerkPersonName(user));
       if (linked.outcome === "linked" || linked.outcome === "already_linked") {
         log.info(
-          { person_id: linked.person_id, memberships_activated: linked.activated.length },
+          { person_id: linked.person_id },
           "team: a login was linked to its person at first use",
         );
         return "linked";
@@ -222,19 +230,29 @@ export async function linkLoginAtFirstUse(
 const PERSON_NAME_MAX = 200;
 
 /**
- * The name a person created at a first login gets: Clerk's first and last
- * names, trimmed and joined; without either, the part of the e-mail before
- * the `@`. At most 200 characters (counted as characters, not code units).
+ * The name a login has at Clerk: its first and last names, trimmed and
+ * joined, at most 200 characters (counted as characters, not code units);
+ * null when it has neither. A person linked to the login takes it.
  */
-export function personNameFromClerk(user: ClerkUser, email: string): string {
+export function clerkPersonName(user: ClerkUser): string | null {
   const named = [user.firstName, user.lastName]
     .map((part) => (part ?? "").trim())
     .filter((part) => part.length > 0)
     .join(" ");
+  return named.length > 0 ? Array.from(named).slice(0, PERSON_NAME_MAX).join("") : null;
+}
+
+/**
+ * The name a person created at a first login gets: the name the login has
+ * at Clerk (`clerkPersonName`); without one, the part of the e-mail before
+ * the `@`. At most 200 characters (counted as characters, not code units).
+ */
+export function personNameFromClerk(user: ClerkUser, email: string): string {
+  const named = clerkPersonName(user);
+  if (named !== null) return named;
   const at = email.indexOf("@");
   const local = (at > 0 ? email.slice(0, at) : email).trim();
-  const name = named.length > 0 ? named : local;
-  return Array.from(name).slice(0, PERSON_NAME_MAX).join("");
+  return Array.from(local).slice(0, PERSON_NAME_MAX).join("");
 }
 
 /** How a login's person was found or made. */
@@ -251,7 +269,7 @@ export type LoginPersonResult =
 export interface LoginPersonDeps {
   clerk: ClerkClient | null;
   findPerson: (clerkUserId: string) => Promise<LoginPersonRow | null>;
-  link: (clerkUserId: string, email: string) => Promise<LinkResult>;
+  link: (clerkUserId: string, email: string, name: string | null) => Promise<LinkResult>;
   create: (input: {
     id: string;
     name: string;
@@ -285,8 +303,9 @@ const LOGIN_PERSON_ATTEMPTS = 2;
  *  3. no primary e-mail, or one Clerk did not verify: `email_not_verified`,
  *     nothing written;
  *  4. a person with that e-mail and no login: linked, by the same function as
- *     the organization routes (`linkLoginByVerifiedEmail`: its invitations
- *     are accepted, with their audit events);
+ *     the organization routes (`linkLoginByVerifiedEmail`), and given the
+ *     name the login has at Clerk. Its invitations are not accepted: they
+ *     stay `invited` until the person comes into each organization;
  *  5. no person with that e-mail: one is created with Clerk's name, the
  *     e-mail and the login, and nothing else (no membership);
  *  6. the person of that e-mail has another login: `login_conflict`.
@@ -334,7 +353,7 @@ export async function ensureLoginPerson(
   };
 
   for (let attempt = 0; attempt < LOGIN_PERSON_ATTEMPTS; attempt++) {
-    const linked = await deps.link(clerkUserId, primary.email);
+    const linked = await deps.link(clerkUserId, primary.email, clerkPersonName(user));
     switch (linked.outcome) {
       case "linked":
         return settled("linked");
@@ -375,7 +394,7 @@ export async function acceptInvitationAtLogin(
   personId: string,
 ): Promise<boolean> {
   const activated = await acceptInvitedMembership({ organizationId, membershipId }, async (tx, a) =>
-    auditActivated(tx, personId, [a]),
+    auditActivated(tx, personId, a),
   );
   return activated !== null;
 }

@@ -6,21 +6,24 @@
  *  - **Which memberships a login sees** (`isShownToLogin`): the `active`
  *    ones; the `invited` ones with an open invitation (coming into the
  *    organization accepts it, as on the organization routes); the `disabled`
- *    ones, so that the screen without access can name the organization. A
- *    deleted organization is never read. The order is the organization's
- *    name.
+ *    ones where the person was once active, so that the screen without
+ *    access can name the organization. An invitation disabled before it was
+ *    ever accepted is not shown: the person was never there. A deleted
+ *    organization is never read. The order is the organization's name.
  *  - **The access** is the effective access of the membership (its profile,
  *    then its adjustments), computed by the team's function
  *    (`effectiveAccess`), only for an `active` membership; null for the
  *    others.
  *  - **Whether it may create an organization**: the creation's own rule
  *    (`mayLoginCreateOrganization`, `src/modules/organizations/policy.ts`):
- *    one per sign-up for now, so only a person with no membership at all, in
- *    any status, in an organization that is not deleted. An `invited`
- *    membership without an open invitation is not shown and still counts.
+ *    one per sign-up for now, so only a person that is not, and never was,
+ *    an active member of an organization that is not deleted. An invitation
+ *    the person has not accepted does not count, shown or not.
  *
- * Reading never changes a membership: accepting an invitation is entering
- * the organization, as today.
+ * Reading never changes a membership: an invitation shown here stays
+ * `invited` until the person comes into its organization, which is the only
+ * way to accept it (`src/modules/team/login-link.ts`). The first read of a
+ * new login links it to its person and accepts nothing either.
  *
  * The creation itself (`createOwnOrganization`, `POST
  * /api/v1/me/organizations`) is the organizations module's
@@ -65,9 +68,10 @@ export interface MeOrganizationCreatedView {
 
 /** Whether a login sees this membership of its own (see the file's comment). */
 export function isShownToLogin(
-  row: Pick<LoginMembershipRow, "status" | "open_invitation">,
+  row: Pick<LoginMembershipRow, "status" | "open_invitation" | "ever_active">,
 ): boolean {
-  if (row.status === "active" || row.status === "disabled") return true;
+  if (row.status === "active") return true;
+  if (row.status === "disabled") return row.ever_active;
   return row.status === "invited" && row.open_invitation;
 }
 

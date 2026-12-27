@@ -258,7 +258,7 @@ describe("createOrganizationForLogin", () => {
   });
 
   it("a person with a membership: 409 already_has_organization, with nothing written", async () => {
-    m.listLoginMemberships.mockResolvedValue([{ status: "disabled" }]);
+    m.listLoginMemberships.mockResolvedValue([{ status: "disabled", ever_active: true }]);
     await expect(createOrganizationForLogin(PERSON.id, INPUT)).rejects.toMatchObject({
       code: "CONFLICT",
       details: { reason: "already_has_organization" },
@@ -299,10 +299,48 @@ describe("createOrganizationForLogin", () => {
 });
 
 describe("mayLoginCreateOrganization", () => {
-  it("only a person with no membership at all, whatever the status", () => {
+  const active = { status: "active", ever_active: true } as const;
+  const invited = { status: "invited", ever_active: false } as const;
+  const left = { status: "disabled", ever_active: true } as const;
+  const neverAccepted = { status: "disabled", ever_active: false } as const;
+
+  it("a person with no membership may", () => {
     expect(mayLoginCreateOrganization([])).toBe(true);
-    for (const status of ["active", "invited", "disabled"]) {
-      expect(mayLoginCreateOrganization([{ status }]), status).toBe(false);
-    }
+  });
+
+  it("an active membership counts, and so does a disabled one that was once active", () => {
+    expect(mayLoginCreateOrganization([active])).toBe(false);
+    expect(mayLoginCreateOrganization([left])).toBe(false);
+  });
+
+  it("an invitation the person has not accepted does not count, however many", () => {
+    expect(mayLoginCreateOrganization([invited])).toBe(true);
+    expect(mayLoginCreateOrganization([invited, invited, invited])).toBe(true);
+  });
+
+  it("nor an invitation disabled before it was ever accepted", () => {
+    expect(mayLoginCreateOrganization([neverAccepted])).toBe(true);
+    expect(mayLoginCreateOrganization([neverAccepted, invited])).toBe(true);
+  });
+
+  it("one membership that counts is enough, whatever the others", () => {
+    expect(mayLoginCreateOrganization([invited, neverAccepted, active])).toBe(false);
+    expect(mayLoginCreateOrganization([left, invited])).toBe(false);
+  });
+
+  it("an invited membership never counts, whatever the read says of it", () => {
+    expect(mayLoginCreateOrganization([{ status: "invited", ever_active: true }])).toBe(true);
+  });
+});
+
+describe("createOrganizationForLogin and the invitations of the person", () => {
+  it("open invitations and one never accepted do not stop the creation", async () => {
+    m.listLoginMemberships.mockResolvedValue([
+      { status: "invited", ever_active: false },
+      { status: "disabled", ever_active: false },
+    ]);
+    const { organization } = await createOrganizationForLogin(PERSON.id, INPUT);
+    expect(organization.status).toBe("active");
+    expect(m.findOrCreateMembership).toHaveBeenCalledOnce();
   });
 });

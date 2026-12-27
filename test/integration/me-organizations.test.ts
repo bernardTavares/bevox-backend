@@ -440,7 +440,7 @@ describe("POST /api/v1/me/organizations — one per sign-up", () => {
     expect(await counts()).toEqual(ONE);
   });
 
-  it.each(["active", "invited", "disabled"] as const)(
+  it.each(["active", "disabled"] as const)(
     "a person with an %s membership elsewhere is refused, as GET /api/v1/me says",
     async (status) => {
       const organizationId = await seedOrganization("Org Elsewhere");
@@ -456,6 +456,88 @@ describe("POST /api/v1/me/organizations — one per sign-up", () => {
       expect(await counts()).toEqual({ organizations: 1, memberships: 1, events: 0 });
     },
   );
+
+  it("an invitation the person has not accepted does not stop it, and stays open", async () => {
+    const withInvitation = await seedOrganization("Org That Invited");
+    const withoutOne = await seedOrganization("Org With A Stale Invitation");
+    const open = await seedMember(pool, {
+      organizationId: withInvitation,
+      role: "professional_viewer",
+      status: "invited",
+      email: "member@example.com",
+      clerkUserId: LOGIN,
+    });
+    await pool.query(
+      `INSERT INTO membership_invitations
+              (id, membership_id, organization_id, clerk_invitation_id, status, invited_by_type)
+       VALUES (gen_uuid_v7(), $1, $2, 'inv_test_seeded', 'sent', 'user')`,
+      [open.membershipId, withInvitation],
+    );
+    const stale = await seedMember(pool, {
+      organizationId: withoutOne,
+      role: "admin",
+      status: "invited",
+      clerkUserId: LOGIN,
+    });
+    expect((await read(LOGIN, "/api/v1/me")).json().can_create_organization).toBe(true);
+
+    const res = await create({ login: LOGIN });
+    expect(res.statusCode, res.body).toBe(201);
+    const own = res.json() as { organization: { id: string }; membership_id: string };
+    expect(await counts()).toEqual({ organizations: 3, memberships: 3, events: 2 });
+
+    // The two invitations are as they were: the person may still accept one.
+    const { rows } = await pool.query(
+      `SELECT id, status FROM memberships WHERE id = ANY($1::uuid[]) ORDER BY id`,
+      [[open.membershipId, stale.membershipId]],
+    );
+    expect(rows.map((r) => r.status)).toEqual(["invited", "invited"]);
+    const me = (await read(LOGIN, "/api/v1/me")).json() as {
+      memberships: Array<{ membership_id: string; status: string }>;
+      can_create_organization: boolean;
+    };
+    expect(me.memberships.map((m) => [m.membership_id, m.status]).sort()).toEqual(
+      [
+        [own.membership_id, "active"],
+        [open.membershipId, "invited"],
+      ].sort(),
+    );
+    expect(me.can_create_organization).toBe(false);
+    const entered = await read(LOGIN, `/api/v1/organizations/${withInvitation}/team/me`);
+    expect(entered.statusCode, entered.body).toBe(200);
+  });
+
+  it("an invitation disabled before it was ever accepted does not stop it either", async () => {
+    const organizationId = await seedOrganization("Org Never Entered");
+    const never = await seedMember(pool, {
+      organizationId,
+      role: "operator",
+      status: "disabled",
+      email: "member@example.com",
+      clerkUserId: LOGIN,
+    });
+    await pool.query(
+      `INSERT INTO membership_invitations
+              (id, membership_id, organization_id, clerk_invitation_id, status, invited_by_type)
+       VALUES (gen_uuid_v7(), $1, $2, 'inv_test_seeded', 'sent', 'user')`,
+      [never.membershipId, organizationId],
+    );
+    expect((await read(LOGIN, "/api/v1/me")).json().can_create_organization).toBe(true);
+    const res = await create({ login: LOGIN });
+    expect(res.statusCode, res.body).toBe(201);
+
+    // The same membership with its acceptance on record would have counted.
+    await pool.query(
+      `INSERT INTO audit_events (id, organization_id, entity_type, entity_id, action, actor_type)
+       VALUES (gen_uuid_v7(), $1, 'membership', $2, 'team.invitation_accepted', 'system')`,
+      [organizationId, never.membershipId],
+    );
+    await pool.query(`DELETE FROM memberships WHERE id = $1`, [
+      (res.json() as { membership_id: string }).membership_id,
+    ]);
+    expect((await read(LOGIN, "/api/v1/me")).json().can_create_organization).toBe(false);
+    expectAlreadyHas(await create({ login: LOGIN, payload: { ...BODY, name: "Second" } }));
+  });
 
   it("a membership in a deleted organization does not count, as GET /api/v1/me says", async () => {
     const organizationId = await seedOrganization("Org Gone", "deleted");

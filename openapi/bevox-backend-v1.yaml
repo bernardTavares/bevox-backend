@@ -161,6 +161,19 @@ tags:
       through any door, a login deleted at the identity provider) and every
       recompute of its role bumps its `revision`.
 
+      An invitation is accepted only by the person coming into the
+      organization that sent it: the first request of its login to a route
+      of that organization (the page the invitation's link opens makes one),
+      or a partner presenting the person there. It makes the membership
+      `active` with the profile and the adjustments of the invitation, and is
+      recorded as `team.invitation_accepted`. Nothing else accepts one: not
+      the login's first call anywhere else, not `GET /api/v1/me`, not an
+      event of the identity provider, and nobody of the organization (an
+      `invited` membership is neither enabled nor disabled). The person's
+      invitations to other organizations stay open until it comes into each.
+      A login deleted at the identity provider disables its person's active
+      memberships and leaves an invitation not accepted yet as it is.
+
       The access profiles (part `team.profiles` of the `team` module): the
       platform's, read only, and the organization's own, which an admin
       creates, changes and deletes. Changing a profile's role or modules
@@ -212,8 +225,11 @@ tags:
       for the user, whose primary e-mail must be verified there (otherwise
       403 `FORBIDDEN` with `details.reason` `email_not_verified`, nothing
       written). A person with that e-mail and no login gets the login, and
-      its open invitations are accepted, as at the first entry into an
-      organization; when nobody has that e-mail, the person is created with
+      the name the login has at the provider when it has one (the stored one
+      was typed by whoever invited the person); none of its invitations is
+      accepted by that: they are shown as `invited` by `GET /api/v1/me` and
+      wait for the person to come into each organization (see the `team`
+      tag). When nobody has that e-mail, the person is created with
       the provider's name (or the part of the e-mail before the `@`), the
       e-mail and the login, and no membership. The person of that e-mail
       with another login is 409 `CONFLICT` with `details.reason`
@@ -5335,8 +5351,9 @@ components:
       type: object
       description: |
         A membership the login sees: an `active` one; an `invited` one with an
-        open invitation (entering the organization accepts it); a `disabled`
-        one, so that a screen can name the organization. `role` is the
+        open invitation (entering the organization accepts it, and nothing
+        else does); a `disabled` one where the person was once active, so
+        that a screen can name the organization. `role` is the
         membership's effective role. `access` is its effective access (the
         same shape and the same computation as `team/me`), only for an
         `active` membership; null for the others.
@@ -5373,8 +5390,11 @@ components:
       description: |
         Who the login is: its person, the memberships it sees (by organization
         name), and `can_create_organization`, whether creating its own
-        organization would be accepted now (only a person with no membership
-        at all, in any status, in an organization that is not deleted).
+        organization would be accepted now: true unless the person is, or
+        once was, an active member of an organization that is not deleted
+        (an `active` membership, or a `disabled` one that was active before).
+        An invitation the person has not accepted never makes it false,
+        whether it is shown here or not.
       required: [person, memberships, can_create_organization]
       additionalProperties: false
       properties:
@@ -15572,11 +15592,14 @@ paths:
       summary: Who am I
       description: |
         The person of the login, the memberships it sees (`active`; `invited` with an open
-        invitation; `disabled`; never one in a deleted organization), by organization name, with
-        the effective access of each active one, and whether creating its own organization would
-        be accepted now. Reading changes no membership.
+        invitation; `disabled` where the person was once active; never one in a deleted
+        organization), by organization name, with the effective access of each active one, and
+        whether creating its own organization would be accepted now. Reading changes no
+        membership and accepts no invitation: an invitation shown here stays `invited` until the
+        person comes into its organization (a request to a route of it, such as
+        `GET /api/v1/organizations/{organization_id}/team/me`).
         At the login's first call, its person is made (see the `me` tag): linked to the person of
-        its verified e-mail, or created; no membership is created here.
+        its verified e-mail, or created; no membership is created or changed here.
         Who may call: a Bevox login only. Per-login rate limit (429).
       security:
         - clerkBearer: []
@@ -15690,9 +15713,10 @@ paths:
         `active` at once, with the platform profile Owner. The name, the time zone, the currency
         and the locale are all required and have no default. The niche is not asked: it is stored
         as the reserved value `to_be_defined`, until an edit of the organization replaces it.
-        One organization per sign-up for now: only a person with no membership at all, in any
-        status, in an organization that is not deleted (what `can_create_organization` of
-        `GET /api/v1/me` says); otherwise 409.
+        One organization per sign-up for now: only a person that is not, and never was, an
+        active member of an organization that is not deleted (what `can_create_organization` of
+        `GET /api/v1/me` says); otherwise 409. An invitation the person has not accepted does not
+        count: it stays open, and the person may accept it later.
         The record of an `Idempotency-Key` is kept per person: a retry with the same key gets the
         first answer. Of two requests sent at once, even with the same key, one creates and the
         other may get the 409; `GET /api/v1/me` then shows the organization.
@@ -15737,10 +15761,13 @@ paths:
                 $ref: "#/components/schemas/Error"
         "409":
           description: |
-            The person already has a membership in an organization that is not deleted
+            The person is, or once was, an active member of an organization that is not deleted
             (`CONFLICT`, `details.reason` `already_has_organization`); or a first login whose
             e-mail is the person of another login (`CONFLICT`, `details.reason`
-            `login_conflict`); nothing is written
+            `login_conflict`). No organization and no membership is written. When the request
+            was the login's first call and the refusal is `already_has_organization`, the login
+            has still been linked to its person, as its first call to any route of the login
+            does; with `login_conflict` nothing at all is written
           content:
             application/json:
               schema:

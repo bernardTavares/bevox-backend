@@ -15032,11 +15032,14 @@ export interface paths {
         /**
          * Who am I
          * @description The person of the login, the memberships it sees (`active`; `invited` with an open
-         *     invitation; `disabled`; never one in a deleted organization), by organization name, with
-         *     the effective access of each active one, and whether creating its own organization would
-         *     be accepted now. Reading changes no membership.
+         *     invitation; `disabled` where the person was once active; never one in a deleted
+         *     organization), by organization name, with the effective access of each active one, and
+         *     whether creating its own organization would be accepted now. Reading changes no
+         *     membership and accepts no invitation: an invitation shown here stays `invited` until the
+         *     person comes into its organization (a request to a route of it, such as
+         *     `GET /api/v1/organizations/{organization_id}/team/me`).
          *     At the login's first call, its person is made (see the `me` tag): linked to the person of
-         *     its verified e-mail, or created; no membership is created here.
+         *     its verified e-mail, or created; no membership is created or changed here.
          *     Who may call: a Bevox login only. Per-login rate limit (429).
          */
         get: {
@@ -15216,9 +15219,10 @@ export interface paths {
          *     `active` at once, with the platform profile Owner. The name, the time zone, the currency
          *     and the locale are all required and have no default. The niche is not asked: it is stored
          *     as the reserved value `to_be_defined`, until an edit of the organization replaces it.
-         *     One organization per sign-up for now: only a person with no membership at all, in any
-         *     status, in an organization that is not deleted (what `can_create_organization` of
-         *     `GET /api/v1/me` says); otherwise 409.
+         *     One organization per sign-up for now: only a person that is not, and never was, an
+         *     active member of an organization that is not deleted (what `can_create_organization` of
+         *     `GET /api/v1/me` says); otherwise 409. An invitation the person has not accepted does not
+         *     count: it stays open, and the person may accept it later.
          *     The record of an `Idempotency-Key` is kept per person: a retry with the same key gets the
          *     first answer. Of two requests sent at once, even with the same key, one creates and the
          *     other may get the 409; `GET /api/v1/me` then shows the organization.
@@ -15279,10 +15283,13 @@ export interface paths {
                     };
                 };
                 /**
-                 * @description The person already has a membership in an organization that is not deleted
+                 * @description The person is, or once was, an active member of an organization that is not deleted
                  *     (`CONFLICT`, `details.reason` `already_has_organization`); or a first login whose
                  *     e-mail is the person of another login (`CONFLICT`, `details.reason`
-                 *     `login_conflict`); nothing is written
+                 *     `login_conflict`). No organization and no membership is written. When the request
+                 *     was the login's first call and the refusal is `already_has_organization`, the login
+                 *     has still been linked to its person, as its first call to any route of the login
+                 *     does; with `login_conflict` nothing at all is written
                  */
                 409: {
                     headers: {
@@ -20619,8 +20626,9 @@ export interface components {
         };
         /**
          * @description A membership the login sees: an `active` one; an `invited` one with an
-         *     open invitation (entering the organization accepts it); a `disabled`
-         *     one, so that a screen can name the organization. `role` is the
+         *     open invitation (entering the organization accepts it, and nothing
+         *     else does); a `disabled` one where the person was once active, so
+         *     that a screen can name the organization. `role` is the
          *     membership's effective role. `access` is its effective access (the
          *     same shape and the same computation as `team/me`), only for an
          *     `active` membership; null for the others.
@@ -20647,8 +20655,11 @@ export interface components {
         /**
          * @description Who the login is: its person, the memberships it sees (by organization
          *     name), and `can_create_organization`, whether creating its own
-         *     organization would be accepted now (only a person with no membership
-         *     at all, in any status, in an organization that is not deleted).
+         *     organization would be accepted now: true unless the person is, or
+         *     once was, an active member of an organization that is not deleted
+         *     (an `active` membership, or a `disabled` one that was active before).
+         *     An invitation the person has not accepted never makes it false,
+         *     whether it is shown here or not.
          */
         Me: {
             person: components["schemas"]["MePerson"];

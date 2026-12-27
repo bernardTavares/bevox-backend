@@ -55,6 +55,7 @@ const ROW: LoginMembershipRow = {
   organization_name: "Example Clinic",
   organization_status: "suspended",
   open_invitation: true,
+  ever_active: true,
 };
 
 describe("toMe", () => {

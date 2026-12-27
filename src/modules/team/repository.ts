@@ -19,9 +19,9 @@
  *    membership too, whose stored access the role guard reads
  *    (`findPartnerPersonAccess`);
  *  - the login's identity provider updates the person (`updatePersonFromClerk`)
- *    and, when the login is deleted there, every membership of the person is
- *    disabled (`disablePersonByClerkUser`): nothing is deleted, so authorship
- *    stays valid;
+ *    and, when the login is deleted there, every active membership of the
+ *    person is disabled (`disablePersonByClerkUser`): nothing is deleted, so
+ *    authorship stays valid;
  *  - an embed grant makes sure its person has a person and a membership
  *    (`findOrCreatePersonByEmail`, `findOrCreateMembership`);
  *  - the login's own routes (`/api/v1/me`) read the person of a login with
@@ -467,12 +467,15 @@ export async function updatePersonFromClerk(
 }
 
 /**
- * The login was deleted at the identity provider: every membership of its
- * person that is not disabled yet becomes `disabled` (changed by `system`,
- * now, its `revision` up by one), and the person loses its login
- * (`clerk_user_id` null). Nothing is
- * deleted: what the person authored keeps pointing at its memberships.
- * Returns whether a person had the login and how many memberships changed.
+ * The login was deleted at the identity provider: every `active` membership
+ * of its person becomes `disabled` (changed by `system`, now, its `revision`
+ * up by one), and the person loses its login (`clerk_user_id` null). An
+ * `invited` membership stays `invited`: the person never came in, so there
+ * is no access to take away, and a membership is only ever `disabled` after
+ * it was `active` (enabling it again must not stand for an acceptance the
+ * person never gave). Nothing is deleted: what the person authored keeps
+ * pointing at its memberships. Returns whether a person had the login and
+ * how many memberships changed.
  */
 export async function disablePersonByClerkUser(
   clerkUserId: string,
@@ -494,7 +497,7 @@ export async function disablePersonByClerkUser(
                  revision = revision + 1,
                  updated_at = now()
            WHERE person_id = ${personRow.id}
-             AND status <> 'disabled'
+             AND status = 'active'
        RETURNING id`,
     );
     await tx.execute(

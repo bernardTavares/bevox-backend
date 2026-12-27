@@ -243,8 +243,10 @@ export interface OwnOrganizationDeps {
  *   membership another transaction is making is waited for and seen.
  * - The sign-up gate (`signup-gate.ts`): refused, 403 `FORBIDDEN` with
  *   `details.reason` `signup_not_released`.
- * - One organization per sign-up (`mayLoginCreateOrganization`): refused,
- *   409 `CONFLICT` with `details.reason` `already_has_organization`.
+ * - One organization per sign-up (`mayLoginCreateOrganization`): a person
+ *   that is, or once was, an active member of an organization is refused,
+ *   409 `CONFLICT` with `details.reason` `already_has_organization`. An
+ *   invitation the person has not accepted does not count.
  * - The owner's membership is `active`, with the platform profile `owner`.
  *   Its id is made first: it is the author (`user`) of everything here.
  * - Two audit events: `organization.created`, and
@@ -281,7 +283,7 @@ export async function createOrganizationForLogin(
       });
     }
     if (!mayLoginCreateOrganization(await listLoginMemberships(person.id, tx))) {
-      throw errors.conflict("The person already has a membership in an organization", {
+      throw errors.conflict("The person is or was a member of an organization", {
         reason: "already_has_organization",
       });
     }

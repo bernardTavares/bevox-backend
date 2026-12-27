@@ -9,12 +9,18 @@
  *  - the redirect carries the id of the invitation's own organization: the
  *    owner at creation, the team's route and its resend, in two
  *    organizations;
- *  - the owner's login, which the database does not know yet, calls an
- *    organization route: the backend asks Clerk for the user, finds the
- *    verified primary e-mail, links the login, activates the membership,
- *    marks the invitation accepted, and the route answers 200;
+ *  - the owner's login, which the database does not know yet, calls a route
+ *    of the organization that invited it: the backend asks Clerk for the
+ *    user, finds the verified primary e-mail, links the login, and that
+ *    entry accepts the invitation of that organization (the membership
+ *    active, the invitation accepted, the audit event), and the route
+ *    answers 200;
  *  - the same person invited in a second organization through the service
- *    (the command line's function) becomes active there at the next request;
+ *    (the command line's function) becomes active there at the next request
+ *    in it, and not before;
+ *  - a person invited through the team's route enters and is an active
+ *    member with the invitation's profile and adjustments; whoever invited
+ *    cannot make it one;
  *  - an unverified primary e-mail links nothing, and Clerk is asked once per
  *    login for a while (the lookup is remembered);
  *  - cancel and resend;
@@ -22,9 +28,12 @@
  *  - Clerk failing (500, and a timeout): the row `failed` with the code, the
  *    creation still succeeds, and a resend sends it;
  *  - the partner's repeated creation (same `external_id`) invites nobody;
- *  - the webhook links a login by its verified primary e-mail, drops a
- *    repeated delivery by `svix-id`, and a re-created account links again
- *    while its memberships stay disabled.
+ *  - the webhook links a login by its verified primary e-mail and accepts no
+ *    invitation, drops a repeated delivery by `svix-id`; a deleted login
+ *    disables the memberships that were active and leaves an invitation not
+ *    accepted yet as it is; a re-created account links again, its disabled
+ *    memberships stay disabled and its open invitation can still be
+ *    accepted by coming in.
  *
  * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
  * ephemeral ports and drives the server through `app.inject`. The fake Clerk
@@ -525,6 +534,75 @@ describe("the owner named at creation, and linking at first login", () => {
     expect(await auditActions(second)).toEqual(["team.member_invited", "team.invitation_accepted"]);
   });
 
+  it("a person invited through the team's route enters: active, with the invitation's profile and adjustments", async () => {
+    const created = await staffCreate({ owner: { name: "Example Owner", email: OWNER_EMAIL } });
+    const organizationId = (created.json() as { id: string }).id;
+    clerkUsers.set(OWNER_LOGIN, clerkUser(OWNER_LOGIN, OWNER_EMAIL));
+    expect((await asLogin(OWNER_LOGIN, organizationId)).statusCode).toBe(200);
+    const team = (
+      method: "GET" | "POST",
+      login: string,
+      path: string,
+      payload?: Record<string, unknown>,
+    ) =>
+      app.inject({
+        method,
+        url: `/api/v1/organizations/${organizationId}/team${path}`,
+        headers: {
+          "x-test-clerk-user": login,
+          ...(method === "POST" ? { "idempotency-key": `test-${newId()}` } : {}),
+        },
+        ...(payload === undefined ? {} : { payload }),
+      });
+
+    const invited = await team("POST", OWNER_LOGIN, "/members", {
+      name: "Typed By The Owner",
+      email: "invited.reception@example.com",
+      profile: "reception",
+      adjustments: { hide: ["faq.keywords"] },
+    });
+    expect(invited.statusCode, invited.body).toBe(201);
+    const membershipId = (invited.json() as { id: string }).id;
+
+    // Whoever invited cannot make the person a member: an invitation is not
+    // enabled, and nothing but the person's own entry accepts it.
+    const enabled = await team("POST", OWNER_LOGIN, `/members/${membershipId}/enable`, {
+      base_revision: 1,
+    });
+    expect(enabled.statusCode, enabled.body).toBe(409);
+    expect(enabled.json().error.details).toMatchObject({ reason: "not_invited" });
+
+    const login = "user_test_reception";
+    clerkUsers.set(login, clerkUser(login, "Invited.Reception@example.com"));
+    const entered = await team("GET", login, "/me");
+    expect(entered.statusCode, entered.body).toBe(200);
+    expect(entered.json()).toMatchObject({
+      member: {
+        id: membershipId,
+        role: "operator",
+        status: "active",
+        profile: { key: "reception" },
+        login_linked: true,
+        invitation_status: "accepted",
+      },
+      access: { role: "operator", modules: ["diagnostic", "faq"] },
+    });
+    expect((entered.json() as { access: { hidden: string[] } }).access.hidden).toContain(
+      "faq.keywords",
+    );
+    const state = (await membershipsOf(organizationId)).find((m) => m.id === membershipId);
+    expect(state).toMatchObject({
+      status: "active",
+      role: "operator",
+      status_changed_by_type: "system",
+      clerk_user_id: login,
+    });
+    expect((await invitationsOf(membershipId)).map((r) => r.status)).toEqual(["accepted"]);
+    const actions = await auditActions(organizationId);
+    expect(actions.filter((a) => a === "team.invitation_accepted")).toHaveLength(2);
+    expect(actions).toContain("team.member_invited");
+  });
+
   it("an unverified primary e-mail links nothing, and Clerk is asked once for a while", async () => {
     const created = await staffCreate({ owner: { name: "Example Owner", email: OWNER_EMAIL } });
     const organizationId = (created.json() as { id: string }).id;
@@ -799,18 +877,47 @@ describe("the webhook", () => {
     const data = clerkUser("user_test_webhook", "webhook.person@example.com");
     const res = await signedWebhook("msg_test_link", "user.created", data);
     expect(res.statusCode, res.body).toBe(200);
+    // Linked, and nothing accepted: an event of the identity provider is not
+    // the person coming into the organization.
     expect((await membershipsOf(organizationId))[0]).toMatchObject({
-      status: "active",
+      status: "invited",
       clerk_user_id: "user_test_webhook",
     });
-    expect((await invitationsOf(invited.membershipId)).map((r) => r.status)).toEqual(["accepted"]);
+    expect((await invitationsOf(invited.membershipId)).map((r) => r.status)).toEqual(["sent"]);
+    expect(await auditActions(organizationId)).toEqual(["team.member_invited"]);
 
-    // The same delivery again: 200, and nothing done twice.
+    // The same delivery again: 200, and nothing done.
     const again = await signedWebhook("msg_test_link", "user.created", data);
     expect(again.statusCode, again.body).toBe(200);
+    expect((await membershipsOf(organizationId))[0]).toMatchObject({ status: "invited" });
+
+    // The person comes in: that is the acceptance, once.
+    expect((await asLogin("user_test_webhook", organizationId)).statusCode).toBe(200);
+    expect((await asLogin("user_test_webhook", organizationId)).statusCode).toBe(200);
+    expect((await membershipsOf(organizationId))[0]).toMatchObject({ status: "active" });
+    expect((await invitationsOf(invited.membershipId)).map((r) => r.status)).toEqual(["accepted"]);
     expect(
       (await auditActions(organizationId)).filter((a) => a === "team.invitation_accepted"),
     ).toHaveLength(1);
+    // The login had its person already: Clerk was never asked for it.
+    expect(userGets("user_test_webhook")).toEqual([]);
+  });
+
+  it("links with the name of the event: the person's own, not the one typed with the invitation", async () => {
+    const organizationId = await seedOrganization("Example Clinic");
+    await invitations.invite(organizationId, CLI, {
+      name: "Typed By The Inviter",
+      email: "named.person@example.com",
+      profileKeyOrId: "admin",
+    });
+    const res = await signedWebhook("msg_test_named", "user.created", {
+      ...clerkUser("user_test_named", "named.person@example.com"),
+      first_name: "Real",
+      last_name: "Name",
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    const { rows } = await pool.query(`SELECT name, clerk_user_id FROM people`);
+    expect(rows).toEqual([{ name: "Real Name", clerk_user_id: "user_test_named" }]);
   });
 
   it("an unverified primary e-mail links nothing", async () => {
@@ -844,6 +951,8 @@ describe("the webhook", () => {
       "user.created",
       clerkUser("user_test_first_account", "recreated.person@example.com"),
     );
+    // The person comes in and is a member, before its account is deleted.
+    expect((await asLogin("user_test_first_account", organizationId)).statusCode).toBe(200);
     await signedWebhook("msg_test_deleted", "user.deleted", { id: "user_test_first_account" });
     expect((await membershipsOf(organizationId))[0]).toMatchObject({
       status: "disabled",
@@ -864,5 +973,46 @@ describe("the webhook", () => {
     const { rows } = await pool.query(`SELECT count(*)::int AS n FROM people`);
     expect(rows).toEqual([{ n: 1 }]);
     expect((await asLogin("user_test_second_account", organizationId)).statusCode).toBe(403);
+  });
+
+  it("a login deleted before it accepted: the invitation stays open, and the re-created account accepts it by coming in", async () => {
+    const organizationId = await seedOrganization("Example Clinic");
+    const invited = await invitations.invite(organizationId, CLI, {
+      name: "Example Person",
+      email: "pending.person@example.com",
+      profileKeyOrId: "admin",
+    });
+    await signedWebhook(
+      "msg_test_pending_first",
+      "user.created",
+      clerkUser("user_test_pending_first", "pending.person@example.com"),
+    );
+    const deleted = await signedWebhook("msg_test_pending_deleted", "user.deleted", {
+      id: "user_test_pending_first",
+    });
+    expect(deleted.statusCode, deleted.body).toBe(200);
+    // Never a member, so nothing to disable: a membership is only ever
+    // disabled after it was active, and enabling one never stands for an
+    // acceptance the person did not give.
+    expect((await membershipsOf(organizationId))[0]).toMatchObject({
+      status: "invited",
+      clerk_user_id: null,
+    });
+    expect((await invitationsOf(invited.membershipId)).map((r) => r.status)).toEqual(["sent"]);
+
+    await signedWebhook(
+      "msg_test_pending_second",
+      "user.created",
+      clerkUser("user_test_pending_second", "pending.person@example.com"),
+    );
+    expect((await membershipsOf(organizationId))[0]).toMatchObject({
+      status: "invited",
+      clerk_user_id: "user_test_pending_second",
+    });
+    expect((await asLogin("user_test_pending_second", organizationId)).statusCode).toBe(200);
+    expect((await membershipsOf(organizationId))[0]).toMatchObject({ status: "active" });
+    expect(
+      (await auditActions(organizationId)).filter((a) => a === "team.invitation_accepted"),
+    ).toHaveLength(1);
   });
 });

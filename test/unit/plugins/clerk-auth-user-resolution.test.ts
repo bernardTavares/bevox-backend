@@ -223,6 +223,46 @@ describe("clerk-auth: the login's membership in the path's organization", () => 
     });
   });
 
+  it("no membership: the login linked at first use accepts the invitation of this organization, by this entry", async () => {
+    // Linking accepted nothing: the membership read again is still invited.
+    findMembershipMock
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(membership({ status: "invited" }));
+    linkMock.mockResolvedValue("linked");
+    acceptMock.mockResolvedValue(true);
+    await build();
+    const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_new_login" });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(acceptMock).toHaveBeenCalledExactlyOnceWith(
+      ORG,
+      MEMBERSHIP_ID,
+      "00000000-0000-7000-8000-000000000aaa",
+    );
+    expect((res.json() as { access: { status: string } }).access.status).toBe("active");
+  });
+
+  it("no membership: linked, but the invitation here is not open any more: refused", async () => {
+    findMembershipMock
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(membership({ status: "invited" }));
+    linkMock.mockResolvedValue("linked");
+    acceptMock.mockResolvedValue(false);
+    await build();
+    const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_new_login" });
+    expect(res.statusCode).toBe(403);
+    expect(errorOf(res).message).toBe(REFUSAL);
+  });
+
+  it("no membership: linked, and no invitation in this organization: refused, nothing accepted", async () => {
+    findMembershipMock.mockResolvedValue(null);
+    linkMock.mockResolvedValue("linked");
+    await build();
+    const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_new_login" });
+    expect(res.statusCode).toBe(403);
+    expect(findMembershipMock).toHaveBeenCalledTimes(2);
+    expect(acceptMock).not.toHaveBeenCalled();
+  });
+
   it("a membership there skips the linking", async () => {
     await build();
     await get(pathUrl(ORG), { "x-test-clerk-user": "test_clerk_user" });

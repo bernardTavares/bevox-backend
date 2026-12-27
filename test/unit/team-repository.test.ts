@@ -357,7 +357,7 @@ describe("updatePersonFromClerk", () => {
 });
 
 describe("disablePersonByClerkUser", () => {
-  it("disables every membership not disabled yet, by system, and clears the login; deletes nothing", async () => {
+  it("disables every active membership, by system, and clears the login; deletes nothing", async () => {
     execute
       .mockResolvedValueOnce({ rows: [{ id: PERSON }] })
       .mockResolvedValueOnce({ rows: [{ id: MEMBERSHIP_ID }, { id: PERSON }] })
@@ -374,7 +374,8 @@ describe("disablePersonByClerkUser", () => {
     expect(disable.sql).toContain("status_changed_by_id = NULL");
     // A status change is a write: the revision goes up.
     expect(disable.sql).toContain("revision = revision + 1");
-    expect(disable.sql).toMatch(/WHERE person_id = \$1 AND status <> 'disabled'/);
+    // Only an active membership: an invitation not accepted yet is left alone.
+    expect(disable.sql).toMatch(/WHERE person_id = \$1 AND status = 'active'/);
     expect(disable.params).toEqual([PERSON]);
     expect(sent(2).sql).toMatch(/^UPDATE people SET clerk_user_id = NULL/);
     for (let call = 0; call < 3; call++) expect(sent(call).sql).not.toMatch(/DELETE/);

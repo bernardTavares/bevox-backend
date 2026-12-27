@@ -1,14 +1,16 @@
 /**
  * Unit — "who am I" for a login (src/modules/me/service.ts):
  *
- *  - which memberships a login sees: `active`, `disabled`, and `invited`
- *    only with an open invitation (coming in accepts it); the read already
- *    leaves deleted organizations out;
+ *  - which memberships a login sees: `active`, `disabled` when the person
+ *    was once active there, and `invited` only with an open invitation
+ *    (coming in accepts it); the read already leaves deleted organizations
+ *    out;
  *  - the access: the effective access of the membership (profile, then its
  *    adjustments), by the team's function, only for an `active` one; null
  *    for the others;
- *  - `can_create_organization`: only a person with no membership at all, in
- *    any status (an `invited` one without an open invitation counts too);
+ *  - `can_create_organization`: a person with no membership that counts: an
+ *    `active` one, or a `disabled` one that was once active; an invitation
+ *    not accepted, open or not, does not count;
  *  - the order is the read's (by organization name), and the read writes
  *    nothing;
  *  - `createOwnOrganization`: asks the organizations module for the
@@ -76,6 +78,7 @@ function membership(over: Partial<LoginMembershipRow> = {}): LoginMembershipRow 
     organization_name: `Organization ${seq}`,
     organization_status: "active",
     open_invitation: false,
+    ever_active: (over.status ?? "active") !== "invited",
     ...over,
   };
 }
@@ -91,6 +94,7 @@ describe("isShownToLogin", () => {
   it("shows active and disabled memberships, and invited ones only with an open invitation", () => {
     expect(isShownToLogin(membership({ status: "active" }))).toBe(true);
     expect(isShownToLogin(membership({ status: "disabled" }))).toBe(true);
+    expect(isShownToLogin(membership({ status: "disabled", ever_active: false }))).toBe(false);
     expect(isShownToLogin(membership({ status: "invited", open_invitation: true }))).toBe(true);
     expect(isShownToLogin(membership({ status: "invited", open_invitation: false }))).toBe(false);
   });
@@ -150,13 +154,44 @@ describe("getMe", () => {
     });
   });
 
-  it("an invited membership without an open invitation is not shown, and still counts", async () => {
+  it("an invited membership without an open invitation is not shown, and does not count", async () => {
     readMock.mockResolvedValue([membership({ status: "invited", open_invitation: false })]);
     expect(await getMe(PERSON)).toEqual({
       person: PERSON,
       memberships: [],
-      canCreateOrganization: false,
+      canCreateOrganization: true,
     });
+  });
+
+  it("an open invitation is shown as invited, and the person may still create its own", async () => {
+    const invited = membership({ status: "invited", open_invitation: true });
+    const other = membership({ status: "invited", open_invitation: true });
+    readMock.mockResolvedValue([invited, other]);
+    const view = await getMe(PERSON);
+    expect(view.memberships.map((m) => [m.membership.status, m.access])).toEqual([
+      ["invited", null],
+      ["invited", null],
+    ]);
+    expect(view.canCreateOrganization).toBe(true);
+  });
+
+  it("a disabled membership counts only when it was once active", async () => {
+    // An invitation disabled before it was ever accepted: the person was
+    // never there, so it is neither shown nor counted.
+    readMock.mockResolvedValue([membership({ status: "disabled", ever_active: false })]);
+    expect(await getMe(PERSON)).toEqual({
+      person: PERSON,
+      memberships: [],
+      canCreateOrganization: true,
+    });
+
+    // Once active: shown, so the screen without access names the
+    // organization, and counted.
+    const left = membership({ status: "disabled", ever_active: true });
+    readMock.mockResolvedValue([left]);
+    const view = await getMe(PERSON);
+    expect(view.memberships).toEqual([{ membership: left, access: null }]);
+    expect(view.canCreateOrganization).toBe(false);
   });
 
   it("stored adjustments that cannot be read are a server fault, never an access", async () => {

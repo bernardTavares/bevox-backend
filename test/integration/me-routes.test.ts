@@ -311,6 +311,33 @@ async function seedInvitation(
   return rows[0]!.id;
 }
 
+/** The membership's team route of its own: a request that comes into the organization. */
+function enter(login: string, organizationId: string): Promise<LightMyRequestResponse> {
+  return app.inject({
+    method: "GET",
+    url: `/api/v1/organizations/${organizationId}/team/me`,
+    headers: { "x-test-clerk-user": login },
+  });
+}
+
+/** A membership's status and the statuses of its invitation rows, the oldest first. */
+async function membershipState(
+  membershipId: string,
+): Promise<{ status: string | null; invitations: string[] }> {
+  const { rows: membership } = await pool.query<{ status: string }>(
+    `SELECT status FROM memberships WHERE id = $1`,
+    [membershipId],
+  );
+  const { rows: invitations } = await pool.query<{ status: string }>(
+    `SELECT status FROM membership_invitations WHERE membership_id = $1 ORDER BY created_at, id`,
+    [membershipId],
+  );
+  return {
+    status: membership[0]?.status ?? null,
+    invitations: invitations.map((r) => r.status),
+  };
+}
+
 async function peopleWith(where: string, value: string): Promise<Array<Record<string, unknown>>> {
   const { rows } = await pool.query<Record<string, unknown>>(
     `SELECT id, name, email, clerk_user_id, language FROM people WHERE ${where}`,
@@ -384,7 +411,7 @@ describe("GET /api/v1/me — the person of a first login", () => {
     expect(await peopleWith("lower(email) = lower($1)", "concurrent@example.com")).toHaveLength(1);
   });
 
-  it("an invited person's two first requests at once: linked once, one acceptance", async () => {
+  it("an invited person's two first requests at once: linked once, and nothing accepted", async () => {
     const login = "user_test_invited_twice";
     const organizationId = await seedOrganization("Org Invited Twice");
     const invited = await seedMember(pool, {
@@ -401,12 +428,19 @@ describe("GET /api/v1/me — the person of a first login", () => {
     for (const res of answers) {
       expect(res.statusCode, res.body).toBe(200);
       expect(res.json().person.id).toBe(invited.personId);
+      // Reading links the login; the invitation waits for the person to come in.
       expect(res.json().memberships).toMatchObject([
-        { membership_id: invited.membershipId, status: "active" },
+        { membership_id: invited.membershipId, status: "invited", access: null },
       ]);
+      expect(res.json().can_create_organization).toBe(true);
     }
+    expect(await peopleWith("clerk_user_id = $1", login)).toHaveLength(1);
+    expect(await membershipState(invited.membershipId)).toEqual({
+      status: "invited",
+      invitations: ["sent"],
+    });
     const { rows: events } = await pool.query(`SELECT action FROM audit_events`);
-    expect(events).toEqual([{ action: "team.invitation_accepted" }]);
+    expect(events).toEqual([]);
   });
 
   it("two logins with one e-mail at once: one person, and the other login is refused", async () => {
@@ -423,7 +457,7 @@ describe("GET /api/v1/me — the person of a first login", () => {
     ]);
   });
 
-  it("the invited person of that e-mail: linked, the invitation accepted, the membership active", async () => {
+  it("the invited person of that e-mail: linked, with its own name, and the invitation still to accept", async () => {
     const login = "user_test_invited";
     const organizationId = await seedOrganization("Org Invited");
     const invited = await seedMember(pool, {
@@ -431,56 +465,80 @@ describe("GET /api/v1/me — the person of a first login", () => {
       role: "owner",
       status: "invited",
       email: "invited.owner@example.com",
-      name: "Invited Owner",
+      // What whoever invited typed.
+      name: "Typed By The Inviter",
       clerkUserId: null,
     });
-    const invitationId = await seedInvitation(invited.membershipId, organizationId, "sent");
+    await seedInvitation(invited.membershipId, organizationId, "sent");
     // Clerk spells the address in capitals: the person is found ignoring case.
-    clerkUsers.set(login, clerkUser(login, "Invited.Owner@Example.com"));
+    clerkUsers.set(
+      login,
+      clerkUser(login, "Invited.Owner@Example.com", { firstName: "Real", lastName: "Name" }),
+    );
 
-    const res = await me(login);
-    expect(res.statusCode, res.body).toBe(200);
-    expect(res.json()).toEqual({
+    const first = await me(login);
+    expect(first.statusCode, first.body).toBe(200);
+    const invitedMembership = {
+      membership_id: invited.membershipId,
+      role: "owner",
+      profile: { id: ownerProfile.id, key: "owner", name: ownerProfile.name },
+      business_function: null,
+      organization: { id: organizationId, name: "Org Invited", status: "active" },
+    };
+    expect(first.json()).toEqual({
+      // The name is the person's own, from its login: not the inviter's guess.
       person: {
         id: invited.personId,
-        name: "Invited Owner",
+        name: "Real Name",
         email: "invited.owner@example.com",
         language: null,
       },
-      memberships: [
-        {
-          membership_id: invited.membershipId,
-          status: "active",
-          role: "owner",
-          profile: { id: ownerProfile.id, key: "owner", name: ownerProfile.name },
-          business_function: null,
-          organization: { id: organizationId, name: "Org Invited", status: "active" },
-          access: { role: "owner", modules: ["diagnostic", "faq", "team"], hidden: [] },
-        },
-      ],
-      can_create_organization: false,
+      // Linked, and not a member yet: the invitation is shown, to be accepted.
+      memberships: [{ ...invitedMembership, status: "invited", access: null }],
+      can_create_organization: true,
     });
-
-    const people = await peopleWith("lower(email) = lower($1)", "invited.owner@example.com");
-    expect(people).toEqual([
+    expect(await peopleWith("lower(email) = lower($1)", "invited.owner@example.com")).toEqual([
       {
         id: invited.personId,
-        name: "Invited Owner",
+        name: "Real Name",
         email: "invited.owner@example.com",
         clerk_user_id: login,
         language: null,
       },
     ]);
+    expect(await membershipState(invited.membershipId)).toEqual({
+      status: "invited",
+      invitations: ["sent"],
+    });
+    expect((await pool.query(`SELECT action FROM audit_events`)).rows).toEqual([]);
+    // Reading again changes nothing either.
+    expect((await me(login)).json()).toEqual(first.json());
+    expect(await membershipState(invited.membershipId)).toMatchObject({ status: "invited" });
+
+    // Coming into the organization is what accepts it.
+    const entered = await enter(login, organizationId);
+    expect(entered.statusCode, entered.body).toBe(200);
+    expect(entered.json().access).toEqual({
+      role: "owner",
+      modules: ["diagnostic", "faq", "team"],
+      hidden: [],
+    });
     const { rows: membership } = await pool.query(
-      `SELECT status, status_changed_by_type FROM memberships WHERE id = $1`,
+      `SELECT status, status_changed_by_type, profile_id, role FROM memberships WHERE id = $1`,
       [invited.membershipId],
     );
-    expect(membership).toEqual([{ status: "active", status_changed_by_type: "system" }]);
-    const { rows: invitation } = await pool.query(
-      `SELECT status FROM membership_invitations WHERE id = $1`,
-      [invitationId],
-    );
-    expect(invitation).toEqual([{ status: "accepted" }]);
+    expect(membership).toEqual([
+      {
+        status: "active",
+        status_changed_by_type: "system",
+        profile_id: ownerProfile.id,
+        role: "owner",
+      },
+    ]);
+    expect(await membershipState(invited.membershipId)).toEqual({
+      status: "active",
+      invitations: ["accepted"],
+    });
     const { rows: events } = await pool.query(
       `SELECT organization_id, entity_id, action, actor_type FROM audit_events`,
     );
@@ -492,6 +550,162 @@ describe("GET /api/v1/me — the person of a first login", () => {
         actor_type: "system",
       },
     ]);
+    expect((await me(login)).json()).toMatchObject({
+      person: { name: "Real Name" },
+      memberships: [
+        {
+          ...invitedMembership,
+          status: "active",
+          access: { role: "owner", modules: ["diagnostic", "faq", "team"], hidden: [] },
+        },
+      ],
+      can_create_organization: false,
+    });
+  });
+
+  it("a login without a name at Clerk keeps the name the person had; a linked person is never renamed here", async () => {
+    const login = "user_test_invited_unnamed";
+    const organizationId = await seedOrganization("Org Unnamed");
+    const invited = await seedMember(pool, {
+      organizationId,
+      role: "operator",
+      status: "invited",
+      email: "invited.unnamed@example.com",
+      name: "Typed By The Inviter",
+      clerkUserId: null,
+    });
+    await seedInvitation(invited.membershipId, organizationId, "sent");
+    clerkUsers.set(
+      login,
+      clerkUser(login, "invited.unnamed@example.com", { firstName: null, lastName: null }),
+    );
+    expect((await me(login)).json().person.name).toBe("Typed By The Inviter");
+
+    // The login has a person now: Clerk is not asked again, whatever it would say.
+    clerkUsers.set(
+      login,
+      clerkUser(login, "invited.unnamed@example.com", { firstName: "Later", lastName: "Name" }),
+    );
+    expect((await me(login)).json().person.name).toBe("Typed By The Inviter");
+    expect(await enter(login, organizationId)).toMatchObject({ statusCode: 200 });
+    expect((await me(login)).json().person.name).toBe("Typed By The Inviter");
+  });
+
+  it("several invitations: the person enters one, and the others stay open", async () => {
+    const login = "user_test_invited_thrice";
+    const email = "invited.thrice@example.com";
+    const [alpha, bravo, charlie] = [
+      await seedOrganization("Org Three Alpha"),
+      await seedOrganization("Org Three Bravo"),
+      await seedOrganization("Org Three Charlie"),
+    ];
+    const invitedTo = async (organizationId: string, role: string, invitation: string) => {
+      const member = await seedMember(pool, {
+        organizationId,
+        role,
+        status: "invited",
+        email,
+        clerkUserId: null,
+      });
+      await seedInvitation(member.membershipId, organizationId, invitation);
+      return member.membershipId;
+    };
+    const inAlpha = await invitedTo(alpha, "admin", "sent");
+    const inBravo = await invitedTo(bravo, "operator", "sent");
+    // An invitation the identity provider never took is open too.
+    const inCharlie = await invitedTo(charlie, "professional_viewer", "not_sent");
+    clerkUsers.set(login, clerkUser(login, email));
+
+    const before = (await me(login)).json();
+    expect(before.memberships.map((m: { status: string }) => m.status)).toEqual([
+      "invited",
+      "invited",
+      "invited",
+    ]);
+    expect(before.can_create_organization).toBe(true);
+
+    // It enters Bravo: an active member there, with the invitation's profile.
+    const entered = await enter(login, bravo);
+    expect(entered.statusCode, entered.body).toBe(200);
+    expect(entered.json().member).toMatchObject({
+      id: inBravo,
+      role: "operator",
+      status: "active",
+      profile: { key: "reception" },
+    });
+    expect(await membershipState(inBravo)).toEqual({ status: "active", invitations: ["accepted"] });
+    // The other two were not touched.
+    expect(await membershipState(inAlpha)).toEqual({ status: "invited", invitations: ["sent"] });
+    expect(await membershipState(inCharlie)).toEqual({
+      status: "invited",
+      invitations: ["not_sent"],
+    });
+    const { rows: events } = await pool.query(
+      `SELECT organization_id, entity_id, action FROM audit_events`,
+    );
+    expect(events).toEqual([
+      { organization_id: bravo, entity_id: inBravo, action: "team.invitation_accepted" },
+    ]);
+    const after = (await me(login)).json();
+    expect(
+      after.memberships.map((m: { membership_id: string; status: string }) => [
+        m.membership_id,
+        m.status,
+      ]),
+    ).toEqual([
+      [inAlpha, "invited"],
+      [inBravo, "active"],
+      [inCharlie, "invited"],
+    ]);
+    expect(after.can_create_organization).toBe(false);
+
+    // Later it enters Charlie, whose invitation was never sent: accepted too.
+    expect((await enter(login, charlie)).statusCode).toBe(200);
+    expect(await membershipState(inCharlie)).toMatchObject({ status: "active" });
+    expect(await membershipState(inAlpha)).toMatchObject({ status: "invited" });
+  });
+
+  it("an invitation cancelled, or no longer open, gives nothing", async () => {
+    const login = "user_test_invited_closed";
+    const email = "invited.closed@example.com";
+    const cancelled = await seedOrganization("Org Cancelled");
+    const closed = await seedOrganization("Org Closed");
+    // Cancelled: the membership went with it, and the row stays as revoked.
+    const gone = await seedMember(pool, {
+      organizationId: cancelled,
+      role: "admin",
+      status: "invited",
+      email,
+      clerkUserId: null,
+    });
+    await seedInvitation(gone.membershipId, cancelled, "revoked");
+    await pool.query(`DELETE FROM memberships WHERE id = $1`, [gone.membershipId]);
+    // Invited, with no invitation open any more.
+    const stale = await seedMember(pool, {
+      organizationId: closed,
+      role: "admin",
+      status: "invited",
+      email,
+      clerkUserId: null,
+    });
+    await seedInvitation(stale.membershipId, closed, "revoked");
+    clerkUsers.set(login, clerkUser(login, email));
+
+    expect((await me(login)).json()).toMatchObject({
+      person: { id: stale.personId },
+      memberships: [],
+      can_create_organization: true,
+    });
+    for (const organizationId of [cancelled, closed]) {
+      const res = await enter(login, organizationId);
+      expect(res.statusCode, res.body).toBe(403);
+      expect(res.json().error.details).toBeUndefined();
+    }
+    expect(await membershipState(stale.membershipId)).toEqual({
+      status: "invited",
+      invitations: ["revoked"],
+    });
+    expect((await pool.query(`SELECT action FROM audit_events`)).rows).toEqual([]);
   });
 
   it("an unverified e-mail: 403 email_not_verified, nothing written; verified, it passes at once", async () => {
@@ -775,7 +989,7 @@ describe("GET /api/v1/me — the memberships", () => {
     expect(res.json()).toMatchObject({ memberships: [], can_create_organization: true });
   });
 
-  it("an invited membership without an open invitation is not shown, and still counts", async () => {
+  it("an invited membership without an open invitation is not shown, and does not count", async () => {
     const login = "user_test_closed_only";
     const org = await seedOrganization("Org Closed");
     await seedMember(pool, {
@@ -786,7 +1000,80 @@ describe("GET /api/v1/me — the memberships", () => {
     });
     const res = await me(login);
     expect(res.statusCode, res.body).toBe(200);
-    expect(res.json()).toMatchObject({ memberships: [], can_create_organization: false });
+    expect(res.json()).toMatchObject({ memberships: [], can_create_organization: true });
+  });
+
+  it("an open invitation is shown as invited and does not count: whoever invites decides nothing", async () => {
+    const login = "user_test_open_only";
+    const org = await seedOrganization("Org Open");
+    const invited = await seedMember(pool, {
+      organizationId: org,
+      role: "admin",
+      status: "invited",
+      clerkUserId: login,
+    });
+    await seedInvitation(invited.membershipId, org, "sent");
+    const res = await me(login);
+    expect(res.json()).toMatchObject({
+      memberships: [{ membership_id: invited.membershipId, status: "invited", access: null }],
+      can_create_organization: true,
+    });
+  });
+
+  it("a disabled membership counts, and is shown, only when the person was once active there", async () => {
+    const seeded = async (login: string, organization: string, invitation: string | null) => {
+      const org = await seedOrganization(organization);
+      const member = await seedMember(pool, {
+        organizationId: org,
+        role: "operator",
+        status: "disabled",
+        clerkUserId: login,
+      });
+      if (invitation !== null) await seedInvitation(member.membershipId, org, invitation);
+      return { org, membershipId: member.membershipId };
+    };
+    const shown = async (login: string) => {
+      const body = (await me(login)).json() as {
+        memberships: Array<{ status: string }>;
+        can_create_organization: boolean;
+      };
+      return [body.memberships.map((m) => m.status), body.can_create_organization];
+    };
+
+    // Never an invitation (the partner's door, a sign-up, an old user): it was active.
+    await seeded("user_test_left_plain", "Org Left Plain", null);
+    expect(await shown("user_test_left_plain")).toEqual([["disabled"], false]);
+
+    // Its invitation was accepted: the row says so.
+    await seeded("user_test_left_accepted", "Org Left Accepted", "accepted");
+    expect(await shown("user_test_left_accepted")).toEqual([["disabled"], false]);
+
+    // Accepted through an invitation that was never sent: only the audit event says so.
+    const unsent = await seeded("user_test_left_unsent", "Org Left Unsent", "not_sent");
+    await pool.query(
+      `INSERT INTO audit_events (id, organization_id, entity_type, entity_id, action, actor_type)
+       VALUES (gen_uuid_v7(), $1, 'membership', $2, 'team.invitation_accepted', 'system')`,
+      [unsent.org, unsent.membershipId],
+    );
+    expect(await shown("user_test_left_unsent")).toEqual([["disabled"], false]);
+
+    // Disabled while still an invitation: the person was never there.
+    for (const [login, invitation] of [
+      ["user_test_never_sent", "sent"],
+      ["user_test_never_failed", "failed"],
+      ["user_test_never_revoked", "revoked"],
+    ] as const) {
+      const never = await seeded(login, `Org ${login}`, invitation);
+      expect(await shown(login), invitation).toEqual([[], true]);
+      // Another membership's acceptance, or another event of this one, proves nothing.
+      await pool.query(
+        `INSERT INTO audit_events (id, organization_id, entity_type, entity_id, action, actor_type)
+         VALUES (gen_uuid_v7(), $1, 'membership', $2, 'team.member_invited', 'system'),
+                (gen_uuid_v7(), $1, 'membership', $3, 'team.invitation_accepted', 'system')`,
+        [never.org, never.membershipId, unsent.membershipId],
+      );
+      expect(await shown(login), invitation).toEqual([[], true]);
+    }
   });
 });
 
