@@ -96,13 +96,30 @@ fastify.post('/customers', {
 ## Ator de organização (`requireOrganizationActor()`)
 
 - Aceita três tipos de autor e preenche `req.orgActor`: o login da Bevox (`bevox_user`), o token de acesso embutido (`partner_person`) e a chave do parceiro (`partner`). Vem antes de `requireOrganizationScope()`, que lê a organização de `req.orgActor` primeiro.
-- **O login** passa pelo miolo de `requireClerkAuth()` (`authenticateClerkLogin`): a organização é a do caminho (`:organization_id`), nunca a `organization_id` do token, que é opcional e, quando difere do caminho, não é recusa. O login só passa com vínculo `active` nessa organização; sem vínculo, de outra organização, `invited` ou `disabled` é o mesmo 403 (`errors.noActiveAccess`), sem dizer qual, e a leitura que falha é erro de servidor. `req.user` é esse vínculo e `actor_id` é o id dele, nunca nulo. Nas cinco rotas sem organização no caminho (`GET /api/v1/customers/:id/profile`, `GET` e `POST …/customers/:id/facts`, `GET …/customers/:id/export`, `GET /api/v1/realtime`) a organização é a `organization_id` do token, com o mesmo vínculo conferido; sem ela, 403. Antes de recusar, o login sem pessoa pode ser ligado pelo e-mail verificado no Clerk, e o vínculo `invited` com convite aberto vira `active` (`CLAUDE.md` §16). Vale igual em `requireClerkAuth()`: toda rota de organização confere o vínculo do login.
+- **O login** passa pelo miolo de `requireClerkAuth()` (`authenticateClerkLogin`): a organização é a do caminho (`:organization_id`), nunca a `organization_id` do token, que é opcional e, quando difere do caminho, não é recusa. O login só passa com vínculo `active` nessa organização; sem vínculo, de outra organização, `invited` ou `disabled` é o mesmo 403 (`errors.noActiveAccess`), sem dizer qual, e a leitura que falha é erro de servidor. `req.user` é esse vínculo e `actor_id` é o id dele, nunca nulo. Nas cinco rotas de dados de uma organização que não a têm no caminho (`GET /api/v1/customers/:id/profile`, `GET` e `POST …/customers/:id/facts`, `GET …/customers/:id/export`, `GET /api/v1/realtime`) a organização é a `organization_id` do token, com o mesmo vínculo conferido; sem ela, 403. Antes de recusar, o login sem pessoa pode ser ligado pelo e-mail verificado no Clerk, e o vínculo `invited` com convite aberto vira `active` (`CLAUDE.md` §16). Vale igual em `requireClerkAuth()`: toda rota de organização confere o vínculo do login.
 - **A pessoa de um parceiro:** o guarda lê, em toda rota, a linha de `partner_people` do sujeito do token e o vínculo dela; sem linha, sem vínculo ou vínculo não `active` é o mesmo 403 do guarda de papel, mesmo nas rotas sem ele (os dados da organização, o tempo real). O que leu fica no pedido (`req.partnerPersonAccess`) para o guarda de papel.
 - **A chave do parceiro** é reconhecida pelo prefixo do valor (um JWT nunca começa assim), conferida pelo mesmo miolo de `requirePartner()` (`authenticatePartner`), e passa pelo limite por credencial. A organização do caminho tem de ser do parceiro: senão 404, a mesma resposta para alheia, sem parceiro, `deleted` e inexistente. Numa rota sem `:organization_id` a chave é recusada com 401. O autor `partner` não tem papel de organização.
 - **Entra rota por rota.** Hoje: os dados da organização (`GET` e `PATCH /api/v1/organizations/:organization_id`), os ajustes (`GET` e `PATCH …/settings`), o onboarding (`GET …/onboarding`, `POST …/onboarding/advance`) e `GET /api/v1/realtime`. Nas rotas de escrita e nas de ajustes e onboarding entram o login e a chave; a pessoa embutida fica só com a leitura dos dados e com o tempo real (403 no resto). Toda outra rota de organização continua com `requireClerkAuth()`, porque várias leem o id de login de quem chama para registrar quem agiu.
 - As escritas passam o autor ao serviço (`authorOf(req)`), que grava a trilha de auditoria. A resposta dos dados da organização não leva `partner_id`, `external_id` nem os campos de quem mudou o estado (`toOrganizationView`).
 - Para trocar uma rota: o handler e o que ele chama deixam de ler `req.auth` e `req.user` (a pessoa de um parceiro não tem nenhum dos dois); usam `req.orgActor` (`actor_id` para a auditoria); a rota ganha a conferência de papel de que precisar (`requireOrganizationRole()`, seção "Guarda de papel"); o OpenAPI ganha `embedAccess` no `security` da rota.
 - A chave do parceiro abre só as rotas listadas acima, as da FAQ (seção "FAQ") e as do time (seção "Time"). As outras áreas abrem uma a uma, cada qual com o seu módulo.
+
+## Rotas do próprio login (`/api/v1/me`)
+
+- Rotas em `src/modules/me/routes.ts` (`ME_ROUTES`); corpos e respostas em `src/modules/me/schemas.ts` (corpo estrito), componentes `Me*` no OpenAPI, só com `clerkBearer`. `test/unit/openapi-me-contract.test.ts` lê `ME_ROUTES`. O módulo não tem tabela própria: lê e grava pelo repositório do time e pelo serviço de organizações (`CLAUDE.md` §14 e §16).
+
+| Rota | Resposta |
+|---|---|
+| `GET /api/v1/me` | 200 `{ person, memberships, can_create_organization }` |
+| `PATCH /api/v1/me` (`{ language }`, uma etiqueta de idioma ou `null`) | 200 a pessoa |
+| `POST /api/v1/me/organizations` (`name`, `timezone`, `currency`, `locale`, os quatro obrigatórios) | 201 `{ organization, membership_id }`, a organização no formato de `GET /api/v1/organizations/:organization_id` |
+
+- Ordem dos guardas, sem trocar: `requireLogin({ limit, limitScope })`, que confere o token, consome o limite por login e só então busca a pessoa (o 429 vem antes de o Clerk ser chamado); depois, nas escritas, `requireIdempotency()`, cujo registro é da pessoa e por isso vem depois do login. Sem `requireOrganizationScope()` nem guarda de papel: não há organização.
+- Limites por login, não por endereço de rede: 60 por minuto para `GET` e `PATCH` juntos (`ME_RATE_LIMIT`) e 5 por minuto para a criação, contados à parte (`ME_CREATE_RATE_LIMIT`, escopo `login_create_organization`). Todo pedido com token válido conta, inclusive a repetição de uma chave, o 400 e o 409.
+- Recusas do guarda: 401 para tudo o que não é login da Bevox (sem token, token que não confere, chave de parceiro, token de acesso embutido, token de staff); 429 com `Retry-After`; 403 `FORBIDDEN` com `details.reason` `email_not_verified`; 409 `CONFLICT` com `login_conflict` (a pessoa do e-mail tem outro login); 502 `UPSTREAM_UNAVAILABLE` quando a pessoa ainda não existe e o Clerk não pode ser consultado (fora do ar, no limite ou sem `CLERK_SECRET_KEY`). Nada é gravado em nenhuma, e a tentativa seguinte pergunta de novo.
+- Recusas da criação: 400 `INVALID_INPUT`; 403 `FORBIDDEN` com `signup_not_released` (o portão do cadastro, hoje aberto a todos); 409 `CONFLICT` com `already_has_organization`. De dois envios ao mesmo tempo, mesmo com a mesma chave, um cria e o outro pode receber esse 409.
+- `details` leva só códigos: nunca e-mail nem nome.
+- O nicho da organização criada é o valor reservado `to_be_defined`, que as leituras da organização devolvem como está: a tela mostra palavras próprias para ele.
 
 ## Organizações do parceiro (`/api/v1/partner/organizations`)
 
@@ -137,6 +154,8 @@ fastify.post('/customers', {
 ## Idempotência
 
 - O registro de um `Idempotency-Key` fica sob um resumo da organização, do método e do caminho (`src/plugins/idempotency.ts`): a mesma chave em outro pedido, de outra organização ou de outra rota, não repete a resposta do primeiro. `requireIdempotency()` vem depois do guarda de escopo.
+- Nas rotas do próprio login, sem organização, o resumo leva a pessoa: a mesma chave de outro login não repete a resposta alheia. Ali `requireIdempotency()` vem depois de `requireLogin()`. Pedido sem organização e sem pessoa é erro de servidor.
+- A falha ao gravar o registro não muda a resposta; o log leva só a classe do erro e a chave, nunca a resposta.
 
 ## Guarda de papel (`requireOrganizationRole()`)
 

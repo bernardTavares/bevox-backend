@@ -398,19 +398,22 @@ plataforma. O escopo continua sendo a organização (regra
 
 ## 14. Organizações: criação, estado e a chave do parceiro
 
-Uma organização nasce por três portas, todas sobre o mesmo serviço
+Uma organização nasce por quatro portas, todas sobre o mesmo serviço
 (`src/modules/organizations/lifecycle.ts`): as rotas de staff, as rotas do
-parceiro e a linha de comando (`pnpm organizations`). Nenhuma regra mora
-na porta.
+parceiro, a linha de comando (`pnpm organizations`) e o próprio login, em
+`POST /api/v1/me/organizations` (ver "A criação pelo login" abaixo).
+Nenhuma regra mora na porta.
 
 - **Criar** exige nome, nicho, fuso, moeda e idioma, conferidos contra o
-  `Intl` do Node (`src/shared/locale-data.ts`). Não há padrão escondido.
+  `Intl` do Node (`src/shared/locale-data.ts`). Não há padrão escondido. A
+  porta do login é a única que não pede o nicho: grava o valor reservado.
   Com parceiro e `external_id` (o identificador da organização no sistema
   do parceiro, único por parceiro), o pedido repetido devolve a mesma
   organização, sem mudar nada. A criação com a chave respeita o teto do
   parceiro (`partners.max_organizations`, 409
   `PARTNER_ORGANIZATION_LIMIT`); staff e linha de comando não.
-- **O dono na criação** (opcional, nas três portas): `owner` (`name`,
+- **O dono convidado na criação** (opcional, nas portas de staff, do
+  parceiro e da linha de comando): `owner` (`name`,
   `email`, corpo estrito) nas rotas de staff e do parceiro,
   `--owner-name` e `--owner-email` (os dois ou nenhum) em
   `pnpm organizations create`. A pessoa é convidada com o perfil da
@@ -419,6 +422,31 @@ na porta.
   commit. O pedido repetido (o mesmo `external_id`) não convida ninguém.
   A resposta não muda e não leva o dono; o estado do convite se vê em
   `pnpm team show`.
+- **A criação pelo login** (`createOrganizationForLogin`), numa transação,
+  sem parceiro, sem convite e sem chamada ao Clerk:
+  - a linha da pessoa é travada primeiro (`lockLoginPerson`): dois envios
+    da mesma pessoa correm um depois do outro;
+  - **o portão do cadastro** (`SignupGate`, `signup-gate.ts`) é perguntado
+    antes de qualquer escrita. Hoje é `openSignupGate`, que deixa todos
+    passarem; um portão que recusa responde 403 `FORBIDDEN` com
+    `details.reason` `signup_not_released`. É uma dependência da função, para
+    o teste trocar: nenhuma rota o escolhe nem o pula;
+  - **uma organização por cadastro** (`mayLoginCreateOrganization`,
+    `policy.ts`): só cria quem não tem vínculo nenhum, em qualquer estado, em
+    organização não apagada; senão, 409 `CONFLICT` com `details.reason`
+    `already_has_organization`. `can_create_organization` de
+    `GET /api/v1/me` usa a mesma função (e não pergunta ao portão);
+  - **o nicho reservado** (`NICHE_TO_BE_DEFINED`, `to_be_defined`): o nicho
+    é texto livre e obrigatório, e o login não é perguntado. Quem lê o nicho
+    para decidir algo o trata como nenhum (os conjuntos iniciais da FAQ não
+    sugerem nada), e ele nunca vai para um pedido a um modelo. As leituras
+    da organização (a dela, a de staff, a do parceiro e
+    `pnpm organizations show`) o devolvem como está: a tela mostra palavras
+    próprias para ele. Editar a organização o troca;
+  - **o dono já nasce ativo:** o vínculo da pessoa é `active`, com o perfil
+    da plataforma `owner`, na mesma transação. O id do vínculo é gerado antes
+    e é o autor (`user`) dos dois eventos: `organization.created` e
+    `team.member_registered_by_signup` (seção 16).
 - **Estado** (`active`, `suspended`, `disabled`; `deleted` não é alvo nem
   origem). A leitura que decide é `getOrganizationStatus`, sem cache; a
   leitura da organização (`getOrganization`) fica 60 segundos no Redis e
@@ -454,8 +482,14 @@ na porta.
   num parceiro vai para `partner_changes` (`src/modules/partners/changes.ts`),
   na mesma transação. Nunca uma chave: só o prefixo.
 - **Idempotência:** o registro de um `Idempotency-Key` é guardado sob um
-  resumo da organização, do método e do caminho. A mesma chave em outro
-  pedido não repete a resposta do primeiro.
+  resumo da organização, do método e do caminho; nas rotas do login, que não
+  têm organização, sob a pessoa, o método e o caminho. A mesma chave em
+  outro pedido, ou de outra pessoa, não repete a resposta do primeiro.
+  Pedido sem organização e sem pessoa é erro de servidor, nunca um registro
+  comum a todos. O registro só é gravado quando a resposta fica pronta:
+  dois envios ao mesmo tempo com a mesma chave rodam os dois. A falha ao
+  gravá-lo é uma linha de log só com a classe do erro e a chave: o erro do
+  cliente Redis leva a resposta inteira.
 - **Rotas e recusas:** regra `backend-routes`.
 
 ## 15. FAQ
@@ -971,7 +1005,8 @@ aplicação numa organização), `starter-sets.repository.ts`,
 - **A lista de uma organização** (`GET /starter-sets`): os conjuntos
   ativos, sem os itens, com `item_count` e `suggested` (o nicho do
   conjunto é o da organização, aparado e sem diferença de maiúsculas;
-  organização sem nicho não tem sugestão). Os sugeridos primeiro, depois
+  organização sem nicho, ou com o reservado `to_be_defined`, não tem
+  sugestão). Os sugeridos primeiro, depois
   por nome, sem página: a plataforma guarda poucos conjuntos.
 - **Aplicar** (`POST /starter-sets/:set_id/apply`, corpo sem campo):
   copia os itens de um conjunto ativo como rascunhos de origem `preset`,
@@ -1041,20 +1076,26 @@ o lugar de `users`, que não existe mais; a quarta, `membership_invitations`
 (`0040_team_invitations.sql`), guarda os convites. `0041_team_membership_revision.sql`
 dá a revisão ao vínculo e o índice único de `professionals.membership_id`;
 `0042_team_module_in_profiles.sql` (de dados, escrita à mão) dá o módulo
-`team` aos perfis da plataforma Dono e Admin. Código em
+`team` aos perfis da plataforma Dono e Admin; `0043_people_language.sql` dá
+o idioma à pessoa. Código em
 `src/modules/team/` (`repository.ts`, `access.ts`, `platform-profiles.ts`,
 `clerk-sync.ts`, `clerk-client.ts`, `invitations.ts`,
 `invitations.repository.ts`, `login-link.ts`, `cli.ts`; a API do time em
 `team-policy.ts`, `route-table.ts`, `routes.ts`, `staff.routes.ts`,
 `service.ts`, `members.repository.ts`, `profiles.ts`,
 `profiles.repository.ts`, `schemas.ts`, `people.staff.routes.ts` e
-`people.staff.schemas.ts`) e em `src/shared/module-catalog.ts`.
+`people.staff.schemas.ts`) e em `src/shared/module-catalog.ts`; as rotas do
+próprio login, em `src/modules/me/`.
 
 - **Pessoa** (`people`): um ser humano na plataforma, seja qual for a
   organização. Nome (1 a 200 caracteres), e-mail e telefone opcionais e o
   id do login no provedor de identidade (`clerk_user_id`, ADR-013) quando
-  há um. Não tem organização. Uma pessoa por e-mail na plataforma, sem
-  diferença de maiúsculas, e uma por login (dois índices únicos parciais).
+  há um. Leva também o idioma que ela escolheu para as telas (`language`,
+  nulo enquanto não escolheu; não é o `locale` da organização). Não tem
+  organização. Uma pessoa por e-mail na plataforma, sem diferença de
+  maiúsculas, e uma por login (dois índices únicos parciais). Uma pessoa
+  nasce de um convite, da porta de um parceiro ou do primeiro uso das rotas
+  do login (abaixo).
 - **Vínculo** (`memberships`): uma pessoa numa organização, no máximo um
   por pessoa e organização. Leva o perfil de acesso que segue, os ajustes
   próprios sobre ele (`adjustments`), o papel efetivo (`role`, guardado
@@ -1133,8 +1174,10 @@ dá a revisão ao vínculo e o índice único de `professionals.membership_id`;
   organizações em que tem vínculo ativo, com o mesmo token. A
   `organization_id` do token do Clerk é **opcional** (o token padrão do
   Clerk não a tem); quando difere do caminho não é recusa: o caminho
-  ganha e o vínculo decide. Só as cinco rotas sem organização no caminho
-  a leem: `GET /api/v1/customers/:id/profile`, `GET` e
+  ganha e o vínculo decide. As rotas do próprio login (`/api/v1/me`,
+  abaixo) não têm organização e a ignoram. Só as cinco rotas de dados de
+  uma organização que não a têm no caminho a leem:
+  `GET /api/v1/customers/:id/profile`, `GET` e
   `POST /api/v1/customers/:id/facts`, `GET /api/v1/customers/:id/export`
   e `GET /api/v1/realtime`; ali a organização é a do token, com o mesmo
   vínculo `active` conferido, e sem ela o login é recusado (403).
@@ -1172,9 +1215,13 @@ dá a revisão ao vínculo e o índice único de `professionals.membership_id`;
   id do vínculo. Auditoria: `team.member_invited`,
   `team.invitation_resent`, `team.invitation_cancelled` e
   `team.invitation_accepted`, só com ids.
-- **O dono na criação de uma organização** (seção 14): a mesma gravação
-  do convite, com o perfil da plataforma `owner`, na transação da
-  criação, nas três portas.
+- **O dono na criação de uma organização** (seção 14): nas portas de
+  staff, do parceiro e da linha de comando, a mesma gravação do convite, com
+  o perfil da plataforma `owner`, na transação da criação. Na porta do
+  login não há convite: o dono é a pessoa do login, com o vínculo `active`,
+  e o evento `team.member_registered_by_signup` (autor `user`, o próprio
+  vínculo; `before` nulo e, em `after`, só ids e códigos: a pessoa, o
+  vínculo, o perfil, o papel e o estado).
 - **Linha de comando** (`pnpm team`, `scripts/team.ts`; uso em
   `TEAM_USAGE`, `cli.ts`): `invite --org --email --name [--profile]
   [--function] [--reason]` (perfil padrão `professional`), `resend
@@ -1190,7 +1237,7 @@ dá a revisão ao vínculo e o índice único de `professionals.membership_id`;
   `active` (pelo autor `system`) e o último convite `sent` de cada um,
   `accepted`, numa transação. Vínculo `disabled` fica desligado: uma
   conta apagada e criada de novo com o mesmo e-mail volta para a mesma
-  pessoa e não recebe nada de volta. Dois caminhos:
+  pessoa e não recebe nada de volta. Três caminhos:
   - **na primeira entrada:** login de token válido sem vínculo na
     organização e sem pessoa ainda: o backend pede o usuário ao Clerk
     (`GET {CLERK_API_BASE_URL}/v1/users/{id}`) e liga, depois lê o
@@ -1199,12 +1246,40 @@ dá a revisão ao vínculo e o índice único de `professionals.membership_id`;
     e `Retry-After`, até uma hora), para o login recusado não chamar o
     Clerk a cada pedido. Sem `CLERK_SECRET_KEY`, nada é pedido nem
     ligado;
+  - **nas rotas do próprio login** (abaixo), que também criam a pessoa
+    quando ninguém tem o e-mail;
   - **pelo webhook** (abaixo).
 
   A pessoa já ligada que tem um vínculo `invited` com convite aberto
   (`sent`, `not_sent`, `failed`) noutra organização vira `active` ali no
   pedido seguinte nela: entrar é aceitar. Vínculo `invited` sem convite
   aberto continua recusado.
+- **As rotas do próprio login** (`src/modules/me/`, `ME_ROUTES`), sem
+  organização no caminho e só para o login da Bevox: `GET /api/v1/me` (quem
+  sou eu), `PATCH /api/v1/me` (o idioma) e `POST /api/v1/me/organizations`
+  (a criação da seção 14). O guarda é `requireLogin()`
+  (`src/plugins/clerk-auth.ts`): o token conferido como nas outras rotas, o
+  limite de pedidos por login, depois a pessoa do login (`req.loginPerson`).
+  Ordem, limites e recusas na regra `backend-routes`.
+  - **A pessoa do primeiro uso** (`ensureLoginPerson`, `login-link.ts`): o
+    login que já tem pessoa segue, sem o Clerk ser chamado. Senão o usuário
+    é pedido ao Clerk, e o e-mail primário tem de estar verificado. Pessoa
+    com esse e-mail e sem login: ligada pela função de sempre, com os
+    convites aceitos. Ninguém com esse e-mail: **a pessoa é criada**, com o
+    nome do Clerk (na falta, a parte do e-mail antes do `@`), o e-mail e o
+    login, **e nenhum vínculo**. Pessoa com outro login: recusa. Em toda
+    recusa nada é gravado. Dois pedidos ao mesmo tempo fazem uma pessoa só.
+    Esta porta não usa a consulta lembrada por 60 segundos: o freio é o
+    limite por login. A pessoa criada aqui não tem evento de auditoria (a
+    trilha é por organização): é uma linha de log com o id e o desfecho.
+  - **Quem sou eu:** a pessoa, os vínculos que ela vê, por nome da
+    organização, e `can_create_organization`. Entram os vínculos `active`,
+    os `invited` com convite aberto e os `disabled`; organização `deleted`,
+    nunca. O acesso efetivo só vem no vínculo `active` (nulo nos outros). Ler
+    não muda vínculo: o convite de uma pessoa já ligada continua `invited`
+    até ela entrar na organização.
+  - **O idioma** é preferência da pessoa, não escrita numa organização: sem
+    evento de auditoria. `null` o apaga.
 - **O webhook do Clerk** (`POST /api/v1/webhooks/clerk`, `clerk-sync.ts`):
   o Clerk entrega ao menos uma vez, com o mesmo `svix-id` a cada nova
   tentativa: depois da assinatura conferida, a entrega repetida responde
@@ -1214,16 +1289,19 @@ dá a revisão ao vínculo e o índice único de `professionals.membership_id`;
   login recebe o nome e esse e-mail (e-mail de outra pessoa não é gravado
   e o guardado fica; sem e-mail primário verificado, o guardado fica);
   login sem pessoa é ligado pelo e-mail verificado, como na primeira
-  entrada. O webhook nunca cria pessoa nem vínculo: eles vêm de um
-  convite, não do provedor de identidade. `user.deleted` desativa todo
+  entrada. O webhook nunca cria pessoa nem vínculo: um login sem pessoa
+  nem convite só ganha a pessoa quando usa as rotas do próprio login, e um
+  vínculo vem de um convite, da porta de um parceiro ou da criação da
+  própria organização. `user.deleted` desativa todo
   vínculo da pessoa (`disabled`, pelo autor `system`) e tira o login
   dela: nada é apagado, e o que a pessoa escreveu continua apontando para
   os vínculos dela. A linha de log leva o tipo do evento, o desfecho e
   contagens: nunca nome, e-mail nem telefone.
 - **Variáveis** (`.env.example`, nenhuma obrigatória):
   `CLERK_SECRET_KEY` (a chave da API do Clerk: nunca em log, erro,
-  resposta nem linha; sem ela, convite `not_sent` e nenhuma ligação na
-  primeira entrada), `CLERK_API_BASE_URL` (padrão
+  resposta nem linha; sem ela, convite `not_sent`, nenhuma ligação na
+  primeira entrada e ninguém se cadastra: o login sem pessoa recebe 502 nas
+  rotas do próprio login), `CLERK_API_BASE_URL` (padrão
   `https://api.clerk.com`; aponta para um Clerk falso em teste),
   `CLERK_INVITE_REDIRECT_URL` (onde o link do convite cai, enviado como
   `redirect_url`; sem ela, a página do Clerk), `CLERK_ISSUER` e
@@ -1407,18 +1485,21 @@ moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
   profissional); `entity_type` `access_profile`: `team.profile_created`,
   `team.profile_updated` (nome, papel e módulos do perfil, antes e
   depois, e `memberships_recomputed`) e `team.profile_deleted`. Mais os
-  dos convites e o da porta do parceiro,
+  dos convites, o da porta do parceiro,
   `team.member_registered_by_partner` (o vínculo criado pela primeira
   entrada de uma pessoa pelo parceiro, com o parceiro como autor e o
-  prefixo da chave). Só ids, os campos do acesso e do perfil e contagens:
-  nunca nome, e-mail ou telefone de uma pessoa. O staff grava com
+  prefixo da chave), e o da criação pelo login,
+  `team.member_registered_by_signup`. Só ids, os campos do acesso e do
+  perfil e contagens: nunca nome, e-mail ou telefone de uma pessoa. O staff grava com
   `staff.` na frente da ação, o id do staff e o motivo.
 - **Respostas:** a lista, o cartão e a busca do staff levam nome, e-mail e
-  telefone: são os dados do time, lidos por quem o gere. Nada além delas
-  (log, erro, evento) os leva. A lista dos profissionais não é o time: leva
+  telefone: são os dados do time, lidos por quem o gere. As rotas do próprio
+  login levam o nome e o e-mail da própria pessoa, a ela mesma. Nada além
+  delas (log, erro, evento) os leva. A lista dos profissionais não é o time: leva
   só o nome do profissional, nunca o e-mail nem o telefone dele.
-- **Contrato:** OpenAPI 1.26.0, componentes `Team*` (e `TeamStaff*`, com
-  `reason`) e `StaffPerson*`, nos dois prefixos.
-  `test/unit/openapi-team-contract.test.ts` lê `TEAM_ROUTES`. `GET
+- **Contrato:** OpenAPI 1.27.0, componentes `Team*` (e `TeamStaff*`, com
+  `reason`) e `StaffPerson*`, nos dois prefixos, e `Me*`, das rotas do
+  próprio login. `test/unit/openapi-team-contract.test.ts` lê `TEAM_ROUTES` e
+  `test/unit/openapi-me-contract.test.ts`, `ME_ROUTES`. `GET
   …/users` está marcada como obsoleta (`deprecated`): use
   `GET …/team/members`; ela responde como sempre.
