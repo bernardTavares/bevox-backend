@@ -211,6 +211,30 @@ describe("openapi contract — the login's own routes", () => {
     expect(tag).toContain("at most 60 seconds");
   });
 
+  it("says that the key set out of reach is a 502, not a 401, for every login route", () => {
+    const flat = (text: string) => text.replace(/\s+/g, " ");
+    const schemes = yaml.slice(
+      yaml.indexOf("  securitySchemes:\n"),
+      yaml.indexOf("    staffBearer:\n"),
+    );
+    expect(flat(schemes)).toContain(
+      "the answer is 502 `UPSTREAM_UNAVAILABLE` instead, on every route",
+    );
+    expect(flat(schemes)).toContain("does not take the person for signed out");
+    const responses = yaml.slice(
+      yaml.indexOf("    Unauthorized:\n"),
+      yaml.indexOf("    Forbidden:\n"),
+    );
+    expect(flat(responses)).toContain("it is 502 `UPSTREAM_UNAVAILABLE`");
+    for (const r of ME_ROUTES) {
+      const operation = operationBlock(r.path, r.method) ?? "";
+      expect(flat(answerBlock(operation, "502") ?? ""), label(r)).toContain(
+        "key set could not be read",
+      );
+      expect(flat(answerBlock(operation, "401") ?? ""), label(r)).toContain("that is the 502");
+    }
+  });
+
   it("the creation takes four required fields, and the reserved niche is documented", () => {
     const create = componentBlock("MeOrganizationCreate");
     expect(create).toContain("required: [name, timezone, currency, locale]");

@@ -15,7 +15,9 @@ info:
     fronteira do harness em `src/integration/`.
 
     Modelos de autenticação:
-      - `clerkBearer` — JWT Clerk (usuários do produto / cliente-final).
+      - `clerkBearer` — JWT Clerk (usuários do produto / cliente-final). A
+        token that does not verify is 401; the identity provider's key set
+        out of reach is 502 `UPSTREAM_UNAVAILABLE`, not 401.
       - `staffBearer` — JWT staff Bevox HS256 (painel staff; roles
         `bevox_admin|bevox_support|bevox_observer`, ADR-013).
       - `executionToken` — header `X-Execution-Token` (callbacks do harness).
@@ -254,7 +256,18 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: JWT Clerk de usuário do produto (cliente-final).
+      description: |
+        JWT Clerk de usuário do produto (cliente-final).
+
+        A token that does not verify (its signature, its expiry, its claims,
+        a key the identity provider's key set does not have) answers 401
+        `UNAUTHENTICATED`. When the key set itself cannot be read (the
+        provider is out of reach, does not answer in time, or answers
+        something that is not a key set), the signature cannot be checked
+        and the answer is 502 `UPSTREAM_UNAVAILABLE` instead, on every route
+        that takes this credential, whether or not the route lists a 502.
+        Nothing is known about the token then: a client tries again later,
+        and does not take the person for signed out.
     staffBearer:
       type: http
       scheme: bearer
@@ -5497,7 +5510,11 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
     Unauthorized:
-      description: Não autenticado
+      description: |
+        Não autenticado (`UNAUTHENTICATED`). For a Bevox login (`clerkBearer`),
+        a token that does not verify. A token whose signature could not be
+        checked because the identity provider's key set could not be read is
+        not this answer: it is 502 `UPSTREAM_UNAVAILABLE` (see `clerkBearer`).
       content:
         application/json:
           schema:
@@ -15623,7 +15640,8 @@ paths:
         "401":
           description: |
             No login token, or one that does not verify; also a partner key, an embed access token
-            and a staff token (`UNAUTHENTICATED`)
+            and a staff token (`UNAUTHENTICATED`). Not the identity provider's key set out of
+            reach: that is the 502
           content:
             application/json:
               schema:
@@ -15649,7 +15667,9 @@ paths:
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "502":
           description: |
-            A first login, and the identity provider could not be asked (down, rate limiting, or
+            The token's signature could not be checked because the identity provider's key set
+            could not be read (`UPSTREAM_UNAVAILABLE`, without a wait: try again later); or a
+            first login, and the identity provider could not be asked (down, rate limiting, or
             not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written. When the
             provider is to be asked again later, `Retry-After` and `details.retry_after_seconds`
             say in how many seconds: until then the answer is this one, without the provider
@@ -15694,7 +15714,8 @@ paths:
         "401":
           description: |
             No login token, or one that does not verify; also a partner key, an embed access token
-            and a staff token (`UNAUTHENTICATED`)
+            and a staff token (`UNAUTHENTICATED`). Not the identity provider's key set out of
+            reach: that is the 502
           content:
             application/json:
               schema:
@@ -15720,7 +15741,9 @@ paths:
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "502":
           description: |
-            A first login, and the identity provider could not be asked (down, rate limiting, or
+            The token's signature could not be checked because the identity provider's key set
+            could not be read (`UPSTREAM_UNAVAILABLE`, without a wait: try again later); or a
+            first login, and the identity provider could not be asked (down, rate limiting, or
             not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written. When the
             provider is to be asked again later, `Retry-After` and `details.retry_after_seconds`
             say in how many seconds: until then the answer is this one, without the provider
@@ -15774,7 +15797,8 @@ paths:
         "401":
           description: |
             No login token, or one that does not verify; also a partner key, an embed access token
-            and a staff token (`UNAUTHENTICATED`)
+            and a staff token (`UNAUTHENTICATED`). Not the identity provider's key set out of
+            reach: that is the 502
           content:
             application/json:
               schema:
@@ -15806,7 +15830,9 @@ paths:
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "502":
           description: |
-            A first login, and the identity provider could not be asked (down, rate limiting, or
+            The token's signature could not be checked because the identity provider's key set
+            could not be read (`UPSTREAM_UNAVAILABLE`, without a wait: try again later); or a
+            first login, and the identity provider could not be asked (down, rate limiting, or
             not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written. When the
             provider is to be asked again later, `Retry-After` and `details.retry_after_seconds`
             say in how many seconds: until then the answer is this one, without the provider

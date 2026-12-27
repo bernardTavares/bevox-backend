@@ -15062,7 +15062,8 @@ export interface paths {
                 };
                 /**
                  * @description No login token, or one that does not verify; also a partner key, an embed access token
-                 *     and a staff token (`UNAUTHENTICATED`)
+                 *     and a staff token (`UNAUTHENTICATED`). Not the identity provider's key set out of
+                 *     reach: that is the 502
                  */
                 401: {
                     headers: {
@@ -15100,7 +15101,9 @@ export interface paths {
                 };
                 429: components["responses"]["TooManyRequests"];
                 /**
-                 * @description A first login, and the identity provider could not be asked (down, rate limiting, or
+                 * @description The token's signature could not be checked because the identity provider's key set
+                 *     could not be read (`UPSTREAM_UNAVAILABLE`, without a wait: try again later); or a
+                 *     first login, and the identity provider could not be asked (down, rate limiting, or
                  *     not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written. When the
                  *     provider is to be asked again later, `Retry-After` and `details.retry_after_seconds`
                  *     say in how many seconds: until then the answer is this one, without the provider
@@ -15161,7 +15164,8 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 /**
                  * @description No login token, or one that does not verify; also a partner key, an embed access token
-                 *     and a staff token (`UNAUTHENTICATED`)
+                 *     and a staff token (`UNAUTHENTICATED`). Not the identity provider's key set out of
+                 *     reach: that is the 502
                  */
                 401: {
                     headers: {
@@ -15199,7 +15203,9 @@ export interface paths {
                 };
                 429: components["responses"]["TooManyRequests"];
                 /**
-                 * @description A first login, and the identity provider could not be asked (down, rate limiting, or
+                 * @description The token's signature could not be checked because the identity provider's key set
+                 *     could not be read (`UPSTREAM_UNAVAILABLE`, without a wait: try again later); or a
+                 *     first login, and the identity provider could not be asked (down, rate limiting, or
                  *     not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written. When the
                  *     provider is to be asked again later, `Retry-After` and `details.retry_after_seconds`
                  *     say in how many seconds: until then the answer is this one, without the provider
@@ -15274,7 +15280,8 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 /**
                  * @description No login token, or one that does not verify; also a partner key, an embed access token
-                 *     and a staff token (`UNAUTHENTICATED`)
+                 *     and a staff token (`UNAUTHENTICATED`). Not the identity provider's key set out of
+                 *     reach: that is the 502
                  */
                 401: {
                     headers: {
@@ -15318,7 +15325,9 @@ export interface paths {
                 };
                 429: components["responses"]["TooManyRequests"];
                 /**
-                 * @description A first login, and the identity provider could not be asked (down, rate limiting, or
+                 * @description The token's signature could not be checked because the identity provider's key set
+                 *     could not be read (`UPSTREAM_UNAVAILABLE`, without a wait: try again later); or a
+                 *     first login, and the identity provider could not be asked (down, rate limiting, or
                  *     not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written. When the
                  *     provider is to be asked again later, `Retry-After` and `details.retry_after_seconds`
                  *     say in how many seconds: until then the answer is this one, without the provider
@@ -20750,7 +20759,12 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description Não autenticado */
+        /**
+         * @description Não autenticado (`UNAUTHENTICATED`). For a Bevox login (`clerkBearer`),
+         *     a token that does not verify. A token whose signature could not be
+         *     checked because the identity provider's key set could not be read is
+         *     not this answer: it is 502 `UPSTREAM_UNAVAILABLE` (see `clerkBearer`).
+         */
         Unauthorized: {
             headers: {
                 [name: string]: unknown;

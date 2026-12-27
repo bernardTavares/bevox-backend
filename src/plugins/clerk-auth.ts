@@ -3,6 +3,14 @@
  *
  * Verifica o JWT Clerk via JWKS remoto:
  *   - `jose` `createRemoteJWKSet(new URL(CLERK_JWKS_URL))`.
+ *   - A token that does not verify (signature, expiry, claims, a key id the
+ *     set read does not have) is 401 `UNAUTHENTICATED`. A token whose
+ *     signature could not be checked because the key set could not be read
+ *     (the fetch failed or timed out, the answer was not a key set) is 502
+ *     `UPSTREAM_UNAVAILABLE`, on every login guard: nothing is known about
+ *     the token, and a 401 would sign everybody out during an outage. Neither
+ *     answer nor its log line carries anything of the token: the log names
+ *     the library's class and code only.
  *   - Algoritmo: APENAS RS256 (proteção contra `alg:none`/HS256 confusion).
  *   - `iss` checked against CLERK_ISSUER when it is set; `azp` required and
  *     checked against CLERK_AUTHORIZED_PARTIES when it is set. Neither set:
@@ -87,8 +95,10 @@ import {
   createRemoteJWKSet,
   decodeJwt,
   decodeProtectedHeader,
+  errors as joseErrors,
   jwtVerify,
   type JWTPayload,
+  type JWTVerifyGetKey,
   type JWTVerifyOptions,
 } from "jose";
 import type {
@@ -139,15 +149,56 @@ function isTestAuthBypassEnabled(): boolean {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-let jwks: ReturnType<typeof createRemoteJWKSet> | null = null;
+/**
+ * The identity provider's key set could not be read, so the token's
+ * signature could not be checked: nothing is known about the token. Thrown
+ * by the key resolver only (`getJwks`), with the library's or the network's
+ * error as its cause.
+ */
+class KeySetUnavailable extends Error {
+  constructor(cause: unknown) {
+    super("The identity provider's key set could not be read", { cause });
+    this.name = "KeySetUnavailable";
+  }
+}
 
-function getJwks(): ReturnType<typeof createRemoteJWKSet> {
+let jwks: JWTVerifyGetKey | null = null;
+
+/**
+ * The key of a token, from Clerk's key set (fetched and kept by the
+ * library). Two failures leave here, and they are not the same thing:
+ *
+ *  - the set was read and has no key for the token (`JWKSNoMatchingKey`: an
+ *    unknown key id; `JWKSMultipleMatchingKeys`): the token's fault, and the
+ *    library's own error goes on, to be a 401 like any token that does not
+ *    verify;
+ *  - anything else: the set itself could not be had. The fetch failed or
+ *    timed out, the answer was not 200, was not JSON or was not a key set,
+ *    or a key of the set cannot be used. `KeySetUnavailable`, to be a 502.
+ *
+ * Telling them apart here, where the key is resolved, does not depend on
+ * which error the library or the network happens to throw for an outage.
+ */
+function getJwks(): JWTVerifyGetKey {
   if (jwks === null) {
     const cfg = env();
     if (!cfg.CLERK_JWKS_URL) {
       throw errors.internal("CLERK_JWKS_URL is not configured");
     }
-    jwks = createRemoteJWKSet(new URL(cfg.CLERK_JWKS_URL));
+    const set = createRemoteJWKSet(new URL(cfg.CLERK_JWKS_URL));
+    jwks = async (protectedHeader, token) => {
+      try {
+        return await set(protectedHeader, token);
+      } catch (err) {
+        if (
+          err instanceof joseErrors.JWKSNoMatchingKey ||
+          err instanceof joseErrors.JWKSMultipleMatchingKeys
+        ) {
+          throw err;
+        }
+        throw new KeySetUnavailable(err);
+      }
+    };
   }
   return jwks;
 }
@@ -170,6 +221,10 @@ export async function verifyClerkJwt(token: string): Promise<ClerkAuth> {
     const verified = await jwtVerify(token, getJwks(), options);
     payload = verified.payload;
   } catch (err) {
+    // The key set out of reach is not a token that does not verify: a 401
+    // tells the client the person is signed out, and sends everybody to the
+    // sign-in screen for an outage. 502: try again.
+    if (err instanceof KeySetUnavailable) throw errors.upstreamUnavailable(err.cause);
     // The library's error is kept as the cause, for the log to name its class
     // and code; its message is not repeated to the caller.
     throw new AppError({
