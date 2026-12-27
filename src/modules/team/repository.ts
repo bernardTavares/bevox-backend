@@ -11,6 +11,10 @@
  *    membership is the login's author id** (the FAQ's `*_by_id` of type
  *    `user`, `audit_events.actor_id`). A membership brought from `users` kept
  *    that row's id, so what was stored before still points at it;
+ *  - the login guard reads that membership with its profile's role and
+ *    modules (`findMembershipWithProfileByClerkUser`), all as stored: the
+ *    read serves every route of a login, and most never look at the access.
+ *    Whoever does look checks it first with `readStoredAccess`;
  *  - a person a partner presents (`partner_people`) is linked to a
  *    membership too, whose stored access the role guard reads
  *    (`findPartnerPersonAccess`);
@@ -126,6 +130,47 @@ export async function findMembershipByClerkUser(
          LIMIT 1`,
   );
   return membershipOf(res.rows[0] as Record<string, unknown> | undefined);
+}
+
+/**
+ * A membership with its profile's role and modules, as stored: a value that
+ * `readStoredAccess` has not checked is not an access.
+ */
+export interface MembershipWithProfileRow extends MembershipRow {
+  profile_role: unknown;
+  profile_modules: unknown;
+}
+
+/**
+ * The membership in `organizationId` of the person with this login, as
+ * `findMembershipByClerkUser` reads it, with its profile's role and modules
+ * in the same statement; null when there is none. Every membership has a
+ * profile, so the join leaves none out. Nothing stored is checked here: an
+ * access that cannot be read is no error of this read.
+ */
+export async function findMembershipWithProfileByClerkUser(
+  organizationId: string,
+  clerkUserId: string,
+  db: TeamDbOrTx = getDb(),
+): Promise<MembershipWithProfileRow | null> {
+  const res = await db.execute(
+    sql`SELECT ${MEMBERSHIP_COLUMNS},
+               ap.role AS profile_role, ap.modules AS profile_modules
+          FROM people p
+          JOIN memberships m ON m.person_id = p.id
+          JOIN access_profiles ap ON ap.id = m.profile_id
+         WHERE p.clerk_user_id = ${clerkUserId}
+           AND m.organization_id = ${organizationId}
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as Record<string, unknown> | undefined;
+  const membership = membershipOf(row);
+  if (!row || !membership) return null;
+  return {
+    ...membership,
+    profile_role: row["profile_role"],
+    profile_modules: row["profile_modules"],
+  };
 }
 
 /** A membership of `organizationId` by its id, or null (unknown or another organization's). */
@@ -282,6 +327,46 @@ export async function findLocalUser(
 }
 
 // ---------------------------------------------------------------------------
+// The stored access of a membership, checked
+// ---------------------------------------------------------------------------
+
+/** The stored values a membership's access is made of, not checked. */
+export interface StoredAccessValues {
+  profile_role: unknown;
+  profile_modules: unknown;
+  adjustments: unknown;
+}
+
+/** A profile's stored modules, read leniently: a module the catalog does not know is left out. */
+const storedModulesSchema = z.array(z.object({ module: z.string(), hidden: z.array(z.string()) }));
+
+/**
+ * The profile and the adjustments of a stored access, checked: what
+ * `effectiveAccess` takes. The one check of the role guard, for a login and
+ * for a partner's person. A module the catalog does not know is left out; a
+ * role, modules or adjustments that cannot be read are a server error, never
+ * an access and never a refusal.
+ */
+export function readStoredAccess(stored: StoredAccessValues): {
+  profile: AccessProfile;
+  adjustments: AccessAdjustments;
+} {
+  const role = String(stored.profile_role);
+  const modules = storedModulesSchema.safeParse(stored.profile_modules);
+  const adjustments = validateAdjustments.safeParse(stored.adjustments);
+  if (!isOrganizationRole(role) || !modules.success || !adjustments.success) {
+    throw errors.internal("team: a stored access cannot be read");
+  }
+  const profileModules: ModuleAccess[] = [];
+  for (const entry of modules.data) {
+    if (isModuleName(entry.module)) {
+      profileModules.push({ module: entry.module, hidden: entry.hidden });
+    }
+  }
+  return { profile: { role, modules: profileModules }, adjustments: adjustments.data };
+}
+
+// ---------------------------------------------------------------------------
 // A partner's person: the stored access of its membership
 // ---------------------------------------------------------------------------
 
@@ -293,9 +378,6 @@ export interface PartnerPersonAccess {
   profile: AccessProfile;
   adjustments: AccessAdjustments;
 }
-
-/** A profile's stored modules, read leniently: `effectiveAccess` drops what the catalog does not know. */
-const storedModulesSchema = z.array(z.object({ module: z.string(), hidden: z.array(z.string()) }));
 
 /**
  * The membership of the `partner_people` row `partnerPersonId` (the embed
@@ -324,23 +406,16 @@ export async function findPartnerPersonAccess(
   const row = res.rows[0] as Record<string, unknown> | undefined;
   if (!row) return null;
 
-  const role = String(row["profile_role"]);
-  const modules = storedModulesSchema.safeParse(row["profile_modules"]);
-  const adjustments = validateAdjustments.safeParse(row["adjustments"]);
-  if (!isOrganizationRole(role) || !modules.success || !adjustments.success) {
-    throw errors.internal("team: a stored access cannot be read");
-  }
-  const profileModules: ModuleAccess[] = [];
-  for (const entry of modules.data) {
-    if (isModuleName(entry.module)) {
-      profileModules.push({ module: entry.module, hidden: entry.hidden });
-    }
-  }
+  const { profile, adjustments } = readStoredAccess({
+    profile_role: row["profile_role"],
+    profile_modules: row["profile_modules"],
+    adjustments: row["adjustments"],
+  });
   return {
     membership_id: String(row["membership_id"]),
     status: row["status"] as MembershipStatus,
-    profile: { role, modules: profileModules },
-    adjustments: adjustments.data,
+    profile,
+    adjustments,
   };
 }
 

@@ -51,7 +51,7 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import type * as RouteTable from "@/modules/faq/route-table.js";
 import type * as Service from "@/modules/partners/service.js";
 
-import { clearTeam, seedMember } from "./helpers/team.js";
+import { clearTeam, seedMember, setMemberAdjustments } from "./helpers/team.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 // The author of the partner changes these tests make (recorded in its history).
@@ -675,6 +675,25 @@ describe("Idempotency-Key", () => {
     expect(second.json()).toEqual(first.json());
     expect(await countItems(org)).toBe(1);
     expect((await auditOf(org)).filter((a) => a.action === "faq.item_created")).toHaveLength(1);
+  });
+
+  it("a login that lost the module is refused, and never gets a stored answer back", async () => {
+    const org = await seedOrganization();
+    const membershipId = await seedLogin(org, "operator");
+    const headers = { ...login(org), ...idem() };
+    const first = await call("POST", faqUrl(org, "/items"), headers, { question: QUESTION });
+    expect(first.statusCode, first.body).toBe(201);
+
+    await setMemberAdjustments(pool, membershipId, { remove_modules: ["faq"] });
+    const again = await call("POST", faqUrl(org, "/items"), headers, { question: QUESTION });
+    expect(again.statusCode, again.body).toBe(403);
+    expect(again.headers["idempotent-replay"]).toBeUndefined();
+    expect(errorOf(again).code).toBe("FORBIDDEN");
+    expect(errorOf(again).details).toEqual({ module: "faq" });
+    const read = await call("GET", faqUrl(org, "/items"), login(org));
+    expect(read.statusCode, read.body).toBe(403);
+    expect(errorOf(read).details).toEqual({ module: "faq" });
+    expect(await countItems(org)).toBe(1);
   });
 });
 

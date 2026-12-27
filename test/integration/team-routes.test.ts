@@ -650,6 +650,45 @@ describe("who reaches the team", () => {
     expect(me.access.modules).toEqual(["diagnostic"]);
   });
 
+  it("an admin whose module the owner took out is refused, naming it, until it is given back", async () => {
+    const { org } = await withOwner();
+    const admin = await seedLogin(org, "admin", ADMIN_LOGIN);
+    const ownerH = asLogin(org, OWNER_LOGIN);
+    const adminH = asLogin(org, ADMIN_LOGIN);
+    expect((await call("GET", teamUrl(org, "/members"), adminH)).statusCode).toBe(200);
+
+    const without = bodyOf<CardBody>(
+      await write("PATCH", teamUrl(org, `/members/${admin}`), ownerH, {
+        base_revision: 1,
+        adjustments: { remove_modules: ["team"] },
+      }),
+    );
+    const list = await call("GET", teamUrl(org, "/members"), adminH);
+    expect(list.statusCode, list.body).toBe(403);
+    expect(errorOf(list)).toMatchObject({ code: "FORBIDDEN" });
+    expect(errorOf(list).details).toEqual({ module: "team" });
+    const invite = await write("POST", teamUrl(org, "/members"), adminH, {
+      name: "Test Reception",
+      email: RECEPTION_EMAIL,
+      profile: "reception",
+    });
+    expect(invite.statusCode, invite.body).toBe(403);
+    expect(errorOf(invite).details).toEqual({ module: "team" });
+    // Its me needs no module, and shows the access the guard judged by.
+    const me = bodyOf<{ access: CardBody["access"] }>(
+      await call("GET", teamUrl(org, "/me"), adminH),
+    );
+    expect(me.access).toMatchObject({ role: "admin", modules: ["diagnostic", "faq"] });
+
+    bodyOf<CardBody>(
+      await write("PATCH", teamUrl(org, `/members/${admin}`), ownerH, {
+        base_revision: without.revision,
+        adjustments: {},
+      }),
+    );
+    expect((await call("GET", teamUrl(org, "/members"), adminH)).statusCode).toBe(200);
+  });
+
   it("the partner key invites; it has no me", async () => {
     const { org } = await withOwner();
     const p = await partnerOwning(org);

@@ -27,7 +27,7 @@ import clerkAuth from "@/plugins/clerk-auth.js";
 import { errorHandler } from "@/bootstrap/error-handler.js";
 import type { LoginPersonResult } from "@/modules/team/login-link.js";
 import { issuePartnerKey } from "@/modules/partners/keys.js";
-import type { LoginPersonRow, MembershipRow } from "@/modules/team/repository.js";
+import type { LoginPersonRow, MembershipWithProfileRow } from "@/modules/team/repository.js";
 import { errors } from "@/shared/errors.js";
 
 const trusted = generateKeyPairSync("rsa", {
@@ -48,7 +48,9 @@ const untrusted = generateKeyPairSync("rsa", {
 // the rate limit, mocked.
 const { findMembershipMock, ensurePersonMock, rateLimitMock } = vi.hoisted(() => ({
   findMembershipMock:
-    vi.fn<(organizationId: string, clerkUserId: string) => Promise<MembershipRow | null>>(),
+    vi.fn<
+      (organizationId: string, clerkUserId: string) => Promise<MembershipWithProfileRow | null>
+    >(),
   ensurePersonMock: vi.fn<(clerkUserId: string) => Promise<LoginPersonResult>>(),
   rateLimitMock:
     vi.fn<
@@ -61,7 +63,7 @@ const { findMembershipMock, ensurePersonMock, rateLimitMock } = vi.hoisted(() =>
 }));
 
 vi.mock("@/modules/team/repository.js", () => ({
-  findMembershipByClerkUser: (organizationId: string, clerkUserId: string) =>
+  findMembershipWithProfileByClerkUser: (organizationId: string, clerkUserId: string) =>
     findMembershipMock(organizationId, clerkUserId),
 }));
 
@@ -96,7 +98,7 @@ beforeAll(() => {
   process.env.REDIS_URL ??= "redis://localhost:6379";
 });
 
-function activeMembership(organizationId: string): MembershipRow {
+function activeMembership(organizationId: string): MembershipWithProfileRow {
   return {
     membership_id: "00000000-0000-7000-8000-000000000def",
     person_id: "00000000-0000-7000-8000-000000000aaa",
@@ -105,6 +107,8 @@ function activeMembership(organizationId: string): MembershipRow {
     status: "active",
     profile_id: "00000000-0000-7000-8000-000000000bbb",
     adjustments: {},
+    profile_role: "operator",
+    profile_modules: [],
     name: "Test User",
     email: null,
   };

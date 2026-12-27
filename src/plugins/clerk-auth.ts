@@ -27,7 +27,10 @@
  * `disabled`: the same 403 (`errors.noActiveAccess("login")`, the one the
  * role guard gives), never saying which. A failed read is a server error,
  * never a pass and never a 403. One read per request for an active member;
- * what it read is kept as `req.loginAccess` for the role guard.
+ * what it read is kept as `req.loginAccess` for the role guard, with the
+ * membership's stored access (the profile's role and modules, the
+ * adjustments) as it is stored: this guard does not check it, so an access
+ * that cannot be read stops no route that does not look at it.
  *
  * Before refusing, two things can give the login its membership
  * (`src/modules/team/login-link.ts`): a login with no person yet is linked
@@ -96,7 +99,7 @@ import {
   type LoginPersonRefusal,
   linkLoginAtFirstUse,
 } from "@/modules/team/login-link.js";
-import { findMembershipByClerkUser } from "@/modules/team/repository.js";
+import { findMembershipWithProfileByClerkUser } from "@/modules/team/repository.js";
 import { enforceRateLimit, type RateLimitConfig } from "@/plugins/rate-limit.js";
 import { type AppError, errors } from "@/shared/errors.js";
 
@@ -219,14 +222,14 @@ async function admitToOrganization(req: FastifyRequest, auth: ClerkAuth): Promis
   }
   // A failed read throws here and goes through untouched: a server error,
   // never a pass and never a 403.
-  let membership = await findMembershipByClerkUser(organizationId, auth.clerk_user_id);
+  let membership = await findMembershipWithProfileByClerkUser(organizationId, auth.clerk_user_id);
   // No membership: maybe the login has no person yet. Linking by the login's
   // verified e-mail at Clerk (team/login-link.ts) may give it one, with its
   // invited memberships active; then the membership is read again.
   if (!membership) {
     const outcome = await linkLoginAtFirstUse(auth.clerk_user_id, req.log);
     if (outcome === "linked") {
-      membership = await findMembershipByClerkUser(organizationId, auth.clerk_user_id);
+      membership = await findMembershipWithProfileByClerkUser(organizationId, auth.clerk_user_id);
     }
   }
   // The login's own person invited here, with an open invitation: coming in
@@ -257,6 +260,10 @@ async function admitToOrganization(req: FastifyRequest, auth: ClerkAuth): Promis
     organization_id: membership.organization_id,
     role: membership.role,
     status: membership.status,
+    // As stored, not checked: the role guard checks them on a module's route.
+    profile_role: membership.profile_role,
+    profile_modules: membership.profile_modules,
+    adjustments: membership.adjustments,
   };
 }
 

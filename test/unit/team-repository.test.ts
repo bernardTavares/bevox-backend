@@ -9,6 +9,8 @@
  *  - every read of a membership is scoped by its organization;
  *  - a login is found by its person's `clerk_user_id`, and its author id is
  *    the membership's id;
+ *  - the login guard's read brings the profile's role and modules in the same
+ *    statement, as they are stored: nothing in them is checked there;
  *  - a partner's person's stored access is read in one statement, scoped by
  *    the person, its partner and its organization, and a stored access that
  *    cannot be read is a server error;
@@ -27,11 +29,13 @@ import {
   findLocalUser,
   findMembershipByClerkUser,
   findMembershipById,
+  findMembershipWithProfileByClerkUser,
   findOrCreateMembership,
   findOrCreatePersonByEmail,
   findPartnerPersonAccess,
   findPersonByClerkUser,
   listMemberships,
+  readStoredAccess,
   type TeamDbOrTx,
   updatePersonFromClerk,
   updatePersonLanguage,
@@ -94,6 +98,79 @@ describe("findMembershipByClerkUser", () => {
 
   it("is null when the login has no membership there", async () => {
     expect(await findMembershipByClerkUser(ORG, CLERK, handle)).toBeNull();
+  });
+});
+
+describe("findMembershipWithProfileByClerkUser", () => {
+  const stored = {
+    profile_role: "admin",
+    profile_modules: [{ module: "faq", hidden: ["faq.import"] }],
+  };
+
+  it("reads the membership and its profile in one statement, scoped by login and organization", async () => {
+    execute.mockResolvedValue({ rows: [membershipRow(stored)] });
+
+    const row = await findMembershipWithProfileByClerkUser(ORG, CLERK, handle);
+
+    expect(execute).toHaveBeenCalledTimes(1);
+    const { sql, params } = sent();
+    expect(sql).toMatch(
+      /ap.role AS profile_role, ap.modules AS profile_modules FROM people p JOIN memberships m ON m.person_id = p.id JOIN access_profiles ap ON ap.id = m.profile_id/,
+    );
+    expect(sql).toMatch(/WHERE p.clerk_user_id = \$1 AND m.organization_id = \$2/);
+    expect(params).toEqual([CLERK, ORG]);
+    expect(row).toEqual(membershipRow(stored));
+  });
+
+  it("gives back a stored access that cannot be read as it is, without an error", async () => {
+    const unreadable = {
+      profile_role: "not_a_role",
+      profile_modules: { faq: true },
+      adjustments: { unknown_key: true },
+    };
+    execute.mockResolvedValue({ rows: [membershipRow(unreadable)] });
+    expect(await findMembershipWithProfileByClerkUser(ORG, CLERK, handle)).toMatchObject(
+      unreadable,
+    );
+  });
+
+  it("is null when the login has no membership there", async () => {
+    expect(await findMembershipWithProfileByClerkUser(ORG, CLERK, handle)).toBeNull();
+  });
+});
+
+describe("readStoredAccess", () => {
+  const stored = {
+    profile_role: "operator",
+    profile_modules: [{ module: "faq", hidden: ["faq.import"] }],
+    adjustments: { remove_modules: ["faq"] },
+  };
+
+  it("gives the profile and the adjustments of a stored access", () => {
+    expect(readStoredAccess(stored)).toEqual({
+      profile: { role: "operator", modules: [{ module: "faq", hidden: ["faq.import"] }] },
+      adjustments: { remove_modules: ["faq"] },
+    });
+  });
+
+  it("leaves out a stored module the catalog does not know", () => {
+    const access = readStoredAccess({
+      ...stored,
+      profile_modules: [{ module: "agenda", hidden: [] }, ...stored.profile_modules],
+    });
+    expect(access.profile.modules).toEqual([{ module: "faq", hidden: ["faq.import"] }]);
+  });
+
+  it.each([
+    ["adjustments that do not pass their schema", { adjustments: { unknown_key: true } }],
+    ["adjustments naming an unknown module", { adjustments: { add_modules: ["agenda"] } }],
+    ["no adjustments", { adjustments: null }],
+    ["modules that are not a list", { profile_modules: { faq: true } }],
+    ["a profile role that is not a role", { profile_role: "member" }],
+  ])("%s: a server error", (_label, over) => {
+    expect(() => readStoredAccess({ ...stored, ...over })).toThrowError(
+      expect.objectContaining({ code: "INTERNAL" }) as Error,
+    );
   });
 });
 

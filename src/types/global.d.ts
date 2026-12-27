@@ -53,7 +53,9 @@ declare module "fastify" {
     loginPerson?: LoginPersonRow;
     /**
      * What the login guard read of the login's membership, kept so that the
-     * organization role guard does not read it again in the same request.
+     * organization role guard does not read it again in the same request. The
+     * profile's role and modules and the adjustments are as stored, not
+     * checked: that guard checks them (`readStoredAccess`) when it needs them.
      */
     loginAccess?: LoginAccess;
     /**

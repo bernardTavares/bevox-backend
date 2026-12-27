@@ -5,8 +5,11 @@
  * Covers, on a `requireClerkAuth()` route:
  *   - an active membership in the path's organization → `req.user` =
  *     `{ id, organization_id, role, email, name }` (the membership's id is
- *     the login's author id) and `req.loginAccess`, read once, by the path's
- *     organization and the login id;
+ *     the login's author id) and `req.loginAccess` (with the profile's role
+ *     and modules and the adjustments as they are stored), read once, by the
+ *     path's organization and the login id;
+ *   - a stored access that could not be read does not matter here: it is
+ *     carried as it is, and the route answers;
  *   - invited, disabled, none, another organization's → the same 403, with
  *     the same message and no details;
  *   - a token claim that differs from the path: the path wins and the
@@ -16,7 +19,7 @@
  *   - a path organization that is not a UUID → 403 without a read;
  *   - a failed read is a server error (500), never a pass and never a 403.
  *
- * `findMembershipByClerkUser` (the team repository) is mocked with `vi.mock`:
+ * `findMembershipWithProfileByClerkUser` (the team repository) is mocked with `vi.mock`:
  * no Postgres and no Redis. Uses the test seam (`TEST_AUTH_BYPASS_ENABLED`,
  * `x-test-clerk-user` and `x-test-clerk-organization`).
  */
@@ -24,17 +27,19 @@
 import Fastify, { type FastifyInstance, type LightMyRequestResponse } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { MembershipRow } from "@/modules/team/repository.js";
+import type { MembershipWithProfileRow } from "@/modules/team/repository.js";
 import clerkAuth from "@/plugins/clerk-auth.js";
 import errorHandlerPlugin from "@/plugins/error-handler.js";
 
 const { findMembershipMock } = vi.hoisted(() => ({
   findMembershipMock:
-    vi.fn<(organizationId: string, clerkUserId: string) => Promise<MembershipRow | null>>(),
+    vi.fn<
+      (organizationId: string, clerkUserId: string) => Promise<MembershipWithProfileRow | null>
+    >(),
 }));
 
 vi.mock("@/modules/team/repository.js", () => ({
-  findMembershipByClerkUser: (organizationId: string, clerkUserId: string) =>
+  findMembershipWithProfileByClerkUser: (organizationId: string, clerkUserId: string) =>
     findMembershipMock(organizationId, clerkUserId),
 }));
 
@@ -56,7 +61,7 @@ const OTHER_ORG = "00000000-0000-7000-8000-000000000abd";
 const MEMBERSHIP_ID = "00000000-0000-7000-8000-000000000def";
 const REFUSAL = "The login has no active access to this organization";
 
-function membership(over: Partial<MembershipRow> = {}): MembershipRow {
+function membership(over: Partial<MembershipWithProfileRow> = {}): MembershipWithProfileRow {
   return {
     membership_id: MEMBERSHIP_ID,
     person_id: "00000000-0000-7000-8000-000000000aaa",
@@ -65,6 +70,8 @@ function membership(over: Partial<MembershipRow> = {}): MembershipRow {
     status: "active",
     profile_id: "00000000-0000-7000-8000-000000000bbb",
     adjustments: {},
+    profile_role: "operator",
+    profile_modules: [{ module: "faq", hidden: ["faq.import"] }],
     name: "Test User",
     email: "u@example.com",
     ...over,
@@ -139,13 +146,38 @@ describe("clerk-auth: the login's membership in the path's organization", () => 
         email: "u@example.com",
         name: "Test User",
       },
-      access: { organization_id: ORG, role: "operator", status: "active" },
+      access: {
+        organization_id: ORG,
+        role: "operator",
+        status: "active",
+        profile_role: "operator",
+        profile_modules: [{ module: "faq", hidden: ["faq.import"] }],
+        adjustments: {},
+      },
     });
     expect(findMembershipMock).toHaveBeenCalledOnce();
     expect(findMembershipMock).toHaveBeenCalledWith(ORG, "test_clerk_user");
   });
 
-  const refused: Array<[string, MembershipRow | null]> = [
+  it("carries a stored access that cannot be read as it is, and lets the login through", async () => {
+    const unreadable = {
+      profile_role: "not_a_role",
+      profile_modules: { faq: true },
+      adjustments: { unknown_key: true },
+    };
+    findMembershipMock.mockResolvedValue(membership(unreadable));
+    await build();
+    for (const [url, headers] of [
+      [pathUrl(ORG), { "x-test-clerk-user": "test_clerk_user" }],
+      [NO_PATH_URL, { "x-test-clerk-organization": ORG }],
+    ] as const) {
+      const res = await get(url, headers);
+      expect(res.statusCode, res.body).toBe(200);
+      expect((res.json() as { access: unknown }).access).toMatchObject(unreadable);
+    }
+  });
+
+  const refused: Array<[string, MembershipWithProfileRow | null]> = [
     ["invited", membership({ status: "invited" })],
     ["disabled", membership({ status: "disabled" })],
     ["none", null],
@@ -174,13 +206,21 @@ describe("clerk-auth: the login's membership in the path's organization", () => 
   });
 
   it("no membership: a login linked at first use is read again and let in", async () => {
-    findMembershipMock.mockResolvedValueOnce(null).mockResolvedValueOnce(membership());
+    const adjustments = { remove_modules: ["faq"] };
+    findMembershipMock
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(membership({ adjustments }));
     linkMock.mockResolvedValue("linked");
     await build();
     const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_new_login" });
     expect(res.statusCode, res.body).toBe(200);
     expect(findMembershipMock).toHaveBeenCalledTimes(2);
     expect((res.json() as { user: { id: string } }).user.id).toBe(MEMBERSHIP_ID);
+    // The second read carries the stored access too.
+    expect((res.json() as { access: unknown }).access).toMatchObject({
+      profile_role: "operator",
+      adjustments,
+    });
   });
 
   it("a membership there skips the linking", async () => {
@@ -193,7 +233,8 @@ describe("clerk-auth: the login's membership in the path's organization", () => 
   });
 
   it("an invited membership whose invitation is accepted by coming in is let in, active", async () => {
-    findMembershipMock.mockResolvedValue(membership({ status: "invited" }));
+    const adjustments = { remove_modules: ["faq"] };
+    findMembershipMock.mockResolvedValue(membership({ status: "invited", adjustments }));
     acceptMock.mockResolvedValue(true);
     await build();
     const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_clerk_user" });
@@ -203,7 +244,15 @@ describe("clerk-auth: the login's membership in the path's organization", () => 
       MEMBERSHIP_ID,
       "00000000-0000-7000-8000-000000000aaa",
     );
-    expect((res.json() as { access: { status: string } }).access.status).toBe("active");
+    // Active now, with the stored access it was read with.
+    expect((res.json() as { access: unknown }).access).toEqual({
+      organization_id: ORG,
+      role: "operator",
+      status: "active",
+      profile_role: "operator",
+      profile_modules: [{ module: "faq", hidden: ["faq.import"] }],
+      adjustments,
+    });
   });
 
   it("an invited membership of another organization is not accepted here", async () => {

@@ -2,8 +2,11 @@
  * Integration test — the organization role guard (`requireOrganizationRole()`)
  * behind the actor and scope guards, on the real server.
  *
- * No route of the product uses the guard yet, so this file adds one test-only
- * route to the app that `buildServer()` returns, before it is ready:
+ * Two kinds of route. The product's own that use the guard, every one of
+ * `FAQ_ROUTES` and `TEAM_ROUTES`: a login without the route's module is
+ * refused on each, naming the module. And one test-only route, added to the
+ * app that `buildServer()` returns before it is ready, for each kind of
+ * caller:
  *
  *   GET /__test/organizations/{organization_id}/role-check
  *     preHandler: requireOrganizationActor(), requireOrganizationScope(),
@@ -20,8 +23,9 @@
  *
  * The Bevox login is reached through its test seam (`x-test-clerk-organization`,
  * honored only with TEST_AUTH_BYPASS_ENABLED=true), as `test_clerk_user`; the
- * membership a case seeds for that login decides its role. A partner's
- * person's access is its membership's, crossed with what its token asks.
+ * membership a case seeds for that login decides its role, and the
+ * membership's profile and adjustments its modules. A partner's person's
+ * access is its membership's, crossed with what its token asks.
  *
  * Run: pnpm vitest run --config vitest.integration.config.ts test/integration/organization-role.test.ts
  */
@@ -34,7 +38,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
 import type * as AccessToken from "@/modules/embed/access-token.js";
+import type * as FaqRouteTable from "@/modules/faq/route-table.js";
 import type * as Service from "@/modules/partners/service.js";
+import type * as TeamRouteTable from "@/modules/team/route-table.js";
 
 import {
   clearTeam,
@@ -42,6 +48,8 @@ import {
   seedMember,
   seedPartnerPerson,
   setMemberAdjustments,
+  setMemberRole,
+  setMemberStatus,
 } from "./helpers/team.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
@@ -76,6 +84,8 @@ let pool: pg.Pool;
 let app: FastifyInstance;
 let svc: typeof Service;
 let accessToken: typeof AccessToken;
+let faqRoutes: typeof FaqRouteTable.FAQ_ROUTES;
+let teamRoutes: typeof TeamRouteTable.TEAM_ROUTES;
 let newId: () => string;
 let resetEnvCache: () => void;
 let flushRedis: () => Promise<unknown>;
@@ -131,6 +141,8 @@ beforeAll(async () => {
 
   svc = await import("@/modules/partners/service.js");
   accessToken = await import("@/modules/embed/access-token.js");
+  ({ FAQ_ROUTES: faqRoutes } = await import("@/modules/faq/route-table.js"));
+  ({ TEAM_ROUTES: teamRoutes } = await import("@/modules/team/route-table.js"));
   const { uuidv7 } = await import("@/shared/uuid.js");
   newId = uuidv7;
   const { getRedis } = await import("@/lib/redis.js");
@@ -141,9 +153,10 @@ beforeAll(async () => {
 }, 180_000);
 
 afterEach(async () => {
-  await pool.query(`UPDATE organizations SET partner_id = NULL`);
+  await pool.query(`UPDATE organizations SET partner_id = NULL, status = 'active'`);
   await pool.query(`DELETE FROM audit_events`);
   await clearTeam(pool);
+  await pool.query(`DELETE FROM access_profiles WHERE organization_id IS NOT NULL`);
   await pool.query(`DELETE FROM partner_credentials`);
   await pool.query(`DELETE FROM partner_origins`);
   await pool.query(`DELETE FROM partner_changes`);
@@ -190,8 +203,39 @@ async function seedLogin(
   organizationId: string,
   role: string,
   status: MemberStatus = "active",
-): Promise<void> {
-  await seedMember(pool, { organizationId, role, status, clerkUserId: LOGIN_CLERK_USER });
+): Promise<string> {
+  const member = await seedMember(pool, {
+    organizationId,
+    role,
+    status,
+    clerkUserId: LOGIN_CLERK_USER,
+  });
+  return member.membershipId;
+}
+
+/** The test login's membership with a profile of the organization's own: the role and these modules. */
+async function seedLoginWithProfile(
+  organizationId: string,
+  role: string,
+  modules: string[],
+): Promise<string> {
+  const membershipId = await seedLogin(organizationId, role);
+  const profileId = newId();
+  await pool.query(
+    `INSERT INTO access_profiles (id, organization_id, name, role, modules)
+     VALUES ($1, $2, 'Test Profile', $3::user_role, $4::jsonb)`,
+    [
+      profileId,
+      organizationId,
+      role,
+      JSON.stringify(modules.map((module) => ({ module, hidden: [] }))),
+    ],
+  );
+  await pool.query(`UPDATE memberships SET profile_id = $1 WHERE id = $2`, [
+    profileId,
+    membershipId,
+  ]);
+  return membershipId;
 }
 
 interface PartnerSetup {
@@ -246,6 +290,64 @@ async function personToken(
 const login = (organizationId: string) => ({ "x-test-clerk-organization": organizationId });
 const bearer = (value: string) => ({ authorization: `Bearer ${value}` });
 
+interface ModuleRoute {
+  method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+  path: string;
+  write: boolean;
+}
+
+/** The routes of the module `team`: all of its table but `me`, which is of no module. */
+const teamModuleRoutes = () => teamRoutes.filter((route) => !route.skipModule);
+
+/**
+ * One request to a route of a module: made-up ids in the path, and on a write
+ * `{}` as the body and no Idempotency-Key, since a refusal of the guard comes
+ * before both are looked at.
+ */
+function callRoute(
+  organizationId: string,
+  module: "faq" | "team",
+  route: ModuleRoute,
+  headers: Record<string, string> = login(organizationId),
+): Promise<LightMyRequestResponse> {
+  const path = route.path.replace(/:[a-z_]+/g, () => newId());
+  return app.inject({
+    method: route.method,
+    url: `/api/v1/organizations/${organizationId}/${module}${path}`,
+    headers,
+    ...(route.write ? { payload: {} } : {}),
+  });
+}
+
+function getOf(
+  organizationId: string,
+  path: string,
+  headers: Record<string, string> = login(organizationId),
+): Promise<LightMyRequestResponse> {
+  return app.inject({
+    method: "GET",
+    url: `/api/v1/organizations/${organizationId}${path}`,
+    headers,
+  });
+}
+
+/** The 403 of the guard with exactly these details (undefined: none). */
+function expectRefused(
+  res: LightMyRequestResponse,
+  details: Record<string, unknown> | undefined,
+  label = "",
+): void {
+  expect(res.statusCode, `${label} ${res.body}`).toBe(403);
+  expect(errorOf(res).code, label).toBe("FORBIDDEN");
+  expect(errorOf(res).details, label).toEqual(details);
+}
+
+async function modulesOfMe(organizationId: string): Promise<string[]> {
+  const res = await getOf(organizationId, "/team/me");
+  expect(res.statusCode, res.body).toBe(200);
+  return (res.json() as { access: { modules: string[] } }).access.modules;
+}
+
 function check(organizationId: string, headers: Record<string, string> = {}) {
   return app.inject({ method: "GET", url: roleCheckUrl(organizationId), headers });
 }
@@ -295,6 +397,106 @@ describe("a Bevox login", () => {
       expect(errorOf(res).code).toBe("FORBIDDEN");
     });
   }
+});
+
+// ----- A Bevox login: the module, on every route of a module -----
+
+describe("a Bevox login on the routes of the modules", () => {
+  it("an admin without either module is refused on the 52 routes, each naming its module", async () => {
+    await seedLoginWithProfile(orgA, "admin", ["diagnostic"]);
+
+    expect(faqRoutes).toHaveLength(37);
+    for (const route of faqRoutes) {
+      const res = await callRoute(orgA, "faq", route);
+      expectRefused(res, { module: "faq" }, `${route.method} ${route.path}`);
+    }
+
+    expect(teamModuleRoutes()).toHaveLength(15);
+    for (const route of teamModuleRoutes()) {
+      const res = await callRoute(orgA, "team", route);
+      expectRefused(res, { module: "team" }, `${route.method} ${route.path}`);
+    }
+
+    // Its own membership is of no module: it reads it, and sees what it has.
+    expect(await modulesOfMe(orgA)).toEqual(["diagnostic"]);
+  });
+
+  it("the owner is refused on none of the 52", async () => {
+    await seedLogin(orgA, "owner");
+    const all = [
+      ...faqRoutes.map((route) => ["faq", route] as const),
+      ...teamModuleRoutes().map((route) => ["team", route] as const),
+    ];
+    expect(all).toHaveLength(52);
+    for (const [module, route] of all) {
+      const res = await callRoute(orgA, module, route);
+      // Past the guard: an answer, or a refusal of the made-up request.
+      expect([200, 400, 404], `${route.method} ${route.path}: ${res.body}`).toContain(
+        res.statusCode,
+      );
+    }
+  });
+
+  it("a profile with team only: the FAQ is refused and the team answers", async () => {
+    await seedLoginWithProfile(orgA, "admin", ["team"]);
+    expectRefused(await getOf(orgA, "/faq/items"), { module: "faq" });
+    const members = await getOf(orgA, "/team/members");
+    expect(members.statusCode, members.body).toBe(200);
+    expect(await modulesOfMe(orgA)).toEqual(["team"]);
+  });
+
+  it("an adjustment that takes the module out counts, and giving it back counts on the next request", async () => {
+    const membershipId = await seedLogin(orgA, "admin");
+    expect((await getOf(orgA, "/team/members")).statusCode).toBe(200);
+
+    await setMemberAdjustments(pool, membershipId, { remove_modules: ["team"] });
+    expectRefused(await getOf(orgA, "/team/members"), { module: "team" });
+    expect(await modulesOfMe(orgA)).toEqual(["diagnostic", "faq"]);
+    expect((await getOf(orgA, "/faq/items")).statusCode).toBe(200);
+
+    await setMemberAdjustments(pool, membershipId, {});
+    expect((await getOf(orgA, "/team/members")).statusCode).toBe(200);
+  });
+
+  it("the role is refused first, as before: an operator on the team, a professional on the FAQ", async () => {
+    await seedLogin(orgA, "operator");
+    expectRefused(await getOf(orgA, "/team/members"), { required_role: "admin" });
+    await setMemberRole(pool, { organizationId: orgA }, "professional_viewer");
+    expectRefused(await getOf(orgA, "/faq/items"), { required_role: "operator" });
+  });
+
+  it("without a membership, or with a disabled one, the refusal says nothing of the route", async () => {
+    expectRefused(await getOf(orgA, "/faq/items"), undefined);
+    expectRefused(await getOf(orgA, "/team/members"), undefined);
+    const membershipId = await seedLoginWithProfile(orgA, "admin", []);
+    await setMemberStatus(pool, membershipId, "disabled");
+    expectRefused(await getOf(orgA, "/faq/items"), undefined);
+    expectRefused(await getOf(orgA, "/team/members"), undefined);
+  });
+
+  it("a disabled organization is refused as such, before the module", async () => {
+    await seedLoginWithProfile(orgA, "admin", []);
+    await pool.query(`UPDATE organizations SET status = 'disabled' WHERE id = $1`, [orgA]);
+    const res = await getOf(orgA, "/faq/items");
+    expect(res.statusCode, res.body).toBe(403);
+    expect(errorOf(res).code).toBe("ORGANIZATION_DISABLED");
+  });
+
+  it("a stored access that cannot be read is a server error on a module's route, and nowhere else", async () => {
+    const membershipId = await seedLogin(orgA, "admin");
+    await setMemberAdjustments(pool, membershipId, { unknown_key: true });
+
+    for (const path of ["/faq/items", "/team/members"]) {
+      const res = await getOf(orgA, path);
+      expect(res.statusCode, `${path}: ${res.body}`).toBe(500);
+      expect(errorOf(res).code).toBe("INTERNAL");
+    }
+    // The routes that do not look at the access answer as before.
+    for (const path of ["", "/settings", "/calendars", "/customers"]) {
+      const res = await getOf(orgA, path);
+      expect(res.statusCode, `${path}: ${res.body}`).toBe(200);
+    }
+  });
 });
 
 // ----- A partner's person: its membership, crossed with the token -----
