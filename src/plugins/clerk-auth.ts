@@ -14,7 +14,10 @@
  *   - Algoritmo: APENAS RS256 (proteção contra `alg:none`/HS256 confusion).
  *   - `iss` checked against CLERK_ISSUER when it is set; `azp` required and
  *     checked against CLERK_AUTHORIZED_PARTIES when it is set. Neither set:
- *     neither is checked.
+ *     neither is checked. With CLERK_ACCEPT_TOKENS_WITHOUT_AZP (off by
+ *     default; it needs the issuer, the key set and the parties), a token
+ *     with no `azp` at all is accepted when it has `exp` and `sid`; an `azp`
+ *     that is in the token is always held to the parties.
  *   - Claims → `request.auth = { clerk_user_id, organization_id?, role }`.
  *     `organization_id` is an optional custom claim: Clerk's default session
  *     token has none.
@@ -270,8 +273,18 @@ export async function verifyClerkJwt(token: string): Promise<ClerkAuth> {
 
   // The authorized party: when the parties are configured, the token must
   // name one of them. The value is never echoed back.
+  //
+  // One exception, only with CLERK_ACCEPT_TOKENS_WITHOUT_AZP (off by default;
+  // the configuration does not load with it on and no issuer or no parties):
+  // a token with no `azp` key at all, as a native app's, is let through when
+  // it is a session token, with `exp` and `sid`. An `azp` that is in the
+  // token, whatever its value or type, is held to the list as before.
   const parties = cfg.CLERK_AUTHORIZED_PARTIES;
-  if (parties) {
+  if (parties && cfg.CLERK_ACCEPT_TOKENS_WITHOUT_AZP && !("azp" in payload)) {
+    if (typeof payload.exp !== "number" || !claimAsString(payload, "sid")) {
+      throw errors.unauthenticated("Clerk JWT verification failed: not a session token");
+    }
+  } else if (parties) {
     const azp = claimAsString(payload, "azp");
     if (!azp || !parties.includes(azp)) {
       throw errors.unauthenticated("Clerk JWT verification failed: unexpected authorized party");

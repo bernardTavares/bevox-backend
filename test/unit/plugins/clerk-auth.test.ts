@@ -920,3 +920,257 @@ describe("requireLogin() — the login's own routes, without an organization", (
     await app.close();
   });
 });
+
+/**
+ * CLERK_ACCEPT_TOKENS_WITHOUT_AZP at the three login guards, which share one
+ * verifier: `requireLogin()`, `requireClerkAuth()` and the login path of
+ * `requireOrganizationActor()`. With the setting on, a session token without
+ * an authorized party goes on to the person and to the membership like any
+ * other token; a token that carries one is still held to the list; a partner
+ * key, a staff token and an embed access token are still no login. With the
+ * setting off, the token without one is refused as before.
+ */
+describe("a login token without an authorized party, at each login guard", () => {
+  const ISSUER = "https://issuer.example.test";
+  const PARTY = "https://app.example.test";
+  const LOGIN = "user_test_native_app_login";
+  const SESSION = "sess_test_native_app_session";
+  const ORG = "00000000-0000-7000-8000-000000000123";
+  const PERSON: LoginPersonRow = {
+    id: "00000000-0000-7000-8000-0000000000a1",
+    name: "Example Person",
+    email: "person@example.com",
+    language: null,
+  };
+
+  const GUARDS = [
+    ["requireLogin()", "/api/v1/me"],
+    ["requireClerkAuth()", `/api/v1/organizations/${ORG}/by-login`],
+    ["requireOrganizationActor()", `/api/v1/organizations/${ORG}/by-actor`],
+  ] as const;
+
+  function configure(accept: "on" | "off"): void {
+    vi.stubEnv("TEST_AUTH_BYPASS_ENABLED", "");
+    vi.stubEnv("CLERK_ISSUER", ISSUER);
+    vi.stubEnv("CLERK_AUTHORIZED_PARTIES", PARTY);
+    vi.stubEnv("CLERK_ACCEPT_TOKENS_WITHOUT_AZP", accept === "on" ? "true" : "");
+    __resetEnvCacheForTests();
+  }
+
+  /** A session token; without `azp` unless `claims` brings one. `omit` leaves keys out. */
+  async function sessionToken(
+    claims: Record<string, unknown> = {},
+    omit: string[] = [],
+    privateKey = trusted.privateKey,
+  ): Promise<string> {
+    const { SignJWT, importPKCS8 } = await import("jose");
+    const now = Math.floor(Date.now() / 1000);
+    const all: Record<string, unknown> = {
+      sub: LOGIN,
+      sid: SESSION,
+      iss: ISSUER,
+      iat: now,
+      exp: now + 60,
+      ...claims,
+    };
+    for (const key of omit) delete all[key];
+    return new SignJWT(all)
+      .setProtectedHeader({ alg: "RS256", typ: "JWT" })
+      .sign(await importPKCS8(privateKey, "RS256"));
+  }
+
+  async function hs256(payload: Record<string, unknown>): Promise<string> {
+    const { SignJWT } = await import("jose");
+    const now = Math.floor(Date.now() / 1000);
+    return new SignJWT({ iat: now, exp: now + 60, ...payload })
+      .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+      .sign(randomBytes(32));
+  }
+
+  /** The three guards, each on a route of its own. No database: every read is a mock. */
+  async function guardsApp(): Promise<FastifyInstance> {
+    const { default: organizationActor } = await import("@/plugins/organization-actor.js");
+    const app = await buildApp();
+    await app.register(organizationActor, {
+      partnerAuth: { lookup: async () => null, touch: async () => undefined },
+      readOrganizationOwner: async () => null,
+      readPartnerPersonAccess: async () => null,
+    });
+    app.get("/api/v1/me", { preHandler: [app.requireLogin()] }, async (req) => ({
+      auth: req.auth,
+      person: req.loginPerson ?? null,
+      user: req.user ?? null,
+    }));
+    app.get(
+      "/api/v1/organizations/:organization_id/by-login",
+      { preHandler: [app.requireClerkAuth()] },
+      async (req) => ({ auth: req.auth, user: req.user ?? null }),
+    );
+    app.get(
+      "/api/v1/organizations/:organization_id/by-actor",
+      { preHandler: [app.requireOrganizationActor()] },
+      async (req) => ({ auth: req.auth, user: req.user ?? null, actor: req.orgActor ?? null }),
+    );
+    return app;
+  }
+
+  function ask(app: FastifyInstance, url: string, bearer: string) {
+    return app.inject({ method: "GET", url, headers: { authorization: `Bearer ${bearer}` } });
+  }
+
+  /** A 401 that says nothing of the token, after which nothing was read. */
+  function expectRefusedBeforeAnyRead(
+    res: Awaited<ReturnType<typeof ask>>,
+    name: string,
+    bearer: string,
+  ): void {
+    expect(res.statusCode, name).toBe(401);
+    expect(res.json().error.code, name).toBe("UNAUTHENTICATED");
+    for (const value of [bearer, LOGIN, SESSION, "example.test"]) {
+      expect(res.body, name).not.toContain(value);
+    }
+    expect(ensurePersonMock, name).not.toHaveBeenCalled();
+    expect(findMembershipMock, name).not.toHaveBeenCalled();
+  }
+
+  beforeEach(() => {
+    findMembershipMock.mockReset();
+    findMembershipMock.mockImplementation(async (organizationId) =>
+      activeMembership(organizationId),
+    );
+    ensurePersonMock.mockReset();
+    ensurePersonMock.mockResolvedValue({ ok: true, outcome: "existing", person: PERSON });
+    rateLimitMock.mockReset();
+    rateLimitMock.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    __resetEnvCacheForTests();
+  });
+
+  describe.each(GUARDS)("%s", (guard, url) => {
+    const ownRoute = guard === "requireLogin()";
+
+    it("the setting on: a session token without azp goes on exactly as one with a listed azp", async () => {
+      configure("on");
+      const app = await guardsApp();
+      const withAzp = await ask(app, url, await sessionToken({ azp: PARTY }));
+      expect(withAzp.statusCode, withAzp.body).toBe(200);
+      const without = await ask(app, url, await sessionToken());
+      expect(without.statusCode, without.body).toBe(200);
+      expect(without.json()).toEqual(withAzp.json());
+      expect(without.json().auth).toEqual({ clerk_user_id: LOGIN, role: "member" });
+      if (ownRoute) {
+        // The person of the login, and no membership.
+        expect(without.json().person).toEqual(PERSON);
+        expect(ensurePersonMock).toHaveBeenCalledTimes(2);
+        expect(ensurePersonMock).toHaveBeenLastCalledWith(LOGIN);
+        expect(findMembershipMock).not.toHaveBeenCalled();
+      } else {
+        // The membership in the organization of the path.
+        expect(without.json().user).toMatchObject({ organization_id: ORG });
+        expect(findMembershipMock).toHaveBeenCalledTimes(2);
+        expect(findMembershipMock).toHaveBeenLastCalledWith(ORG, LOGIN);
+      }
+      await app.close();
+    });
+
+    it("the setting on: what comes after the token still decides", async () => {
+      configure("on");
+      ensurePersonMock.mockResolvedValue({ ok: false, refusal: "email_not_verified" });
+      findMembershipMock.mockResolvedValue(null);
+      const app = await guardsApp();
+      const res = await ask(app, url, await sessionToken());
+      expect(res.statusCode, res.body).toBe(403);
+      expect(res.json().error.code).toBe("FORBIDDEN");
+      await app.close();
+    });
+
+    it("the setting off: a session token without azp is refused, and nothing else runs", async () => {
+      configure("off");
+      const app = await guardsApp();
+      const token = await sessionToken();
+      expectRefusedBeforeAnyRead(await ask(app, url, token), "no azp", token);
+      // The token with a listed azp passes, as before.
+      const listed = await ask(app, url, await sessionToken({ azp: PARTY }));
+      expect(listed.statusCode, listed.body).toBe(200);
+      await app.close();
+    });
+
+    it("the setting on: a token that carries azp is still held to the list", async () => {
+      configure("on");
+      const app = await guardsApp();
+      for (const [name, azp] of [
+        ["another origin", "https://elsewhere.example.test"],
+        ["empty", ""],
+        ["null", null],
+        ["a number", 7],
+        ["a list with the listed party", [PARTY]],
+        ["the listed party with a slash", `${PARTY}/`],
+      ] as const) {
+        const token = await sessionToken({ azp });
+        expectRefusedBeforeAnyRead(await ask(app, url, token), name, token);
+      }
+      await app.close();
+    });
+
+    it("the setting on: a token without azp that is no session token, or fails another check, is refused", async () => {
+      configure("on");
+      const app = await guardsApp();
+      const past = Math.floor(Date.now() / 1000) - 600;
+      for (const [name, token] of [
+        ["no sid", await sessionToken({}, ["sid"])],
+        ["no exp", await sessionToken({}, ["exp"])],
+        ["expired", await sessionToken({ iat: past, exp: past + 60 })],
+        ["another issuer", await sessionToken({ iss: "https://other-issuer.example.test" })],
+        ["no issuer", await sessionToken({}, ["iss"])],
+        ["another key", await sessionToken({}, [], untrusted.privateKey)],
+        ["no login id", await sessionToken({}, ["sub"])],
+      ] as const) {
+        expectRefusedBeforeAnyRead(await ask(app, url, token), name, token);
+      }
+      await app.close();
+    });
+
+    it("the setting on: a partner key, a staff token and an embed access token are still no login", async () => {
+      configure("on");
+      const app = await guardsApp();
+      for (const [name, value] of [
+        ["partner key", issuePartnerKey().key],
+        [
+          "staff token",
+          await hs256({
+            sub: "00000000-0000-7000-8000-0000000000c1",
+            sid: SESSION,
+            iss: ISSUER,
+            role: "bevox_admin",
+          }),
+        ],
+        [
+          "embed access token",
+          await hs256({
+            aud: "bevox-embed",
+            sub: "00000000-0000-7000-8000-0000000000b1",
+            sid: SESSION,
+            iss: ISSUER,
+          }),
+        ],
+      ] as const) {
+        expectRefusedBeforeAnyRead(await ask(app, url, value), name, value);
+      }
+      await app.close();
+    });
+  });
+
+  it("the login's own routes: a signed session token without azp that claims the embed audience is no login", async () => {
+    configure("on");
+    const app = await guardsApp();
+    const token = await sessionToken({ aud: "bevox-embed" });
+    expectRefusedBeforeAnyRead(await ask(app, "/api/v1/me", token), "embed audience", token);
+    const listed = await sessionToken({ aud: ["other", "bevox-embed"] });
+    expectRefusedBeforeAnyRead(await ask(app, "/api/v1/me", listed), "embed audience", listed);
+    expect(rateLimitMock).not.toHaveBeenCalled();
+    await app.close();
+  });
+});

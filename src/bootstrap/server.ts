@@ -19,7 +19,7 @@ import sensible from "@fastify/sensible";
 import * as Sentry from "@sentry/node";
 import fastify, { type FastifyInstance } from "fastify";
 
-import { env } from "@/config/env.js";
+import { env, startupWarnings } from "@/config/env.js";
 import { httpRequestDuration, httpRequestsTotal } from "@/shared/metrics.js";
 import { runWithContext, type RequestContext } from "@/shared/request-context.js";
 import { buildRedactionConfig } from "@/shared/redactors.js";
@@ -121,6 +121,9 @@ export async function buildServer(): Promise<FastifyInstance> {
     bodyLimit: 1_048_576,
     trustProxy: true,
   });
+
+  // A setting that loosens a check is said once, by its name and no value.
+  for (const warning of startupWarnings(cfg)) app.log.warn(warning);
 
   // -------------------------------------------------------------------------
   // Plugins de segurança e ergonomia
