@@ -51,6 +51,16 @@ priority: 1
 - Passos da varredura, nesta ordem: apagar o texto das buscas vencidas; fechar com `timeout` os pedidos de IA além do prazo; reenviar a sincronização pendente; começar uma triagem para cada organização que tem busca esperando e nenhuma em andamento. O resultado traz `resent`, `failed`, `erased`, `ai_timed_out` e `triage_started`.
 - Nenhuma linha de log desses handlers leva pergunta, resposta, palavra-gatilho, categoria, texto de busca, sugestão ou explicação do modelo, nem pergunta de teste, resposta da IA numa rodada ou frase do juiz, nem explicação ou correção de um achado, mensagem ou resposta da conversa com o auditor. Só ids, tipo, estado, desfecho, contagens, tokens e código.
 
+## Varredura de contas apagadas
+
+- Fila `bevox.accounts.sweep`: agenda de id fixo `accounts-sweep`, a cada 60 s, handler `handleAccountSweep` → `runAccountSweep(new Date())` (`src/modules/team/account-sweep.ts`; `CLAUDE.md` §16, "Apagar a conta"). Os jobs não levam nada.
+- Passos, nesta ordem: (1) um lote de até `ACCOUNT_PROVIDER_BATCH_SIZE` contas apagadas cujo login ainda não foi apagado no Clerk, numa transação, com `FOR UPDATE SKIP LOCKED` e as tentadas há mais tempo primeiro; cada uma é pedida uma vez (`DELETE /v1/users/{id}`; 2xx e 404 são sucesso, gravado na mesma transação); a que falha vai para o fim da fila (`deferProviderDeletion`); (2) 30 dias depois da confirmação do provedor (`ACCOUNT_PURGE_AFTER_DAYS`, pelo relógio da rodada), em lotes de `ACCOUNT_PURGE_BATCH_SIZE`: a pessoa para a qual **nenhum vínculo aponta** é apagada de vez (`purgeDeletedPeople`), depois as outras perdem o id do login (`releaseDeletedLogins`) e ficam na tabela; (3) as contas que esperam o provedor há mais de uma hora são contadas, com log `warn`.
+- Clerk fora, lento, com 5xx ou pedindo pausa interrompe o lote do passo 1; a recusa de um login só (4xx) não, para um login não segurar os outros. Sem `CLERK_SECRET_KEY`, ou durante a pausa do Clerk, o passo 1 não roda; os outros rodam. Um 429 numa exclusão começa a pausa do processo (`clerkLookupMemory`).
+- **O que a varredura apaga de vez é só** a pessoa com `deleted_at`, com `provider_deleted_at` de 30 dias ou mais, e sem vínculo nenhum em qualquer estado; o `DELETE` repete a regra inteira na linha que apaga. Pessoa não apagada, pessoa cujo login ainda não foi apagado no provedor e pessoa com vínculo nunca saem. Não afrouxar nenhuma das três condições sem teste de integração contra a linha que tem de ficar.
+- Os 30 dias e a hora do aviso são contados a partir do relógio da rodada (`now`); `deleted_at` e `provider_deleted_at` são gravados pelo relógio do banco.
+- Falha do banco falha o job, que roda de novo no minuto seguinte; o erro relançado leva só a classe do original.
+- Nenhuma linha de log leva nome, e-mail, telefone, id de login ou chave: o id da pessoa, o código curto do erro e contagens.
+
 ## Schema versionado
 
 - Payload schema versionado em `src/integration/harness-dispatch.schema.ts`
