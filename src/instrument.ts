@@ -15,6 +15,10 @@
  * - beforeSend → every error of an event is said by its class and codes
  *   (`scrubErrorEvent`, `src/shared/error-log.ts`, which imports nothing of
  *   the app): its message may carry a query's parameters.
+ * - beforeSend / beforeSendTransaction → of the request, an event keeps the
+ *   method, the address without its query and a few named headers
+ *   (`scrubEventRequest`, which imports nothing of the app). `sendDefaultPii`
+ *   does not see to that: the library adds every header, credentials included.
  *
  * Init de processo restante (OpenTelemetry) + helpers (captureException,
  * Sentry.close) vivem em `@/shared/telemetry.ts`.
@@ -23,6 +27,7 @@
 import * as Sentry from "@sentry/node";
 
 import { scrubErrorEvent } from "./shared/error-log.js";
+import { scrubEventRequest } from "./shared/event-request.js";
 
 Sentry.init({
   dsn: process.env.SENTRY_DSN,
@@ -30,6 +35,9 @@ Sentry.init({
   sendDefaultPii: false,
   tracesSampleRate: 0.1,
   // No error's message leaves with an event: only its class and codes. The
-  // database driver's message is the statement with every parameter.
-  beforeSend: (event, hint) => scrubErrorEvent(event, hint.originalException),
+  // database driver's message is the statement with every parameter. Of the
+  // request, only what is named leaves.
+  beforeSend: (event, hint) => scrubEventRequest(scrubErrorEvent(event, hint.originalException)),
+  // A trace's event describes its request too: never with a credential.
+  beforeSendTransaction: (event) => scrubEventRequest(event),
 });
