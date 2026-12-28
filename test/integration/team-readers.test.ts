@@ -629,19 +629,21 @@ describe("the identity provider's webhook", () => {
       [[orgA, orgB]],
     );
     expect(organizations).toEqual([{ status: "active" }, { status: "active" }]);
-    // Each membership that ended has its event, by the system.
+    // Each membership that ended has its event, by the system. The two
+    // are of one transaction and may be of one millisecond, so neither their
+    // time nor their id orders them.
     const { rows: events } = await pool.query(
       `SELECT organization_id, entity_id, actor_type, actor_id, after_json
          FROM audit_events WHERE action = 'team.member_account_deleted'
-        ORDER BY created_at, id`,
+        ORDER BY entity_id`,
     );
+    const ended = [
+      { organization_id: orgA, entity_id: a.membershipId },
+      { organization_id: orgB, entity_id: b.membershipId },
+    ].sort((x, y) => (x.entity_id < y.entity_id ? -1 : 1));
     expect(events).toEqual(
-      [
-        [orgA, a.membershipId],
-        [orgB, b.membershipId],
-      ].map(([organization_id, entity_id]) => ({
-        organization_id,
-        entity_id,
+      ended.map((membership) => ({
+        ...membership,
         actor_type: "system",
         actor_id: null,
         after_json: { status: "disabled", origin: "provider" },
