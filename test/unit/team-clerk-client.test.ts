@@ -7,6 +7,8 @@
  *  - each failure reduced to its short code: timeout, network, 429
  *    (`rate_limited`, with `Retry-After`), 4xx, 5xx, a 2xx that is not what
  *    the documentation says (`invalid_response`);
+ *  - the deletion of a user: `DELETE`, no body; any 2xx is done, and a 404 is
+ *    "already gone", for this call only;
  *  - the key, the URL and the answer's body never in an error;
  *  - the base URL and the key from the variables (`clerkClientFromEnv`, and
  *    `CLERK_API_BASE_URL`'s default);
@@ -179,12 +181,64 @@ describe("getUser", () => {
   });
 });
 
+describe("deleteUser", () => {
+  it("deletes the user at its path, with the id encoded, the bearer key and no body", async () => {
+    fetchSpy.mockResolvedValue(
+      json(200, {
+        object: "user",
+        id: "user_test/1",
+        deleted: true,
+        detail: "clerk-secret-detail",
+      }),
+    );
+    expect(await client().deleteUser("user_test/1")).toBe("deleted");
+    const call = sent();
+    expect(call.url).toBe(`${BASE}/v1/users/user_test%2F1`);
+    expect(call.method).toBe("DELETE");
+    expect(call.headers["authorization"]).toBe(`Bearer ${KEY}`);
+    expect(call.headers["content-type"]).toBeUndefined();
+    expect(call.body).toBeNull();
+    expect(call.redirect).toBe("error");
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
+  it("any 2xx is deleted, whatever the body is: it is not read", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await client().deleteUser("user_test_1")).toBe("deleted");
+    fetchSpy.mockResolvedValueOnce(new Response("not json at all", { status: 200 }));
+    expect(await client().deleteUser("user_test_1")).toBe("deleted");
+  });
+
+  it("a 404 is no failure: the user is already gone", async () => {
+    fetchSpy.mockResolvedValue(
+      json(404, { errors: [{ code: "resource_not_found", message: "clerk-secret-detail" }] }),
+    );
+    expect(await client().deleteUser("user_test_1")).toBe("already_gone");
+  });
+
+  it("only its own 404 means gone: every other 4xx is a failure", async () => {
+    for (const status of [400, 401, 403, 409, 410, 422]) {
+      fetchSpy.mockResolvedValueOnce(json(status, { detail: "clerk-secret-detail" }));
+      expect((await failure(client().deleteUser("user_test_1"))).code, String(status)).toBe(
+        "http_4xx",
+      );
+    }
+  });
+
+  it("a 404 stays a failure for every other call", async () => {
+    fetchSpy.mockResolvedValue(json(404, {}));
+    expect((await failure(client().getUser("user_test_1"))).code).toBe("http_4xx");
+    expect((await failure(client().revokeInvitation("inv_test_1"))).code).toBe("http_4xx");
+  });
+});
+
 describe("failures, each reduced to a short code", () => {
   const calls = {
     createInvitation: () =>
       client().createInvitation({ emailAddress: EMAIL, membershipId: MEMBERSHIP }),
     revokeInvitation: () => client().revokeInvitation("inv_test_1"),
     getUser: () => client().getUser("user_test_1"),
+    deleteUser: () => client().deleteUser("user_test_1"),
   };
 
   for (const [name, call] of Object.entries(calls)) {
@@ -202,8 +256,11 @@ describe("failures, each reduced to a short code", () => {
       expect((await failure(call())).code).toBe("http_5xx");
       fetchSpy.mockResolvedValueOnce(json(422, { detail: "clerk-secret-detail" }));
       expect((await failure(call())).code).toBe("http_4xx");
-      fetchSpy.mockResolvedValueOnce(json(404, {}));
-      expect((await failure(call())).code).toBe("http_4xx");
+      // A 404 too, but for the deletion of a user, where it means "already gone".
+      if (name !== "deleteUser") {
+        fetchSpy.mockResolvedValueOnce(json(404, {}));
+        expect((await failure(call())).code).toBe("http_4xx");
+      }
     });
 
     it(`${name}: a timeout is timeout, anything thrown otherwise is network`, async () => {

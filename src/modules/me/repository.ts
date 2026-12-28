@@ -8,9 +8,16 @@
  *    organization that is not deleted, by organization name, with whether
  *    each has an open invitation (`listLoginMemberships`). A read only;
  *  - `writeLoginLanguage`: the language of the person
- *    (`updatePersonLanguage`).
+ *    (`updatePersonLanguage`);
+ *  - `readDeletionPlan`: what the deletion of the person's account would do
+ *    now (`readAccountDeletionPlan`). A read only, without a lock: the
+ *    deletion makes the plan again under its locks.
  */
 
+import {
+  type AccountDeletionPlan,
+  readAccountDeletionPlan,
+} from "@/modules/team/account-deletion.js";
 import {
   type LoginMembershipRow,
   listLoginMemberships,
@@ -28,4 +35,9 @@ export async function writeLoginLanguage(
   language: string | null,
 ): Promise<LoginPersonRow | null> {
   return updatePersonLanguage(personId, language);
+}
+
+/** What the deletion of the person's account would do, as things are now. */
+export async function readDeletionPlan(personId: string): Promise<AccountDeletionPlan> {
+  return readAccountDeletionPlan(personId);
 }

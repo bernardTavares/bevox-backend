@@ -1,6 +1,8 @@
 /**
- * Integration test — the deletion of a person's account, its core
- * (`deleteAccount`, src/modules/team/account-deletion.ts), against a real
+ * Integration test — the deletion of a person's account: its core
+ * (`deleteAccount`, src/modules/team/account-deletion.ts), the two routes of
+ * a login's own request (`GET` and `POST /api/v1/me/deletion`) and the sweep
+ * that finishes it (src/modules/team/account-sweep.ts), against a real
  * Postgres and Redis, with Clerk replaced by a local `node:http` server:
  *
  *  - what a deletion does, case by case: the only owner with and without
@@ -26,7 +28,23 @@
  *  - a deleted person does not come back: its login is refused on its own
  *    routes (401) and on an organization's (403), even with its membership
  *    enabled again; the same e-mail in a new account is a new person;
- *  - the operator's deletion, with and without a login.
+ *  - the operator's deletion, with and without a login;
+ *  - the routes: the preview, case by case, with nothing written; the proof
+ *    of a recent sign-in, and its window; every refusal in its order with not
+ *    one row changed; the deletion written here before the identity provider
+ *    is asked; the provider failing (500, 429, the connection dropped, the
+ *    answer lost) leaving `pending`, and the sweep finishing it; the repeat,
+ *    with the same key and another; two requests at once; two owners at
+ *    once; the limit of its own;
+ *  - the sweep: the logins still to be deleted, with the locked rows skipped
+ *    and the refused one sent to the back; thirty days after the provider
+ *    confirmed, the person without a membership deleted for good and every
+ *    row that must stay left exactly as it is;
+ *  - staff reading and reopening an organization disabled this way, and
+ *    giving it an owner;
+ *  - a deleted person never counts as an active owner, even with its
+ *    membership enabled again;
+ *  - a change of the language against a person deleted meanwhile.
  *
  * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
  * ephemeral ports and drives the server through `app.inject`. The Bevox
@@ -49,10 +67,14 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
+import type * as MeService from "@/modules/me/service.js";
 import type * as Lifecycle from "@/modules/organizations/lifecycle.js";
 import type * as AccountDeletion from "@/modules/team/account-deletion.js";
+import type * as AccountSweep from "@/modules/team/account-sweep.js";
 import type * as ClerkClientModule from "@/modules/team/clerk-client.js";
+import type * as LookupMemory from "@/modules/team/clerk-lookup-memory.js";
 import type * as Invitations from "@/modules/team/invitations.js";
+import type * as MembersRepository from "@/modules/team/members.repository.js";
 import {
   PLATFORM_PROFILE_IDS,
   PLATFORM_PROFILE_KEY_BY_ROLE,
@@ -98,6 +120,17 @@ interface RecordedRequest {
 }
 
 let revokeMode: "ok" | "fail500" = "ok";
+/**
+ * What the fake Clerk does with `DELETE /v1/users/{id}`: deletes the user
+ * (200; 404 once it is gone), fails (500), asks to wait (429), drops the
+ * connection, or deletes the user and then drops the connection (the answer
+ * that is lost).
+ */
+let deleteMode: "ok" | "fail500" | "rate429" | "drop" | "delete_then_drop" = "ok";
+/** The logins the fake Clerk has deleted. */
+const goneAtClerk = new Set<string>();
+/** Each deletion asked of the fake Clerk, and what the backend had written by then. */
+const deletionsAsked: Array<{ login: string; erasedHere: boolean }> = [];
 const recorded: RecordedRequest[] = [];
 const clerkUsers = new Map<string, Record<string, unknown>>();
 let invitationSeq = 0;
@@ -144,6 +177,38 @@ async function handleClerk(req: IncomingMessage, res: ServerResponse): Promise<v
     else send(res, 404, { errors: [{ code: "resource_not_found" }] });
     return;
   }
+  if (req.method === "DELETE" && user) {
+    const login = decodeURIComponent(user[1]!);
+    // What is in the database at the moment the provider is asked: the
+    // person of this login must already be erased, in a committed row.
+    const { rows } = await pool.query<{ erased: boolean }>(
+      `SELECT (deleted_at IS NOT NULL AND email IS NULL AND name = 'account_deleted') AS erased
+         FROM people WHERE clerk_user_id = $1`,
+      [login],
+    );
+    deletionsAsked.push({ login, erasedHere: rows[0]?.erased === true });
+    const remove = () => {
+      goneAtClerk.add(login);
+      clerkUsers.delete(login);
+    };
+    if (deleteMode === "fail500") {
+      send(res, 500, { errors: [{ code: "internal_clerk_error" }] });
+    } else if (deleteMode === "rate429") {
+      res.writeHead(429, { "content-type": "application/json", "retry-after": "7" });
+      res.end(JSON.stringify({ errors: [{ code: "too_many_requests" }] }));
+    } else if (deleteMode === "drop") {
+      req.socket.destroy();
+    } else if (deleteMode === "delete_then_drop") {
+      remove();
+      req.socket.destroy();
+    } else if (goneAtClerk.has(login)) {
+      send(res, 404, { errors: [{ code: "resource_not_found" }] });
+    } else {
+      remove();
+      send(res, 200, { object: "user", id: login, deleted: true });
+    }
+    return;
+  }
   if (req.method === "POST" && path === "/v1/invitations") {
     invitationSeq += 1;
     send(res, 200, { object: "invitation", id: `inv_test_${invitationSeq}`, status: "pending" });
@@ -159,6 +224,8 @@ async function handleClerk(req: IncomingMessage, res: ServerResponse): Promise<v
 }
 
 const revokes = () => recorded.filter((r) => r.method === "POST" && r.path.endsWith("/revoke"));
+const deletesAsked = (login?: string) =>
+  deletionsAsked.filter((d) => login === undefined || d.login === login);
 const userGets = (login: string) =>
   recorded.filter((r) => r.method === "GET" && r.path === `/v1/users/${login}`);
 
@@ -172,6 +239,12 @@ let deletion: typeof AccountDeletion;
 let lifecycle: typeof Lifecycle;
 let invitations: typeof Invitations;
 let clerkClient: typeof ClerkClientModule;
+let sweep: typeof AccountSweep;
+let meService: typeof MeService;
+let membersRepository: typeof MembersRepository;
+let lookupMemory: LookupMemory.ClerkLookupMemory;
+let resetEnv: () => void;
+let transaction: <T>(fn: (tx: never) => Promise<T>) => Promise<T>;
 let flushRedis: () => Promise<unknown>;
 
 /** Every log line a deletion called here wrote. */
@@ -215,16 +288,26 @@ beforeAll(async () => {
   process.env.CLERK_WEBHOOK_SECRET = WEBHOOK_SECRET;
   process.env.CLERK_SECRET_KEY = CLERK_KEY;
   process.env.CLERK_API_BASE_URL = `http://127.0.0.1:${(clerkServer.address() as AddressInfo).port}`;
+  process.env.STAFF_JWT_SECRET = "test-staff-jwt-secret-please-rotate-in-prod";
+  process.env.STAFF_JWT_ACCESS_TTL = "900";
+  process.env.STAFF_REFRESH_TTL_DAYS = "7";
+  process.env.BCRYPT_COST = "4";
 
   pool = new pg.Pool({ connectionString: dbUrl, max: 4 });
   await migrate(drizzle(pool), { migrationsFolder: "./db/migrations" });
 
   const { buildServer } = await import("@/bootstrap/server.js");
-  const { initDb } = await import("@/db/client.js");
+  const { getDb, initDb } = await import("@/db/client.js");
   await initDb();
   app = await buildServer();
   await app.ready();
+  transaction = (fn) => getDb().transaction((tx) => fn(tx as never));
+  resetEnv = (await import("@/config/env.js")).__resetEnvCacheForTests;
 
+  sweep = await import("@/modules/team/account-sweep.js");
+  meService = await import("@/modules/me/service.js");
+  membersRepository = await import("@/modules/team/members.repository.js");
+  lookupMemory = (await import("@/modules/team/clerk-lookup-memory.js")).clerkLookupMemory;
   deletion = await import("@/modules/team/account-deletion.js");
   lifecycle = await import("@/modules/organizations/lifecycle.js");
   invitations = await import("@/modules/team/invitations.js");
@@ -235,9 +318,13 @@ beforeAll(async () => {
 
 beforeEach(() => {
   revokeMode = "ok";
+  deleteMode = "ok";
+  goneAtClerk.clear();
+  deletionsAsked.length = 0;
   recorded.length = 0;
   clerkUsers.clear();
   lines.length = 0;
+  lookupMemory.clear();
 });
 
 async function clearAll(): Promise<void> {
@@ -1721,5 +1808,1043 @@ describe("the operator's deletion", () => {
       profileKeyOrId: "admin",
     });
     expect(again.personId).not.toBe(invited.personId);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The routes of a login's own request
+// ---------------------------------------------------------------------------
+
+/** A first factor verified two minutes ago, as the test seam tells it. */
+const RECENT = "2,-1";
+
+interface DeletionAsk {
+  /** `x-test-clerk-fva`; null for no proof at all. */
+  fva?: string | null;
+  /** The `Idempotency-Key`; null for none. */
+  key?: string | null;
+  confirm?: readonly string[];
+  /** The whole body, when it is not `{ confirm_organization_ids }`. */
+  body?: unknown;
+}
+
+function askDeletion(login: string, ask: DeletionAsk = {}): Promise<LightMyRequestResponse> {
+  const headers: Record<string, string> = { "x-test-clerk-user": login };
+  if (ask.fva !== null) headers["x-test-clerk-fva"] = ask.fva ?? RECENT;
+  if (ask.key !== null) headers["idempotency-key"] = ask.key ?? `test-${randomUUID()}`;
+  return app.inject({
+    method: "POST",
+    url: "/api/v1/me/deletion",
+    headers,
+    payload: (ask.body ?? { confirm_organization_ids: ask.confirm ?? [] }) as never,
+  });
+}
+
+const previewOf = (login: string) => asLogin(login, "/api/v1/me/deletion");
+
+interface ErrorBody {
+  error: { code: string; details?: Record<string, unknown> };
+}
+const errorOf = (res: LightMyRequestResponse) => (res.json() as ErrorBody).error;
+
+/** The sweep's dependencies, with the configured Clerk and the log lines kept. */
+function sweepDeps(
+  over: Partial<AccountSweep.AccountSweepDeps> = {},
+): AccountSweep.AccountSweepDeps {
+  return {
+    clerk: clerkClient.clerkClientFromEnv(),
+    memory: lookupMemory,
+    log: {
+      info: ((...args: unknown[]) => void lines.push(args)) as never,
+      warn: ((...args: unknown[]) => void lines.push(args)) as never,
+    },
+    ...over,
+  };
+}
+
+/** Nothing of the person, of a login or of a key in the lines the sweep wrote. */
+function expectSweepLinesClean(): void {
+  const text = JSON.stringify(lines);
+  for (const secret of [NAME, EMAIL, PHONE, LOGIN, OTHER_LOGIN, CLERK_KEY, "@example.com"]) {
+    expect(text, secret).not.toContain(secret);
+  }
+}
+
+describe("the routes: the preview", () => {
+  it("each organization with what would happen there, by name, and nothing written", async () => {
+    const partnerId = await seedPartner();
+    const org = {
+      sole: await seedOrganization("Alpha Sole"),
+      shared: await seedOrganization("Bravo Shared"),
+      member: await seedOrganization("Charlie Member"),
+      inviting: await seedOrganization("Delta Inviting"),
+      closed: await seedOrganization("Echo Closed", { status: "disabled" }),
+      suspended: await seedOrganization("Foxtrot Suspended", { status: "suspended" }),
+      partners: await seedOrganization("Golf Partners", { partnerId }),
+    };
+    const person = await seedLeaving();
+    const m = {
+      sole: await seedMembership(person, org.sole, "owner"),
+      shared: await seedMembership(person, org.shared, "owner"),
+      member: await seedMembership(person, org.member, "admin"),
+      closed: await seedMembership(person, org.closed, "owner"),
+      suspended: await seedMembership(person, org.suspended, "owner"),
+      partners: await seedMembership(person, org.partners, "owner"),
+    };
+    await seedOther(org.sole, "admin", { name: "Another Testperson" });
+    await seedOther(org.sole, "operator", { name: "Third Testperson" });
+    await seedOther(org.shared, "owner");
+    await seedOther(org.member, "owner");
+    await seedOther(org.partners, "operator");
+    await invitations.invite(org.inviting, CLI, {
+      name: "Typed By The Inviter",
+      email: EMAIL,
+      profileKeyOrId: "admin",
+    });
+    const before = await everything();
+
+    const res = await previewOf(LOGIN);
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({
+      state: "none",
+      organizations: [
+        {
+          organization: { id: org.sole, name: "Alpha Sole" },
+          membership_id: m.sole,
+          effect: "organization_disabled",
+          other_active_members: 2,
+        },
+        {
+          organization: { id: org.shared, name: "Bravo Shared" },
+          membership_id: m.shared,
+          effect: "membership_ends",
+          other_active_members: 1,
+        },
+        {
+          organization: { id: org.member, name: "Charlie Member" },
+          membership_id: m.member,
+          effect: "membership_ends",
+          other_active_members: 1,
+        },
+        // A suspended organization is disabled too; one already disabled is not listed.
+        {
+          organization: { id: org.suspended, name: "Foxtrot Suspended" },
+          membership_id: m.suspended,
+          effect: "organization_disabled",
+          other_active_members: 0,
+        },
+        // A partner's organization goes on without its only owner.
+        {
+          organization: { id: org.partners, name: "Golf Partners" },
+          membership_id: m.partners,
+          effect: "membership_ends",
+          other_active_members: 1,
+        },
+      ],
+      pending_invitations: 1,
+    });
+    expect(res.body).not.toContain(m.closed);
+    // Never the name of another person, nor anything of the person itself.
+    for (const secret of ["Testperson", NAME, EMAIL, PHONE, "Typed By"]) {
+      expect(res.body, secret).not.toContain(secret);
+    }
+    // A read: no proof was asked, and not one row changed.
+    expect(await everything()).toEqual(before);
+    expect(deletesAsked()).toEqual([]);
+  });
+
+  it("a person in no organization, and no login at all", async () => {
+    await seedLeaving();
+    const res = await previewOf(LOGIN);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ state: "none", organizations: [], pending_invitations: 0 });
+
+    const none = await app.inject({ method: "GET", url: "/api/v1/me/deletion" });
+    expect(none.statusCode).toBe(401);
+  });
+});
+
+describe("the routes: nothing is written by a refusal", () => {
+  /** The person as the only owner of one organization, with another person in it. */
+  async function soleOwner(): Promise<{ org: string; person: string; membership: string }> {
+    const org = await seedOrganization("Example Clinic");
+    const person = await seedLeaving();
+    const membership = await seedMembership(person, org, "owner", { businessFunction: FUNCTION });
+    await seedOther(org, "admin", { login: OTHER_LOGIN, email: OTHER_EMAIL });
+    return { org, person, membership };
+  }
+
+  it("without a proof of a recent sign-in: 403 with the reason and the window", async () => {
+    const { org } = await soleOwner();
+    const before = await everything();
+
+    for (const fva of [null, "11,-1", "-1,-1", "600,600", "soon"]) {
+      const res = await askDeletion(LOGIN, { fva, confirm: [org] });
+      expect(res.statusCode, `${String(fva)}: ${res.body}`).toBe(403);
+      expect(errorOf(res)).toMatchObject({
+        code: "FORBIDDEN",
+        details: { reason: "reverification_required", max_age_minutes: 10 },
+      });
+      // The limit of the deletion is three a minute.
+      await flushRedis();
+    }
+
+    expect(await everything()).toEqual(before);
+    expect(deletesAsked()).toEqual([]);
+  });
+
+  it("the proof comes before the key and the body; then the key; then the body", async () => {
+    const { org } = await soleOwner();
+    const before = await everything();
+
+    // Everything wrong at once: the proof is what is answered.
+    const proof = await askDeletion(LOGIN, { fva: null, key: null, body: { nope: true } });
+    expect(proof.statusCode).toBe(403);
+    const key = await askDeletion(LOGIN, { key: null, body: { nope: true } });
+    expect(key.statusCode).toBe(400);
+    expect(errorOf(key).details).toMatchObject({ header: "Idempotency-Key" });
+    const body = await askDeletion(LOGIN, { body: { confirm_organization_ids: [org], x: 1 } });
+    expect(body.statusCode).toBe(400);
+    expect(errorOf(body).code).toBe("INVALID_INPUT");
+    await flushRedis();
+    for (const bad of [
+      {},
+      { confirm_organization_ids: ["not-an-id"] },
+      { confirm_organization_ids: org },
+    ]) {
+      const res = await askDeletion(LOGIN, { body: bad });
+      expect(res.statusCode, JSON.stringify(bad)).toBe(400);
+    }
+
+    expect(await everything()).toEqual(before);
+    expect(deletesAsked()).toEqual([]);
+  });
+
+  it("the identity provider not configured: 502, and nothing begins", async () => {
+    const { org } = await soleOwner();
+    const before = await everything();
+    delete process.env.CLERK_SECRET_KEY;
+    resetEnv();
+    try {
+      const res = await askDeletion(LOGIN, { confirm: [org] });
+      expect(res.statusCode, res.body).toBe(502);
+      expect(errorOf(res).code).toBe("UPSTREAM_UNAVAILABLE");
+      expect(res.headers["retry-after"]).toBeUndefined();
+      // The body is still looked at first.
+      const body = await askDeletion(LOGIN, { body: {} });
+      expect(body.statusCode).toBe(400);
+    } finally {
+      process.env.CLERK_SECRET_KEY = CLERK_KEY;
+      resetEnv();
+    }
+    expect(await everything()).toEqual(before);
+    expect(deletesAsked()).toEqual([]);
+  });
+
+  it("the identity provider asking to wait: 502 with the wait, and nothing begins", async () => {
+    const { org } = await soleOwner();
+    const before = await everything();
+    lookupMemory.pause(30);
+
+    const res = await askDeletion(LOGIN, { confirm: [org] });
+
+    expect(res.statusCode, res.body).toBe(502);
+    expect(errorOf(res)).toMatchObject({
+      code: "UPSTREAM_UNAVAILABLE",
+      details: { retry_after_seconds: 30 },
+    });
+    expect(res.headers["retry-after"]).toBe("30");
+    expect(await everything()).toEqual(before);
+    expect(deletesAsked()).toEqual([]);
+
+    // Once the wait is over the same request goes through.
+    lookupMemory.clear();
+    expect((await askDeletion(LOGIN, { confirm: [org] })).statusCode).toBe(200);
+  });
+
+  it("what was confirmed is not the plan, one too few and one too many: 409, and the provider is not asked", async () => {
+    const { org, person } = await soleOwner();
+    const other = await seedOrganization("Example Other");
+    await seedMembership(person, other, "admin");
+    await seedOther(other, "owner");
+    const before = await everything();
+
+    for (const confirm of [[], [org, other], [other]]) {
+      const res = await askDeletion(LOGIN, { confirm });
+      expect(res.statusCode, `${JSON.stringify(confirm)}: ${res.body}`).toBe(409);
+      expect(errorOf(res)).toMatchObject({
+        code: "CONFLICT",
+        details: { reason: "deletion_plan_changed" },
+      });
+    }
+
+    expect(await everything()).toEqual(before);
+    expect(deletesAsked()).toEqual([]);
+  });
+
+  it("the limit is the deletion's own: three a minute by login, apart from the other routes", async () => {
+    await soleOwner();
+    await seedPerson({ login: "user_test_third", email: "third.person@example.com" });
+    for (let i = 0; i < 3; i++) {
+      expect((await askDeletion(LOGIN, { fva: null })).statusCode).toBe(403);
+    }
+    const fourth = await askDeletion(LOGIN, { fva: null });
+    expect(fourth.statusCode).toBe(429);
+    expect(fourth.headers["retry-after"]).toBeDefined();
+    // The other routes of the same login are counted apart, and so is another login.
+    expect((await asLogin(LOGIN, "/api/v1/me")).statusCode).toBe(200);
+    expect((await previewOf(LOGIN)).statusCode).toBe(200);
+    expect((await askDeletion("user_test_third", { fva: null })).statusCode).toBe(403);
+  });
+});
+
+describe("the routes: the deletion", () => {
+  it("deletes here first, then the login at the identity provider: 200, and what each person gets after", async () => {
+    const org = await seedOrganization("Example Clinic");
+    const kept = await seedOrganization("Example Kept");
+    const person = await seedLeaving();
+    const membership = await seedMembership(person, org, "owner", { businessFunction: FUNCTION });
+    const keptMembership = await seedMembership(person, kept, "admin");
+    await seedOther(kept, "owner");
+    const admin = await seedOther(org, "admin", { login: OTHER_LOGIN, email: OTHER_EMAIL });
+    const invited = await invitations.invite(await seedOrganization("Example Inviting"), CLI, {
+      name: "Typed By The Inviter",
+      email: EMAIL,
+      profileKeyOrId: "admin",
+    });
+
+    const res = await askDeletion(LOGIN, { confirm: [org], fva: "10,-1" });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ state: "deleted" });
+    // The provider was asked once, for this login, after the commit here.
+    expect(deletesAsked()).toEqual([{ login: LOGIN, erasedHere: true }]);
+
+    const erased = await personOf(person);
+    expect(erased).toMatchObject({
+      name: DELETED_NAME,
+      email: null,
+      phone: null,
+      language: null,
+      // The login's id stays as a lock, the provider's confirmation is recorded.
+      clerk_user_id: LOGIN,
+      deletion_origin: "self",
+    });
+    expect(erased.deleted_at).toBeInstanceOf(Date);
+    expect(erased.provider_deleted_at).toBeInstanceOf(Date);
+    expect(await membershipOf(membership)).toMatchObject({
+      status: "disabled",
+      business_function: null,
+      status_changed_by_type: "user",
+      status_changed_by_id: membership,
+    });
+    expect((await membershipOf(keptMembership))?.status).toBe("disabled");
+    expect(await membershipOf(invited.membershipId)).toBeNull();
+    expect(revokes()).toHaveLength(1);
+    expect(await organizationOf(org)).toEqual({
+      status: "disabled",
+      status_changed_by: "user",
+      status_reason: "owner_account_deleted",
+    });
+    expect((await organizationOf(kept)).status).toBe("active");
+
+    // The events: by the person's own membership in each organization, ids only
+    // (the invitation's own event, by whoever invited, is not the deletion's).
+    const actions = (await auditOf())
+      .filter((e) => e.action !== "team.member_invited")
+      .map((e) => [e.action, e.actor_type, e.actor_id]);
+    expect(actions).toEqual(
+      expect.arrayContaining([
+        ["team.member_account_deleted", "user", membership],
+        ["team.member_account_deleted", "user", keptMembership],
+        ["organization.disabled", "user", membership],
+        ["team.invitation_cancelled", "user", invited.membershipId],
+      ]),
+    );
+    expect(actions).toHaveLength(4);
+    await expectNothingOfThePerson();
+
+    // After: the old token reaches nothing but where its deletion stands.
+    expect((await asLogin(LOGIN, "/api/v1/me")).statusCode).toBe(401);
+    expect((await asLogin(LOGIN, `/api/v1/organizations/${kept}/team/me`)).statusCode).toBe(403);
+    const stands = await previewOf(LOGIN);
+    expect(stands.statusCode, stands.body).toBe(200);
+    expect(stands.json()).toEqual({ state: "deleted", organizations: [], pending_invitations: 0 });
+    // The others of the disabled organization are shut out; nothing of theirs changed.
+    const shut = await asLogin(OTHER_LOGIN, `/api/v1/organizations/${org}`);
+    expect(errorOf(shut).code).toBe("ORGANIZATION_DISABLED");
+    expect((await membershipOf(admin.membershipId))?.status).toBe("active");
+    expect((await personOf(admin.personId)).email).toBe(OTHER_EMAIL);
+  });
+
+  it.each(["fail500", "rate429", "drop"] as const)(
+    "the provider failing after the commit (%s): 202 pending, the deletion stands, and the sweep finishes it",
+    async (mode) => {
+      const org = await seedOrganization("Example Clinic");
+      const person = await seedLeaving();
+      await seedMembership(person, org, "owner");
+      deleteMode = mode;
+
+      const res = await askDeletion(LOGIN, { confirm: [org] });
+
+      expect(res.statusCode, res.body).toBe(202);
+      expect(res.json()).toEqual({ state: "pending" });
+      expect(deletesAsked()).toEqual([{ login: LOGIN, erasedHere: true }]);
+      const pending = await personOf(person);
+      expect(pending).toMatchObject({ name: DELETED_NAME, email: null, clerk_user_id: LOGIN });
+      expect(pending.provider_deleted_at).toBeNull();
+      expect((await organizationOf(org)).status).toBe("disabled");
+      expect((await previewOf(LOGIN)).json()).toMatchObject({ state: "pending" });
+      expect((await asLogin(LOGIN, "/api/v1/me")).statusCode).toBe(401);
+
+      // A "too many requests" also holds the next deletion back, before it writes.
+      if (mode === "rate429") {
+        const other = await seedPerson({ login: OTHER_LOGIN, email: OTHER_EMAIL });
+        const held = await askDeletion(OTHER_LOGIN);
+        expect(held.statusCode, held.body).toBe(502);
+        expect(Number(held.headers["retry-after"])).toBeGreaterThan(0);
+        expect((await personOf(other)).deleted_at).toBeNull();
+        // And the sweep asks nobody while the wait lasts.
+        const waiting = await sweep.runAccountSweep(new Date(), sweepDeps());
+        expect(waiting).toMatchObject({ provider_confirmed: 0, provider_failed: 0 });
+        expect(deletesAsked()).toHaveLength(1);
+        lookupMemory.clear();
+      }
+
+      // The provider is back: the sweep closes it, and writes nothing else.
+      deleteMode = "ok";
+      const audit = await auditOf();
+      const swept = await sweep.runAccountSweep(new Date(), sweepDeps());
+
+      expect(swept).toMatchObject({ provider_confirmed: 1, provider_failed: 0, people_purged: 0 });
+      expect((await personOf(person)).provider_deleted_at).toBeInstanceOf(Date);
+      expect((await personOf(person)).clerk_user_id).toBe(LOGIN);
+      expect((await previewOf(LOGIN)).json()).toMatchObject({ state: "deleted" });
+      expect(await auditOf()).toEqual(audit);
+      expect(deletesAsked(LOGIN)).toHaveLength(2);
+      // Nothing left to do on the next run.
+      const idle = await sweep.runAccountSweep(new Date(), sweepDeps());
+      expect(idle).toMatchObject({ provider_confirmed: 0, provider_failed: 0 });
+      expect(deletesAsked(LOGIN)).toHaveLength(2);
+      expectSweepLinesClean();
+    },
+  );
+
+  it("the provider deleted the login and its answer was lost: pending, and the sweep finds it gone", async () => {
+    const person = await seedLeaving();
+    deleteMode = "delete_then_drop";
+
+    const res = await askDeletion(LOGIN);
+
+    expect(res.statusCode, res.body).toBe(202);
+    expect(goneAtClerk.has(LOGIN)).toBe(true);
+    expect((await personOf(person)).provider_deleted_at).toBeNull();
+
+    deleteMode = "ok";
+    const swept = await sweep.runAccountSweep(new Date(), sweepDeps());
+    expect(swept.provider_confirmed).toBe(1);
+    expect((await personOf(person)).provider_deleted_at).toBeInstanceOf(Date);
+  });
+
+  it("a login the provider no longer has: deleted at once", async () => {
+    const person = await seedLeaving();
+    goneAtClerk.add(LOGIN);
+
+    const res = await askDeletion(LOGIN);
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ state: "deleted" });
+    expect((await personOf(person)).provider_deleted_at).toBeInstanceOf(Date);
+  });
+
+  it("the process dying between the commit and the provider: the sweep asks, once", async () => {
+    const org = await seedOrganization("Example Clinic");
+    const person = await seedLeaving();
+    await seedMembership(person, org, "owner");
+    // The deletion committed, and nothing after it ran.
+    await self(person, [org]);
+    expect(deletesAsked()).toEqual([]);
+
+    const swept = await sweep.runAccountSweep(new Date(), sweepDeps());
+
+    expect(swept).toMatchObject({ provider_confirmed: 1, provider_failed: 0 });
+    expect(deletesAsked()).toEqual([{ login: LOGIN, erasedHere: true }]);
+    expect((await personOf(person)).provider_deleted_at).toBeInstanceOf(Date);
+  });
+
+  it("asked again with the same key: the first answer, and nothing is asked or written again", async () => {
+    const org = await seedOrganization("Example Clinic");
+    const person = await seedLeaving();
+    await seedMembership(person, org, "owner");
+    deleteMode = "fail500";
+    const first = await askDeletion(LOGIN, { confirm: [org], key: "same-key" });
+    expect(first.statusCode).toBe(202);
+    const after = await everything();
+
+    deleteMode = "ok";
+    const again = await askDeletion(LOGIN, { confirm: [org], key: "same-key" });
+
+    expect(again.statusCode).toBe(202);
+    expect(again.headers["idempotent-replay"]).toBe("true");
+    expect(again.json()).toEqual(first.json());
+    expect(await everything()).toEqual(after);
+    expect(deletesAsked()).toHaveLength(1);
+    expect((await personOf(person)).provider_deleted_at).toBeNull();
+  });
+
+  it("asked again with another key, as another device does: where it stands, the login tried again, nothing else written", async () => {
+    const org = await seedOrganization("Example Clinic");
+    const person = await seedLeaving();
+    const membership = await seedMembership(person, org, "owner");
+    deleteMode = "fail500";
+    expect((await askDeletion(LOGIN, { confirm: [org] })).statusCode).toBe(202);
+    const audit = await auditOf();
+    const revision = (await membershipOf(membership))?.revision;
+
+    // Still failing: still pending, whatever is confirmed this time.
+    const still = await askDeletion(LOGIN, { confirm: [] });
+    expect(still.statusCode, still.body).toBe(202);
+    expect(still.headers["idempotent-replay"]).toBeUndefined();
+
+    // The provider is back: the repeat itself finishes it.
+    deleteMode = "ok";
+    const done = await askDeletion(LOGIN, { confirm: [org] });
+    expect(done.statusCode, done.body).toBe(200);
+    expect(done.json()).toEqual({ state: "deleted" });
+    expect(deletesAsked()).toHaveLength(3);
+    expect((await personOf(person)).provider_deleted_at).toBeInstanceOf(Date);
+
+    // The first deletion stands: no event, no revision, nothing of the person back.
+    expect(await auditOf()).toEqual(audit);
+    expect((await membershipOf(membership))?.revision).toBe(revision);
+    expect(await personOf(person)).toMatchObject({ name: DELETED_NAME, email: null });
+  });
+
+  it("a deleted account without a recent proof gets the 403 like any other; with the provider off it gets its state, not a 502", async () => {
+    const person = await seedLeaving();
+    deleteMode = "fail500";
+    expect((await askDeletion(LOGIN)).statusCode).toBe(202);
+
+    expect((await askDeletion(LOGIN, { fva: null })).statusCode).toBe(403);
+
+    delete process.env.CLERK_SECRET_KEY;
+    resetEnv();
+    try {
+      const res = await askDeletion(LOGIN);
+      expect(res.statusCode, res.body).toBe(202);
+      expect(res.json()).toEqual({ state: "pending" });
+    } finally {
+      process.env.CLERK_SECRET_KEY = CLERK_KEY;
+      resetEnv();
+    }
+    expect((await personOf(person)).provider_deleted_at).toBeNull();
+  });
+
+  it("asked twice at once: one deletion, and both are answered where it stands", async () => {
+    for (let round = 0; round < ROUNDS; round++) {
+      const org = await seedOrganization(`Example Clinic ${round}`);
+      const person = await seedLeaving();
+      const membership = await seedMembership(person, org, "owner");
+
+      const [a, b] = await Promise.all([
+        askDeletion(LOGIN, { confirm: [org] }),
+        askDeletion(LOGIN, { confirm: [org] }),
+      ]);
+
+      for (const res of [a, b]) {
+        expect([200, 202], res.body).toContain(res.statusCode);
+      }
+      const events = (await auditOf(org)).map((e) => e.action);
+      expect(events.sort()).toEqual(["organization.disabled", "team.member_account_deleted"]);
+      expect((await membershipOf(membership))?.revision).toBe(2);
+      expect((await personOf(person)).provider_deleted_at).toBeInstanceOf(Date);
+      // Never before the row was erased.
+      expect(deletesAsked().every((d) => d.erasedHere)).toBe(true);
+      await clearAll();
+      goneAtClerk.clear();
+      deletionsAsked.length = 0;
+    }
+  });
+
+  it("two owners of one organization delete at once, each having seen the other: one leaves, the other is told (409)", async () => {
+    for (let round = 0; round < ROUNDS; round++) {
+      const org = await seedOrganization(`Example Clinic ${round}`);
+      const first = await seedLeaving();
+      const second = await seedPerson({ login: OTHER_LOGIN, email: OTHER_EMAIL });
+      await seedMembership(first, org, "owner");
+      await seedMembership(second, org, "owner");
+
+      const answers = await Promise.all([askDeletion(LOGIN), askDeletion(OTHER_LOGIN)]);
+
+      const statuses = answers.map((res) => res.statusCode).sort();
+      expect(statuses, answers.map((res) => res.body).join(" | ")).toEqual([200, 409]);
+      const refused = answers.find((res) => res.statusCode === 409)!;
+      expect(errorOf(refused).details).toMatchObject({ reason: "deletion_plan_changed" });
+      // The organization still has its owner, and was never disabled unseen.
+      expect((await organizationOf(org)).status).toBe("active");
+      expect(await activeOwners(org)).toBe(1);
+      const deleted = [await personOf(first), await personOf(second)].filter(
+        (p) => p.deleted_at !== null,
+      );
+      expect(deleted).toHaveLength(1);
+      expect(deletesAsked()).toHaveLength(1);
+      await clearAll();
+      goneAtClerk.clear();
+      deletionsAsked.length = 0;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The sweep
+// ---------------------------------------------------------------------------
+
+describe("the sweep", () => {
+  const NOW = new Date("2027-03-01T12:00:00.000Z");
+  const daysBefore = (days: number, seconds = 0) =>
+    new Date(NOW.getTime() - days * 86_400_000 - seconds * 1000);
+
+  /** A person whose account was deleted, written as the deletion leaves it. */
+  async function seedDeleted(seed: {
+    login: string | null;
+    deletedAt: Date;
+    confirmedAt: Date | null;
+  }): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO people (id, name, clerk_user_id, deleted_at, deletion_origin, provider_deleted_at)
+       VALUES (uuid_generate_v7(), 'account_deleted', $1, $2, 'self', $3) RETURNING id`,
+      [seed.login, seed.deletedAt, seed.confirmedAt],
+    );
+    return rows[0]!.id;
+  }
+
+  const rowOf = async (personId: string) =>
+    (await pool.query(`SELECT * FROM people WHERE id = $1`, [personId])).rows[0] as
+      | Record<string, unknown>
+      | undefined;
+
+  it("thirty days after the provider confirmed: only the person no membership points at is deleted for good, and every other row stays", async () => {
+    const org = await seedOrganization("Example Clinic");
+    // Not deleted at all, with and without a membership: never touched.
+    const live = await seedPerson({ login: "user_test_live", email: "live.person@example.com" });
+    const liveAlone = await seedPerson({ name: "Alone Testperson" });
+    await seedMembership(live, org, "owner");
+    // Deleted long ago, but the provider has not confirmed: stays, as it is.
+    const pending = await seedDeleted({
+      login: "user_test_pending",
+      deletedAt: daysBefore(90),
+      confirmedAt: null,
+    });
+    // Confirmed one second less than thirty days ago: stays.
+    const recent = await seedDeleted({
+      login: "user_test_recent",
+      deletedAt: daysBefore(40),
+      confirmedAt: daysBefore(30, -1),
+    });
+    // Confirmed long ago, with a membership (disabled): the row stays, the login's id goes.
+    const author = await seedDeleted({
+      login: "user_test_author",
+      deletedAt: daysBefore(60),
+      confirmedAt: daysBefore(45),
+    });
+    const authorMembership = await seedMembership(author, org, "admin", { status: "disabled" });
+    // The same, with an invitation that could not be cancelled: stays too.
+    const invited = await seedDeleted({
+      login: null,
+      deletedAt: daysBefore(60),
+      confirmedAt: daysBefore(45),
+    });
+    await seedMembership(invited, org, "operator", { status: "invited" });
+    // Confirmed exactly thirty days ago, and long ago, with no membership: deleted for good.
+    const edge = await seedDeleted({
+      login: "user_test_edge",
+      deletedAt: daysBefore(31),
+      confirmedAt: daysBefore(30),
+    });
+    const old = await seedDeleted({
+      login: null,
+      deletedAt: daysBefore(400),
+      confirmedAt: daysBefore(400),
+    });
+    const kept = [live, liveAlone, pending, recent, invited];
+    const before = new Map<string, unknown>();
+    for (const id of kept) before.set(id, await rowOf(id));
+    const authorBefore = await rowOf(author);
+    const others = await everything();
+
+    // Without the provider's key: this run is about the thirty days only.
+    const result = await sweep.runAccountSweep(NOW, sweepDeps({ clerk: null }));
+
+    expect(result).toMatchObject({ people_purged: 2, logins_released: 1, provider_confirmed: 0 });
+    expect(await rowOf(edge)).toBeUndefined();
+    expect(await rowOf(old)).toBeUndefined();
+    for (const id of kept) expect(await rowOf(id), id).toEqual(before.get(id));
+    // The one with a membership: only its login's id (and the time of the change) moved.
+    const authorAfter = (await rowOf(author))!;
+    expect(authorAfter["clerk_user_id"]).toBeNull();
+    expect({ ...authorAfter, clerk_user_id: null, updated_at: null }).toEqual({
+      ...authorBefore,
+      clerk_user_id: null,
+      updated_at: null,
+    });
+    expect((await membershipOf(authorMembership))?.status).toBe("disabled");
+    // Nothing else of the database moved.
+    const after = await everything();
+    expect(after["memberships"]).toEqual(others["memberships"]);
+    expect(after["organizations"]).toEqual(others["organizations"]);
+    expect(after["audit"]).toEqual(others["audit"]);
+    expect(after["people"]).toHaveLength(others["people"]!.length - 2);
+    // The recent one keeps its login's id: it is still the lock.
+    expect((await rowOf(recent))!["clerk_user_id"]).toBe("user_test_recent");
+
+    // Again: nothing more.
+    const again = await sweep.runAccountSweep(NOW, sweepDeps({ clerk: null }));
+    expect(again).toMatchObject({ people_purged: 0, logins_released: 0 });
+    // One second later, the one that was a second short goes.
+    const later = await sweep.runAccountSweep(
+      new Date(NOW.getTime() + 1000),
+      sweepDeps({ clerk: null }),
+    );
+    expect(later).toMatchObject({ people_purged: 1, logins_released: 0 });
+    expect(await rowOf(recent)).toBeUndefined();
+    // 90 days pending is a warning, with a count only.
+    expect(again.pending_overdue).toBe(1);
+    expect(JSON.stringify(lines)).toContain('"pending_overdue":1');
+    expectSweepLinesClean();
+  });
+
+  it("a deletion from the request to the purge: pending, confirmed, and thirty days later gone or kept without its login", async () => {
+    const org = await seedOrganization("Example Clinic");
+    const member = await seedLeaving();
+    const membership = await seedMembership(member, org, "admin");
+    await seedOther(org, "owner");
+    const alone = await seedPerson({ login: OTHER_LOGIN, email: OTHER_EMAIL });
+    expect((await askDeletion(LOGIN)).statusCode).toBe(200);
+    expect((await askDeletion(OTHER_LOGIN)).statusCode).toBe(200);
+
+    // Twenty-nine days on: both rows are still there, with their login's id.
+    const day = 86_400_000;
+    await sweep.runAccountSweep(new Date(Date.now() + 29 * day), sweepDeps());
+    expect((await personOf(member)).clerk_user_id).toBe(LOGIN);
+    expect((await personOf(alone)).clerk_user_id).toBe(OTHER_LOGIN);
+
+    // Thirty-one days on: the person in no organization is gone; the other stays, nameless.
+    const swept = await sweep.runAccountSweep(new Date(Date.now() + 31 * day), sweepDeps());
+    expect(swept).toMatchObject({ people_purged: 1, logins_released: 1 });
+    expect(await personOf(alone)).toBeUndefined();
+    expect(await personOf(member)).toMatchObject({ name: DELETED_NAME, clerk_user_id: null });
+    expect((await membershipOf(membership))?.status).toBe("disabled");
+    // The provider was asked once per login, at the request: never again by the sweep.
+    expect(deletesAsked()).toHaveLength(2);
+  });
+
+  // The two cases below are about the provider: the clock is the real one,
+  // so that what a run confirms is not also thirty days old in the same run.
+  const yesterday = () => new Date(Date.now() - 86_400_000);
+
+  it("a row another worker holds is skipped, and taken by the next run", async () => {
+    const held = await seedDeleted({
+      login: "user_test_held",
+      deletedAt: yesterday(),
+      confirmedAt: null,
+    });
+    const free = await seedDeleted({
+      login: "user_test_free",
+      deletedAt: yesterday(),
+      confirmedAt: null,
+    });
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SELECT id FROM people WHERE id = $1 FOR UPDATE`, [held]);
+
+      const first = await sweep.runAccountSweep(new Date(), sweepDeps());
+
+      expect(first).toMatchObject({ provider_confirmed: 1, provider_failed: 0 });
+      expect(deletesAsked().map((d) => d.login)).toEqual(["user_test_free"]);
+      expect((await rowOf(free))!["provider_deleted_at"]).toBeInstanceOf(Date);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+    expect((await rowOf(held))!["provider_deleted_at"]).toBeNull();
+
+    const second = await sweep.runAccountSweep(new Date(), sweepDeps());
+    expect(second.provider_confirmed).toBe(1);
+    expect((await rowOf(held))!["provider_deleted_at"]).toBeInstanceOf(Date);
+  });
+
+  it("the provider down: the batch stops at the first failure, and the one that failed goes to the back of the line", async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      ids.push(
+        await seedDeleted({
+          login: `user_test_line_${i}`,
+          deletedAt: yesterday(),
+          confirmedAt: null,
+        }),
+      );
+      // The line is by the time of the last change: each a little later.
+      await pool.query(
+        `UPDATE people SET updated_at = now() - make_interval(secs => $2) WHERE id = $1`,
+        [ids[i], 100 - i],
+      );
+    }
+    deleteMode = "fail500";
+
+    const down = await sweep.runAccountSweep(new Date(), sweepDeps());
+
+    expect(down).toMatchObject({ provider_confirmed: 0, provider_failed: 1 });
+    expect(deletesAsked().map((d) => d.login)).toEqual(["user_test_line_0"]);
+    for (const id of ids) expect((await rowOf(id))!["provider_deleted_at"]).toBeNull();
+
+    // Back: the two not tried come first, the one that failed last.
+    deleteMode = "ok";
+    deletionsAsked.length = 0;
+    const back = await sweep.runAccountSweep(new Date(), sweepDeps());
+    expect(back).toMatchObject({ provider_confirmed: 3, provider_failed: 0 });
+    expect(deletesAsked().map((d) => d.login)).toEqual([
+      "user_test_line_1",
+      "user_test_line_2",
+      "user_test_line_0",
+    ]);
+    expectSweepLinesClean();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Staff: reading and reopening an organization left without an owner
+// ---------------------------------------------------------------------------
+
+describe("staff and the organization left without an owner", () => {
+  const STAFF_PASSWORD = "test-staff-password-not-real";
+  const tokens: Record<string, string> = {};
+
+  beforeAll(async () => {
+    const { hashStaffPassword } = await import("@/plugins/staff-auth.js");
+    const hash = await hashStaffPassword(STAFF_PASSWORD);
+    for (const role of ["admin", "support"] as const) {
+      const email = `staff-deletion-${role}@bevox.test`;
+      await pool.query(
+        `INSERT INTO staff_accounts (id, email, full_name, password_hash, role, mfa_secret, active)
+         VALUES (uuid_generate_v7(), $1, $2, $3, $4, '', true)`,
+        [email, `Staff ${role}`, hash, `bevox_${role}`],
+      );
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/v1/staff/sessions",
+        payload: { email, password: STAFF_PASSWORD },
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      tokens[role] = (res.json() as { access_token: string }).access_token;
+    }
+  });
+
+  const asStaff = (role: "admin" | "support") => ({ authorization: `Bearer ${tokens[role]!}` });
+
+  it("the list and the card answer an organization disabled by its owner's deletion, by the person and by the provider's event; an admin reopens it and gives it an owner", async () => {
+    const byPerson = await seedOrganization("Example By Person");
+    const byEvent = await seedOrganization("Example By Event");
+    const leaving = await seedLeaving();
+    await seedMembership(leaving, byPerson, "owner");
+    const staying = await seedOther(byPerson, "admin", { login: OTHER_LOGIN, email: OTHER_EMAIL });
+    const gone = await seedPerson({ login: "user_test_gone", email: "gone.person@example.com" });
+    await seedMembership(gone, byEvent, "owner");
+
+    expect((await askDeletion(LOGIN, { confirm: [byPerson] })).statusCode).toBe(200);
+    expect(
+      (await signedWebhook("msg_test_staff", "user.deleted", { id: "user_test_gone" })).statusCode,
+    ).toBe(200);
+
+    // The list, filtered and not, and each card: 200, with who is behind the status.
+    for (const url of [
+      "/api/v1/staff/organizations",
+      "/api/v1/staff/organizations?status=disabled",
+    ]) {
+      const list = await app.inject({ method: "GET", url, headers: asStaff("support") });
+      expect(list.statusCode, list.body).toBe(200);
+      const data = (list.json() as { data: Array<Record<string, unknown>> }).data;
+      expect(data.find((o) => o["id"] === byPerson)).toMatchObject({
+        status: "disabled",
+        status_changed_by: "user",
+        status_reason: "owner_account_deleted",
+      });
+      expect(data.find((o) => o["id"] === byEvent)).toMatchObject({
+        status: "disabled",
+        status_changed_by: "system",
+        status_reason: "owner_account_deleted",
+      });
+    }
+    for (const [id, by] of [
+      [byPerson, "user"],
+      [byEvent, "system"],
+    ] as const) {
+      const card = await app.inject({
+        method: "GET",
+        url: `/api/v1/staff/organizations/${id}`,
+        headers: asStaff("support"),
+      });
+      expect(card.statusCode, card.body).toBe(200);
+      expect(card.json()).toMatchObject({ id, status: "disabled", status_changed_by: by });
+    }
+
+    // Support does not reopen a disabled organization; an admin does.
+    const reactivate = (role: "admin" | "support") =>
+      app.inject({
+        method: "POST",
+        url: `/api/v1/staff/organizations/${byPerson}/reactivate`,
+        headers: asStaff(role),
+        payload: { reason: "Asked by the team" },
+      });
+    const refused = await reactivate("support");
+    expect(refused.statusCode, refused.body).toBe(403);
+    expect(errorOf(refused).code).toBe("ORGANIZATION_STATUS_FORBIDDEN");
+    const reopened = await reactivate("admin");
+    expect(reopened.statusCode, reopened.body).toBe(200);
+    expect(reopened.json()).toMatchObject({ status: "active", status_changed_by: "staff" });
+
+    // Then the admin makes an active member of the team its owner, who manages it from there.
+    const promoted = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/staff/organizations/${byPerson}/team/members/${staying.membershipId}`,
+      headers: asStaff("admin"),
+      payload: { base_revision: 1, profile: "owner", reason: "Asked by the team" },
+    });
+    expect(promoted.statusCode, promoted.body).toBe(200);
+    expect((await membershipOf(staying.membershipId))?.role).toBe("owner");
+    const team = await asLogin(OTHER_LOGIN, `/api/v1/organizations/${byPerson}/team/members`);
+    expect(team.statusCode, team.body).toBe(200);
+    // The deleted person did not come back with the organization.
+    expect((await asLogin(LOGIN, `/api/v1/organizations/${byPerson}`)).statusCode).toBe(403);
+    expect((await asLogin(LOGIN, "/api/v1/me")).statusCode).toBe(401);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A deleted person never counts as an active owner
+// ---------------------------------------------------------------------------
+
+describe("a deleted person never counts as an active owner", () => {
+  /**
+   * An organization with a real owner and a deleted person whose owner's
+   * membership somebody enabled again: active, with the role `owner`.
+   */
+  async function withDeletedOwner(over: { partnerId?: string } = {}) {
+    const org = await seedOrganization("Example Clinic", over);
+    const deleted = await seedLeaving();
+    const deletedMembership = await seedMembership(deleted, org, "owner");
+    const real = await seedOther(org, "owner", { login: OTHER_LOGIN, email: OTHER_EMAIL });
+    await self(deleted, []);
+    const enabled = await app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${org}/team/members/${deletedMembership}/enable`,
+      headers: { "x-test-clerk-user": OTHER_LOGIN, "idempotency-key": `test-${randomUUID()}` },
+      payload: { base_revision: 2 },
+    });
+    expect(enabled.statusCode, enabled.body).toBe(200);
+    expect(await membershipOf(deletedMembership)).toMatchObject({
+      status: "active",
+      role: "owner",
+    });
+    return { org, deleted, deletedMembership, real };
+  }
+
+  it("enabling its membership again stays allowed, and it is not counted under the team's lock", async () => {
+    const { org, real } = await withDeletedOwner();
+    // Two memberships are active with the role owner; one owner is counted.
+    expect(await activeOwners(org)).toBe(2);
+    const counted = await transaction((tx) => membersRepository.lockActiveOwners(tx, org));
+    expect(counted).toEqual([real.membershipId]);
+  });
+
+  it("the last real owner cannot give the role up, nor be disabled, while the only other owner is a deleted person", async () => {
+    const { org, real } = await withDeletedOwner();
+    const before = await membershipOf(real.membershipId);
+
+    // It leaves the role: refused.
+    const demoted = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/organizations/${org}/team/members/${real.membershipId}`,
+      headers: { "x-test-clerk-user": OTHER_LOGIN, "idempotency-key": `test-${randomUUID()}` },
+      payload: { base_revision: 1, profile: "admin" },
+    });
+    expect(demoted.statusCode, demoted.body).toBe(409);
+    expect(errorOf(demoted)).toMatchObject({
+      code: "TEAM_INVALID_STATE",
+      details: { reason: "last_owner" },
+    });
+
+    // It is removed by somebody who may touch an owner (the command line's author): refused.
+    const teamService = await import("@/modules/team/service.js");
+    await expect(
+      teamService.changeMemberStatus(org, real.membershipId, "disable", 1, {
+        actor: { kind: "system" },
+        author: CLI,
+        reason: null,
+      }),
+    ).rejects.toMatchObject({ code: "TEAM_INVALID_STATE", details: { reason: "last_owner" } });
+
+    expect(await membershipOf(real.membershipId)).toEqual(before);
+    expect((await organizationOf(org)).status).toBe("active");
+  });
+
+  it("the deletion of the last real owner disables the organization, and says so before", async () => {
+    const { org, real, deletedMembership } = await withDeletedOwner();
+
+    const preview = await previewOf(OTHER_LOGIN);
+    expect(preview.json()).toMatchObject({
+      organizations: [
+        {
+          organization: { id: org },
+          membership_id: real.membershipId,
+          effect: "organization_disabled",
+        },
+      ],
+    });
+    // Not told about it: nothing is written.
+    const unseen = await askDeletion(OTHER_LOGIN, { confirm: [] });
+    expect(unseen.statusCode, unseen.body).toBe(409);
+    expect((await organizationOf(org)).status).toBe("active");
+
+    const res = await askDeletion(OTHER_LOGIN, { confirm: [org] });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(await organizationOf(org)).toMatchObject({
+      status: "disabled",
+      status_changed_by: "user",
+      status_reason: "owner_account_deleted",
+    });
+    // The deleted person's membership is as it was: nobody ended it again.
+    expect((await membershipOf(deletedMembership))?.status).toBe("active");
+  });
+
+  it("with another real owner next to it, nothing of this applies", async () => {
+    const { org, real } = await withDeletedOwner();
+    const second = await seedOther(org, "owner");
+    const res = await askDeletion(OTHER_LOGIN, { confirm: [] });
+    expect(res.statusCode, res.body).toBe(200);
+    expect((await organizationOf(org)).status).toBe("active");
+    expect((await membershipOf(real.membershipId))?.status).toBe("disabled");
+    expect((await membershipOf(second.membershipId))?.status).toBe("active");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The language of a person deleted meanwhile
+// ---------------------------------------------------------------------------
+
+describe("a change of the language against a person deleted meanwhile", () => {
+  it("answers as the guard answers a deleted account (401), and writes nothing", async () => {
+    const person = await seedLeaving();
+    // What the guard read before the deletion committed.
+    const read = { id: person, name: NAME, email: EMAIL, language: "pt-BR" };
+    await self(person, []);
+    const after = await personOf(person);
+
+    const refusal = await meService.changeLanguage(read, "en").catch((err: unknown) => err);
+
+    expect(refusal).toMatchObject({ code: "UNAUTHENTICATED", httpStatus: 401 });
+    expect(await personOf(person)).toEqual(after);
+    expect((await personOf(person)).language).toBeNull();
   });
 });

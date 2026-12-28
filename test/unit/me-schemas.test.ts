@@ -14,19 +14,32 @@
  *  - `MeOrganizationCreateSchema`: the name, the time zone, the currency and
  *    the locale, all required, and nothing else;
  *  - `toMeOrganizationCreated`: the organization as its own routes answer
- *    it, and the owner's membership id.
+ *    it, and the owner's membership id;
+ *  - `MeDeletionRequestSchema`: only `confirm_organization_ids`, required, a
+ *    list of at most 50 UUIDs (empty when nothing is to be disabled);
+ *  - `toMeDeletionPreview`: where the deletion stands, each organization with
+ *    its id, its name, the membership, the effect and the count of the other
+ *    active people, and the count of the invitations; never the
+ *    organization's status nor anything of another person;
+ *  - `toMeDeletionResult`: `deleted` or `pending`, and nothing else.
  */
 import { describe, expect, it } from "vitest";
 
 import {
+  ME_DELETION_MAX_CONFIRMED,
+  MeDeletionPreviewSchema,
+  MeDeletionRequestSchema,
+  MeDeletionResultSchema,
   MeLanguageUpdateSchema,
   MeOrganizationCreateSchema,
   MeSchema,
   toMe,
+  toMeDeletionPreview,
+  toMeDeletionResult,
   toMeOrganizationCreated,
   toMePerson,
 } from "@/modules/me/schemas.js";
-import type { MeView } from "@/modules/me/service.js";
+import type { MeDeletionPreviewView, MeView } from "@/modules/me/service.js";
 import type { OrganizationRow } from "@/modules/organizations/repository.js";
 import type { LoginMembershipRow } from "@/modules/team/members.repository.js";
 import type { LoginPersonRow } from "@/modules/team/repository.js";
@@ -314,5 +327,180 @@ describe("toMeOrganizationCreated", () => {
     expect(() =>
       toMeOrganizationCreated({ organization: ORGANIZATION, membershipId: null as never }),
     ).toThrow(expect.objectContaining({ code: "INTERNAL" }));
+  });
+});
+
+describe("MeDeletionRequestSchema", () => {
+  const A = "00000000-0000-7000-8000-0000000000c1";
+  const B = "01890a5d-ac96-774b-bcce-b302099f3000";
+  const accepts = (body: unknown) => MeDeletionRequestSchema.safeParse(body).success;
+
+  it("takes the organizations confirmed, and an empty list when none is to be disabled", () => {
+    expect(MeDeletionRequestSchema.parse({ confirm_organization_ids: [A, B] })).toEqual({
+      confirm_organization_ids: [A, B],
+    });
+    expect(MeDeletionRequestSchema.parse({ confirm_organization_ids: [] })).toEqual({
+      confirm_organization_ids: [],
+    });
+  });
+
+  it("takes at most fifty", () => {
+    const ids = (n: number) =>
+      Array.from({ length: n }, (_, i) => `00000000-0000-7000-8000-${String(i).padStart(12, "0")}`);
+    expect(ME_DELETION_MAX_CONFIRMED).toBe(50);
+    expect(accepts({ confirm_organization_ids: ids(50) })).toBe(true);
+    expect(accepts({ confirm_organization_ids: ids(51) })).toBe(false);
+  });
+
+  it.each([[["not-an-id"]], [[A, ""]], [[5]], [[null]], [[{ id: A }]], [A], [null], [{}], [true]])(
+    "refuses %j as the list",
+    (value) => {
+      expect(accepts({ confirm_organization_ids: value })).toBe(false);
+    },
+  );
+
+  it("refuses a missing list, another field and a body that is not an object", () => {
+    expect(accepts({})).toBe(false);
+    expect(accepts({ confirm_organization_ids: [A], confirm: true })).toBe(false);
+    expect(accepts({ confirm_organization_ids: [A], person_id: A })).toBe(false);
+    expect(accepts({ confirm_organization_ids: [A], state: "deleted" })).toBe(false);
+    expect(accepts(undefined)).toBe(false);
+    expect(accepts(null)).toBe(false);
+    expect(accepts([A])).toBe(false);
+  });
+});
+
+describe("toMeDeletionPreview", () => {
+  const VIEW: MeDeletionPreviewView = {
+    state: "none",
+    organizations: [
+      {
+        membership_id: "00000000-0000-7000-8000-0000000000b1",
+        organization: {
+          id: "00000000-0000-7000-8000-0000000000c1",
+          name: "Example Clinic",
+          status: "suspended",
+        },
+        effect: "organization_disabled",
+        other_active_members: 2,
+      },
+      {
+        membership_id: "00000000-0000-7000-8000-0000000000b2",
+        organization: {
+          id: "00000000-0000-7000-8000-0000000000c2",
+          name: "Example Studio",
+          status: "active",
+        },
+        effect: "membership_ends",
+        other_active_members: 0,
+      },
+    ],
+    pendingInvitations: 3,
+  };
+
+  it("the state, each organization with its effect, and how many invitations are cancelled", () => {
+    expect(toMeDeletionPreview(VIEW)).toEqual({
+      state: "none",
+      organizations: [
+        {
+          organization: { id: "00000000-0000-7000-8000-0000000000c1", name: "Example Clinic" },
+          membership_id: "00000000-0000-7000-8000-0000000000b1",
+          effect: "organization_disabled",
+          other_active_members: 2,
+        },
+        {
+          organization: { id: "00000000-0000-7000-8000-0000000000c2", name: "Example Studio" },
+          membership_id: "00000000-0000-7000-8000-0000000000b2",
+          effect: "membership_ends",
+          other_active_members: 0,
+        },
+      ],
+      pending_invitations: 3,
+    });
+  });
+
+  it.each(["pending", "deleted"] as const)(
+    "an account already deleted: %s, and nothing else",
+    (state) => {
+      expect(toMeDeletionPreview({ state, organizations: [], pendingInvitations: 0 })).toEqual({
+        state,
+        organizations: [],
+        pending_invitations: 0,
+      });
+    },
+  );
+
+  it("never lets out a key that is not declared: the organization's status, or anything read next to it", () => {
+    const first = VIEW.organizations[0]!;
+    const wide = {
+      ...VIEW,
+      person: { name: "Another Person", email: "another.person@example.com" },
+      organizations: [
+        {
+          ...first,
+          organization: { ...first.organization, partner_id: "p", owner_name: "Another Person" },
+          other_active_owners: 1,
+          names: ["Another Person"],
+        },
+      ],
+    } as unknown as MeDeletionPreviewView;
+    const out = toMeDeletionPreview(wide);
+    expect(Object.keys(out).sort()).toEqual(["organizations", "pending_invitations", "state"]);
+    expect(Object.keys(out.organizations[0]!).sort()).toEqual([
+      "effect",
+      "membership_id",
+      "organization",
+      "other_active_members",
+    ]);
+    expect(Object.keys(out.organizations[0]!.organization).sort()).toEqual(["id", "name"]);
+    expect(JSON.stringify(out)).not.toContain("Another Person");
+    expect(JSON.stringify(out)).not.toContain("suspended");
+  });
+
+  it("a shape that does not pass is a server fault", () => {
+    for (const bad of [
+      { ...VIEW, state: "gone" },
+      { ...VIEW, pendingInvitations: -1 },
+      { ...VIEW, pendingInvitations: 1.5 },
+      {
+        ...VIEW,
+        organizations: [{ ...VIEW.organizations[0]!, effect: "organization_deleted" }],
+      },
+      {
+        ...VIEW,
+        organizations: [{ ...VIEW.organizations[0]!, other_active_members: -1 }],
+      },
+    ]) {
+      expect(() => toMeDeletionPreview(bad as unknown as MeDeletionPreviewView)).toThrowError(
+        expect.objectContaining({ code: "INTERNAL" }),
+      );
+    }
+  });
+
+  it("the schemas are closed", () => {
+    const out = toMeDeletionPreview(VIEW);
+    expect(MeDeletionPreviewSchema.safeParse({ ...out, extra: 1 }).success).toBe(false);
+    expect(
+      MeDeletionPreviewSchema.safeParse({
+        ...out,
+        organizations: [{ ...out.organizations[0]!, extra: 1 }],
+      }).success,
+    ).toBe(false);
+    expect(MeDeletionResultSchema.safeParse({ state: "deleted", extra: 1 }).success).toBe(false);
+  });
+});
+
+describe("toMeDeletionResult", () => {
+  it.each(["deleted", "pending"] as const)("%s, and nothing else", (state) => {
+    const wide = { state, personId: "00000000-0000-7000-8000-0000000000a1", membershipsEnded: 2 };
+    expect(toMeDeletionResult(wide)).toEqual({ state });
+  });
+
+  it("a state that is not one of the two is a server fault", () => {
+    for (const state of ["none", "gone", null, undefined]) {
+      expect(() => toMeDeletionResult({ state } as never)).toThrowError(
+        expect.objectContaining({ code: "INTERNAL" }),
+      );
+    }
   });
 });

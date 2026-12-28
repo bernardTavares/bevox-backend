@@ -68,8 +68,10 @@ export type OrganizationStatusTarget = "active" | "suspended" | "disabled";
  * it. `staff` and `partner` are a status change (`mayChangeStatus`); `user`
  * and `system` are an organization disabled because the account of its only
  * active owner was deleted, by the person or not (`disabledWhenLastOwnerLeaves`).
+ * The staff's and the partner's reading of an organization answer these four.
  */
-export type OrganizationStatusChangedBy = "staff" | "partner" | "user" | "system";
+export const ORGANIZATION_STATUS_CHANGED_BY = ["staff", "partner", "user", "system"] as const;
+export type OrganizationStatusChangedBy = (typeof ORGANIZATION_STATUS_CHANGED_BY)[number];
 
 /** The fixed reason of an organization disabled because its only owner's account was deleted. */
 export const OWNER_ACCOUNT_DELETED_REASON = "owner_account_deleted";

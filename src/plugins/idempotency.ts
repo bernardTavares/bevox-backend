@@ -14,9 +14,11 @@
  * choose the same one; without the request in the record's key, the second
  * would get the first one's answer and its own request would not run. On a
  * route without an organization (a login's own routes, `requireLogin()`) the
- * digest also carries the person's id, for the same reason. The guard that
- * sets either one runs before this one; a request with neither is a server
- * fault, never a record shared by everyone.
+ * digest also carries the person's id, for the same reason; a person whose
+ * account was deleted is that same person here, so a repeat of the request
+ * that deleted it still gets its answer. The guard that sets either one runs
+ * before this one; a request with neither is a server fault, never a record
+ * shared by everyone.
  *
  * Redis vem de `@/lib/redis.ts getRedis()`. Para testes, o plugin honra um
  * override app-level: `app.decorate('__idempotencyRedis', fakeRedis)`.
@@ -66,7 +68,9 @@ const KEY_PATTERN = /^[A-Za-z0-9._\-:/=+]{1,128}$/;
 function requestText(req: FastifyRequest): string {
   const path = req.url.split("?")[0] ?? "";
   if (req.organizationId) return `${req.organizationId}\n${req.method}\n${path}`;
-  if (req.loginPerson) return `\n${req.method}\n${path}\nperson:${req.loginPerson.id}`;
+  // The person of the login, deleted or not: the id is the same.
+  const person = req.loginPerson ?? req.deletedLoginPerson;
+  if (person) return `\n${req.method}\n${path}\nperson:${person.id}`;
   throw errors.internal("idempotency: the request has neither an organization nor a person");
 }
 

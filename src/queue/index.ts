@@ -6,6 +6,7 @@
  * expiry (E+B3 / bevox-backend/ADR-019 — supersedes hub ADR-025).
  * The FAQ adds two: the results of the harness about the search copy of the
  * published items, and the sweep that sends unanswered requests again.
+ * The team adds one: the sweep that finishes the deletion of an account.
  * O harness consome bevox.execution.dispatch BullMQ-nativamente
  * (ADR-019) — NÃO aqui.
  *
@@ -65,6 +66,13 @@ import {
   handlePackageExpirySweep,
 } from "@/modules/payments/cron.js";
 import { reconcileStuckIntents, reconcileStuckRefunds } from "@/modules/payments/reconcile.js";
+import {
+  ACCOUNT_SWEEP_EVERY_MS,
+  ACCOUNT_SWEEP_JOB_NAME,
+  ACCOUNT_SWEEP_QUEUE,
+  ACCOUNT_SWEEP_SCHEDULER_ID,
+  handleAccountSweep,
+} from "@/modules/team/account-sweep.js";
 import {
   EXPIRY_SCAN_JOB_NAME,
   EXPIRY_SCAN_REPEAT_CRON,
@@ -188,6 +196,14 @@ async function main(): Promise<void> {
     // so two worker processes never send the same item; a triage is started
     // under its organization's lock, so they never start two for one.
     new Worker(FAQ_SWEEP_QUEUE, async () => handleFaqSweep(), {
+      connection: createBullMQConnection(),
+    }),
+    // Team — the sweep that finishes the deletion of an account: asks the
+    // identity provider again to delete the logins still there, and, thirty
+    // days after it confirmed, deletes for good the person no membership
+    // points at and takes the login's id off the others. Rows are taken with
+    // FOR UPDATE SKIP LOCKED, so two worker processes never take the same one.
+    new Worker(ACCOUNT_SWEEP_QUEUE, async () => handleAccountSweep(), {
       connection: createBullMQConnection(),
     }),
   ];
@@ -334,6 +350,21 @@ async function main(): Promise<void> {
     },
   );
 
+  // Team — the account sweep's schedule, with a fixed id as the FAQ sweep's.
+  // Its jobs carry nothing, and only the last ones are kept.
+  const accountSweepQueue = new Queue(ACCOUNT_SWEEP_QUEUE, {
+    connection: createBullMQConnection(),
+  });
+  await accountSweepQueue.upsertJobScheduler(
+    ACCOUNT_SWEEP_SCHEDULER_ID,
+    { every: ACCOUNT_SWEEP_EVERY_MS },
+    {
+      name: ACCOUNT_SWEEP_JOB_NAME,
+      data: {},
+      opts: { removeOnComplete: { count: 100 }, removeOnFail: { count: 100 } },
+    },
+  );
+
   for (const w of workers) {
     w.on("failed", (job, err) => {
       log.error({ worker: w.name, jobId: job?.id, err: errorForLog(err) }, "worker job failed");
@@ -365,6 +396,7 @@ async function main(): Promise<void> {
     await paymentsReconcileRefundQueue.close();
     await alertEvaluationQueue.close();
     await faqSweepQueue.close();
+    await accountSweepQueue.close();
     await closeQueues();
     try {
       await closeDb();

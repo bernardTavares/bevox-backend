@@ -35,7 +35,9 @@
  * (src/modules/team/members.repository.ts), with the database handle as a
  * recorder: the person's memberships locked in the order of their ids, the
  * read the plan is made of, a membership ended, and what the person did in
- * each organization erased.
+ * each organization erased; and the count of an organization's active owners
+ * under the team's lock. In both counts a person whose account was deleted is
+ * never an active owner.
  */
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
@@ -915,14 +917,40 @@ describe("the statements of a deletion", () => {
     const { sql, params } = sent();
     // The other active owners and the other active people of each organization.
     expect(sql).toMatch(/x.status = 'active' AND x.role = 'owner' AND x.id <> m.id/);
+    // A person whose account was deleted is never one of the other owners,
+    // whatever its membership says: only that is read of a person.
+    expect(sql).toMatch(
+      /FROM memberships x JOIN people xp ON xp.id = x.person_id WHERE x.organization_id = m.organization_id AND x.status = 'active' AND x.role = 'owner' AND x.id <> m.id AND xp.deleted_at IS NULL \) AS other_active_owners/,
+    );
+    expect(sql.match(/\bxp\.\w+/g)).toEqual(["xp.id", "xp.deleted_at"]);
+    expect(sql.match(/\bpeople\b/g)).toHaveLength(1);
     expect(sql).toMatch(/\(o.partner_id IS NOT NULL\) AS partner_owned/);
     expect(sql).toMatch(/mi.status IN \('sent', ?'not_sent', ?'failed'\)/);
     expect(sql).toMatch(/FROM partner_people pp WHERE pp.membership_id = m.id/);
     expect(sql).toMatch(/WHERE m.person_id = \$1 ORDER BY lower\(o.name\) ASC, o.id ASC$/);
     // A read: nothing locked, and neither a name of a person, an e-mail nor a phone.
     expect(sql).not.toMatch(/FOR UPDATE|FOR SHARE/);
-    expect(sql).not.toMatch(/\bpeople\b|email|phone/);
+    expect(sql).not.toMatch(/xp\.name|p\.name|email|phone/);
     expect(params).toEqual([PERSON]);
+  });
+
+  it("lockActiveOwners: the team's lock, then the active owners whose person's account is not deleted", async () => {
+    execute.mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: [{ id: M_A }] });
+
+    expect(await (await repository()).lockActiveOwners(handle, ORG_A)).toEqual([M_A]);
+
+    // The lock first, keyed by the organization as before: its meaning and its order stay.
+    expect(execute).toHaveBeenCalledTimes(2);
+    const lock = sent(0);
+    expect(lock.sql).toBe("SELECT pg_advisory_xact_lock(hashtext($1))");
+    expect(lock.params).toEqual([`team_owners|${ORG_A}`]);
+    const read = sent(1);
+    expect(read.sql).toMatch(
+      /^SELECT m.id FROM memberships m JOIN people p ON p.id = m.person_id WHERE m.organization_id = \$1 AND m.status = 'active' AND m.role = 'owner' AND p.deleted_at IS NULL ORDER BY m.id$/,
+    );
+    expect(read.params).toEqual([ORG_A]);
+    // Nothing of a person is read but whether its account was deleted.
+    expect(read.sql).not.toMatch(/name|email|phone/);
   });
 
   it("endMembershipOfDeletedAccount: disabled by the author, its function erased, its revision up, only while active", async () => {

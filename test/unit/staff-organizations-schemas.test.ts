@@ -252,6 +252,32 @@ describe("toStaffOrganization", () => {
     expect(out).not.toHaveProperty("partner_id");
   });
 
+  it.each(["staff", "partner", "user", "system"] as const)(
+    "answers an organization whose status was changed by %s",
+    (by) => {
+      // `user` and `system`: disabled because the account of its only owner was
+      // deleted, by the person's own request or not. Staff reads it to reopen it.
+      const out = toStaffOrganization({
+        ...ROW,
+        partner_id: null,
+        external_id: null,
+        partner: null,
+        status: "disabled",
+        status_changed_by: by,
+        status_reason: "owner_account_deleted",
+      });
+      expect(out.status).toBe("disabled");
+      expect(out.status_changed_by).toBe(by);
+      expect(out.status_reason).toBe("owner_account_deleted");
+    },
+  );
+
+  it("is an internal error for a value of status_changed_by the column does not allow", () => {
+    expect(() => toStaffOrganization({ ...ROW, status_changed_by: "cli" as never })).toThrow(
+      expect.objectContaining({ code: "INTERNAL" }),
+    );
+  });
+
   it("is an internal error for a deleted organization or an invalid date", () => {
     expect(() => toStaffOrganization({ ...ROW, status: "deleted" })).toThrow(
       expect.objectContaining({ code: "INTERNAL" }),

@@ -16,6 +16,7 @@ import "fastify";
 import type { preHandlerHookHandler } from "fastify";
 
 import type {
+  DeletedLoginPersonRow,
   LocalUserRow,
   LoginPersonRow,
   PartnerPersonAccess,
@@ -35,6 +36,11 @@ declare module "fastify" {
       clerk_user_id: string;
       organization_id?: string;
       role: string;
+      /**
+       * Minutes since the session's first factor was verified, as the
+       * verified token told it; absent when it told nothing that can be read.
+       */
+      first_factor_age_minutes?: number;
     };
     /**
      * The login's `active` membership in the organization of the request
@@ -51,6 +57,14 @@ declare module "fastify" {
      * guard lets a request through; `undefined` elsewhere.
      */
     loginPerson?: LoginPersonRow;
+    /**
+     * The person of the login when its account was deleted, on a route of
+     * `requireLogin({ admitDeletedAccount: true })`: its id and where the
+     * deletion stands, and nothing of what it was. Never set together with
+     * `loginPerson`; `undefined` on every other route, which refuses such a
+     * login.
+     */
+    deletedLoginPerson?: DeletedLoginPersonRow;
     /**
      * What the login guard read of the login's membership, kept so that the
      * organization role guard does not read it again in the same request. The
@@ -107,11 +121,14 @@ declare module "fastify" {
      * key, an embed access token and a staff token included), then the
      * per-login rate limit when given, then the person of the login (403
      * `email_not_verified`, 409 `login_conflict`, 502 when Clerk cannot be
-     * asked); sets `req.auth` and `req.loginPerson`.
+     * asked); sets `req.auth` and `req.loginPerson`. A login whose account
+     * was deleted is 401, unless `admitDeletedAccount` lets it through as
+     * `req.deletedLoginPerson`.
      */
     requireLogin: (opts?: {
       limit?: { max: number; windowSeconds: number };
       limitScope?: string;
+      admitDeletedAccount?: boolean;
     }) => preHandlerHookHandler;
     /**
      * A Bevox login, a partner's person with an embed access token, or a

@@ -25,6 +25,20 @@
  *    /api/v1/organizations/{organization_id}` answers it, and the id of the
  *    owner's membership.
  *
+ *  - `MeDeletionRequestSchema`: the strict body of `POST
+ *    /api/v1/me/deletion`: `confirm_organization_ids`, the organizations the
+ *    person was told would be disabled, at most `ME_DELETION_MAX_CONFIRMED`
+ *    UUIDs; empty when none is to be disabled.
+ *  - `MeDeletionPreviewSchema`: what the deletion would do (`GET
+ *    /api/v1/me/deletion`): where it stands (`none`, `pending`, `deleted`),
+ *    one `MeDeletionOrganizationSchema` per organization the person is active
+ *    in (its id and name, the membership, the effect, and how many other
+ *    people are active there), and how many pending invitations would be
+ *    cancelled. Ids, codes, counts and the organization's name: never the
+ *    name of another person.
+ *  - `MeDeletionResultSchema`: the answer of the request, `deleted` or
+ *    `pending`.
+ *
  * The `to*` functions end in a parse: only the declared keys leave, and a
  * shape that does not pass is a server fault. The same shapes are the `Me*` components
  * of openapi/bevox-backend-v1.yaml; test/unit/openapi-me-contract.test.ts
@@ -47,7 +61,7 @@ import {
 import { errors } from "@/shared/errors.js";
 import { ORGANIZATION_ROLES } from "@/shared/organization-roles.js";
 
-import type { MeOrganizationCreatedView, MeView } from "./service.js";
+import type { MeDeletionPreviewView, MeOrganizationCreatedView, MeView } from "./service.js";
 
 /** The statuses of an organization a login sees (a deleted one is never shown). */
 export const ME_ORGANIZATION_STATUSES = ["active", "suspended", "disabled"] as const;
@@ -105,6 +119,43 @@ export const MeOrganizationCreatedSchema = z.strictObject({
 });
 export type MeOrganizationCreated = z.infer<typeof MeOrganizationCreatedSchema>;
 
+/** Where the deletion of the login's account stands; `none` while it was not asked. */
+export const ME_DELETION_STATES = ["none", "pending", "deleted"] as const;
+
+/** What the deletion does to an organization the person is active in. */
+export const ME_DELETION_EFFECTS = ["organization_disabled", "membership_ends"] as const;
+
+/** The most organizations a request may confirm. */
+export const ME_DELETION_MAX_CONFIRMED = 50;
+
+export const MeDeletionOrganizationSchema = z.strictObject({
+  organization: z.strictObject({ id: z.string(), name: z.string() }),
+  /** The person's own membership there. */
+  membership_id: z.string(),
+  effect: z.enum(ME_DELETION_EFFECTS),
+  /** The organization's other active people. */
+  other_active_members: z.number().int().min(0),
+});
+export type MeDeletionOrganization = z.infer<typeof MeDeletionOrganizationSchema>;
+
+export const MeDeletionPreviewSchema = z.strictObject({
+  state: z.enum(ME_DELETION_STATES),
+  organizations: z.array(MeDeletionOrganizationSchema),
+  /** The invitations the person has not accepted, which the deletion cancels. */
+  pending_invitations: z.number().int().min(0),
+});
+export type MeDeletionPreview = z.infer<typeof MeDeletionPreviewSchema>;
+
+export const MeDeletionRequestSchema = z.strictObject({
+  confirm_organization_ids: z.array(z.string().uuid()).max(ME_DELETION_MAX_CONFIRMED),
+});
+export type MeDeletionRequest = z.infer<typeof MeDeletionRequestSchema>;
+
+export const MeDeletionResultSchema = z.strictObject({
+  state: z.enum(["deleted", "pending"]),
+});
+export type MeDeletionResult = z.infer<typeof MeDeletionResultSchema>;
+
 function parseOrFault<S extends z.ZodType>(schema: S, value: unknown, what: string): z.output<S> {
   const result = schema.safeParse(value);
   if (!result.success) throw errors.internal(`me: unexpected ${what} shape`);
@@ -154,4 +205,25 @@ export function toMeOrganizationCreated(view: MeOrganizationCreatedView): MeOrga
     { organization: toOrganizationView(view.organization), membership_id: view.membershipId },
     "organization created",
   );
+}
+
+export function toMeDeletionPreview(view: MeDeletionPreviewView): MeDeletionPreview {
+  return parseOrFault(
+    MeDeletionPreviewSchema,
+    {
+      state: view.state,
+      organizations: view.organizations.map((entry) => ({
+        organization: { id: entry.organization.id, name: entry.organization.name },
+        membership_id: entry.membership_id,
+        effect: entry.effect,
+        other_active_members: entry.other_active_members,
+      })),
+      pending_invitations: view.pendingInvitations,
+    },
+    "deletion preview",
+  );
+}
+
+export function toMeDeletionResult(result: { state: unknown }): MeDeletionResult {
+  return parseOrFault(MeDeletionResultSchema, { state: result.state }, "deletion result");
 }

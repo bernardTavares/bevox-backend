@@ -30,7 +30,14 @@
  *  - the deletion of a person's account (`account-deletion.ts`) locks the
  *    person's row (`lockPersonForDeletion`), erases what identifies the
  *    person (`erasePerson`) and records that the identity provider has
- *    deleted its login (`confirmProviderDeletion`).
+ *    deleted its login (`confirmProviderDeletion`);
+ *  - the sweep that finishes a deletion (`account-sweep.ts`) takes the
+ *    deleted accounts whose login is still to be deleted at the identity
+ *    provider (`lockPendingProviderDeletions`, `deferProviderDeletion`,
+ *    `countOverdueProviderDeletions`) and, long after the provider confirmed,
+ *    deletes for good the person no membership points at
+ *    (`purgeDeletedPeople`) and takes the login's id off the others
+ *    (`releaseDeletedLogins`).
  *
  * **A person whose account was deleted** keeps its row while a membership
  * points at it, with `deleted_at` set, the reserved name
@@ -668,6 +675,159 @@ export async function confirmProviderDeletion(db: TeamDbOrTx, personId: string):
      RETURNING id`,
   );
   return res.rows.length > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Finishing the deletion of an account (`account-sweep.ts`)
+// ---------------------------------------------------------------------------
+//
+// Every statement here reaches deleted accounts only (`deleted_at IS NOT
+// NULL` is in each of them), and reads nothing of who the person was.
+
+/** A deleted account whose login the identity provider has not confirmed gone. */
+export interface PendingProviderDeletionRow {
+  id: string;
+  clerk_user_id: string;
+}
+
+/**
+ * At most `limit` deleted accounts whose login is still to be deleted at the
+ * identity provider, their rows locked until the end of the transaction and
+ * the ones another worker holds skipped (`FOR UPDATE SKIP LOCKED`): two
+ * workers never ask for the same login. The ones tried longest ago come first
+ * (`updated_at`, which `deferProviderDeletion` moves), so a login the provider
+ * keeps refusing never holds the others back.
+ */
+export async function lockPendingProviderDeletions(
+  db: TeamDbOrTx,
+  limit: number,
+): Promise<PendingProviderDeletionRow[]> {
+  const res = await db.execute(
+    sql`SELECT id, clerk_user_id
+          FROM people
+         WHERE deleted_at IS NOT NULL
+           AND provider_deleted_at IS NULL
+           AND clerk_user_id IS NOT NULL
+         ORDER BY updated_at ASC, id ASC
+         LIMIT ${limit}
+           FOR UPDATE SKIP LOCKED`,
+  );
+  return (res.rows as Array<Record<string, unknown>>).map((row) => ({
+    id: String(row["id"]),
+    clerk_user_id: String(row["clerk_user_id"]),
+  }));
+}
+
+/**
+ * Records that the identity provider was asked to delete this account's login
+ * and did not: the row goes to the back of the line of
+ * `lockPendingProviderDeletions`. Nothing else of the row changes.
+ */
+export async function deferProviderDeletion(db: TeamDbOrTx, personId: string): Promise<void> {
+  await db.execute(
+    sql`UPDATE people
+           SET updated_at = now()
+         WHERE id = ${personId}
+           AND deleted_at IS NOT NULL
+           AND provider_deleted_at IS NULL`,
+  );
+}
+
+/**
+ * How many accounts deleted before `before` still wait for the identity
+ * provider to delete their login.
+ */
+export async function countOverdueProviderDeletions(db: TeamDbOrTx, before: Date): Promise<number> {
+  const res = await db.execute(
+    sql`SELECT count(*)::int AS total
+          FROM people
+         WHERE deleted_at IS NOT NULL
+           AND deleted_at < ${before.toISOString()}::timestamptz
+           AND provider_deleted_at IS NULL
+           AND clerk_user_id IS NOT NULL`,
+  );
+  return Number((res.rows[0] as { total: unknown } | undefined)?.total ?? 0);
+}
+
+/**
+ * Deletes for good at most `limit` people whose account was deleted, whose
+ * login the identity provider confirmed gone at or before `confirmedBefore`,
+ * and that **no membership points at**, whatever its status. Returns their
+ * ids. One statement: the rows are taken locked, the ones another worker
+ * holds skipped, and the delete repeats the whole rule on each row as it
+ * deletes it.
+ *
+ * Every other person stays: one that is not deleted, one whose login is still
+ * to be deleted at the provider, one confirmed after that time, and one with
+ * a membership (authorship points at its memberships, so its row is kept,
+ * without a name).
+ */
+export async function purgeDeletedPeople(
+  db: TeamDbOrTx,
+  confirmedBefore: Date,
+  limit: number,
+): Promise<string[]> {
+  const before = confirmedBefore.toISOString();
+  const res = await db.execute(
+    sql`WITH due AS (
+          SELECT p.id
+            FROM people p
+           WHERE p.deleted_at IS NOT NULL
+             AND p.provider_deleted_at IS NOT NULL
+             AND p.provider_deleted_at <= ${before}::timestamptz
+             AND NOT EXISTS (SELECT 1 FROM memberships m WHERE m.person_id = p.id)
+           ORDER BY p.provider_deleted_at ASC, p.id ASC
+           LIMIT ${limit}
+             FOR UPDATE OF p SKIP LOCKED
+        )
+        DELETE FROM people d
+         USING due
+         WHERE d.id = due.id
+           AND d.deleted_at IS NOT NULL
+           AND d.provider_deleted_at IS NOT NULL
+           AND d.provider_deleted_at <= ${before}::timestamptz
+           AND NOT EXISTS (SELECT 1 FROM memberships m WHERE m.person_id = d.id)
+     RETURNING d.id`,
+  );
+  return (res.rows as Array<{ id: unknown }>).map((row) => String(row.id));
+}
+
+/**
+ * Takes the login's id off at most `limit` people whose account was deleted
+ * and whose login the identity provider confirmed gone at or before
+ * `confirmedBefore`: until then the id kept the login from being linked or
+ * made a person again. Returns their ids. Nothing else of the row changes,
+ * and the row stays: these are the people a membership points at (the others
+ * were deleted by `purgeDeletedPeople`).
+ */
+export async function releaseDeletedLogins(
+  db: TeamDbOrTx,
+  confirmedBefore: Date,
+  limit: number,
+): Promise<string[]> {
+  const before = confirmedBefore.toISOString();
+  const res = await db.execute(
+    sql`WITH due AS (
+          SELECT p.id
+            FROM people p
+           WHERE p.deleted_at IS NOT NULL
+             AND p.provider_deleted_at IS NOT NULL
+             AND p.provider_deleted_at <= ${before}::timestamptz
+             AND p.clerk_user_id IS NOT NULL
+           ORDER BY p.provider_deleted_at ASC, p.id ASC
+           LIMIT ${limit}
+             FOR UPDATE OF p SKIP LOCKED
+        )
+        UPDATE people u
+           SET clerk_user_id = NULL, updated_at = now()
+          FROM due
+         WHERE u.id = due.id
+           AND u.deleted_at IS NOT NULL
+           AND u.provider_deleted_at IS NOT NULL
+           AND u.provider_deleted_at <= ${before}::timestamptz
+     RETURNING u.id`,
+  );
+  return (res.rows as Array<{ id: unknown }>).map((row) => String(row.id));
 }
 
 // ---------------------------------------------------------------------------

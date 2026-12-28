@@ -27,6 +27,13 @@
  *    not the login's: asking for another login would be refused too, and
  *    would keep the key at its limit.
  *
+ * **The deletion of a login obeys the pause and starts it too**
+ * (`DELETE /v1/users/{id}`, `account-sweep.ts`): it is a call that can wait
+ * (the sweep tries again every minute), and a person's own request to delete
+ * its account is refused before anything is written while the pause lasts,
+ * since its login could not be deleted. A 429 to a deletion is the key's
+ * limit like any other, so it pauses the lookups as well.
+ *
  * **The pause does not hold invitations**, which the same key sends
  * (`invitations.ts`), and a 429 to an invitation does not start it:
  *

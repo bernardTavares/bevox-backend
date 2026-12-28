@@ -10,9 +10,10 @@
  *     framework (413, 415, 400), sem repetir o corpo na resposta nem no log
  *   - resto                     → INTERNAL (oculta stack para o cliente)
  *
- * A `RATE_LIMITED` error also says when to try again in the `Retry-After`
- * header, from its own `details.retry_after_seconds`, unless whoever refused
- * the request already set the header (the rate-limit plugin does).
+ * A `RATE_LIMITED` error, and an `UPSTREAM_UNAVAILABLE` one that knows it,
+ * also says when to try again in the `Retry-After` header, from its own
+ * `details.retry_after_seconds`, unless whoever refused the request already
+ * set the header (the rate-limit plugin and the login guard do).
  *
  * The log line of a failed request never carries an error's message, only
  * what `errorForLog` says of it (`src/shared/error-log.ts`): the driver's
@@ -133,12 +134,13 @@ function fromUnknown(err: unknown, requestId: string): { status: number; body: E
 }
 
 /**
- * The seconds a `RATE_LIMITED` error asks the caller to wait, as the
- * `Retry-After` header carries them: whole, rounded up, at least 1. Null for
- * any other error, and for one that does not say.
+ * The seconds a `RATE_LIMITED` or an `UPSTREAM_UNAVAILABLE` error asks the
+ * caller to wait, as the `Retry-After` header carries them: whole, rounded
+ * up, at least 1. Null for any other error, and for one that does not say.
  */
 function retryAfterOf(err: unknown): number | null {
-  if (!isAppError(err) || err.code !== "RATE_LIMITED") return null;
+  if (!isAppError(err)) return null;
+  if (err.code !== "RATE_LIMITED" && err.code !== "UPSTREAM_UNAVAILABLE") return null;
   const seconds = err.details?.["retry_after_seconds"];
   if (typeof seconds !== "number" || !Number.isFinite(seconds)) return null;
   return Math.max(1, Math.ceil(seconds));

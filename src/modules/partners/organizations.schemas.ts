@@ -14,6 +14,10 @@
  *    `toPartnerOrganizationPage`: the answers, built by functions that end in
  *    a parse, so only the declared keys leave (never `partner_id`) and a
  *    value of the wrong shape is a server fault rather than invalid input.
+ *    `status_changed_by` is one of the four the column stores; `user` and
+ *    `system` (an organization disabled because the account of its only
+ *    owner was deleted) never happen to a partner's organization, and are
+ *    answered all the same rather than failing the read.
  *
  * The same shapes are declared in openapi/bevox-backend-v1.yaml
  * (components.schemas.PartnerOrganizationCreateRequest, PartnerOrganization,
@@ -24,6 +28,7 @@
  */
 import { z } from "zod";
 
+import { ORGANIZATION_STATUS_CHANGED_BY } from "@/modules/organizations/policy.js";
 import type { TimedOrganizationRow } from "@/modules/organizations/repository.js";
 import { organizationCreateFields } from "@/modules/organizations/schemas.js";
 import { paginated } from "@/modules/staff-ops/schemas.js";
@@ -78,7 +83,7 @@ export const PartnerOrganizationSchema = z.object({
   onboarding_stage: z.string(),
   ai_mode: z.string(),
   status: z.enum(PARTNER_ORGANIZATION_STATUSES),
-  status_changed_by: z.enum(["staff", "partner"]).nullable(),
+  status_changed_by: z.enum(ORGANIZATION_STATUS_CHANGED_BY).nullable(),
   status_changed_at: isoDate.nullable(),
   status_reason: z.string().nullable(),
   created_at: isoDate,

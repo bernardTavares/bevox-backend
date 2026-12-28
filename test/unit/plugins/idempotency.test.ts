@@ -314,6 +314,58 @@ describe("idempotency plugin (ADR-015)", () => {
       await app.close();
     });
 
+    it("a person whose account was deleted keeps its record: the same key is the same request, before and after", async () => {
+      const app = Fastify();
+      app.setErrorHandler(errorHandler);
+      const redis = makeFakeRedis();
+      app.decorate("__idempotencyRedis", redis);
+      await app.register(idempotency);
+      let count = 0;
+      const handler = vi.fn(async () => ({ count: ++count }));
+      // Stands for requireLogin() on a route that admits a deleted account:
+      // the person, or the deleted person, never both.
+      const login = async (req: {
+        headers: Record<string, unknown>;
+        loginPerson?: { id: string };
+        deletedLoginPerson?: { id: string; deletion: "pending" | "deleted" };
+      }) => {
+        const id = String(req.headers["x-person"]);
+        if (req.headers["x-deleted"] === "yes") {
+          req.deletedLoginPerson = { id, deletion: "pending" };
+        } else {
+          req.loginPerson = { id };
+        }
+      };
+      app.post("/api/v1/own", { preHandler: [login, app.requireIdempotency()] }, handler as never);
+      const call = (person: string, deleted: boolean, key = "same-key") =>
+        app.inject({
+          method: "POST",
+          url: "/api/v1/own",
+          headers: {
+            "idempotency-key": key,
+            "x-person": person,
+            ...(deleted ? { "x-deleted": "yes" } : {}),
+          },
+          payload: {},
+        });
+
+      const first = await call(PERSON_A, false);
+      const afterDeletion = await call(PERSON_A, true);
+      expect(afterDeletion.headers["idempotent-replay"]).toBe("true");
+      expect(afterDeletion.json()).toEqual(first.json());
+      expect(handler).toHaveBeenCalledTimes(1);
+
+      // Another deleted person with the same key is another request.
+      const other = await call(PERSON_B, true);
+      expect(other.headers["idempotent-replay"]).toBeUndefined();
+      expect(handler).toHaveBeenCalledTimes(2);
+      // And a deleted person's own first request is recorded under its id too.
+      const again = await call(PERSON_B, true);
+      expect(again.headers["idempotent-replay"]).toBe("true");
+      expect(new Set(redis.set.mock.calls.map((c) => c[0])).size).toBe(2);
+      await app.close();
+    });
+
     it("neither an organization nor a person: a server fault, no record read or written", async () => {
       const { app, redis, handler, call } = await build();
       const res = await call(null);

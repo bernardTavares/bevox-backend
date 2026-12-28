@@ -6,17 +6,25 @@
  *    no `/api/v1/me` path is declared that no route serves;
  *  - each one lists the login only (`clerkBearer`): no partner key, no embed
  *    access token, no staff token;
- *  - each one answers its success (201 for the creation, 200 for the others)
- *    with a `Me*` component, and declares the 401, the 429 of the per-login
- *    limit, and the refusals of the person of a first login: 403
- *    `email_not_verified`, 409 `login_conflict`, 502 `UPSTREAM_UNAVAILABLE`;
+ *  - each one answers its success (201 for the creation, 200 for the others;
+ *    the deletion answers 200 or 202) with a `Me*` component, and declares
+ *    the 401, the 429 of the per-login limit, and the refusals of the person
+ *    of a first login: 403 `email_not_verified`, 409 `login_conflict`, 502
+ *    `UPSTREAM_UNAVAILABLE`;
  *  - a write requires the `Idempotency-Key` header and takes a `Me*` body,
  *    with its 400; a read has neither;
  *  - the creation declares its own refusals: 409 `already_has_organization`
  *    and 403 `signup_not_released`;
+ *  - the deletion of the login's own account: the preview and the request,
+ *    with the request's own refusals (403 `reverification_required` with the
+ *    window, 409 `deletion_plan_changed`, 502 before anything is written),
+ *    its own limit, and what a deleted account is answered on every route;
+ *  - what the deletion left stale elsewhere in the contract is gone: the
+ *    identity provider's `user.deleted`, and who changed an organization's
+ *    status in the staff's and the partner's reading of it;
  *  - the `Me*` components are closed (`additionalProperties: false`), and no
  *    `/api/v1/me` path answers a free object;
- *  - the contract's version 1.29.0;
+ *  - the contract's version 1.30.0;
  *  - compile time: the zod wire formats of src/modules/me/schemas.ts and the
  *    contract's components describe the same types.
  *
@@ -31,6 +39,10 @@ import type { z } from "zod";
 
 import { ME_ROUTES } from "@/modules/me/routes.js";
 import type {
+  MeDeletionOrganizationSchema,
+  MeDeletionPreviewSchema,
+  MeDeletionRequestSchema,
+  MeDeletionResultSchema,
   MeLanguageUpdateSchema,
   MeMembershipSchema,
   MeOrganizationCreatedSchema,
@@ -86,8 +98,14 @@ function componentBlock(name: string): string {
   return yamlLines.slice(start, end).join("\n");
 }
 
-/** The success of each route: a creation is 201. */
-const success = (r: (typeof ME_ROUTES)[number]) => (r.method === "POST" ? "201" : "200");
+const DELETION = "/api/v1/me/deletion";
+
+/**
+ * The successes of each route: a creation is 201; the deletion is 200 once
+ * the login is gone at the identity provider too, and 202 while it is not.
+ */
+const successes = (r: (typeof ME_ROUTES)[number]): string[] =>
+  r.method !== "POST" ? ["200"] : r.path === DELETION ? ["200", "202"] : ["201"];
 
 const label = (r: (typeof ME_ROUTES)[number]) => `${r.method} ${r.path}`;
 
@@ -97,11 +115,13 @@ describe("openapi contract — the login's own routes", () => {
       "GET /api/v1/me",
       "PATCH /api/v1/me",
       "POST /api/v1/me/organizations",
+      "GET /api/v1/me/deletion",
+      "POST /api/v1/me/deletion",
     ]);
   });
 
-  it("is contract 1.29.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.29\.0$/m);
+  it("is contract 1.30.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.30\.0$/m);
   });
 
   it("declares every route with its method, and no /api/v1/me path that no route serves", () => {
@@ -131,11 +151,13 @@ describe("openapi contract — the login's own routes", () => {
     for (const r of ME_ROUTES) {
       const name = label(r);
       const operation = operationBlock(r.path, r.method) ?? "";
-      expect(answerBlock(operation, success(r)) ?? "", name).toMatch(
-        /\$ref: "#\/components\/schemas\/Me[A-Za-z]*"/,
-      );
-      // One success only.
-      expect(operation.match(/^ {8}"2\d\d":/gm), name).toHaveLength(1);
+      for (const status of successes(r)) {
+        expect(answerBlock(operation, status) ?? "", `${name} ${status}`).toMatch(
+          /\$ref: "#\/components\/schemas\/Me[A-Za-z]*"/,
+        );
+      }
+      // No other success.
+      expect(operation.match(/^ {8}"2\d\d":/gm), name).toHaveLength(successes(r).length);
       expect(answerBlock(operation, "401") ?? "", name).toContain("partner key");
       expect(answerBlock(operation, "403") ?? "", name).toContain("`email_not_verified`");
       expect(answerBlock(operation, "409") ?? "", name).toContain("`login_conflict`");
@@ -161,6 +183,102 @@ describe("openapi contract — the login's own routes", () => {
     const operation = operationBlock("/api/v1/me/organizations", "POST") ?? "";
     expect(answerBlock(operation, "403") ?? "").toContain("`signup_not_released`");
     expect(answerBlock(operation, "409") ?? "").toContain("`already_has_organization`");
+  });
+
+  it("the deletion: its two answers, its own refusals and its own limit", () => {
+    const flat = (text: string) => text.replace(/\s+/g, " ");
+    const request = operationBlock(DELETION, "POST") ?? "";
+    for (const status of ["200", "202"]) {
+      expect(answerBlock(request, status) ?? "", status).toContain(
+        '$ref: "#/components/schemas/MeDeletionResult"',
+      );
+    }
+    expect(flat(answerBlock(request, "200") ?? "")).toContain("`deleted`");
+    expect(flat(answerBlock(request, "202") ?? "")).toContain("`pending`");
+    // The proof of a recent sign-in, with what the screen needs to act on it.
+    const forbidden = flat(answerBlock(request, "403") ?? "");
+    expect(forbidden).toContain("`reverification_required`");
+    expect(forbidden).toContain("`details.max_age_minutes`");
+    expect(forbidden).toContain("10");
+    expect(forbidden).toContain("nothing is written");
+    // What was confirmed is not what would happen.
+    const conflict = flat(answerBlock(request, "409") ?? "");
+    expect(conflict).toContain("`deletion_plan_changed`");
+    expect(conflict).toContain("nothing is written");
+    // The identity provider cannot be asked to delete the login: nothing begins.
+    const unavailable = flat(answerBlock(request, "502") ?? "");
+    expect(unavailable).toContain("cannot be asked to delete the login");
+    expect(unavailable).toContain("nothing is written");
+    // The order of the refusals, its own limit, and that a repeat is safe.
+    const said = flat(request);
+    expect(said).toContain("in this order");
+    expect(said).toContain("3 per minute");
+    expect(said).toContain("A repeat is safe");
+    expect(said).toContain("`fva`");
+    // The request's body: the organizations the person was told would be disabled.
+    const body = componentBlock("MeDeletionRequest");
+    expect(body).toContain("required: [confirm_organization_ids]");
+    expect(body).toContain("maxItems: 50");
+    expect(body).toMatch(/items: \{ type: string, format: uuid \}/);
+  });
+
+  it("the preview: no proof asked, and never the name of another person", () => {
+    const flat = (text: string) => text.replace(/\s+/g, " ");
+    const read = flat(operationBlock(DELETION, "GET") ?? "");
+    expect(read).toContain("No proof of a recent sign-in is asked");
+    expect(read).toContain("Nothing is written");
+    const preview = componentBlock("MeDeletionPreview");
+    expect(preview).toContain("required: [state, organizations, pending_invitations]");
+    expect(preview).toContain("enum: [none, pending, deleted]");
+    const organization = componentBlock("MeDeletionOrganization");
+    expect(organization).toContain(
+      "required: [organization, membership_id, effect, other_active_members]",
+    );
+    expect(organization).toContain("enum: [organization_disabled, membership_ends]");
+    for (const block of [preview, organization]) {
+      expect(block).not.toMatch(/^ {8,}(email|phone|person|members):/m);
+    }
+    expect(componentBlock("MeDeletionResult")).toContain("enum: [deleted, pending]");
+  });
+
+  it("a deleted account: 401 on every route of the login but the two of the deletion", () => {
+    const flat = (text: string) => text.replace(/\s+/g, " ");
+    for (const r of ME_ROUTES) {
+      const unauthorized = flat(answerBlock(operationBlock(r.path, r.method) ?? "", "401") ?? "");
+      if (r.path === DELETION) {
+        expect(unauthorized, label(r)).not.toContain("account was deleted");
+      } else {
+        expect(unauthorized, label(r)).toContain("a login whose account was deleted");
+      }
+    }
+    for (const method of ["GET", "POST"]) {
+      expect(flat(operationBlock(DELETION, method) ?? ""), method).toContain(
+        "An account already deleted is answered",
+      );
+    }
+    const tag = flat(yaml.slice(yaml.indexOf("  - name: me\n"), yaml.indexOf("components:\n")));
+    expect(tag).toContain("the deletion of its own account");
+    expect(tag).toContain("as a login that is signed out");
+  });
+
+  it("what the deletion left stale is gone from the rest of the contract", () => {
+    const flat = (text: string) => text.replace(/\s+/g, " ");
+    const tags = flat(yaml.slice(yaml.indexOf("  - name: team\n"), yaml.indexOf("components:\n")));
+    expect(tags).not.toContain("leaves an invitation not accepted yet as it is");
+    expect(tags).not.toContain("disables its person's active memberships and leaves");
+    expect(tags).toContain("the deletion of its person's account");
+    expect(tags).toContain("never counts as an active owner");
+    const webhook = flat(pathBlock("/api/v1/webhooks/clerk") ?? "");
+    expect(webhook).not.toContain("clears its login");
+    expect(webhook).not.toContain("whose invited memberships become active");
+    expect(webhook).toContain("`user.deleted` deletes the account of the login's person");
+    // Who changed an organization's status, in the staff's and the partner's reading.
+    for (const name of ["StaffOrganization", "PartnerOrganization"]) {
+      const block = componentBlock(name);
+      expect(block, name).toContain("enum: [staff, partner, user, system, null]");
+      expect(block, name).not.toContain("enum: [staff, partner, null]");
+      expect(flat(block), name).toContain("`owner_account_deleted`");
+    }
   });
 
   it("says that an invitation is accepted only by coming in, and never decides the creation", () => {
@@ -254,6 +372,10 @@ describe("openapi contract — the login's own routes", () => {
       "MeLanguageUpdate",
       "MeOrganizationCreate",
       "MeOrganizationCreated",
+      "MeDeletionPreview",
+      "MeDeletionOrganization",
+      "MeDeletionRequest",
+      "MeDeletionResult",
     ]) {
       const block = componentBlock(name);
       expect(block, name).toContain("additionalProperties: false");
@@ -267,6 +389,13 @@ describe("openapi contract — the login's own routes", () => {
     expect(membership.match(/additionalProperties: false/g)).toHaveLength(2);
     expect(membership).toContain('$ref: "#/components/schemas/TeamAccess"');
     expect(membership).toContain('$ref: "#/components/schemas/TeamProfileRef"');
+    // The organization of a deletion's preview is closed too.
+    expect(
+      componentBlock("MeDeletionOrganization").match(/additionalProperties: false/g),
+    ).toHaveLength(2);
+    expect(componentBlock("MeDeletionPreview")).toContain(
+      '$ref: "#/components/schemas/MeDeletionOrganization"',
+    );
   });
 });
 
@@ -291,6 +420,10 @@ type LanguageAnswer = Json<paths["/api/v1/me"]["patch"]["responses"]["200"]>;
 type CreateBody = Json<paths["/api/v1/me/organizations"]["post"]["requestBody"]>;
 type CreateAnswer = Json<paths["/api/v1/me/organizations"]["post"]["responses"]["201"]>;
 type MeAnswer = Json<paths["/api/v1/me"]["get"]["responses"]["200"]>;
+type DeletionPreview = Json<paths["/api/v1/me/deletion"]["get"]["responses"]["200"]>;
+type DeletionBody = Json<paths["/api/v1/me/deletion"]["post"]["requestBody"]>;
+type DeletionDone = Json<paths["/api/v1/me/deletion"]["post"]["responses"]["200"]>;
+type DeletionPending = Json<paths["/api/v1/me/deletion"]["post"]["responses"]["202"]>;
 
 export type MeContractAssertions = [
   Expect<Same<Api["MePerson"], z.infer<typeof MePersonSchema>>>,
@@ -304,4 +437,12 @@ export type MeContractAssertions = [
   Expect<Same<CreateBody, Api["MeOrganizationCreate"]>>,
   Expect<Same<Api["MeOrganizationCreated"], z.infer<typeof MeOrganizationCreatedSchema>>>,
   Expect<Same<CreateAnswer, Api["MeOrganizationCreated"]>>,
+  Expect<Same<Api["MeDeletionOrganization"], z.infer<typeof MeDeletionOrganizationSchema>>>,
+  Expect<Same<Api["MeDeletionPreview"], z.infer<typeof MeDeletionPreviewSchema>>>,
+  Expect<Same<DeletionPreview, Api["MeDeletionPreview"]>>,
+  Expect<Same<Api["MeDeletionRequest"], z.infer<typeof MeDeletionRequestSchema>>>,
+  Expect<Same<DeletionBody, Api["MeDeletionRequest"]>>,
+  Expect<Same<Api["MeDeletionResult"], z.infer<typeof MeDeletionResultSchema>>>,
+  Expect<Same<DeletionDone, Api["MeDeletionResult"]>>,
+  Expect<Same<DeletionPending, Api["MeDeletionResult"]>>,
 ];

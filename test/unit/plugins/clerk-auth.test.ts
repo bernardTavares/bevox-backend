@@ -12,7 +12,15 @@
  *    `req.loginPerson`; its refusals: 403 `email_not_verified`, 409
  *    `login_conflict`, 502 `UPSTREAM_UNAVAILABLE`. No membership is read. A
  *    person whose account was deleted is refused with 401, after the rate
- *    limit, with nothing of the person in the answer.
+ *    limit, with nothing of the person in the answer; only a route that asks
+ *    for it (`admitDeletedAccount`) lets such a login through, as
+ *    `req.deletedLoginPerson` (its id and where the deletion stands) and
+ *    never as `req.loginPerson`;
+ *  - the proof of a recent sign-in: the `fva` claim is read from a token
+ *    that verified, and only then (`firstFactorAgeMinutes`): absent,
+ *    malformed or negative is no proof. The test seam's `x-test-clerk-fva`
+ *    stands for the claim only where the seam itself is open: without the
+ *    flag, or next to a real token, the header is nothing.
  *
  * The JWKS is a local RSA key pair (jose's `createRemoteJWKSet` replaced);
  * the person and the rate limit are mocked. Every key and token is made in
@@ -25,7 +33,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import type * as joseTypes from "jose";
 
 import { __resetEnvCacheForTests } from "@/config/env.js";
-import clerkAuth from "@/plugins/clerk-auth.js";
+import clerkAuth, { firstFactorAgeMinutes } from "@/plugins/clerk-auth.js";
 import { errorHandler } from "@/bootstrap/error-handler.js";
 import type { LoginPersonResult } from "@/modules/team/login-link.js";
 import { issuePartnerKey } from "@/modules/partners/keys.js";
@@ -656,6 +664,259 @@ describe("requireLogin() — the login's own routes, without an organization", (
       headers: { "x-test-clerk-user": LOGIN },
     });
     expect(res.statusCode).toBe(500);
+    await app.close();
+  });
+
+  // -------------------------------------------------------------------------
+  // A deleted account, on the routes that answer where its deletion stands
+  // -------------------------------------------------------------------------
+
+  /** A route that lets a deleted account through, and says what the guard set. */
+  async function deletionRouteApp(): Promise<FastifyInstance> {
+    const app = await buildApp();
+    app.get(
+      "/api/v1/me/deletion",
+      { preHandler: [app.requireLogin({ limit: LIMIT, admitDeletedAccount: true })] },
+      async (req) => ({
+        auth: req.auth,
+        person: req.loginPerson ?? null,
+        deleted: req.deletedLoginPerson ?? null,
+      }),
+    );
+    return app;
+  }
+
+  it.each(["pending", "deleted"] as const)(
+    "a route that admits a deleted account (%s) gets its id and its state, never a person",
+    async (deletion) => {
+      process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+      ensurePersonMock.mockResolvedValue({
+        ok: false,
+        refusal: "account_deleted",
+        person: { id: PERSON.id, deletion },
+      });
+      const app = await deletionRouteApp();
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/me/deletion",
+        headers: { "x-test-clerk-user": LOGIN },
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      expect(res.json()).toEqual({
+        auth: { clerk_user_id: LOGIN, role: "member" },
+        person: null,
+        deleted: { id: PERSON.id, deletion },
+      });
+      // The limit is counted first, as for every login.
+      expect(rateLimitMock).toHaveBeenCalledOnce();
+      await app.close();
+    },
+  );
+
+  it("a route that admits a deleted account still gets a live person as its person", async () => {
+    process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+    const app = await deletionRouteApp();
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/me/deletion",
+      headers: { "x-test-clerk-user": LOGIN },
+    });
+    expect(res.json()).toMatchObject({ person: PERSON, deleted: null });
+    await app.close();
+  });
+
+  it("admitting a deleted account changes no other refusal", async () => {
+    process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+    const app = await deletionRouteApp();
+    for (const [refusal, status] of [
+      ["email_not_verified", 403],
+      ["login_conflict", 409],
+      ["clerk_unavailable", 502],
+    ] as const) {
+      ensurePersonMock.mockResolvedValueOnce({ ok: false, refusal });
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/me/deletion",
+        headers: { "x-test-clerk-user": LOGIN },
+      });
+      expect(res.statusCode, refusal).toBe(status);
+    }
+    // And no token is still no login.
+    const none = await app.inject({ method: "GET", url: "/api/v1/me/deletion" });
+    expect(none.statusCode).toBe(401);
+    await app.close();
+  });
+
+  // -------------------------------------------------------------------------
+  // The proof of a recent sign-in: the token's `fva` claim
+  // -------------------------------------------------------------------------
+
+  it("firstFactorAgeMinutes: the first number of a well-formed claim, and nothing else", () => {
+    expect(firstFactorAgeMinutes([3, -1])).toBe(3);
+    expect(firstFactorAgeMinutes([0, 0])).toBe(0);
+    expect(firstFactorAgeMinutes([10, 2])).toBe(10);
+    // The age is told as it is: how old is too old is not decided here.
+    expect(firstFactorAgeMinutes([11, -1])).toBe(11);
+    expect(firstFactorAgeMinutes([4000, 4000])).toBe(4000);
+
+    for (const malformed of [
+      undefined,
+      null,
+      "",
+      "3,-1",
+      3,
+      true,
+      {},
+      { 0: 3, 1: -1, length: 2 },
+      [],
+      [3],
+      [3, -1, 0],
+      // The first factor was never verified in this session.
+      [-1, -1],
+      [-1, 5],
+      [-2, -1],
+      [3.5, -1],
+      [3, 1.5],
+      [3, -2],
+      ["3", "-1"],
+      [3, "-1"],
+      [null, -1],
+      [Number.NaN, -1],
+      [Number.POSITIVE_INFINITY, -1],
+      [Number.MAX_SAFE_INTEGER + 1, -1],
+      [[3], -1],
+    ]) {
+      expect(firstFactorAgeMinutes(malformed), JSON.stringify(malformed)).toBeNull();
+    }
+  });
+
+  it("a verified token's claim reaches the request; a token without one, or with a malformed one, proves nothing", async () => {
+    const app = await ownRouteApp();
+    const ask = async (payload: Record<string, unknown>) =>
+      (
+        await app.inject({
+          method: "GET",
+          url: "/api/v1/me",
+          headers: { authorization: `Bearer ${await rs256({ sub: LOGIN, ...payload })}` },
+        })
+      ).json() as { auth: Record<string, unknown> };
+
+    expect((await ask({ fva: [3, -1] })).auth).toEqual({
+      clerk_user_id: LOGIN,
+      role: "member",
+      first_factor_age_minutes: 3,
+    });
+    expect((await ask({ fva: [0, 7] })).auth["first_factor_age_minutes"]).toBe(0);
+    for (const fva of [undefined, null, "0,-1", [-1, -1], [2], [2.5, -1], ["2", -1]]) {
+      const auth = (await ask(fva === undefined ? {} : { fva })).auth;
+      expect(auth, JSON.stringify(fva)).toEqual({ clerk_user_id: LOGIN, role: "member" });
+    }
+    await app.close();
+  });
+
+  it("the claim of a token that does not verify is never read", async () => {
+    const app = await ownRouteApp();
+    const forged = await rs256({ sub: LOGIN, fva: [0, -1] }, untrusted.privateKey);
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { authorization: `Bearer ${forged}` },
+    });
+    expect(res.statusCode).toBe(401);
+    expect(ensurePersonMock).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("the test seam: x-test-clerk-fva stands for the claim, and without it there is no proof", async () => {
+    process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+    const app = await ownRouteApp();
+    const ask = async (fva?: string) =>
+      (
+        await app.inject({
+          method: "GET",
+          url: "/api/v1/me",
+          headers: {
+            "x-test-clerk-user": LOGIN,
+            ...(fva === undefined ? {} : { "x-test-clerk-fva": fva }),
+          },
+        })
+      ).json() as { auth: Record<string, unknown> };
+
+    expect((await ask("3,-1")).auth).toEqual({
+      clerk_user_id: LOGIN,
+      role: "member",
+      first_factor_age_minutes: 3,
+    });
+    expect((await ask("0, 0")).auth["first_factor_age_minutes"]).toBe(0);
+    expect((await ask("11,-1")).auth["first_factor_age_minutes"]).toBe(11);
+    for (const malformed of [
+      undefined,
+      "",
+      "3",
+      "-1,-1",
+      "abc",
+      "3,-1,0",
+      "3;-1",
+      "3.5,-1",
+      ",",
+      "3,",
+    ]) {
+      expect((await ask(malformed)).auth, String(malformed)).toEqual({
+        clerk_user_id: LOGIN,
+        role: "member",
+      });
+    }
+    await app.close();
+  });
+
+  it("the seam's header is nothing without the flag: a real token's own claim is the only proof", async () => {
+    // No flag (the state of every deployment: the configuration refuses to
+    // load with the flag in production, test/unit/config-env-test-auth-bypass).
+    const app = await ownRouteApp();
+    const alone = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { "x-test-clerk-user": LOGIN, "x-test-clerk-fva": "0,-1" },
+    });
+    expect(alone.statusCode).toBe(401);
+
+    const withoutClaim = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: {
+        authorization: `Bearer ${await rs256({ sub: LOGIN })}`,
+        "x-test-clerk-fva": "0,-1",
+      },
+    });
+    expect(withoutClaim.statusCode).toBe(200);
+    expect(withoutClaim.json().auth).toEqual({ clerk_user_id: LOGIN, role: "member" });
+
+    // The header never makes an old proof a recent one either.
+    const oldClaim = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: {
+        authorization: `Bearer ${await rs256({ sub: LOGIN, fva: [45, -1] })}`,
+        "x-test-clerk-fva": "0,-1",
+      },
+    });
+    expect(oldClaim.json().auth["first_factor_age_minutes"]).toBe(45);
+    await app.close();
+  });
+
+  it("with the flag, the seam's header still counts only where the seam is open: next to a real token it is nothing", async () => {
+    process.env.TEST_AUTH_BYPASS_ENABLED = "true";
+    const app = await ownRouteApp();
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: {
+        authorization: `Bearer ${await rs256({ sub: LOGIN })}`,
+        "x-test-clerk-fva": "0,-1",
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().auth).toEqual({ clerk_user_id: LOGIN, role: "member" });
     await app.close();
   });
 });

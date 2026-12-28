@@ -91,7 +91,11 @@
  *      `UNAUTHENTICATED`, as a login that is signed out, on every route of
  *      this guard, with nothing of the person in the answer. Its token may
  *      still verify for a moment, or for as long as the identity provider
- *      has not deleted the login.
+ *      has not deleted the login. Only a route that asks for it
+ *      (`admitDeletedAccount`: the two routes of the deletion itself, which
+ *      answer where it stands) lets such a login through, and then as
+ *      `req.deletedLoginPerson` (`{ id, deletion }`), never as
+ *      `req.loginPerson`: nothing of what the person was is there to read.
  *
  * On an organization route the same person is refused too: the membership
  * read leaves a deleted person out, so it gets the one 403, even when
@@ -99,6 +103,19 @@
  *
  * It sets `req.auth` and `req.loginPerson` (`{ id, name, email, language }`);
  * `req.user` stays unset.
+ *
+ * **The proof of a recent sign-in** (the last section of this file). Clerk's
+ * session token says how many minutes ago the session's first factor was
+ * verified (the `fva` claim: two numbers, the first and the second factor,
+ * `-1` for one that was not). `firstFactorAgeMinutes` reads it, and only from
+ * a token that verified: `verifyClerkJwt` gives it as
+ * `auth.first_factor_age_minutes`, left out when the claim is absent,
+ * malformed or negative. Nothing here decides how old is too old: the one
+ * route that asks for a recent sign-in does (`src/modules/me/service.ts`).
+ * In the test seam of the login's own routes, `x-test-clerk-fva` (`3,-1`)
+ * stands for the claim, and only there: it is read in the branch that
+ * `TEST_AUTH_BYPASS_ENABLED` opens, which the configuration refuses to load
+ * in production, and never next to a real token.
  */
 
 import fp from "fastify-plugin";
@@ -138,6 +155,12 @@ interface ClerkAuth {
   /** The token's optional claim; never the organization of a route with one in its path. */
   organization_id?: string;
   role: string;
+  /**
+   * Minutes since the session's first factor was verified, as the verified
+   * token told it (`firstFactorAgeMinutes`); absent when it told nothing that
+   * can be read.
+   */
+  first_factor_age_minutes?: number;
 }
 
 /** The login id of the test seam when `x-test-clerk-user` does not name one. */
@@ -268,6 +291,8 @@ export async function verifyClerkJwt(token: string): Promise<ClerkAuth> {
     clerk_user_id: clerkUserId,
     ...(organizationId === undefined ? {} : { organization_id: organizationId }),
     role,
+    // The payload has verified: only here is the claim read.
+    ...firstFactorAge(firstFactorAgeMinutes(payload["fva"])),
   };
 }
 
@@ -420,6 +445,12 @@ export interface RequireLoginOptions {
   limit?: RateLimitConfig;
   /** The limit's own scope, when a route needs a tighter one apart (default `login`). */
   limitScope?: string;
+  /**
+   * Lets a login whose person's account was deleted through, as
+   * `req.deletedLoginPerson`, instead of the 401. Only the routes that answer
+   * where a deletion stands ask for it.
+   */
+  admitDeletedAccount?: boolean;
 }
 
 /**
@@ -446,7 +477,14 @@ async function authenticateLoginToken(req: FastifyRequest): Promise<ClerkAuth> {
   // these routes read no organization.
   if (isTestAuthBypassEnabled()) {
     const user = headerValue(req, "x-test-clerk-user");
-    if (user !== undefined) return { clerk_user_id: user, role: "member" };
+    if (user !== undefined) {
+      return {
+        clerk_user_id: user,
+        role: "member",
+        // The seam's stand-in for the `fva` claim; without it, no proof.
+        ...firstFactorAge(testSeamFirstFactorAge(headerValue(req, "x-test-clerk-fva"))),
+      };
+    }
   }
   const header = req.headers.authorization;
   if (typeof header !== "string" || !header.startsWith("Bearer ")) {
@@ -457,7 +495,11 @@ async function authenticateLoginToken(req: FastifyRequest): Promise<ClerkAuth> {
   if (!looksLikeLoginToken(token)) throw errors.unauthenticated(NOT_A_LOGIN);
   const auth = await verifyClerkJwt(token);
   // The organization claim means nothing here.
-  return { clerk_user_id: auth.clerk_user_id, role: auth.role };
+  return {
+    clerk_user_id: auth.clerk_user_id,
+    role: auth.role,
+    ...firstFactorAge(auth.first_factor_age_minutes ?? null),
+  };
 }
 
 /**
@@ -501,9 +543,14 @@ export async function authenticateLogin(
   }
   // A failed read throws here and goes through untouched: a server error.
   const result = await ensureLoginPerson(req.auth.clerk_user_id, req.log);
-  // A deleted account is signed out for good, whatever its token still says.
+  // A deleted account is signed out for good, whatever its token still says;
+  // but for a route that answers where its deletion stands.
   if (!result.ok && result.refusal === "account_deleted") {
-    throw errors.unauthenticated("The account of this login was deleted");
+    if (options.admitDeletedAccount !== true) {
+      throw errors.unauthenticated("The account of this login was deleted");
+    }
+    req.deletedLoginPerson = result.person;
+    return;
   }
   if (!result.ok) {
     // Only an unavailable provider tells a wait: until then it is not asked
@@ -518,11 +565,45 @@ export async function authenticateLogin(
   req.loginPerson = result.person;
 }
 
+// ---------------------------------------------------------------------------
+// The proof of a recent sign-in: the session token's `fva` claim
+// ---------------------------------------------------------------------------
+
+/**
+ * Pure: the minutes since the session's first factor was verified, from the
+ * `fva` claim of a session token: a list of exactly two whole numbers, the
+ * age of the first factor and of the second, `-1` for a factor that was not
+ * verified. Null for anything else: no claim, not such a list, a first factor
+ * that was not verified. Only ever given the claim of a payload that
+ * verified, or the test seam's stand-in for it.
+ */
+export function firstFactorAgeMinutes(claim: unknown): number | null {
+  if (!Array.isArray(claim) || claim.length !== 2) return null;
+  const [first, second] = claim as unknown[];
+  if (typeof first !== "number" || !Number.isSafeInteger(first) || first < 0) return null;
+  if (typeof second !== "number" || !Number.isSafeInteger(second) || second < -1) return null;
+  return first;
+}
+
+/** The age as `ClerkAuth` carries it: the field, or nothing at all. */
+function firstFactorAge(minutes: number | null): { first_factor_age_minutes?: number } {
+  return minutes === null ? {} : { first_factor_age_minutes: minutes };
+}
+
+/** `x-test-clerk-fva`, written as the claim's two numbers (`3,-1`): read as the claim is. */
+function testSeamFirstFactorAge(header: string | undefined): number | null {
+  if (header === undefined) return null;
+  const parts = header.split(",").map((part) => part.trim());
+  if (!parts.every((part) => /^-?\d+$/.test(part))) return null;
+  return firstFactorAgeMinutes(parts.map(Number));
+}
+
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.decorateRequest("auth", undefined);
   app.decorateRequest("user", undefined);
   app.decorateRequest("loginAccess", undefined);
   app.decorateRequest("loginPerson", undefined);
+  app.decorateRequest("deletedLoginPerson", undefined);
 
   app.decorate("requireClerkAuth", (): preHandlerHookHandler => {
     return async (req) => {

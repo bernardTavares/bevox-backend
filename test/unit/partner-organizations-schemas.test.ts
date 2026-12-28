@@ -202,6 +202,29 @@ describe("toPartnerOrganization", () => {
     expect(out.status_reason).toBeNull();
   });
 
+  it.each(["staff", "partner", "user", "system"] as const)(
+    "answers an organization whose status was changed by %s",
+    (by) => {
+      // `user` and `system`: disabled because the account of its only owner was
+      // deleted. That never happens to a partner's organization, but the read
+      // does not fail on a stored value the column allows.
+      const out = toPartnerOrganization({
+        ...ROW,
+        status: "disabled",
+        status_changed_by: by,
+        status_reason: "owner_account_deleted",
+      });
+      expect(out.status).toBe("disabled");
+      expect(out.status_changed_by).toBe(by);
+    },
+  );
+
+  it("is an internal error for a value of status_changed_by the column does not allow", () => {
+    expect(() => toPartnerOrganization({ ...ROW, status_changed_by: "cli" as never })).toThrow(
+      expect.objectContaining({ code: "INTERNAL" }),
+    );
+  });
+
   it("is an internal error for a deleted organization or an invalid date", () => {
     expect(() => toPartnerOrganization({ ...ROW, status: "deleted" })).toThrow(
       expect.objectContaining({ code: "INTERNAL" }),

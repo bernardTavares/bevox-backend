@@ -2151,6 +2151,7 @@ export interface paths {
         /**
          * Reactivate an organization (bevox_admin, bevox_support)
          * @description Makes the organization active again. bevox_support reactivates only a suspended organization; a disabled one answers 403 `ORGANIZATION_STATUS_FORBIDDEN` for it. bevox_admin also reactivates a disabled one. The status it already has changes nothing and writes nothing.
+         *     An organization disabled because the account of its only owner was deleted (`status_changed_by` `user` or `system`, `status_reason` `owner_account_deleted`) is reopened here by bevox_admin, like any disabled one; it then has no owner until one is given through the staff's team routes (an active member made owner, or a new owner invited).
          *     Records who (staff), when and why on the organization; the reason is required and recorded in
          *     its audit trail (`staff.organization.suspended`, `.reactivated` or
          *     `.disabled`) with the staff account. bevox_admin and bevox_support; bevox_observer answers 403 `FORBIDDEN`.
@@ -3430,9 +3431,13 @@ export interface paths {
          *     `user.created` and `user.updated` read the user's primary e-mail and
          *     only when it is verified: the person of the login gets its name and
          *     that e-mail; a login without a person is linked to the person of
-         *     that e-mail (one without a login), whose invited memberships become
-         *     active. `user.deleted` disables the person's memberships and clears
-         *     its login.
+         *     that e-mail (one without a login), and no invitation is accepted by
+         *     that. An event about the login of a person whose account was deleted
+         *     changes nothing. `user.deleted` deletes the account of the login's
+         *     person, exactly as the person's own request does (see the `team`
+         *     tag), with nothing confirmed by anybody: the login is already gone.
+         *     When the account was deleted here before, the event only records
+         *     that the identity provider has deleted the login.
          */
         post: {
             parameters: {
@@ -15062,7 +15067,8 @@ export interface paths {
                 };
                 /**
                  * @description No login token, or one that does not verify; also a partner key, an embed access token
-                 *     and a staff token (`UNAUTHENTICATED`). Not the identity provider's key set out of
+                 *     and a staff token; also a login whose account was deleted, as a login that is signed
+                 *     out (`UNAUTHENTICATED`). Not the identity provider's key set out of
                  *     reach: that is the 502
                  */
                 401: {
@@ -15164,7 +15170,8 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 /**
                  * @description No login token, or one that does not verify; also a partner key, an embed access token
-                 *     and a staff token (`UNAUTHENTICATED`). Not the identity provider's key set out of
+                 *     and a staff token; also a login whose account was deleted, as a login that is signed
+                 *     out (`UNAUTHENTICATED`). Not the identity provider's key set out of
                  *     reach: that is the 502
                  */
                 401: {
@@ -15280,7 +15287,8 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 /**
                  * @description No login token, or one that does not verify; also a partner key, an embed access token
-                 *     and a staff token (`UNAUTHENTICATED`). Not the identity provider's key set out of
+                 *     and a staff token; also a login whose account was deleted, as a login that is signed
+                 *     out (`UNAUTHENTICATED`). Not the identity provider's key set out of
                  *     reach: that is the 502
                  */
                 401: {
@@ -15334,6 +15342,250 @@ export interface paths {
                  *     being asked. After its "too many requests" that is the wait it gave, at most 60, for
                  *     every first login; after another failure, 10, for this login. Neither is sent when
                  *     the provider is not configured.
+                 */
+                502: {
+                    headers: {
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/deletion": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What deleting the login's own account would do
+         * @description What the deletion of the account of the login's own person would do now, for the person
+         *     to read before it confirms: each organization it is active in with the effect there
+         *     (`organization_disabled` or `membership_ends`) and how many other people are active in
+         *     it, and how many pending invitations are cancelled. Ids, codes, counts and the
+         *     organization's name only: never the name of another person. The people who can be made
+         *     an owner first are read from the team
+         *     (`GET /api/v1/organizations/{organization_id}/team/members?status=active`).
+         *     Nothing is written, and the deletion makes the plan again when it is asked: this is what
+         *     the person confirms, not a promise. No proof of a recent sign-in is asked here.
+         *     An account already deleted is answered here too, with where its deletion stands
+         *     (`pending` or `deleted`) and nothing else.
+         *     Who may call: a Bevox login only. Per-login rate limit (429), shared with the other reads.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description What the deletion would do, or where it stands */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MeDeletionPreview"];
+                    };
+                };
+                /**
+                 * @description No login token, or one that does not verify; also a partner key, an embed access token
+                 *     and a staff token (`UNAUTHENTICATED`). Not the identity provider's key set out of
+                 *     reach: that is the 502
+                 */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description A first login whose primary e-mail the identity provider did not verify (`FORBIDDEN`,
+                 *     `details.reason` `email_not_verified`); nothing is written. The answer is repeated,
+                 *     without the provider being asked, for 10 seconds: a person who has just confirmed
+                 *     the e-mail gets through after that
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description A first login whose e-mail is the person of another login (`CONFLICT`,
+                 *     `details.reason` `login_conflict`); nothing is written
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+                /**
+                 * @description The token's signature could not be checked because the identity provider's key set
+                 *     could not be read (`UPSTREAM_UNAVAILABLE`, without a wait: try again later); or a
+                 *     first login, and the identity provider could not be asked (down, rate limiting, or
+                 *     not configured on the server) (`UPSTREAM_UNAVAILABLE`); nothing is written. When the
+                 *     provider is to be asked again later, `Retry-After` and `details.retry_after_seconds`
+                 *     say in how many seconds: until then the answer is this one, without the provider
+                 *     being asked. After its "too many requests" that is the wait it gave, at most 60, for
+                 *     every first login; after another failure, 10, for this login. Neither is sent when
+                 *     the provider is not configured.
+                 */
+                502: {
+                    headers: {
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /**
+         * Delete the login's own account
+         * @description Deletes the account of the login's own person. It cannot be undone. In one transaction:
+         *     the person's invitations not accepted are cancelled; each of its active memberships ends
+         *     (`disabled`; the membership stays, since authorship points at it); each organization of
+         *     the platform itself whose only active owner the person was is disabled (staff reopens
+         *     it; a partner's organization is never disabled by this); and what identifies the person
+         *     is erased (its name becomes the reserved value `account_deleted`, its e-mail, phone and
+         *     language null). Then its login is deleted at the identity provider. What the person
+         *     wrote in an organization stays there, without its name, and so does the audit trail,
+         *     which holds ids only.
+         *     The token must prove a recent sign-in: the session token's `fva` claim, read from the
+         *     verified token only, must say that the first factor was verified at most 10 minutes ago.
+         *     A person who cannot confirm its identity where it is signs out and signs in again.
+         *     The body carries the organizations the person was told would be disabled; when they are
+         *     not exactly the ones that would be, nothing is written and the answer is 409: read the
+         *     preview again. No organization is disabled that the person did not see.
+         *     The refusals come in this order, and none writes anything: 401, the 502 of the key set
+         *     and 429; then 403 without the proof; then 400; then 502 when the login cannot be asked
+         *     to be deleted at the identity provider; then 409.
+         *     A repeat is safe, with the same `Idempotency-Key` (its record is kept per person, deleted
+         *     or not) or another, from the same device or another: the first deletion stands, nothing
+         *     is written again, and the answer says where it stands. An account already deleted is
+         *     answered that way too.
+         *     Audit events, per organization, with ids and codes only: `team.member_account_deleted`,
+         *     `team.invitation_cancelled` (reason `account_deleted`) and `organization.disabled`
+         *     (reason `owner_account_deleted`), by the person's own membership there.
+         *     Who may call: a Bevox login only. A per-login rate limit of its own (3 per minute, 429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MeDeletionRequest"];
+                };
+            };
+            responses: {
+                /** @description `deleted`: the account is deleted, and its login at the identity provider too */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MeDeletionResult"];
+                    };
+                };
+                /**
+                 * @description `pending`: the account is deleted here, and its login is still to be deleted at the
+                 *     identity provider (it was down, slow or refusing). The server finishes it by itself;
+                 *     asking again is safe and not needed
+                 */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MeDeletionResult"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                /**
+                 * @description No login token, or one that does not verify; also a partner key, an embed access token
+                 *     and a staff token (`UNAUTHENTICATED`). Not the identity provider's key set out of
+                 *     reach: that is the 502
+                 */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The token does not prove a sign-in, or a confirmation of identity, in the last 10
+                 *     minutes (`FORBIDDEN`, `details.reason` `reverification_required`, with
+                 *     `details.max_age_minutes`, 10): nothing is written. Confirm the person's identity, or
+                 *     sign out and in again, and ask again within that time. Or
+                 *     a first login whose primary e-mail the identity provider did not verify (`FORBIDDEN`,
+                 *     `details.reason` `email_not_verified`, repeated for 10 seconds without the provider
+                 *     being asked)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description What was confirmed is not what the deletion would do now: an organization would be
+                 *     disabled that the person was not told about, or one it was told about would not be
+                 *     (`CONFLICT`, `details.reason` `deletion_plan_changed`); nothing is written. Read the
+                 *     preview again. Or a first login whose e-mail is the person of another login
+                 *     (`CONFLICT`, `details.reason` `login_conflict`); nothing is written
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+                /**
+                 * @description The identity provider cannot be asked to delete the login now (it is not configured on
+                 *     the server, or it asked the server to wait): nothing is written, so that no account
+                 *     is deleted here whose login could not be deleted there (`UPSTREAM_UNAVAILABLE`). Or
+                 *     the token's signature could not be checked because the identity provider's key set
+                 *     could not be read; or a first login, and the identity provider could not be asked
+                 *     (`UPSTREAM_UNAVAILABLE`); nothing is written. When the provider is to be asked again
+                 *     later, `Retry-After` and `details.retry_after_seconds` say in how many seconds, at
+                 *     most 60. Neither is sent when the provider is not configured, nor for the key set.
                  */
                 502: {
                     headers: {
@@ -18064,10 +18316,16 @@ export interface components {
             /** @enum {string} */
             status: "active" | "suspended" | "disabled";
             /**
-             * @description Who changed the status last; null when it never changed.
+             * @description Who changed the status last; null when it never changed. `staff`
+             *     and `partner`: a status change somebody asked for. `user` and
+             *     `system`: the organization was disabled because the account of
+             *     its only active owner was deleted (`status_reason`
+             *     `owner_account_deleted`), by the person's own request (`user`)
+             *     or not (`system`); that never happens to a partner's
+             *     organization.
              * @enum {string|null}
              */
-            status_changed_by: "staff" | "partner" | null;
+            status_changed_by: "staff" | "partner" | "user" | "system" | null;
             /** Format: date-time */
             status_changed_at: string | null;
             status_reason: string | null;
@@ -18404,10 +18662,16 @@ export interface components {
              */
             status: "active" | "suspended" | "disabled";
             /**
-             * @description Who changed the status last; null when it never changed.
+             * @description Who changed the status last; null when it never changed. `staff`
+             *     and `partner`: a status change somebody asked for. `user` and
+             *     `system`: the organization was disabled because the account of
+             *     its only active owner was deleted (`status_reason`
+             *     `owner_account_deleted`), by the person's own request (`user`)
+             *     or not (`system`); that never happens to a partner's
+             *     organization.
              * @enum {string|null}
              */
-            status_changed_by: "staff" | "partner" | null;
+            status_changed_by: "staff" | "partner" | "user" | "system" | null;
             /** Format: date-time */
             status_changed_at: string | null;
             status_reason: string | null;
@@ -20300,6 +20564,11 @@ export interface components {
             id: string;
             /** Format: uuid */
             person_id: string;
+            /**
+             * @description The person's name; the reserved value `account_deleted` for a
+             *     person whose account was deleted (its e-mail and phone are then
+             *     null). A screen shows words of its own for it.
+             */
             name: string;
             email: string | null;
             /**
@@ -20400,6 +20669,11 @@ export interface components {
             id: string;
             /** Format: uuid */
             person_id: string;
+            /**
+             * @description The person's name; the reserved value `account_deleted` for a
+             *     person whose account was deleted (its e-mail and phone are then
+             *     null). A screen shows words of its own for it.
+             */
             name: string;
             email: string | null;
             /**
@@ -20720,6 +20994,71 @@ export interface components {
             currency: string;
             /** @description A locale tag, such as pt-BR. */
             locale: string;
+        };
+        /**
+         * @description One organization the person is active in, and what the deletion of
+         *     its account does there. `effect` is `organization_disabled` only when
+         *     all of this holds: the person's membership is `active` with the role
+         *     `owner`; no other active owner is there (a person whose account was
+         *     deleted never counts as one); and the organization is the platform's
+         *     own (not a partner's) and `active` or `suspended`. Otherwise
+         *     `membership_ends`: the person leaves and the organization goes on.
+         *     `other_active_members` is how many other people are active there:
+         *     with any, the person can first make one of them an owner, through the
+         *     team's routes, and the effect becomes `membership_ends`. Never the
+         *     name of another person.
+         */
+        MeDeletionOrganization: {
+            organization: {
+                /** Format: uuid */
+                id: string;
+                name: string;
+            };
+            /**
+             * Format: uuid
+             * @description The person's own membership there.
+             */
+            membership_id: string;
+            /** @enum {string} */
+            effect: "organization_disabled" | "membership_ends";
+            other_active_members: number;
+        };
+        /**
+         * @description What the deletion of the login's own account would do now. `state` is
+         *     `none` while the account is not deleted; then `organizations` has one
+         *     entry per organization the person is active in and that is `active`
+         *     or `suspended`, by organization name (one already disabled is not
+         *     listed: nothing happens to it), and `pending_invitations` says how
+         *     many invitations the person has not accepted, which are cancelled.
+         *     Once the account is deleted, `state` is `pending` while its login is
+         *     still to be deleted at the identity provider and `deleted` after
+         *     that, with an empty list and zero.
+         */
+        MeDeletionPreview: {
+            /** @enum {string} */
+            state: "none" | "pending" | "deleted";
+            organizations: components["schemas"]["MeDeletionOrganization"][];
+            pending_invitations: number;
+        };
+        /**
+         * @description The confirmation of the deletion: the ids of the organizations the
+         *     person was told would be disabled, exactly the ones whose `effect` is
+         *     `organization_disabled` in the preview it saw; an empty list when
+         *     none is. The order does not matter.
+         */
+        MeDeletionRequest: {
+            confirm_organization_ids: string[];
+        };
+        /**
+         * @description Where the deletion stands. `deleted`: the account is deleted here and
+         *     its login at the identity provider. `pending`: the account is deleted
+         *     here (its data is erased, its memberships ended) and its login is
+         *     still to be deleted at the identity provider, which the server
+         *     finishes by itself; there is nothing else for the person to do.
+         */
+        MeDeletionResult: {
+            /** @enum {string} */
+            state: "deleted" | "pending";
         };
         /**
          * @description The organization created, as `GET

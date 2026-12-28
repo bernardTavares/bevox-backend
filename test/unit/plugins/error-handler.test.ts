@@ -55,6 +55,18 @@ async function build(): Promise<FastifyInstance> {
   app.get("/conflict-with-seconds", async () => {
     throw errors.conflict("Not a rate limit", { retry_after_seconds: 9 });
   });
+  app.get("/upstream-with-seconds/:seconds", async (req) => {
+    throw errors.upstreamUnavailable(undefined, {
+      retry_after_seconds: Number((req.params as { seconds: string }).seconds),
+    });
+  });
+  app.get("/upstream-without-seconds", async () => {
+    throw errors.upstreamUnavailable();
+  });
+  app.get("/upstream-by-a-guard", async (_req, reply) => {
+    void reply.header("retry-after", "42");
+    throw errors.upstreamUnavailable(undefined, { retry_after_seconds: 7 });
+  });
   app.get("/ai-off", async () => {
     throw errors.faqAiDisabled();
   });
@@ -247,6 +259,33 @@ describe("error handler: a rate limit says when to try again", () => {
     const other = await server.inject({ method: "GET", url: "/conflict-with-seconds" });
     expect(other.statusCode).toBe(409);
     expect(other.headers["retry-after"]).toBeUndefined();
+  });
+});
+
+describe("error handler: an upstream that says when to be asked again", () => {
+  it("answers 502 UPSTREAM_UNAVAILABLE with Retry-After, from the error's own seconds", async () => {
+    const server = await build();
+    const res = await server.inject({ method: "GET", url: "/upstream-with-seconds/17" });
+    expect(res.statusCode).toBe(502);
+    expect(res.headers["retry-after"]).toBe("17");
+    expect(res.json().error).toMatchObject({
+      code: "UPSTREAM_UNAVAILABLE",
+      details: { retry_after_seconds: 17 },
+    });
+    expect(
+      (await server.inject({ method: "GET", url: "/upstream-with-seconds/2.2" })).headers[
+        "retry-after"
+      ],
+    ).toBe("3");
+  });
+
+  it("sets no header without the seconds, and keeps the one a guard already set", async () => {
+    const server = await build();
+    const bare = await server.inject({ method: "GET", url: "/upstream-without-seconds" });
+    expect(bare.statusCode).toBe(502);
+    expect(bare.headers["retry-after"]).toBeUndefined();
+    const guarded = await server.inject({ method: "GET", url: "/upstream-by-a-guard" });
+    expect(guarded.headers["retry-after"]).toBe("42");
   });
 });
 

@@ -13,7 +13,7 @@
  *    and `listMemberInvitations`: what a card adds.
  *  - `lockMember`: a membership for a write, locked (`FOR UPDATE`).
  *  - `lockActiveOwners`: the organization's active owners, counted under the
- *    team's lock (below).
+ *    team's lock (below); never a person whose account was deleted.
  *  - `resolveProfile`: a profile by platform key or by id (held with
  *    `FOR SHARE` in a write).
  *  - `updateMember`, `updateMemberStatus`: the writes; each bumps `revision`.
@@ -356,15 +356,24 @@ export async function lockMember(
  * released at the commit or the rollback) and returns the ids of its active
  * owners, read under it. Call it after locking the membership the change is
  * about.
+ *
+ * **A person whose account was deleted is never an active owner**, whatever
+ * its membership says. Somebody may enable such a membership again (it then
+ * serves the person a partner presents, and nothing else: the deleted
+ * person's own login reaches no organization), and it must not be what keeps
+ * the last real owner from being counted as the last.
  */
 export async function lockActiveOwners(db: TeamDbOrTx, organizationId: string): Promise<string[]> {
   await db.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`team_owners|${organizationId}`}))`);
   const res = await db.execute(
-    sql`SELECT id FROM memberships
-         WHERE organization_id = ${organizationId}
-           AND status = 'active'
-           AND role = 'owner'
-         ORDER BY id`,
+    sql`SELECT m.id
+          FROM memberships m
+          JOIN people p ON p.id = m.person_id
+         WHERE m.organization_id = ${organizationId}
+           AND m.status = 'active'
+           AND m.role = 'owner'
+           AND p.deleted_at IS NULL
+         ORDER BY m.id`,
   );
   return (res.rows as Array<{ id: unknown }>).map((r) => String(r.id));
 }
@@ -774,7 +783,8 @@ export async function lockPersonMemberships(
 /**
  * What the deletion of a person's account needs to know about one of its
  * memberships: ids, codes, counts and the organization's name, never the name
- * of a person, an e-mail or a phone.
+ * of a person, an e-mail or a phone. Of another person only one thing is
+ * read: whether its account was deleted, for the count of the other owners.
  */
 export interface AccountDeletionFactRow {
   membership_id: string;
@@ -787,7 +797,11 @@ export interface AccountDeletionFactRow {
   /** The membership's effective role, as stored. */
   role: OrganizationRole;
   status: MembershipStatus;
-  /** The organization's other active memberships with the role `owner`. */
+  /**
+   * The organization's other active memberships with the role `owner`, of
+   * people whose account is not deleted: a deleted person is never an active
+   * owner (`lockActiveOwners`).
+   */
   other_active_owners: number;
   /** The organization's other active memberships, owners included. */
   other_active_members: number;
@@ -812,9 +826,12 @@ export async function readAccountDeletionFacts(
     sql`SELECT m.id AS membership_id, m.organization_id, m.role, m.status,
                o.name AS organization_name, o.status AS organization_status,
                (o.partner_id IS NOT NULL) AS partner_owned,
-               (SELECT count(*)::int FROM memberships x
+               (SELECT count(*)::int
+                  FROM memberships x
+                  JOIN people xp ON xp.id = x.person_id
                  WHERE x.organization_id = m.organization_id
                    AND x.status = 'active' AND x.role = 'owner' AND x.id <> m.id
+                   AND xp.deleted_at IS NULL
                ) AS other_active_owners,
                (SELECT count(*)::int FROM memberships x
                  WHERE x.organization_id = m.organization_id
