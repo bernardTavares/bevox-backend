@@ -1237,7 +1237,20 @@ próprio login, em `src/modules/me/`.
   reusa, sem ler de novo. Conferências opcionais do token:
   `CLERK_ISSUER` (o `iss` tem de ser esse) e `CLERK_AUTHORIZED_PARTIES`
   (origens separadas por vírgula; o `azp` tem de existir e ser uma
-  delas); sem elas, nada muda. **Token que não confere não é a mesma coisa
+  delas); sem elas, nada muda. **O token sem `azp`** (o de um aplicativo
+  nativo, que não manda origem), com a lista configurada, só passa com
+  `CLERK_ACCEPT_TOKENS_WITHOUT_AZP` ligado (desligado por padrão): então é
+  aceito o token em que a chave `azp` não existe, desde que seja de sessão
+  (`exp` e `sid` presentes); assinatura, emissor, prazo e `sub` são
+  conferidos como sempre. O `azp` que está no token, com qualquer valor ou
+  tipo (vazio e nulo também), continua tendo de ser um da lista, com o
+  ajuste ligado ou não: é o que prende o token de uma página à origem dela.
+  Ligado sem `CLERK_ISSUER`, `CLERK_JWKS_URL` ou
+  `CLERK_AUTHORIZED_PARTIES`, a configuração não carrega, em qualquer
+  `NODE_ENV`, e o erro diz só o nome da variável. Vale para o processo
+  inteiro, e a API avisa uma vez ao subir, pelo nome, sem valor
+  (`startupWarnings`, `src/config/env.ts`).
+  **Token que não confere não é a mesma coisa
   que chave fora do alcance** (`getJwks`, `verifyClerkJwt`): assinatura,
   prazo, claims ou um `kid` que o conjunto de chaves lido não tem é 401;
   quando o próprio conjunto de chaves do Clerk não pôde ser lido (a busca
@@ -1498,7 +1511,9 @@ próprio login, em `src/modules/me/`.
   `CLERK_INVITE_REDIRECT_URL` (onde o link do convite cai, a página
   `/invite` do app do cliente, enviada como `redirect_url` com o
   `organization_id` acrescentado; sem ela, a página do Clerk),
-  `CLERK_ISSUER` e `CLERK_AUTHORIZED_PARTIES` (acima). O cliente
+  `CLERK_ISSUER`, `CLERK_AUTHORIZED_PARTIES` e
+  `CLERK_ACCEPT_TOKENS_WITHOUT_AZP` (acima; ligado, este exige os dois e
+  `CLERK_JWKS_URL`). O cliente
   (`clerk-client.ts`) usa `fetch` puro, sem SDK, com 10 s por chamada, e
   reduz toda falha a um código curto: chave, URL e resposta nunca chegam a
   um erro.
