@@ -12,6 +12,10 @@
  *   (dev/test). Em prod o DSN vem do secret store SOPS via apply.
  * - sendDefaultPii=false → LGPD: coletar IP/user-agent exige base legal + DPA.
  * - tracesSampleRate=0.1 → 10% das transações (barato; ajustável).
+ * - beforeSend / beforeSendTransaction → of the request, an event keeps the
+ *   method, the address without its query and a few named headers
+ *   (`scrubEventRequest`, which imports nothing of the app). `sendDefaultPii`
+ *   does not see to that: the library adds every header, credentials included.
  *
  * Init de processo restante (OpenTelemetry) + helpers (captureException,
  * Sentry.close) vivem em `@/shared/telemetry.ts`.
@@ -19,9 +23,14 @@
 
 import * as Sentry from "@sentry/node";
 
+import { scrubEventRequest } from "@/shared/event-request.js";
+
 Sentry.init({
   dsn: process.env.SENTRY_DSN,
   environment: process.env.NODE_ENV,
   sendDefaultPii: false,
   tracesSampleRate: 0.1,
+  beforeSend: (event) => scrubEventRequest(event),
+  // A trace's event describes its request too: never with a credential.
+  beforeSendTransaction: (event) => scrubEventRequest(event),
 });
