@@ -23,6 +23,7 @@ import {
   releaseConversationGuard,
   type TerminalExecutionOutcome,
 } from "./repository.js";
+import { errorForLog } from "@/shared/error-log.js";
 
 /** Returns true when the guard was held by this execution and is now free. */
 export async function releaseGuardAndPromote(
@@ -54,7 +55,7 @@ export async function releaseGuardAndPromote(
     }
   } catch (err) {
     logger().error(
-      { err, execution_id: executionId },
+      { err: errorForLog(err), execution_id: executionId },
       "guard released but the pending buffer window could not be settled",
     );
   }

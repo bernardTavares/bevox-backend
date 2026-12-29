@@ -459,7 +459,10 @@ describe("updateProfile", () => {
   });
 
   it("an owner kept as owner by its own adjustment is not demoted", async () => {
-    r.lockProfile.mockResolvedValue(profile({ role: "owner", modules: [] }));
+    // The profile gives the module `team`: an owner is never left without it.
+    r.lockProfile.mockResolvedValue(
+      profile({ role: "owner", modules: [{ module: "team", hidden: [] }] }),
+    );
     r.lockProfileMemberships.mockResolvedValue([
       follower({ membership_id: M1, role: "owner", adjustments: { role: "owner" } }),
     ]);
@@ -469,6 +472,132 @@ describe("updateProfile", () => {
     expect(r.setMembershipRoles).toHaveBeenCalledWith("tx", ORG, [
       { membershipId: M1, role: "owner" },
     ]);
+  });
+});
+
+describe("updateProfile: an owner always has the team module", () => {
+  const WITH_TEAM = [
+    { module: "faq" as const, hidden: [] },
+    { module: "team" as const, hidden: [] },
+  ];
+  const founders = (over: Partial<AccessProfileRow> = {}) =>
+    profile({ name: "Founders", role: "owner", modules: WITH_TEAM, ...over });
+
+  it("owner_needs_team: the module is not taken from a profile an owner follows", async () => {
+    r.lockProfile.mockResolvedValue(founders());
+    r.lockProfileMemberships.mockResolvedValue([follower({ membership_id: M1, role: "owner" })]);
+    for (const caller of [asOwner, asStaff("bevox_admin")]) {
+      const e = await refusal(
+        updateProfile(
+          ORG,
+          PROFILE,
+          { base_revision: 4, modules: [{ module: "faq", hidden: [] }] },
+          caller,
+        ),
+      );
+      expect(e).toMatchObject({
+        code: "TEAM_INVALID_STATE",
+        details: { reason: "owner_needs_team", profile_id: PROFILE, membership_id: M1 },
+      });
+    }
+    expectNothingWritten();
+  });
+
+  it("whatever the follower's status, and for each follower by its own adjustments", async () => {
+    r.lockProfile.mockResolvedValue(founders());
+    for (const status of ["invited", "disabled"] as const) {
+      r.lockProfileMemberships.mockResolvedValue([
+        follower({ membership_id: M1, role: "owner", status }),
+      ]);
+      const e = await refusal(
+        updateProfile(ORG, PROFILE, { base_revision: 4, modules: [] }, asOwner),
+      );
+      expect(e.details?.["reason"], status).toBe("owner_needs_team");
+    }
+    // One keeps the module by its own adjustments, the other does not.
+    r.lockProfileMemberships.mockResolvedValue([
+      follower({ membership_id: M1, role: "owner", adjustments: { add_modules: ["team"] } }),
+      follower({ membership_id: M2, role: "owner" }),
+    ]);
+    const e = await refusal(
+      updateProfile(ORG, PROFILE, { base_revision: 4, modules: [] }, asOwner),
+    );
+    expect(e.details).toMatchObject({ reason: "owner_needs_team", membership_id: M2 });
+    expectNothingWritten();
+  });
+
+  it("a profile without the module does not become an owner's while somebody follows it", async () => {
+    r.lockProfile.mockResolvedValue(profile({ role: "admin", modules: [] }));
+    r.lockProfileMemberships.mockResolvedValue([follower({ membership_id: M1, role: "admin" })]);
+    const e = await refusal(
+      updateProfile(ORG, PROFILE, { base_revision: 4, role: "owner" }, asOwner),
+    );
+    expect(e.details?.["reason"]).toBe("owner_needs_team");
+    expectNothingWritten();
+    // With the module in the same change it goes.
+    await updateProfile(
+      ORG,
+      PROFILE,
+      { base_revision: 4, role: "owner", modules: WITH_TEAM },
+      asOwner,
+    );
+    expect(r.updateProfile).toHaveBeenCalledOnce();
+  });
+
+  it("goes when every owner that follows it keeps the module, or stops being an owner", async () => {
+    r.lockProfile.mockResolvedValue(founders());
+    r.lockProfileMemberships.mockResolvedValue([
+      follower({ membership_id: M1, role: "owner", adjustments: { add_modules: ["team"] } }),
+      follower({ membership_id: M2, role: "admin", adjustments: { role: "admin" } }),
+    ]);
+    await updateProfile(ORG, PROFILE, { base_revision: 4, modules: [] }, asOwner);
+    expect(r.updateProfile).toHaveBeenCalledOnce();
+    // Hiding parts of the module is not taking it.
+    r.updateProfile.mockClear();
+    r.lockProfileMemberships.mockResolvedValue([follower({ membership_id: M1, role: "owner" })]);
+    await updateProfile(
+      ORG,
+      PROFILE,
+      {
+        base_revision: 4,
+        modules: [{ module: "team", hidden: ["team.profiles", "team.agenda"] }],
+      },
+      asOwner,
+    );
+    expect(r.updateProfile).toHaveBeenCalledOnce();
+  });
+
+  it("a profile nobody follows may be an owner's without the module", async () => {
+    r.lockProfile.mockResolvedValue(founders());
+    await updateProfile(ORG, PROFILE, { base_revision: 4, modules: [] }, asOwner);
+    expect(r.updateProfile).toHaveBeenCalledOnce();
+  });
+
+  it("a rename does not look at the followers; the repair of a profile already in that state goes", async () => {
+    r.lockProfile.mockResolvedValue(founders({ modules: [] }));
+    r.lockProfileMemberships.mockResolvedValue([follower({ membership_id: M1, role: "owner" })]);
+    await updateProfile(ORG, PROFILE, { base_revision: 4, name: "Partners" }, asOwner);
+    expect(r.updateProfile).toHaveBeenCalledOnce();
+    expect(r.setMembershipRoles).not.toHaveBeenCalled();
+
+    r.updateProfile.mockClear();
+    await updateProfile(
+      ORG,
+      PROFILE,
+      { base_revision: 4, modules: WITH_TEAM },
+      asStaff("bevox_admin"),
+    );
+    expect(r.updateProfile).toHaveBeenCalledOnce();
+    // Another change of its access that leaves the owner without it does not.
+    const e = await refusal(
+      updateProfile(
+        ORG,
+        PROFILE,
+        { base_revision: 4, modules: [{ module: "faq", hidden: [] }] },
+        asStaff("bevox_admin"),
+      ),
+    );
+    expect(e.details?.["reason"]).toBe("owner_needs_team");
   });
 });
 

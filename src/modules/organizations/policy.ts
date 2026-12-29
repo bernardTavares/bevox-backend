@@ -1,7 +1,10 @@
 /**
  * The rules of an organization's lifecycle that need no database: who is
- * acting, the check of a creation's input, and who may change a status to
- * what. Pure functions; `lifecycle.ts` re-exports them and applies them.
+ * acting, the check of a creation's input, whether a login may create its
+ * own organization, who may change a status to what, and which organizations
+ * are disabled when the account of their last active owner is deleted. Pure
+ * functions; `lifecycle.ts` applies them, and re-exports the ones its callers
+ * need.
  */
 
 import { errors } from "@/shared/errors.js";
@@ -14,6 +17,15 @@ export type OrganizationAuthor =
   | { kind: "partner"; partnerId: string; credentialPrefix: string }
   | { kind: "user"; userId: string | null }
   | { kind: "cli" };
+
+/**
+ * The reserved niche of an organization whose kind of business nobody has
+ * said yet: a login that creates its own is not asked for it. The niche is
+ * free text and required, so this is a value like any other in the table;
+ * whoever reads a niche to decide something treats it as none, and a screen
+ * shows words of its own for it. An edit of the organization replaces it.
+ */
+export const NICHE_TO_BE_DEFINED = "to_be_defined";
 
 export interface CreateOrganizationInput {
   name: string;
@@ -50,6 +62,19 @@ export interface CheckedCreation extends CheckedCreateOrganizationInput {
 }
 
 export type OrganizationStatusTarget = "active" | "suspended" | "disabled";
+
+/**
+ * Who changed an organization's status last, as `status_changed_by` stores
+ * it. `staff` and `partner` are a status change (`mayChangeStatus`); `user`
+ * and `system` are an organization disabled because the account of its only
+ * active owner was deleted, by the person or not (`disabledWhenLastOwnerLeaves`).
+ * The staff's and the partner's reading of an organization answer these four.
+ */
+export const ORGANIZATION_STATUS_CHANGED_BY = ["staff", "partner", "user", "system"] as const;
+export type OrganizationStatusChangedBy = (typeof ORGANIZATION_STATUS_CHANGED_BY)[number];
+
+/** The fixed reason of an organization disabled because its only owner's account was deleted. */
+export const OWNER_ACCOUNT_DELETED_REASON = "owner_account_deleted";
 
 export const ORGANIZATION_STATUS_TARGETS: readonly OrganizationStatusTarget[] = [
   "active",
@@ -99,6 +124,32 @@ export function checkCreateOrganizationInput(
   };
 }
 
+/**
+ * Pure: whether a login's person may create its own organization, by its
+ * memberships in the organizations that are not deleted
+ * (`listLoginMemberships`). One organization per sign-up for now: only a
+ * person that is not, and never was, an active member of one.
+ *
+ *  - an `active` membership counts;
+ *  - a `disabled` one counts when the person was once active there
+ *    (`ever_active`): leaving, or being taken out, does not open a second
+ *    sign-up;
+ *  - an `invited` one never counts, with an open invitation or not: whoever
+ *    knows an address can invite it, and an invitation the person has not
+ *    accepted must not decide what the person may do. Nor does an invitation
+ *    disabled before it was ever accepted.
+ *
+ * The creation and the `can_create_organization` of `GET /api/v1/me` both
+ * ask here.
+ */
+export function mayLoginCreateOrganization(
+  memberships: ReadonlyArray<{ status: string; ever_active: boolean }>,
+): boolean {
+  return !memberships.some(
+    (m) => m.status === "active" || (m.status === "disabled" && m.ever_active),
+  );
+}
+
 /** Whether the author is staff with one of these roles. */
 function isStaff(author: OrganizationAuthor, ...roles: string[]): boolean {
   return author.kind === "staff" && roles.includes(author.role);
@@ -119,7 +170,7 @@ function isStaff(author: OrganizationAuthor, ...roles: string[]): boolean {
  * (1) only when the partner suspended it (`statusChangedBy` is `partner`).
  */
 export function mayChangeStatus(
-  current: { status: string; statusChangedBy: "staff" | "partner" | null },
+  current: { status: string; statusChangedBy: OrganizationStatusChangedBy | null },
   target: OrganizationStatusTarget,
   author: OrganizationAuthor,
 ): boolean {
@@ -144,6 +195,28 @@ export function statusChangedByOf(author: OrganizationAuthor): "staff" | "partne
   if (author.kind === "staff" || author.kind === "cli") return "staff";
   if (author.kind === "partner") return "partner";
   return null;
+}
+
+/**
+ * Pure: whether an organization is disabled when the account of its last
+ * active owner is deleted. Only an organization of the platform itself that
+ * is `active` or `suspended`:
+ *
+ *  - a partner's organization never is: it may exist without an owner, its
+ *    partner manages its team with the partner's key, and a partner cannot
+ *    reopen a disabled organization;
+ *  - one already `disabled`, or `deleted`, is left as it is.
+ *
+ * This is not a status change of `mayChangeStatus`: no author asks for it,
+ * and that rule gives a `user` nothing. Whether the owner is the last one is
+ * the team's count, made under the team's lock.
+ */
+export function disabledWhenLastOwnerLeaves(organization: {
+  status: string;
+  partnerOwned: boolean;
+}): boolean {
+  if (organization.partnerOwned) return false;
+  return organization.status === "active" || organization.status === "suspended";
 }
 
 /** The audit action of a status change, by the status reached. */

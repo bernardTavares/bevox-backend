@@ -412,6 +412,11 @@ describe("an organization's access profiles", () => {
     const listed = (await profiles(org, ownerH)).find((p) => p.id === created.id)!;
     expect(listed.membership_count).toBe(2);
 
+    // An operator is below the team's minimum: refused by the role.
+    const asOperator = await call("GET", teamUrl(org, "/members"), asLogin(org, FIRST_LOGIN));
+    expect(asOperator.statusCode).toBe(403);
+    expect(errorOf(asOperator).details).toEqual({ required_role: "admin" });
+
     // Changes its role: both memberships' role and revision change.
     const revisions = await Promise.all(
       [first, second].map(async (m) => (await card(org, m.membershipId, ownerH)).revision),
@@ -428,9 +433,11 @@ describe("an organization's access profiles", () => {
       expect(now.role).toBe("admin");
       expect(now.revision).toBe(revisions[index]! + 1);
     }
-    // The role guard reads the new role at once: an admin reads the team now.
-    const asFirst = await call("GET", teamUrl(org, "/members"), asLogin(org, FIRST_LOGIN));
-    expect(asFirst.statusCode).toBe(200);
+    // The role guard reads the new role at once: the role is enough now, and
+    // what is missing is the module, which the profile does not give.
+    const promoted = await call("GET", teamUrl(org, "/members"), asLogin(org, FIRST_LOGIN));
+    expect(promoted.statusCode).toBe(403);
+    expect(errorOf(promoted).details).toEqual({ module: "team" });
 
     // A stale revision: 409 with the current one.
     const stale = await write("PATCH", teamUrl(org, `/profiles/${created.id}`), ownerH, {
@@ -568,6 +575,133 @@ describe("an organization's access profiles", () => {
     );
     expect(byAdmin.statusCode).toBe(409);
     expect(errorOf(byAdmin).details).toMatchObject({ reason: "owner_only" });
+  });
+
+  it("an owner is not left without the team module through a profile", async () => {
+    const { org, owner } = await withOwner();
+    const ownerH = asLogin(org, OWNER_LOGIN);
+    const founders = bodyOf<ProfileBody>(
+      await write("POST", teamUrl(org, "/profiles"), ownerH, {
+        name: "Founders",
+        role: "owner",
+        modules: [
+          { module: "faq", hidden: [] },
+          { module: "team", hidden: [] },
+        ],
+      }),
+      201,
+    );
+    bodyOf(
+      await write("PATCH", teamUrl(org, `/members/${owner}`), ownerH, {
+        base_revision: 1,
+        profile: founders.id,
+      }),
+    );
+
+    // The module is not taken from the profile the owner follows: by the
+    // owner, nor by the staff.
+    const withoutTeam = { base_revision: 1, modules: [{ module: "faq", hidden: [] }] };
+    const byOwner = await write("PATCH", teamUrl(org, `/profiles/${founders.id}`), ownerH, {
+      ...withoutTeam,
+    });
+    const byStaff = await call(
+      "PATCH",
+      staffTeamUrl(org, `/profiles/${founders.id}`),
+      asStaff("admin"),
+      { ...withoutTeam, reason: "Asked by the client" },
+    );
+    for (const res of [byOwner, byStaff]) {
+      expect(res.statusCode, res.body).toBe(409);
+      expect(errorOf(res)).toMatchObject({ code: "TEAM_INVALID_STATE" });
+      expect(errorOf(res).details).toEqual({
+        reason: "owner_needs_team",
+        profile_id: founders.id,
+        membership_id: owner,
+      });
+    }
+    const still = (await profiles(org, ownerH)).find((p) => p.id === founders.id)!;
+    expect(still).toMatchObject({ revision: 1 });
+    expect(still.modules.map((m) => m.module)).toEqual(["faq", "team"]);
+    expect((await card(org, owner, ownerH)).access.modules).toContain("team");
+
+    // Hiding the module's parts in the profile is not taking the module.
+    bodyOf(
+      await write("PATCH", teamUrl(org, `/profiles/${founders.id}`), ownerH, {
+        base_revision: 1,
+        modules: [
+          { module: "faq", hidden: [] },
+          { module: "team", hidden: ["team.agenda"] },
+        ],
+      }),
+    );
+    expect((await call("GET", teamUrl(org, "/members"), ownerH)).statusCode).toBe(200);
+
+    // A profile nobody follows may be an owner's without the module; giving it
+    // to somebody is what is refused.
+    const silent = bodyOf<ProfileBody>(
+      await write("POST", teamUrl(org, "/profiles"), ownerH, {
+        name: "Silent partners",
+        role: "owner",
+        modules: [{ module: "faq", hidden: [] }],
+      }),
+      201,
+    );
+    const admin = await seedMember(pool, {
+      organizationId: org,
+      role: "admin",
+      clerkUserId: ADMIN_LOGIN,
+    });
+    const now = await card(org, owner, ownerH);
+    for (const [membershipId, revision] of [
+      [owner, now.revision],
+      [admin.membershipId, 1],
+    ] as const) {
+      const given = await write("PATCH", teamUrl(org, `/members/${membershipId}`), ownerH, {
+        base_revision: revision,
+        profile: silent.id,
+      });
+      expect(given.statusCode, given.body).toBe(409);
+      expect(errorOf(given).details).toMatchObject({ reason: "owner_needs_team" });
+    }
+
+    // A profile somebody follows does not become an owner's without it.
+    const managers = bodyOf<ProfileBody>(
+      await write("POST", teamUrl(org, "/profiles"), ownerH, {
+        name: "Managers",
+        role: "admin",
+        modules: [{ module: "faq", hidden: [] }],
+      }),
+      201,
+    );
+    bodyOf(
+      await write("PATCH", teamUrl(org, `/members/${admin.membershipId}`), ownerH, {
+        base_revision: 1,
+        profile: managers.id,
+      }),
+    );
+    const raised = await write("PATCH", teamUrl(org, `/profiles/${managers.id}`), ownerH, {
+      base_revision: 1,
+      role: "owner",
+    });
+    expect(raised.statusCode, raised.body).toBe(409);
+    expect(errorOf(raised).details).toEqual({
+      reason: "owner_needs_team",
+      profile_id: managers.id,
+      membership_id: admin.membershipId,
+    });
+    bodyOf(
+      await write("PATCH", teamUrl(org, `/profiles/${managers.id}`), ownerH, {
+        base_revision: 1,
+        role: "owner",
+        modules: [
+          { module: "faq", hidden: [] },
+          { module: "team", hidden: [] },
+        ],
+      }),
+    );
+    const raisedCard = await card(org, admin.membershipId, ownerH);
+    expect(raisedCard.role).toBe("owner");
+    expect(raisedCard.access.modules).toContain("team");
   });
 
   it("the staff: the observer reads, support writes with a reason, the observer does not", async () => {

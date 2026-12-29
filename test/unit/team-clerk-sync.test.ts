@@ -5,11 +5,16 @@
  *  - a created or updated login updates its person's name and its verified
  *    primary e-mail (not the first address, not an unverified one);
  *  - a login with no person is linked to the person of its verified primary
- *    e-mail (the linking function is injected); an unverified one links
- *    nothing; a person is never created;
- *  - a deleted login disables the person's memberships and deletes nothing;
- *    the same account re-created links again, and what was disabled is not
- *    activated (the linking function activates only invited memberships);
+ *    e-mail, with the event's name (the linking function is injected, and
+ *    accepts no invitation); an unverified one links nothing; a person is
+ *    never created;
+ *  - a deleted login is its person's account deleted, by the one core of a
+ *    deletion (injected): before the person asked here, the whole deletion
+ *    with the provider as its origin; after, only the provider's
+ *    confirmation; again, nothing; with no person, nothing;
+ *  - an event about the login of a deleted account changes nothing: neither
+ *    its name nor its e-mail comes back, and nothing is linked;
+ *  - the same e-mail in a new account is not the old person;
  *  - no log line carries a name or an e-mail.
  */
 import type { FastifyBaseLogger } from "fastify";
@@ -21,6 +26,7 @@ import {
   clerkUserVerifiedEmail,
   type ClerkSyncDeps,
 } from "@/modules/team/clerk-sync.js";
+import type { AccountDeletionResult } from "@/modules/team/account-deletion.js";
 import type { LinkResult } from "@/modules/team/invitations.repository.js";
 
 const CLERK = "user_test_example";
@@ -31,9 +37,25 @@ const OTHER_EMAIL = "secondary@example.com";
 const PERSON_ID = "00000000-0000-7000-8000-0000000000a1";
 
 const updatePerson = vi.fn<ClerkSyncDeps["updatePerson"]>();
-const disablePerson = vi.fn<ClerkSyncDeps["disablePerson"]>();
+const deleteAccount = vi.fn<ClerkSyncDeps["deleteAccount"]>();
 const link = vi.fn<ClerkSyncDeps["link"]>();
-const deps: ClerkSyncDeps = { updatePerson, disablePerson, link };
+const deps: ClerkSyncDeps = { updatePerson, deleteAccount, link };
+const ORG = "00000000-0000-7000-8000-0000000000c1";
+
+function deletion(over: Partial<AccountDeletionResult> = {}): AccountDeletionResult {
+  return {
+    outcome: "deleted",
+    personId: PERSON_ID,
+    state: "deleted",
+    origin: "provider",
+    membershipsEnded: 2,
+    organizationsDisabled: [ORG],
+    invitationsCancelled: 1,
+    invitationsKept: 0,
+    providerConfirmed: true,
+    ...over,
+  };
+}
 
 const lines: unknown[][] = [];
 const log = {
@@ -61,18 +83,7 @@ function userData(
 }
 
 function linkResult(over: Partial<LinkResult> = {}): LinkResult {
-  return {
-    outcome: "linked",
-    person_id: PERSON_ID,
-    activated: [
-      {
-        membership_id: "00000000-0000-7000-8000-0000000000b1",
-        organization_id: "00000000-0000-7000-8000-0000000000c1",
-        invitation_id: null,
-      },
-    ],
-    ...over,
-  };
+  return { outcome: "linked", person_id: PERSON_ID, ...over };
 }
 
 /** No log line carries the name or the e-mail of the event. */
@@ -86,7 +97,7 @@ function expectNoPersonalData(): void {
 
 beforeEach(() => {
   updatePerson.mockReset();
-  disablePerson.mockReset();
+  deleteAccount.mockReset();
   link.mockReset();
   lines.length = 0;
 });
@@ -105,7 +116,7 @@ describe("user.created and user.updated, a login with a person", () => {
         email: EMAIL,
       });
       expect(link).not.toHaveBeenCalled();
-      expect(disablePerson).not.toHaveBeenCalled();
+      expect(deleteAccount).not.toHaveBeenCalled();
     });
   }
 
@@ -164,13 +175,22 @@ describe("user.created and user.updated, a login with no person", () => {
     );
 
     expect(outcome).toBe("linked");
-    expect(link).toHaveBeenCalledWith(CLERK, EMAIL);
-    expect(lines.at(-1)![0]).toEqual({
-      event_type: "user.created",
-      person_id: PERSON_ID,
-      memberships_activated: 1,
-    });
+    // With the name of the event: it is the person's own.
+    expect(link).toHaveBeenCalledWith(CLERK, EMAIL, `${NAME_FIRST} ${NAME_LAST}`);
+    // Linking accepts no invitation: the line counts none.
+    expect(lines.at(-1)![0]).toEqual({ event_type: "user.created", person_id: PERSON_ID });
     expectNoPersonalData();
+  });
+
+  it("an event without a name links without one: the stored name stays", async () => {
+    updatePerson.mockResolvedValue("no_person");
+    link.mockResolvedValue(linkResult());
+    await applyClerkUserEvent(
+      { type: "user.created", data: userData({ first_name: null, last_name: "" }) },
+      log,
+      deps,
+    );
+    expect(link).toHaveBeenCalledWith(CLERK, EMAIL, null);
   });
 
   it("an unverified primary e-mail links nothing", async () => {
@@ -200,7 +220,7 @@ describe("user.created and user.updated, a login with no person", () => {
 
   it("no person with the e-mail: ignored, and no person is created", async () => {
     updatePerson.mockResolvedValue("no_person");
-    link.mockResolvedValue(linkResult({ outcome: "no_person", person_id: null, activated: [] }));
+    link.mockResolvedValue(linkResult({ outcome: "no_person", person_id: null }));
 
     const outcome = await applyClerkUserEvent(
       { type: "user.created", data: userData() },
@@ -215,7 +235,7 @@ describe("user.created and user.updated, a login with no person", () => {
 
   it("the person of the e-mail has another login: not linked, logged by outcome only", async () => {
     updatePerson.mockResolvedValue("no_person");
-    link.mockResolvedValue(linkResult({ outcome: "person_has_other_login", activated: [] }));
+    link.mockResolvedValue(linkResult({ outcome: "person_has_other_login" }));
 
     const outcome = await applyClerkUserEvent(
       { type: "user.created", data: userData() },
@@ -231,35 +251,49 @@ describe("user.created and user.updated, a login with no person", () => {
     expectNoPersonalData();
   });
 
-  it("a re-created account (deleted, then created with the same e-mail) links again", async () => {
-    disablePerson.mockResolvedValue({ person: true, disabled: 2 });
+  it("the same e-mail in a new account is not the old person: nothing is linked", async () => {
+    deleteAccount.mockResolvedValue(deletion());
     expect(
       await applyClerkUserEvent({ type: "user.deleted", data: { id: CLERK } }, log, deps),
-    ).toBe("disabled");
+    ).toBe("account_deleted");
 
-    // The new account has another login id; its person has no login now.
+    // The new account has another login id, and the deleted person has no
+    // e-mail any more: nobody has this one.
     updatePerson.mockResolvedValue("no_person");
-    // The linking activates only invited memberships: the two disabled stay.
-    link.mockResolvedValue(linkResult({ activated: [] }));
+    link.mockResolvedValue(linkResult({ outcome: "no_person", person_id: null }));
     const outcome = await applyClerkUserEvent(
       { type: "user.created", data: userData({ id: "user_test_recreated" }) },
       log,
       deps,
     );
 
-    expect(outcome).toBe("linked");
-    expect(link).toHaveBeenCalledWith("user_test_recreated", EMAIL);
-    expect(lines.at(-1)![0]).toEqual({
-      event_type: "user.created",
-      person_id: PERSON_ID,
-      memberships_activated: 0,
-    });
+    expect(outcome).toBe("no_person");
+    expect(link).toHaveBeenCalledWith("user_test_recreated", EMAIL, `${NAME_FIRST} ${NAME_LAST}`);
+    expect(lines.at(-1)![0]).toEqual({ event_type: "user.created" });
+    expectNoPersonalData();
   });
 });
 
+describe("user.created and user.updated, the login of a deleted account", () => {
+  for (const type of ["user.created", "user.updated"]) {
+    it(`${type} changes nothing and links nothing`, async () => {
+      updatePerson.mockResolvedValue("account_deleted");
+
+      const outcome = await applyClerkUserEvent({ type, data: userData() }, log, deps);
+
+      expect(outcome).toBe("ignored_account_deleted");
+      expect(link).not.toHaveBeenCalled();
+      expect(deleteAccount).not.toHaveBeenCalled();
+      expect(lines).toHaveLength(1);
+      expect(lines[0]![0]).toEqual({ event_type: type });
+      expectNoPersonalData();
+    });
+  }
+});
+
 describe("user.deleted", () => {
-  it("disables the person's memberships and deletes nothing", async () => {
-    disablePerson.mockResolvedValue({ person: true, disabled: 2 });
+  it("before the person asked here: the whole deletion, with the provider as its origin", async () => {
+    deleteAccount.mockResolvedValue(deletion());
 
     const outcome = await applyClerkUserEvent(
       { type: "user.deleted", data: { id: CLERK } },
@@ -267,18 +301,78 @@ describe("user.deleted", () => {
       deps,
     );
 
-    expect(outcome).toBe("disabled");
-    expect(disablePerson).toHaveBeenCalledWith(CLERK);
+    expect(outcome).toBe("account_deleted");
+    expect(deleteAccount).toHaveBeenCalledExactlyOnceWith(CLERK);
     expect(updatePerson).not.toHaveBeenCalled();
     expect(link).not.toHaveBeenCalled();
-    expect(lines[0]![0]).toEqual({ event_type: "user.deleted", memberships_disabled: 2 });
+    expect(lines[0]![0]).toEqual({
+      event_type: "user.deleted",
+      person_id: PERSON_ID,
+      memberships_ended: 2,
+      organizations_disabled: 1,
+      invitations_cancelled: 1,
+    });
+  });
+
+  it("after the person asked here: the provider's confirmation is recorded, and nothing else", async () => {
+    deleteAccount.mockResolvedValue(
+      deletion({
+        outcome: "already_deleted",
+        membershipsEnded: 0,
+        organizationsDisabled: [],
+        invitationsCancelled: 0,
+        providerConfirmed: true,
+      }),
+    );
+
+    const outcome = await applyClerkUserEvent(
+      { type: "user.deleted", data: { id: CLERK } },
+      log,
+      deps,
+    );
+
+    expect(outcome).toBe("deletion_confirmed");
+    expect(lines[0]![0]).toEqual({ event_type: "user.deleted", person_id: PERSON_ID });
+  });
+
+  it("the same event again, or one for a deletion already confirmed: nothing", async () => {
+    deleteAccount.mockResolvedValue(
+      deletion({
+        outcome: "already_deleted",
+        membershipsEnded: 0,
+        organizationsDisabled: [],
+        invitationsCancelled: 0,
+        providerConfirmed: false,
+      }),
+    );
+    expect(
+      await applyClerkUserEvent({ type: "user.deleted", data: { id: CLERK } }, log, deps),
+    ).toBe("already_deleted");
   });
 
   it("a deleted login with no person is ignored", async () => {
-    disablePerson.mockResolvedValue({ person: false, disabled: 0 });
+    deleteAccount.mockResolvedValue(
+      deletion({
+        outcome: "no_person",
+        personId: null,
+        state: null,
+        membershipsEnded: 0,
+        organizationsDisabled: [],
+        invitationsCancelled: 0,
+        providerConfirmed: false,
+      }),
+    );
     expect(
       await applyClerkUserEvent({ type: "user.deleted", data: { id: CLERK } }, log, deps),
     ).toBe("no_person");
+    expect(lines[0]![0]).toEqual({ event_type: "user.deleted" });
+  });
+
+  it("a failed deletion goes through, for the delivery to be tried again", async () => {
+    deleteAccount.mockRejectedValue(new Error("database"));
+    await expect(
+      applyClerkUserEvent({ type: "user.deleted", data: { id: CLERK } }, log, deps),
+    ).rejects.toThrow("database");
   });
 });
 
@@ -288,7 +382,7 @@ describe("other events", () => {
       await applyClerkUserEvent({ type: "session.created", data: userData() }, log, deps),
     ).toBe("ignored_event");
     expect(updatePerson).not.toHaveBeenCalled();
-    expect(disablePerson).not.toHaveBeenCalled();
+    expect(deleteAccount).not.toHaveBeenCalled();
     expect(link).not.toHaveBeenCalled();
   });
 
@@ -296,7 +390,7 @@ describe("other events", () => {
     expect(await applyClerkUserEvent({ type: "user.deleted", data: {} }, log, deps)).toBe(
       "ignored_without_id",
     );
-    expect(disablePerson).not.toHaveBeenCalled();
+    expect(deleteAccount).not.toHaveBeenCalled();
   });
 });
 

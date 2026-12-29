@@ -19,7 +19,7 @@
  *    staff token only, and no `Idempotency-Key`;
  *  - the refusals of the writes, the list's filters, the professionals'
  *    filter and their answer without an e-mail or a phone, the contract's
- *    version 1.26.0 and the legacy list of users, deprecated;
+ *    version 1.30.0 and the legacy list of users, deprecated;
  *  - compile time: the zod wire formats of src/modules/team/schemas.ts and
  *    the contract's components describe the same types.
  *
@@ -137,8 +137,8 @@ describe("openapi contract — team routes", () => {
     expect(TEAM_ROUTES.filter((r) => r.organizationOnly).map(label)).toEqual(["GET /me"]);
   });
 
-  it("is contract 1.26.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.26\.0$/m);
+  it("is contract 1.30.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.30\.0$/m);
   });
 
   it("declares nothing under the staff prefix that only the organization has", () => {
@@ -296,6 +296,25 @@ describe("openapi contract — team routes", () => {
     }
   });
 
+  it("says that a login needs the module too, after the role, in every route but `me`", () => {
+    for (const r of TEAM_ROUTES) {
+      const operation =
+        operationBlock(`${ORGANIZATION_PREFIX}${contractPath(r.path)}`, r.method) ?? "";
+      const text = operation.replace(/\s+/g, " ");
+      if (r.skipModule) {
+        expect(text, label(r)).not.toContain("details.module");
+        continue;
+      }
+      expect(text, label(r)).toContain("each only with the `team` module in its effective access");
+      expect(text, label(r)).toContain("a login's role is checked first");
+      // The 403 answer names what each refusal carries.
+      expect(text, label(r)).toContain(`below \`${r.minimum}\` (\`details.required_role\`)`);
+      expect(text, label(r)).toContain(
+        "a Bevox login or a partner's person does not have the `team` module (`details.module`)",
+      );
+    }
+  });
+
   it("the staff reads are open to the observer; the writes are not", () => {
     for (const r of TEAM_STAFF_MOUNTED) {
       const operation = operationBlock(`${STAFF_PREFIX}${contractPath(r.path)}`, r.method) ?? "";
@@ -340,10 +359,35 @@ describe("openapi contract — team routes", () => {
     }
   });
 
+  it("names owner_needs_team on the writes of an access, in both prefixes, and on no other", () => {
+    const writesOfAccess = new Set([
+      "POST /members",
+      "PATCH /members/:membership_id",
+      "PATCH /profiles/:profile_id",
+    ]);
+    for (const [prefix, routes] of [
+      [ORGANIZATION_PREFIX, TEAM_ROUTES],
+      [STAFF_PREFIX, TEAM_STAFF_MOUNTED],
+    ] as const) {
+      for (const r of routes.filter((route) => route.write)) {
+        const operation = operationBlock(`${prefix}${contractPath(r.path)}`, r.method) ?? "";
+        const conflict = answerBlock(operation, "409") ?? "";
+        const name = `${prefix} ${label(r)}`;
+        if (writesOfAccess.has(label(r))) expect(conflict, name).toContain("`owner_needs_team`");
+        else expect(conflict, name).not.toContain("owner_needs_team");
+      }
+    }
+    expect([...writesOfAccess].every((l) => TEAM_ROUTES.some((r) => label(r) === l))).toBe(true);
+  });
+
   it("marks the legacy list of users deprecated, pointing at the team's list", () => {
     const operation = operationBlock("/api/v1/organizations/{organization_id}/users", "GET") ?? "";
     expect(operation).toMatch(/^ {6}deprecated: true$/m);
     expect(operation).toContain("`GET /api/v1/organizations/{organization_id}/team/members`");
+    // It answers the team's names and e-mails, so it asks what that list asks.
+    expect(operation).toContain("organization role `admin`");
+    expect(operation).toContain("`details.required_role`");
+    expect(operation).toContain("`details.module`");
   });
 
   it("declares the team formats as closed components", () => {

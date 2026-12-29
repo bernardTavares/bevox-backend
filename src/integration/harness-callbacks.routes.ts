@@ -52,6 +52,7 @@ import {
   storeTraceBatch,
 } from "./harness-callbacks.repository.js";
 import { judgeTraceBatch } from "./harness-traces.js";
+import { errorForLog } from "@/shared/error-log.js";
 
 const idParamSchema = z.object({
   id: z.string().uuid(),
@@ -170,7 +171,10 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
           try {
             await handoffDeadLetteredConversation(id);
           } catch (err) {
-            req.log.error({ err, execution_id: id }, "dead letter: conversation handoff failed");
+            req.log.error(
+              { err: errorForLog(err), execution_id: id },
+              "dead letter: conversation handoff failed",
+            );
           }
           await releaseGuardAndPromote(id, "dead_letter");
         }
@@ -230,7 +234,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
           });
         } catch (err) {
           req.log.warn(
-            { err, execution_id: id, count: answer.accepted },
+            { err: errorForLog(err), execution_id: id, count: answer.accepted },
             "traces: realtime publish failed",
           );
         }

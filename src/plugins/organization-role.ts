@@ -1,6 +1,7 @@
 /**
  * Plugin Fastify — the organization role guard: whether the caller's role in
- * the organization is enough for a route.
+ * the organization is enough for a route, and whether the caller was given
+ * the route's module.
  *
  * `app.requireOrganizationRole({ minimum, module })` is a preHandler that runs
  * after `requireOrganizationActor()` and `requireOrganizationScope()` in a
@@ -32,17 +33,33 @@
  *      from the login token. The token's role is the identity provider's
  *      claim (it defaults to "member") and says nothing the organization
  *      decided. The membership must exist, belong to the organization of the
- *      request and be `active`, and its role (the stored effective role) must
- *      reach the minimum; otherwise 403 (`details: { required_role }` only for
- *      the role).
+ *      request and be `active` (403 without a reason otherwise). Then its
+ *      role (the stored effective role) must reach the minimum (403,
+ *      `details: { required_role }`), and then the route's module must be
+ *      among the modules of the membership's effective access
+ *      (`effectiveAccess` of its profile and adjustments, what the team's
+ *      `GET /me` shows; 403, `details: { module }`). With `module: null` only
+ *      the role is checked.
  *
- * Both reads happen on every request, without a cache, so a role or status
- * change counts at once. A failed read is not a refusal: its error goes
- * through as it is (a server error, never a permission). They happen once
- * per request: the login guard (`authenticateClerkLogin`) and the actor
- * guard already read the membership, and keep what they read on the request
- * (`req.loginAccess`, `req.partnerPersonAccess`); this guard reuses it when
- * it is for the actor's organization, and reads only when it is not there.
+ * The two orders, on purpose:
+ *
+ *   - a login: the role, then the module. Whoever the role refuses always
+ *     gets `required_role`; `module` is only for a role that is enough;
+ *   - a partner's person: the module, then the role.
+ *
+ * The membership's stored access is checked (`readStoredAccess`) where it is
+ * used: for a login, here and only on a route of a module, after the role.
+ * One that cannot be read is a server error there, never a pass and never a
+ * 403; the guards of the login's other routes do not look at it.
+ *
+ * Both reads happen on every request, without a cache, so a change of role,
+ * status, profile or adjustments counts at once. A failed read is not a
+ * refusal: its error goes through as it is (a server error, never a
+ * permission). They happen once per request: the login guard
+ * (`authenticateClerkLogin`) and the actor guard already read the membership,
+ * and keep what they read on the request (`req.loginAccess`,
+ * `req.partnerPersonAccess`); this guard reuses it when it is for the actor's
+ * organization, and reads only when it is not there.
  *
  * Without `req.orgActor` (the actor guard did not run) the answer is 401.
  * Staff never comes through here: staff routes have their own guard.
@@ -52,8 +69,8 @@
  * partner's person without an active membership, with or without this guard;
  * this guard adds the role and the module. Both lookups are options so that unit tests run
  * without a database; the server registers the plugin with the defaults
- * (`findMembershipByClerkUser` and `findPartnerPersonAccess`, the team
- * repository).
+ * (`findMembershipWithProfileByClerkUser` and `findPartnerPersonAccess`, the
+ * team repository).
  */
 
 import fp from "fastify-plugin";
@@ -66,9 +83,11 @@ import type {
 
 import { effectiveAccess } from "@/modules/team/access.js";
 import {
-  findMembershipByClerkUser,
+  findMembershipWithProfileByClerkUser,
   findPartnerPersonAccess,
   type PartnerPersonAccess,
+  readStoredAccess,
+  type StoredAccessValues,
 } from "@/modules/team/repository.js";
 import { errors } from "@/shared/errors.js";
 import {
@@ -84,16 +103,20 @@ export type { PartnerPersonAccess };
 export interface OrganizationRoleRequirement {
   minimum: OrganizationRole;
   /**
-   * The module the route belongs to: a partner's person must have been given
-   * it. `null` says, explicitly, that the route belongs to no module, and no
-   * module is checked: only the role (the team's `GET /me`, which every
-   * member reads about itself, whatever it was given).
+   * The module the route belongs to: a login and a partner's person must have
+   * been given it. `null` says, explicitly, that the route belongs to no
+   * module, and no module is checked: only the role (the team's `GET /me`,
+   * which every member reads about itself, whatever it was given).
    */
   module: string | null;
 }
 
-/** What the login path reads about the caller: its membership in the organization. */
-export interface LoginAccess {
+/**
+ * What the login path reads about the caller: its membership in the
+ * organization, with the stored access of that membership, not checked
+ * (`readStoredAccess` does it, on a route of a module).
+ */
+export interface LoginAccess extends StoredAccessValues {
   organization_id: string;
   role: OrganizationRole;
   status: "active" | "invited" | "disabled";
@@ -113,7 +136,7 @@ export type ReadPartnerPersonAccess = (
 ) => Promise<PartnerPersonAccess | null>;
 
 export interface OrganizationRoleOptions {
-  /** Default: `findMembershipByClerkUser` (the team repository). */
+  /** Default: `findMembershipWithProfileByClerkUser` (the team repository). */
   readLoginAccess?: ReadLoginAccess;
   /** Default: `findPartnerPersonAccess` (the team repository). */
   readPartnerPersonAccess?: ReadPartnerPersonAccess;
@@ -220,6 +243,15 @@ async function checkRole(
       if (!roleAtLeast(access.role, requirement.minimum)) {
         throw belowMinimum(requirement.minimum);
       }
+      const routeModule = requirement.module;
+      if (routeModule !== null) {
+        // Checked here, and only here: a stored access that cannot be read
+        // throws a server error.
+        const { modules } = effectiveAccess(readStoredAccess(access));
+        if (!modules.some((entry) => entry.module === routeModule)) {
+          throw moduleNotGiven(routeModule);
+        }
+      }
       return access.role;
     }
   }
@@ -230,7 +262,7 @@ const plugin: FastifyPluginAsync<OrganizationRoleOptions> = async (
   opts: OrganizationRoleOptions,
 ) => {
   const readers: Readers = {
-    readLoginAccess: opts.readLoginAccess ?? findMembershipByClerkUser,
+    readLoginAccess: opts.readLoginAccess ?? findMembershipWithProfileByClerkUser,
     readPartnerPersonAccess: opts.readPartnerPersonAccess ?? findPartnerPersonAccess,
   };
 

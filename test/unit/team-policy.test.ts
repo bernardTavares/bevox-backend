@@ -7,7 +7,8 @@
  * (`checkOrganizationProfile`), the effective role of a membership
  * (`effectiveRoleOf`), who may create, change or delete an access profile
  * (`mayChangeProfile`), whether a profile's change would leave no active
- * owner (`wouldLeaveNoOwnerAfterAll`), the refusal reasons and the error of
+ * owner (`wouldLeaveNoOwnerAfterAll`), whether an access is an owner's without
+ * the team module (`ownerWithoutTeam`), the refusal reasons and the error of
  * each. No database here.
  */
 import { describe, expect, it } from "vitest";
@@ -23,6 +24,7 @@ import {
   effectiveRoleOf,
   mayChangeMember,
   mayChangeProfile,
+  ownerWithoutTeam,
   teamRefusalError,
   wouldLeaveNoOwner,
   wouldLeaveNoOwnerAfterAll,
@@ -58,7 +60,7 @@ const ALLOWED = { allowed: true };
 const refused = (reason: string) => ({ allowed: false, reason });
 
 describe("the refusal reasons", () => {
-  it("are exactly the ten reasons of the team", () => {
+  it("are exactly the eleven reasons of the team", () => {
     expect(TEAM_REFUSAL_REASONS).toEqual([
       "last_owner",
       "owner_only",
@@ -70,6 +72,7 @@ describe("the refusal reasons", () => {
       "name_taken",
       "platform_profile",
       "professional_linked",
+      "owner_needs_team",
     ]);
   });
 
@@ -554,5 +557,66 @@ describe("wouldLeaveNoOwnerAfterAll", () => {
         );
       }
     }
+  });
+});
+
+describe("ownerWithoutTeam", () => {
+  const access = (
+    role: OrganizationRole,
+    modules: Array<"diagnostic" | "faq" | "team">,
+    adjustments: Parameters<typeof effectiveRoleOf>[1] = {},
+  ) =>
+    ownerWithoutTeam({
+      profile: { role, modules: modules.map((module) => ({ module, hidden: [] })) },
+      adjustments,
+    });
+
+  it("an owner whose effective access has no team module", () => {
+    expect(access("owner", ["diagnostic", "faq"])).toBe(true);
+    expect(access("owner", [])).toBe(true);
+    expect(access("owner", ["diagnostic", "faq", "team"], { remove_modules: ["team"] })).toBe(true);
+    // The role comes from the adjustments too.
+    expect(access("operator", ["diagnostic", "faq"], { role: "owner" })).toBe(true);
+  });
+
+  it("an owner with the module, from the profile or from its own adjustments", () => {
+    expect(access("owner", ["team"])).toBe(false);
+    expect(access("owner", ["faq"], { add_modules: ["team"] })).toBe(false);
+    expect(access("admin", ["diagnostic", "faq", "team"], { role: "owner" })).toBe(false);
+  });
+
+  it("a hidden part of the module is not the module", () => {
+    expect(access("owner", ["team"], { hide: ["team.profiles", "team.agenda"] })).toBe(false);
+    expect(
+      ownerWithoutTeam({
+        profile: {
+          role: "owner",
+          modules: [{ module: "team", hidden: ["team.profiles", "team.agenda"] }],
+        },
+        adjustments: {},
+      }),
+    ).toBe(false);
+  });
+
+  it("whoever is not an owner may be without it", () => {
+    for (const role of ORGANIZATION_ROLES.filter((r) => r !== "owner")) {
+      expect(access(role, []), role).toBe(false);
+      expect(access("owner", ["team"], { role, remove_modules: ["team"] }), role).toBe(false);
+    }
+  });
+
+  it("the platform's owner profile has the module", () => {
+    const owner = PLATFORM_PROFILES.find((p) => p.key === "owner")!;
+    expect(ownerWithoutTeam({ profile: owner, adjustments: {} })).toBe(false);
+  });
+
+  it("its refusal is a 409 TEAM_INVALID_STATE with the reason owner_needs_team", () => {
+    expect(TEAM_REFUSAL_REASONS).toContain("owner_needs_team");
+    const e = teamRefusalError("owner_needs_team", { membership_id: OTHER_ID });
+    expect(e).toMatchObject({
+      code: "TEAM_INVALID_STATE",
+      httpStatus: 409,
+      details: { reason: "owner_needs_team", membership_id: OTHER_ID },
+    });
   });
 });

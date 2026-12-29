@@ -57,7 +57,7 @@ const { findUserMock, redisMock, buckets } = vi.hoisted(() => {
 });
 
 vi.mock("@/modules/team/repository.js", () => ({
-  findMembershipByClerkUser: (organizationId: string, clerkUserId: string) =>
+  findMembershipWithProfileByClerkUser: (organizationId: string, clerkUserId: string) =>
     findUserMock(organizationId, clerkUserId),
   findPartnerPersonAccess: async () => null,
 }));

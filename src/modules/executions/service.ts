@@ -17,6 +17,7 @@ import {
   transitionRejected,
 } from "./repository.js";
 import type { EditBody, RejectBody } from "./schemas.js";
+import { errorForLog } from "@/shared/error-log.js";
 
 export async function list(
   orgId: string,
@@ -119,7 +120,10 @@ async function runApproval(
         reason: "delivery_failed",
       });
     } catch (err) {
-      logger().error({ err, execution_id: id }, "delivery failure: conversation handoff failed");
+      logger().error(
+        { err: errorForLog(err), execution_id: id },
+        "delivery failure: conversation handoff failed",
+      );
     }
     await releaseGuardAndPromote(id, "error");
     await insertApprovalAudit({

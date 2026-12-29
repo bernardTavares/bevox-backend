@@ -12,6 +12,9 @@
  *   (dev/test). Em prod o DSN vem do secret store SOPS via apply.
  * - sendDefaultPii=false → LGPD: coletar IP/user-agent exige base legal + DPA.
  * - tracesSampleRate=0.1 → 10% das transações (barato; ajustável).
+ * - beforeSend → every error of an event is said by its class and codes
+ *   (`scrubErrorEvent`, `src/shared/error-log.ts`, which imports nothing of
+ *   the app): its message may carry a query's parameters.
  * - beforeSend / beforeSendTransaction → of the request, an event keeps the
  *   method, the address without its query and a few named headers
  *   (`scrubEventRequest`, which imports nothing of the app). `sendDefaultPii`
@@ -23,14 +26,18 @@
 
 import * as Sentry from "@sentry/node";
 
-import { scrubEventRequest } from "@/shared/event-request.js";
+import { scrubErrorEvent } from "./shared/error-log.js";
+import { scrubEventRequest } from "./shared/event-request.js";
 
 Sentry.init({
   dsn: process.env.SENTRY_DSN,
   environment: process.env.NODE_ENV,
   sendDefaultPii: false,
   tracesSampleRate: 0.1,
-  beforeSend: (event) => scrubEventRequest(event),
+  // No error's message leaves with an event: only its class and codes. The
+  // database driver's message is the statement with every parameter. Of the
+  // request, only what is named leaves.
+  beforeSend: (event, hint) => scrubEventRequest(scrubErrorEvent(event, hint.originalException)),
   // A trace's event describes its request too: never with a credential.
   beforeSendTransaction: (event) => scrubEventRequest(event),
 });

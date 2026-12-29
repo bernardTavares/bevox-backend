@@ -4,11 +4,18 @@
  *
  *  - `people`: one row per human on the platform, whatever the organizations
  *    they are in: a name (1 to 200 characters), an optional e-mail and phone,
- *    and the identity provider's id of their login (`clerk_user_id`, ADR-013)
- *    once they have one. No organization. One person per e-mail on the
+ *    the identity provider's id of their login (`clerk_user_id`, ADR-013)
+ *    once they have one, and the language they chose (`language`, null until
+ *    they choose). No organization. One person per e-mail on the
  *    platform, ignoring case (`people_email_uniq`, on `lower(email)`), and one
  *    per login (`people_clerk_user_id_uniq`); both are partial unique indexes
- *    that leave the rows without one free.
+ *    that leave the rows without one free. A person whose account was deleted
+ *    (migration 0044) keeps its row while a membership points at it:
+ *    `deleted_at` says when, `deletion_origin` who asked (`self`, `provider`,
+ *    `operator`) and `provider_deleted_at` when the identity provider
+ *    confirmed its login is gone. Its name is then a reserved value and its
+ *    e-mail, phone and language are null; `clerk_user_id` stays for a time, so
+ *    that the login can neither be linked nor made a person again.
  *  - `access_profiles`: a role (`user_role`), the modules a person sees and,
  *    per module, the parts hidden from them. `modules` is a list of
  *    `{ "module": string, "hidden": string[] }`, checked by the application
@@ -91,11 +98,31 @@ export const people = pgTable(
     // The identity provider's id of the person's login (ADR-013), once there
     // is one.
     clerkUserId: text("clerk_user_id"),
+    // The language the person chose for the screens, a language tag such as
+    // `pt-BR` or `en`, checked by the application as an organization's
+    // locale is; null while the person has not chosen (migration 0043).
+    language: text("language"),
+    // When the person's account was deleted; null for every other person
+    // (migration 0044). The name, e-mail, phone and language were erased then.
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    // Who asked for the deletion: self | provider | operator.
+    deletionOrigin: text("deletion_origin"),
+    // When the identity provider confirmed the login is gone; null while that
+    // is still to be done.
+    providerDeletedAt: timestamp("provider_deleted_at", { withTimezone: true, mode: "date" }),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
   (t) => ({
     nameCk: check("people_name_check", sql`char_length(${t.name}) BETWEEN 1 AND 200`),
+    deletionOriginCk: check(
+      "people_deletion_origin_check",
+      sql`${t.deletionOrigin} IS NULL OR ${t.deletionOrigin} IN ('self','provider','operator')`,
+    ),
+    // The deleted accounts, the oldest first: what is still to be finished.
+    deletedIdx: index("people_deleted_idx")
+      .on(t.deletedAt)
+      .where(sql`deleted_at IS NOT NULL`),
     // One person per e-mail on the platform, ignoring case.
     emailUniq: uniqueIndex("people_email_uniq")
       .on(sql`lower(${t.email})`)

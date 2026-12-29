@@ -35,7 +35,7 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
 import type * as PartnerService from "@/modules/partners/service.js";
 
-import { clearTeam, seedMember } from "./helpers/team.js";
+import { clearTeam, seedMember, setMemberAdjustments } from "./helpers/team.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
@@ -624,6 +624,171 @@ describe("the rules of the team", () => {
 
 // ----- Roles, modules and me -----
 
+describe("an owner always has the team module", () => {
+  const OWNER_NEEDS_TEAM = { code: "TEAM_INVALID_STATE", details: { reason: "owner_needs_team" } };
+
+  it("the sole owner cannot take the module from itself, and still manages the team", async () => {
+    const { org, owner } = await withOwner();
+    const ownerH = asLogin(org, OWNER_LOGIN);
+
+    const refused = await write("PATCH", teamUrl(org, `/members/${owner}`), ownerH, {
+      base_revision: 1,
+      adjustments: { remove_modules: ["team"] },
+    });
+    expect(refused.statusCode, refused.body).toBe(409);
+    expect(errorOf(refused)).toMatchObject(OWNER_NEEDS_TEAM);
+    expect(errorOf(refused).details).toEqual({ reason: "owner_needs_team", membership_id: owner });
+    expect(refused.body).not.toContain(OWNER_EMAIL);
+
+    // Nothing was written, and the team is still reached.
+    expect((await call("GET", teamUrl(org, "/members"), ownerH)).statusCode).toBe(200);
+    const after = await card(org, owner, ownerH);
+    expect(after).toMatchObject({ revision: 1, adjustments: {}, role: "owner" });
+    expect(after.access.modules).toContain("team");
+    expect(await auditOf(org)).toEqual([]);
+
+    // Hiding the module's parts is not taking the module.
+    const hidden = bodyOf<CardBody>(
+      await write("PATCH", teamUrl(org, `/members/${owner}`), ownerH, {
+        base_revision: 1,
+        adjustments: { hide: ["team.profiles", "team.agenda"] },
+      }),
+    );
+    expect(hidden.access.modules).toContain("team");
+    expect(hidden.access.hidden).toEqual(["team.profiles", "team.agenda"]);
+    expect((await call("GET", teamUrl(org, "/members"), ownerH)).statusCode).toBe(200);
+  });
+
+  it("no author does it to an owner: another owner, the partner key, staff", async () => {
+    const { org, owner } = await withOwner();
+    await seedLogin(org, "owner", SECOND_OWNER_LOGIN);
+    const p = await partnerOwning(org);
+    const body = { base_revision: 1, adjustments: { remove_modules: ["team"] } };
+
+    const byOwner = await write(
+      "PATCH",
+      teamUrl(org, `/members/${owner}`),
+      asLogin(org, SECOND_OWNER_LOGIN),
+      body,
+    );
+    const byKey = await write("PATCH", teamUrl(org, `/members/${owner}`), bearer(p.key), body);
+    const byStaff = await call("PATCH", staffTeamUrl(org, `/members/${owner}`), asStaff("admin"), {
+      ...body,
+      reason: "Asked by the client",
+    });
+    for (const res of [byOwner, byKey, byStaff]) {
+      expect(res.statusCode, res.body).toBe(409);
+      expect(errorOf(res)).toMatchObject(OWNER_NEEDS_TEAM);
+    }
+    expect((await card(org, owner, asLogin(org, OWNER_LOGIN))).revision).toBe(1);
+    // Linking the organization to the partner is the only event there is.
+    expect((await auditOf(org)).filter((a) => a.action.includes("team."))).toEqual([]);
+  });
+
+  it("nobody becomes an owner without it: by adjustment, by invitation, or raised later", async () => {
+    const { org } = await withOwner();
+    const ownerH = asLogin(org, OWNER_LOGIN);
+    const p = await partnerOwning(org);
+    const reception = await seedLogin(org, "operator", OPERATOR_LOGIN);
+
+    // The reception profile has no team module: the role owner alone is refused.
+    const raised = await write("PATCH", teamUrl(org, `/members/${reception}`), ownerH, {
+      base_revision: 1,
+      adjustments: { role: "owner" },
+    });
+    expect(raised.statusCode, raised.body).toBe(409);
+    expect(errorOf(raised)).toMatchObject(OWNER_NEEDS_TEAM);
+    // With the module in the same adjustments it is an owner that reaches the team.
+    const withTeam = bodyOf<CardBody>(
+      await write("PATCH", teamUrl(org, `/members/${reception}`), ownerH, {
+        base_revision: 1,
+        adjustments: { role: "owner", add_modules: ["team"] },
+      }),
+    );
+    expect(withTeam.role).toBe("owner");
+    expect(withTeam.access.modules).toContain("team");
+
+    // An invitation as an owner whose adjustments take the module out.
+    const invitation = {
+      name: "Test Invitee",
+      profile: "owner",
+      adjustments: { remove_modules: ["team"] },
+    };
+    const byOwner = await write("POST", teamUrl(org, "/members"), ownerH, {
+      ...invitation,
+      email: RECEPTION_EMAIL,
+    });
+    const byKey = await write("POST", teamUrl(org, "/members"), bearer(p.key), {
+      ...invitation,
+      email: PARTNER_INVITEE_EMAIL,
+    });
+    const byStaff = await call("POST", staffTeamUrl(org, "/members"), asStaff("admin"), {
+      ...invitation,
+      email: STAFF_INVITEE_EMAIL,
+      reason: "Asked by the client",
+    });
+    for (const res of [byOwner, byKey, byStaff]) {
+      expect(res.statusCode, res.body).toBe(409);
+      expect(errorOf(res)).toMatchObject(OWNER_NEEDS_TEAM);
+      for (const personal of PERSONAL) expect(res.body).not.toContain(personal);
+    }
+    const memberships = await pool.query(
+      `SELECT 1 FROM memberships WHERE organization_id = $1 AND status = 'invited'`,
+      [org],
+    );
+    expect(memberships.rows).toEqual([]);
+    expect((await pool.query(`SELECT 1 FROM membership_invitations`)).rows).toEqual([]);
+  });
+
+  it("a card stored that way before is not blocked in its other writes, and is repaired", async () => {
+    const { org, owner } = await withOwner();
+    const ownerH = asLogin(org, OWNER_LOGIN);
+    const second = await seedLogin(org, "owner", SECOND_OWNER_LOGIN);
+    // As a write before this rule could leave it.
+    await setMemberAdjustments(pool, owner, { remove_modules: ["team"] });
+    const locked = await call("GET", teamUrl(org, "/members"), ownerH);
+    expect(locked.statusCode).toBe(403);
+    expect(errorOf(locked).details).toEqual({ module: "team" });
+
+    // A write that leaves its access alone goes through.
+    const renamed = bodyOf<CardBody>(
+      await call("PATCH", staffTeamUrl(org, `/members/${owner}`), asStaff("admin"), {
+        base_revision: 1,
+        business_function: "Founder",
+        reason: "Asked by the client",
+      }),
+    );
+    expect(renamed).toMatchObject({ business_function: "Founder", revision: 2, role: "owner" });
+    expect(renamed.access.modules).not.toContain("team");
+    const secondH = asLogin(org, SECOND_OWNER_LOGIN);
+    bodyOf(
+      await write("POST", teamUrl(org, `/members/${owner}/disable`), secondH, { base_revision: 2 }),
+    );
+    bodyOf(
+      await write("POST", teamUrl(org, `/members/${owner}/enable`), secondH, { base_revision: 3 }),
+    );
+
+    // Writing its access into the same state again is refused.
+    const again = await write("PATCH", teamUrl(org, `/members/${owner}`), secondH, {
+      base_revision: 4,
+      adjustments: { remove_modules: ["team", "faq"] },
+    });
+    expect(again.statusCode, again.body).toBe(409);
+    expect(errorOf(again)).toMatchObject(OWNER_NEEDS_TEAM);
+
+    // The repair goes, and the owner manages the team again.
+    const repaired = bodyOf<CardBody>(
+      await write("PATCH", teamUrl(org, `/members/${owner}`), secondH, {
+        base_revision: 4,
+        adjustments: {},
+      }),
+    );
+    expect(repaired.access.modules).toContain("team");
+    expect((await call("GET", teamUrl(org, "/members"), ownerH)).statusCode).toBe(200);
+    expect(second).toBeTruthy();
+  });
+});
+
 describe("who reaches the team", () => {
   it("an operator is refused the list and reads its own me", async () => {
     const { org } = await withOwner();
@@ -648,6 +813,45 @@ describe("who reaches the team", () => {
     );
     expect(me.member).toMatchObject({ id: professional, role: "professional_viewer" });
     expect(me.access.modules).toEqual(["diagnostic"]);
+  });
+
+  it("an admin whose module the owner took out is refused, naming it, until it is given back", async () => {
+    const { org } = await withOwner();
+    const admin = await seedLogin(org, "admin", ADMIN_LOGIN);
+    const ownerH = asLogin(org, OWNER_LOGIN);
+    const adminH = asLogin(org, ADMIN_LOGIN);
+    expect((await call("GET", teamUrl(org, "/members"), adminH)).statusCode).toBe(200);
+
+    const without = bodyOf<CardBody>(
+      await write("PATCH", teamUrl(org, `/members/${admin}`), ownerH, {
+        base_revision: 1,
+        adjustments: { remove_modules: ["team"] },
+      }),
+    );
+    const list = await call("GET", teamUrl(org, "/members"), adminH);
+    expect(list.statusCode, list.body).toBe(403);
+    expect(errorOf(list)).toMatchObject({ code: "FORBIDDEN" });
+    expect(errorOf(list).details).toEqual({ module: "team" });
+    const invite = await write("POST", teamUrl(org, "/members"), adminH, {
+      name: "Test Reception",
+      email: RECEPTION_EMAIL,
+      profile: "reception",
+    });
+    expect(invite.statusCode, invite.body).toBe(403);
+    expect(errorOf(invite).details).toEqual({ module: "team" });
+    // Its me needs no module, and shows the access the guard judged by.
+    const me = bodyOf<{ access: CardBody["access"] }>(
+      await call("GET", teamUrl(org, "/me"), adminH),
+    );
+    expect(me.access).toMatchObject({ role: "admin", modules: ["diagnostic", "faq"] });
+
+    bodyOf<CardBody>(
+      await write("PATCH", teamUrl(org, `/members/${admin}`), ownerH, {
+        base_revision: without.revision,
+        adjustments: {},
+      }),
+    );
+    expect((await call("GET", teamUrl(org, "/members"), adminH)).statusCode).toBe(200);
   });
 
   it("the partner key invites; it has no me", async () => {
@@ -779,13 +983,48 @@ describe("the staff mount", () => {
 // ----- The legacy list -----
 
 describe("GET …/users", () => {
+  const usersUrl = (org: string) => `/api/v1/organizations/${org}/users`;
+
   it("answers as it did: one item per membership, the oldest first", async () => {
     const { org, owner } = await withOwner();
     const admin = await seedLogin(org, "admin", ADMIN_LOGIN);
-    const res = await call("GET", `/api/v1/organizations/${org}/users`, asLogin(org, OWNER_LOGIN));
+    const res = await call("GET", usersUrl(org), asLogin(org, OWNER_LOGIN));
     expect(res.statusCode, res.body).toBe(200);
     const body = res.json() as { items: Array<Record<string, unknown>> };
     expect(body.items.map((u) => u["id"])).toEqual([owner, admin]);
     expect(Object.keys(body.items[0]!).sort()).toEqual(["email", "id", "name", "role", "status"]);
+  });
+
+  it("asks what the team's list asks: the role admin, then the module team", async () => {
+    const { org } = await withOwner();
+    await seedLogin(org, "operator", OPERATOR_LOGIN);
+    await seedLogin(org, "professional_viewer", PROFESSIONAL_LOGIN);
+    const admin = await seedLogin(org, "admin", ADMIN_LOGIN);
+
+    for (const login of [OPERATOR_LOGIN, PROFESSIONAL_LOGIN]) {
+      const res = await call("GET", usersUrl(org), asLogin(org, login));
+      expect(res.statusCode, res.body).toBe(403);
+      expect(errorOf(res)).toMatchObject({ code: "FORBIDDEN" });
+      expect(errorOf(res).details).toEqual({ required_role: "admin" });
+      expect(res.body).not.toContain("@example.com");
+    }
+
+    expect((await call("GET", usersUrl(org), asLogin(org, ADMIN_LOGIN))).statusCode).toBe(200);
+    await setMemberAdjustments(pool, admin, { remove_modules: ["team"] });
+    const refused = await call("GET", usersUrl(org), asLogin(org, ADMIN_LOGIN));
+    expect(refused.statusCode, refused.body).toBe(403);
+    expect(errorOf(refused).details).toEqual({ module: "team" });
+  });
+
+  it("stays a login's only: a partner's key and its person are not authenticated here", async () => {
+    const { org } = await withOwner();
+    const p = await partnerOwning(org);
+    const person = await personToken(p, org, "admin", ["team"]);
+    expect((await call("GET", teamUrl(org, "/members"), bearer(person))).statusCode).toBe(200);
+    for (const token of [p.key, person]) {
+      const res = await call("GET", usersUrl(org), bearer(token));
+      expect(res.statusCode, res.body).toBe(401);
+      expect(errorOf(res).code).toBe("UNAUTHENTICATED");
+    }
   });
 });

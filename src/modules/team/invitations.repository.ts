@@ -4,14 +4,23 @@
  * login and its person. Parameterized SQL with explicit columns; no static
  * `@db` import. Every read of a membership is scoped by its organization.
  *
+ * An invitation is accepted in two places only, each for one membership of
+ * one organization: a login coming into that organization
+ * (`acceptInvitedMembership`) and a partner presenting the person there
+ * (`acceptInvitedMembershipByPartner`). Linking a login to its person
+ * (`linkLoginToPersonByEmail`) accepts nothing.
+ *
  * No function here logs, and none puts a name or an e-mail in an error.
  */
 
 import { sql, type SQL } from "drizzle-orm";
+import { z } from "zod";
 
 import { getDb } from "@/db/client.js";
 import type { TeamDbOrTx } from "@/modules/team/repository.js";
 import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
+import { errors } from "@/shared/errors.js";
+import { isModuleName, type ModuleName } from "@/shared/module-catalog.js";
 import { isOrganizationRole, type OrganizationRole } from "@/shared/organization-roles.js";
 
 type Db = ReturnType<typeof getDb>;
@@ -26,11 +35,16 @@ export interface TeamAuthorRef {
   id: string | null;
 }
 
-/** A profile a membership can follow: its id and role. */
+/** A profile a membership can follow: its id, its role and its modules. */
 export interface InviteProfile {
   id: string;
   role: OrganizationRole;
+  /** The modules the catalog knows, as the platform profile or the stored row has them. */
+  modules: Array<{ module: ModuleName; hidden: string[] }>;
 }
+
+/** A profile's stored modules, read leniently: a module the catalog does not know is left out. */
+const storedModulesSchema = z.array(z.object({ module: z.string(), hidden: z.array(z.string()) }));
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -48,19 +62,34 @@ export async function resolveInviteProfile(
   lock: "share" | null = null,
 ): Promise<InviteProfile | null> {
   const platform = PLATFORM_PROFILES.find((p) => p.key === profileKeyOrId);
-  if (platform) return { id: platform.id, role: platform.role };
+  if (platform) {
+    return {
+      id: platform.id,
+      role: platform.role,
+      modules: platform.modules.map((entry) => ({
+        module: entry.module,
+        hidden: [...entry.hidden],
+      })),
+    };
+  }
   if (!UUID.test(profileKeyOrId)) return null;
   const res = await db.execute(
-    sql`SELECT id, role FROM access_profiles
+    sql`SELECT id, role, modules FROM access_profiles
          WHERE id = ${profileKeyOrId}
            AND (organization_id = ${organizationId} OR organization_id IS NULL)
          LIMIT 1${lock === "share" ? sql` FOR SHARE` : sql``}`,
   );
-  const row = res.rows[0] as { id: unknown; role: unknown } | undefined;
+  const row = res.rows[0] as { id: unknown; role: unknown; modules: unknown } | undefined;
   if (!row) return null;
   const role = String(row.role);
   if (!isOrganizationRole(role)) return null;
-  return { id: String(row.id), role };
+  const stored = storedModulesSchema.safeParse(row.modules);
+  if (!stored.success) throw errors.internal("team: a stored access profile cannot be read");
+  const modules: InviteProfile["modules"] = [];
+  for (const entry of stored.data) {
+    if (isModuleName(entry.module)) modules.push({ module: entry.module, hidden: entry.hidden });
+  }
+  return { id: String(row.id), role, modules };
 }
 
 /** Whether the organization exists and is not deleted. */
@@ -325,7 +354,8 @@ const SYSTEM_ACTIVATION: ActivationOptions = {
  * write, whichever door it comes through), and their invitations that
  * `options` names into `accepted`, in one statement. Each activated
  * membership comes back with the latest invitation accepted with it (or
- * null).
+ * null). Its two callers each name one membership of one organization:
+ * nothing activates a person's memberships as a set.
  */
 async function activateInvited(
   db: TeamDbOrTx,
@@ -383,7 +413,7 @@ async function activateInvited(
 
 /** What linking a login to the person of its verified e-mail did. */
 export type LinkOutcome =
-  /** The login is now the person's; `activated` lists its memberships that became active. */
+  /** The login is now the person's. No membership changed. */
   | "linked"
   /** The person already had this login (another request linked it first). */
   | "already_linked"
@@ -397,20 +427,26 @@ export type LinkOutcome =
 export interface LinkResult {
   outcome: LinkOutcome;
   person_id: string | null;
-  activated: ActivatedMembership[];
 }
 
 /**
  * Links the login to the person with this e-mail (ignoring case), only when
- * that person has no login and no other person has this one, and turns every
- * `invited` membership of the person into `active` (by `system`), with the
- * latest `sent` invitation of each `accepted`. One transaction. `disabled`
- * memberships stay disabled. `onActivated` runs in the same transaction
- * (the caller's audit events).
+ * that person has no login and no other person has this one. One
+ * transaction, and the person's row is the only one written.
+ *
+ * **Linking is not accepting.** No membership and no invitation changes
+ * here: an invitation is accepted only when the person comes into its
+ * organization (`acceptInvitedMembership`, or a partner presenting the
+ * person). Whoever knows an address can invite it, so a first login must not
+ * make the person a member of anything.
+ *
+ * `name`, when given, becomes the person's: it is the name its own login has
+ * at the identity provider, and the one stored until now was typed by
+ * whoever invited the person. It is written with the login, so only by the
+ * request that links: a person that already has a login is not renamed here.
  */
 export async function linkLoginToPersonByEmail(
-  input: { clerkUserId: string; email: string },
-  onActivated: (tx: TeamDbOrTx, result: LinkResult) => Promise<void> = async () => undefined,
+  input: { clerkUserId: string; email: string; name?: string | null },
   db: Db = getDb(),
 ): Promise<LinkResult> {
   return db.transaction(async (tx) => {
@@ -421,32 +457,28 @@ export async function linkLoginToPersonByEmail(
            FOR UPDATE`,
     );
     const person = found.rows[0] as { id: unknown; clerk_user_id: unknown } | undefined;
-    if (!person) return { outcome: "no_person", person_id: null, activated: [] };
+    if (!person) return { outcome: "no_person", person_id: null };
     const personId = String(person.id);
     if (person.clerk_user_id !== null && person.clerk_user_id !== undefined) {
       const outcome =
         String(person.clerk_user_id) === input.clerkUserId
           ? "already_linked"
           : "person_has_other_login";
-      return { outcome, person_id: personId, activated: [] };
+      return { outcome, person_id: personId };
     }
 
     const linked = await tx.execute(
       sql`UPDATE people
-             SET clerk_user_id = ${input.clerkUserId}, updated_at = now()
+             SET clerk_user_id = ${input.clerkUserId},
+                 name = COALESCE(${input.name ?? null}::text, name),
+                 updated_at = now()
            WHERE id = ${personId}
              AND clerk_user_id IS NULL
              AND NOT EXISTS (SELECT 1 FROM people o WHERE o.clerk_user_id = ${input.clerkUserId})
        RETURNING id`,
     );
-    if (linked.rows.length === 0) {
-      return { outcome: "login_taken", person_id: personId, activated: [] };
-    }
-
-    const activated = await activateInvited(tx, sql`m.person_id = ${personId}`);
-    const result: LinkResult = { outcome: "linked", person_id: personId, activated };
-    await onActivated(tx, result);
-    return result;
+    if (linked.rows.length === 0) return { outcome: "login_taken", person_id: personId };
+    return { outcome: "linked", person_id: personId };
   });
 }
 

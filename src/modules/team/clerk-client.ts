@@ -10,6 +10,11 @@
  *    `redirect_url`.
  *  - `revokeInvitation`: `POST {base}/v1/invitations/{id}/revoke`.
  *  - `getUser`: `GET {base}/v1/users/{id}`, read with `readClerkUser`.
+ *  - `deleteUser`: `DELETE {base}/v1/users/{id}`, the login of a person whose
+ *    account was deleted here. Any 2xx is `deleted` (the answer's body is not
+ *    read), and a 404 is `already_gone`: the user is not there, which is what
+ *    was asked. Only this call reads a 404 so; for every other it is a
+ *    failure.
  *
  * Authenticated with `Authorization: Bearer <secret key>`. The base URL comes
  * from `CLERK_API_BASE_URL` (default `https://api.clerk.com`), so tests and
@@ -91,6 +96,25 @@ export interface ClerkClient {
   getUser(userId: string): Promise<ClerkUser>;
 }
 
+/** What deleting a user did: deleted now, or there was none to delete. */
+export type ClerkUserDeletion = "deleted" | "already_gone";
+
+/**
+ * The deletion of a user, a part of its own: only the deletion of an account
+ * takes it (`account-sweep.ts`), and nothing that invites or looks a login up
+ * can reach it.
+ */
+export interface ClerkUserDeleter {
+  /** Deletes the user; `already_gone` when Clerk has no such user (its 404). */
+  deleteUser(userId: string): Promise<ClerkUserDeletion>;
+}
+
+/** Every call this backend makes to Clerk. */
+export type ClerkApi = ClerkClient & ClerkUserDeleter;
+
+/** What `call` resolves with for a 404 the caller asked to be told about. */
+const NOT_FOUND = Symbol("clerk: not found");
+
 export interface ClerkClientConfig {
   secretKey: string;
   baseUrl: string;
@@ -163,16 +187,21 @@ function retryAfterOf(response: Response): number | null {
 }
 
 /** A client for this key and base URL. */
-export function createClerkClient(config: ClerkClientConfig): ClerkClient {
+export function createClerkClient(config: ClerkClientConfig): ClerkApi {
   const base = config.baseUrl.replace(/\/+$/, "");
   const timeoutMs = config.timeoutMs ?? CLERK_API_TIMEOUT_MS;
 
-  /** One call; resolves with the parsed JSON of a 2xx answer (or null when `readBody` is false). */
+  /**
+   * One call; resolves with the parsed JSON of a 2xx answer (or null when
+   * `readBody` is false). With `notFoundIsAnAnswer`, a 404 resolves with
+   * `NOT_FOUND` instead of failing.
+   */
   async function call(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "DELETE",
     path: string,
     body: Record<string, unknown> | undefined,
     readBody: boolean,
+    notFoundIsAnAnswer = false,
   ): Promise<unknown> {
     const headers: Record<string, string> = {
       authorization: `Bearer ${config.secretKey}`,
@@ -195,6 +224,7 @@ export function createClerkClient(config: ClerkClientConfig): ClerkClient {
 
     if (response.status < 200 || response.status > 299) {
       response.body?.cancel().catch(() => undefined);
+      if (response.status === 404 && notFoundIsAnAnswer) return NOT_FOUND;
       if (response.status === 429) throw new ClerkApiError("rate_limited", retryAfterOf(response));
       if (response.status >= 500) throw new ClerkApiError("http_5xx");
       throw new ClerkApiError("http_4xx");
@@ -244,13 +274,24 @@ export function createClerkClient(config: ClerkClientConfig): ClerkClient {
       if (!user) throw new ClerkApiError("invalid_response");
       return user;
     },
+
+    async deleteUser(userId) {
+      const answer = await call(
+        "DELETE",
+        `/v1/users/${encodeURIComponent(userId)}`,
+        undefined,
+        false,
+        true,
+      );
+      return answer === NOT_FOUND ? "already_gone" : "deleted";
+    },
   };
 }
 
 /** The client of the configured Clerk, or null when `CLERK_SECRET_KEY` is not set. */
 export function clerkClientFromEnv(
   cfg: Pick<Env, "CLERK_SECRET_KEY" | "CLERK_API_BASE_URL"> = env(),
-): ClerkClient | null {
+): ClerkApi | null {
   if (!cfg.CLERK_SECRET_KEY) return null;
   return createClerkClient({ secretKey: cfg.CLERK_SECRET_KEY, baseUrl: cfg.CLERK_API_BASE_URL });
 }

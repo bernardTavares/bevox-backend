@@ -31,6 +31,11 @@
  *    `owner_only` for a profile that touches an owner).
  *  - `wouldLeaveNoOwnerAfterAll(activeOwnerIds, changes)`: `wouldLeaveNoOwner`
  *    for several memberships whose role changes at once (a profile changed).
+ *  - `ownerWithoutTeam(access)`: whether a profile and adjustments give the
+ *    role `owner` without the module `team` (`owner_needs_team`). Every write
+ *    of a membership's access asks it, whoever the author: an organization
+ *    always keeps an active owner (`last_owner`), and an owner always reaches
+ *    the team, so somebody in the organization can always manage it.
  *
  * A refusal of the team is a 409 `TEAM_INVALID_STATE` with `details.reason`,
  * one of `TEAM_REFUSAL_REASONS` (`teamRefusalError` builds it); `forbidden`
@@ -65,6 +70,7 @@ export const TEAM_REFUSAL_REASONS = [
   "name_taken",
   "platform_profile",
   "professional_linked",
+  "owner_needs_team",
 ] as const satisfies readonly TeamInvalidStateReason[];
 export type TeamRefusalReason = (typeof TEAM_REFUSAL_REASONS)[number];
 
@@ -278,6 +284,24 @@ export function effectiveRoleOf(
   adjustments: AccessAdjustments,
 ): Role {
   return effectiveAccess({ profile, adjustments }).role;
+}
+
+/** The module the team is managed through. */
+const TEAM_MODULE = "team";
+
+/**
+ * Whether this profile with these adjustments is an owner's access without
+ * the module `team`: the effective role is `owner` and the effective modules
+ * do not have it. A hidden part of the module is not the module. A write that
+ * would store such an access is refused (`owner_needs_team`); a membership
+ * already stored that way is not judged until its access is written again.
+ */
+export function ownerWithoutTeam(input: {
+  profile: { role: Role; modules: ProfileModules };
+  adjustments: AccessAdjustments;
+}): boolean {
+  const access = effectiveAccess(input);
+  return access.role === "owner" && !access.modules.some((m) => m.module === TEAM_MODULE);
 }
 
 /**

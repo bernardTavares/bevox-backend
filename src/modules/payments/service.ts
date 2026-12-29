@@ -32,6 +32,7 @@ import {
 } from "./package-intent.js";
 import { resolveRefundAmountCents, buildRefundParams, type RefundInput } from "./refund-intent.js";
 import type { PaymentPolicyPatch } from "./policy.js";
+import { errorForLog, errorSummary } from "@/shared/error-log.js";
 
 function publicBase(): string {
   const e = env();
@@ -918,7 +919,10 @@ export async function applyChargePaid(
       try {
         await grantCustomerPackageFromPaidCharge(orgId, paidCharge);
       } catch (err) {
-        logger().warn({ chargeId, err }, "grant unexpected throw (caller contract preserved)");
+        logger().warn(
+          { chargeId, err: errorForLog(err) },
+          "grant unexpected throw (caller contract preserved)",
+        );
       }
     }
   }
@@ -972,7 +976,7 @@ export async function applyChargeRefunded(
         }
       } catch (err) {
         logger().warn(
-          { chargeId, err },
+          { chargeId, err: errorForLog(err) },
           "package cancel unexpected throw (caller contract preserved)",
         );
       }
@@ -1062,7 +1066,8 @@ export async function grantCustomerPackageFromPaidCharge(
           actorType: "system",
           afterJson: {
             reason: "build_grant_failed",
-            error: err instanceof Error ? err.message : String(err),
+            // The class and codes of the error: its message may carry the query.
+            error: errorSummary(err),
           },
         });
         return { customerPackageId: "", granted: false };
@@ -1243,7 +1248,7 @@ export async function decrementCustomerPackageForAppointment(
           actorType: "system",
           afterJson: {
             appointment_id: appointmentId,
-            error: err instanceof Error ? err.message : String(err),
+            error: errorSummary(err),
           },
         });
         return { outcome: "failed" };

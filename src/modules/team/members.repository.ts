@@ -13,7 +13,7 @@
  *    and `listMemberInvitations`: what a card adds.
  *  - `lockMember`: a membership for a write, locked (`FOR UPDATE`).
  *  - `lockActiveOwners`: the organization's active owners, counted under the
- *    team's lock (below).
+ *    team's lock (below); never a person whose account was deleted.
  *  - `resolveProfile`: a profile by platform key or by id (held with
  *    `FOR SHARE` in a write).
  *  - `updateMember`, `updateMemberStatus`: the writes; each bumps `revision`.
@@ -26,6 +26,14 @@
  *  - `findPersonForStaff`, `listPersonMemberships`: the staff's search for a
  *    person, by exact e-mail (ignoring case) or id, and its memberships in
  *    every organization.
+ *  - `listLoginMemberships`: a login's own read (`GET /api/v1/me`): the
+ *    person's memberships in the organizations that are not deleted, each
+ *    with its organization's status, whether it has an open invitation and
+ *    whether the person was ever an active member there.
+ *  - `lockPersonMemberships`, `readAccountDeletionFacts`,
+ *    `endMembershipOfDeletedAccount`, `clearBusinessFunctions`: what the
+ *    deletion of a person's account (`account-deletion.ts`) locks, reads and
+ *    writes. They are by the person, across its organizations.
  *
  * **The team's lock.** A change that can take the last active owner away
  * (disable, cancel, an update that changes the role) takes a transaction
@@ -38,6 +46,16 @@
  * access profile holds it between the two (`FOR SHARE`), and a change of a
  * profile (`profiles.repository.ts`) locks the memberships that follow it,
  * then the profile, then the team's lock: the same order.
+ *
+ * **Several organizations at once.** Only the deletion of an account takes
+ * the team's lock of more than one organization in one transaction. Its
+ * order, the same everywhere: the person's row; every membership of the
+ * person, by membership id; the team's lock of each organization the person
+ * is an active owner of, by organization id; the rows of those
+ * organizations, by id. All the memberships come before the first team's
+ * lock, and the organizations are taken in the order of their ids, so two
+ * deletions never wait for each other, and a deletion never holds a team's
+ * lock while it waits for a membership.
  *
  * No function here logs, and none puts a name, an e-mail or a phone in an
  * error.
@@ -338,15 +356,24 @@ export async function lockMember(
  * released at the commit or the rollback) and returns the ids of its active
  * owners, read under it. Call it after locking the membership the change is
  * about.
+ *
+ * **A person whose account was deleted is never an active owner**, whatever
+ * its membership says. Somebody may enable such a membership again (it then
+ * serves the person a partner presents, and nothing else: the deleted
+ * person's own login reaches no organization), and it must not be what keeps
+ * the last real owner from being counted as the last.
  */
 export async function lockActiveOwners(db: TeamDbOrTx, organizationId: string): Promise<string[]> {
   await db.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`team_owners|${organizationId}`}))`);
   const res = await db.execute(
-    sql`SELECT id FROM memberships
-         WHERE organization_id = ${organizationId}
-           AND status = 'active'
-           AND role = 'owner'
-         ORDER BY id`,
+    sql`SELECT m.id
+          FROM memberships m
+          JOIN people p ON p.id = m.person_id
+         WHERE m.organization_id = ${organizationId}
+           AND m.status = 'active'
+           AND m.role = 'owner'
+           AND p.deleted_at IS NULL
+         ORDER BY m.id`,
   );
   return (res.rows as Array<{ id: unknown }>).map((r) => String(r.id));
 }
@@ -606,4 +633,278 @@ export async function listPersonMemberships(
     adjustments: r["adjustments"],
     profile: profileOf(r),
   }));
+}
+
+// ---------------------------------------------------------------------------
+// A login's own memberships, across the organizations (`GET /api/v1/me`)
+// ---------------------------------------------------------------------------
+
+/** An organization's status, as a login's own read shows it (a deleted one is never read). */
+export type LoginOrganizationStatus = "active" | "suspended" | "disabled";
+
+/** One membership of the person, in an organization that is not deleted. */
+export interface LoginMembershipRow {
+  membership_id: string;
+  role: OrganizationRole;
+  status: MembershipStatus;
+  business_function: string | null;
+  /** As stored: checked by `validateAdjustments` before it is used. */
+  adjustments: unknown;
+  profile: TeamProfileRow;
+  organization_id: string;
+  organization_name: string;
+  organization_status: LoginOrganizationStatus;
+  /** Whether the membership has an open invitation (`sent`, `not_sent` or `failed`). */
+  open_invitation: boolean;
+  /**
+   * Whether the person is or once was an active member there: true for an
+   * `active` membership, false for an `invited` one, and for a `disabled`
+   * one, whether it was active before (see `listLoginMemberships`).
+   */
+  ever_active: boolean;
+}
+
+/**
+ * Every membership of the person, whatever its status, in every organization
+ * that is not deleted, by organization name, each with whether it has an open
+ * invitation and whether the person was ever an active member there. A read
+ * only: nothing is locked or written. Which of them a login sees, and which
+ * count, are the caller's rules.
+ *
+ * **Whether a `disabled` membership was ever active** is read from what its
+ * invitation left, since the membership's row does not say what it was
+ * before:
+ *
+ *  - no invitation row at all: it was never an invitation (the partner's
+ *    door, the person's own sign-up, a membership brought from `users`), so
+ *    it was made active;
+ *  - an invitation row `accepted`, or the audit event
+ *    `team.invitation_accepted` of the membership: the invitation was
+ *    accepted. Every acceptance writes the event in its own transaction, and
+ *    has since invitations exist; the row alone would miss an acceptance
+ *    whose invitation was never sent (`not_sent`, `failed`);
+ *  - otherwise it was disabled while still an invitation, which only a login
+ *    deleted at the identity provider did, before that stopped touching
+ *    invitations.
+ */
+export async function listLoginMemberships(
+  personId: string,
+  db: TeamDbOrTx = getDb(),
+): Promise<LoginMembershipRow[]> {
+  const res = await db.execute(
+    sql`SELECT m.id AS membership_id, m.role, m.status, m.business_function, m.adjustments,
+               ap.id AS profile_id, ap.key AS profile_key, ap.name AS profile_name,
+               ap.role AS profile_role, ap.modules AS profile_modules,
+               o.id AS organization_id, o.name AS organization_name,
+               o.status AS organization_status,
+               EXISTS (
+                 SELECT 1 FROM membership_invitations mi
+                  WHERE mi.membership_id = m.id
+                    AND mi.status IN ('sent','not_sent','failed')
+               ) AS open_invitation,
+               CASE
+                 WHEN m.status = 'active' THEN true
+                 WHEN m.status = 'invited' THEN false
+                 ELSE NOT EXISTS (
+                        SELECT 1 FROM membership_invitations mi WHERE mi.membership_id = m.id
+                      )
+                      OR EXISTS (
+                        SELECT 1 FROM membership_invitations mi
+                         WHERE mi.membership_id = m.id AND mi.status = 'accepted'
+                      )
+                      OR EXISTS (
+                        SELECT 1 FROM audit_events ae
+                         WHERE ae.entity_type = 'membership'
+                           AND ae.entity_id = m.id
+                           AND ae.organization_id = m.organization_id
+                           AND ae.action = 'team.invitation_accepted'
+                      )
+               END AS ever_active
+          FROM memberships m
+          JOIN organizations o ON o.id = m.organization_id
+          JOIN access_profiles ap ON ap.id = m.profile_id
+         WHERE m.person_id = ${personId}
+           AND o.status <> 'deleted'
+         ORDER BY lower(o.name) ASC, o.id ASC`,
+  );
+  return (res.rows as Array<Record<string, unknown>>).map((r) => ({
+    membership_id: String(r["membership_id"]),
+    role: r["role"] as OrganizationRole,
+    status: r["status"] as MembershipStatus,
+    business_function: textOrNull(r["business_function"]),
+    adjustments: r["adjustments"],
+    profile: profileOf(r),
+    organization_id: String(r["organization_id"]),
+    organization_name: String(r["organization_name"]),
+    organization_status: String(r["organization_status"]) as LoginOrganizationStatus,
+    open_invitation: r["open_invitation"] === true,
+    ever_active: r["ever_active"] === true,
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// The deletion of a person's account, across its organizations
+// ---------------------------------------------------------------------------
+
+/** A membership of the person, locked for the deletion of its account. */
+export interface LockedPersonMembership {
+  membership_id: string;
+  organization_id: string;
+  role: OrganizationRole;
+  status: MembershipStatus;
+}
+
+/**
+ * Every membership of the person, whatever its status and its organization,
+ * locked until the end of the transaction (`FOR UPDATE`), in the order of
+ * their ids. Call it with the person's row locked: no membership of the
+ * person is made meanwhile. A change another transaction is making to one of
+ * them is waited for, and the row comes back as that change left it.
+ */
+export async function lockPersonMemberships(
+  db: TeamDbOrTx,
+  personId: string,
+): Promise<LockedPersonMembership[]> {
+  const res = await db.execute(
+    sql`SELECT id AS membership_id, organization_id, role, status
+          FROM memberships
+         WHERE person_id = ${personId}
+         ORDER BY id
+           FOR UPDATE`,
+  );
+  return (res.rows as Array<Record<string, unknown>>).map((r) => ({
+    membership_id: String(r["membership_id"]),
+    organization_id: String(r["organization_id"]),
+    role: r["role"] as OrganizationRole,
+    status: r["status"] as MembershipStatus,
+  }));
+}
+
+/**
+ * What the deletion of a person's account needs to know about one of its
+ * memberships: ids, codes, counts and the organization's name, never the name
+ * of a person, an e-mail or a phone. Of another person only one thing is
+ * read: whether its account was deleted, for the count of the other owners.
+ */
+export interface AccountDeletionFactRow {
+  membership_id: string;
+  organization_id: string;
+  organization_name: string;
+  /** `active`, `suspended`, `disabled` or `deleted`. */
+  organization_status: string;
+  /** Whether the organization belongs to a partner. */
+  partner_owned: boolean;
+  /** The membership's effective role, as stored. */
+  role: OrganizationRole;
+  status: MembershipStatus;
+  /**
+   * The organization's other active memberships with the role `owner`, of
+   * people whose account is not deleted: a deleted person is never an active
+   * owner (`lockActiveOwners`).
+   */
+  other_active_owners: number;
+  /** The organization's other active memberships, owners included. */
+  other_active_members: number;
+  /** Whether the membership has an open invitation (`sent`, `not_sent` or `failed`). */
+  open_invitation: boolean;
+  /** Whether a partner's person points at the membership (it cannot be deleted then). */
+  partner_person: boolean;
+}
+
+/**
+ * Every membership of the person, in every organization whatever its status,
+ * by organization name, with what its deletion's plan is made of. A read
+ * only: nothing is locked here. The deletion calls it after its locks (so
+ * what it reads cannot change before its commit), and the preview of a
+ * deletion calls it with none.
+ */
+export async function readAccountDeletionFacts(
+  db: TeamDbOrTx,
+  personId: string,
+): Promise<AccountDeletionFactRow[]> {
+  const res = await db.execute(
+    sql`SELECT m.id AS membership_id, m.organization_id, m.role, m.status,
+               o.name AS organization_name, o.status AS organization_status,
+               (o.partner_id IS NOT NULL) AS partner_owned,
+               (SELECT count(*)::int
+                  FROM memberships x
+                  JOIN people xp ON xp.id = x.person_id
+                 WHERE x.organization_id = m.organization_id
+                   AND x.status = 'active' AND x.role = 'owner' AND x.id <> m.id
+                   AND xp.deleted_at IS NULL
+               ) AS other_active_owners,
+               (SELECT count(*)::int FROM memberships x
+                 WHERE x.organization_id = m.organization_id
+                   AND x.status = 'active' AND x.id <> m.id
+               ) AS other_active_members,
+               EXISTS (
+                 SELECT 1 FROM membership_invitations mi
+                  WHERE mi.membership_id = m.id
+                    AND mi.status IN ('sent','not_sent','failed')
+               ) AS open_invitation,
+               EXISTS (
+                 SELECT 1 FROM partner_people pp WHERE pp.membership_id = m.id
+               ) AS partner_person
+          FROM memberships m
+          JOIN organizations o ON o.id = m.organization_id
+         WHERE m.person_id = ${personId}
+         ORDER BY lower(o.name) ASC, o.id ASC`,
+  );
+  return (res.rows as Array<Record<string, unknown>>).map((r) => ({
+    membership_id: String(r["membership_id"]),
+    organization_id: String(r["organization_id"]),
+    organization_name: String(r["organization_name"]),
+    organization_status: String(r["organization_status"]),
+    partner_owned: r["partner_owned"] === true,
+    role: r["role"] as OrganizationRole,
+    status: r["status"] as MembershipStatus,
+    other_active_owners: Number(r["other_active_owners"]),
+    other_active_members: Number(r["other_active_members"]),
+    open_invitation: r["open_invitation"] === true,
+    partner_person: r["partner_person"] === true,
+  }));
+}
+
+/**
+ * Ends an `active` membership of a person whose account is deleted:
+ * `disabled`, changed by the author now, what the person did there
+ * (`business_function`) erased, its `revision` up by one. Returns whether the
+ * membership was ended: false when it was not `active` any more.
+ */
+export async function endMembershipOfDeletedAccount(
+  db: TeamDbOrTx,
+  input: { organizationId: string; membershipId: string; author: TeamAuthorRef },
+): Promise<boolean> {
+  const res = await db.execute(
+    sql`UPDATE memberships
+           SET status = 'disabled',
+               status_changed_at = now(),
+               status_changed_by_type = ${input.author.type},
+               status_changed_by_id = ${input.author.id},
+               business_function = NULL,
+               revision = revision + 1,
+               updated_at = now()
+         WHERE id = ${input.membershipId}
+           AND organization_id = ${input.organizationId}
+           AND status = 'active'
+     RETURNING id`,
+  );
+  return res.rows.length > 0;
+}
+
+/**
+ * Erases what the person did in each organization (`business_function`) from
+ * every membership of the person that still has one, each `revision` up by
+ * one: the memberships already disabled, and an invitation that could not be
+ * cancelled. Returns how many were written.
+ */
+export async function clearBusinessFunctions(db: TeamDbOrTx, personId: string): Promise<number> {
+  const res = await db.execute(
+    sql`UPDATE memberships
+           SET business_function = NULL, revision = revision + 1, updated_at = now()
+         WHERE person_id = ${personId}
+           AND business_function IS NOT NULL
+     RETURNING id`,
+  );
+  return res.rows.length;
 }

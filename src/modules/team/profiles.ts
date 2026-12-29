@@ -22,9 +22,15 @@
  *    the effective role of every membership of the organization that follows
  *    the profile (`effectiveRoleOf` with the membership's adjustments),
  *    bumping each one's `revision`: its effective access changed. A change
- *    that takes the role `owner` from the organization's last active owner
- *    is 409 `last_owner`, counted under the team's lock. A rename alone
- *    touches no membership. A change that changes nothing writes nothing.
+ *    that would leave a membership that follows it, in any status, with the
+ *    role `owner` and without the module `team` (`ownerWithoutTeam`, with the
+ *    membership's own adjustments) is 409 `owner_needs_team`, with the first
+ *    such membership's id. A change that takes the role `owner` from the
+ *    organization's last active owner is 409 `last_owner`, counted under the
+ *    team's lock. A rename alone touches no membership. A change that
+ *    changes nothing writes nothing. A profile nobody follows may have the
+ *    role `owner` without the module: giving it to somebody is what is
+ *    refused (`service.ts`, `invitations.ts`).
  *  - **A delete** is refused while a membership follows the profile (409
  *    `profile_in_use`).
  *
@@ -69,6 +75,7 @@ import {
   effectiveRoleOf,
   mayChangeProfile,
   type OrganizationProfileInput,
+  ownerWithoutTeam,
   teamRefusalError,
   wouldLeaveNoOwnerAfterAll,
 } from "./team-policy.js";
@@ -259,11 +266,24 @@ export async function updateProfile(
       }
 
       const recomputed = accessChanged
-        ? members.map((m) => ({
-            member: m,
-            role: effectiveRoleOf(value, storedAdjustments(m.adjustments)),
-          }))
+        ? members.map((m) => {
+            const adjustments = storedAdjustments(m.adjustments);
+            return {
+              member: m,
+              role: effectiveRoleOf(value, adjustments),
+              ownerWithoutTeam: ownerWithoutTeam({ profile: value, adjustments }),
+            };
+          })
         : [];
+      // The profile's new role and modules give each follower its access: none
+      // may come out an owner without the module `team`.
+      const stranded = recomputed.find((entry) => entry.ownerWithoutTeam);
+      if (stranded) {
+        throw teamRefusalError("owner_needs_team", {
+          profile_id: profileId,
+          membership_id: stranded.member.membership_id,
+        });
+      }
       const roleChanges = recomputed.filter(({ member, role }) => role !== member.role);
       if (roleChanges.length > 0) {
         const owners = await lockActiveOwners(tx, organizationId);

@@ -49,7 +49,9 @@ export const organizations = pgTable(
     partnerId: uuid("partner_id").references(() => partners.id),
     // The organization's identifier in its partner's own system.
     externalId: text("external_id"),
-    // Who changed `status` last (staff | partner); null while nobody has.
+    // Who changed `status` last (staff | partner | user | system); null while
+    // nobody has. `user` and `system` are an organization disabled because its
+    // only owner's account was deleted (migration 0044).
     statusChangedBy: text("status_changed_by"),
     statusChangedAt: timestamp("status_changed_at", { withTimezone: true, mode: "date" }),
     statusReason: text("status_reason"),
@@ -59,7 +61,7 @@ export const organizations = pgTable(
   (t) => ({
     statusChangedByCk: check(
       "organizations_status_changed_by_check",
-      sql`${t.statusChangedBy} IN ('staff','partner')`,
+      sql`${t.statusChangedBy} IN ('staff','partner','user','system')`,
     ),
     partnerIdx: index("organizations_partner_idx").on(t.partnerId),
     // A partner's identifier names at most one of its organizations.

@@ -47,7 +47,7 @@ vi.mock("@/modules/team/login-link.js", () => ({
 }));
 
 vi.mock("@/modules/team/repository.js", () => ({
-  findMembershipByClerkUser: (organizationId: string, clerkUserId: string) =>
+  findMembershipWithProfileByClerkUser: (organizationId: string, clerkUserId: string) =>
     findUserMock(organizationId, clerkUserId),
   findPartnerPersonAccess: (organizationId: string, partnerPersonId: string, partnerId: string) =>
     personMock(organizationId, partnerPersonId, partnerId),

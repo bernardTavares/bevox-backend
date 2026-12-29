@@ -8,9 +8,12 @@
  *    `invited` there is a resend. Otherwise an `invited` membership is
  *    created with the profile given (a platform key or a profile of the
  *    organization), the adjustments given (none by default, checked by
- *    `validateAdjustments`) and the role of its effective access. Then the
- *    invitation is sent and a row records it. Audit event
- *    `team.member_invited`.
+ *    `validateAdjustments`) and the role of its effective access. A profile
+ *    and adjustments that give the role `owner` without the module `team`
+ *    are refused (409 `owner_needs_team`, `ownerWithoutTeam`), for every
+ *    author and for the owner named at an organization's creation, which is
+ *    recorded here too. Then the invitation is sent and a row records it.
+ *    Audit event `team.member_invited`.
  *  - **Resend** (`resend`): only for an `invited` membership (409
  *    `not_invited` otherwise). The previous invitation Clerk took is revoked
  *    there (a failure to revoke is recorded on its row and does not stop the
@@ -19,7 +22,11 @@
  *  - **Cancel** (`cancel`): only for an `invited` membership (409
  *    `not_invited` otherwise). Its open rows become `revoked`, the membership
  *    is deleted (it was never active), and the invitations Clerk took are
- *    revoked there. Audit event `team.invitation_cancelled`.
+ *    revoked there. Audit event `team.invitation_cancelled`. Its two halves
+ *    are also there on their own, for a caller that cancels inside its own
+ *    transaction with the membership already locked (the deletion of an
+ *    account): `recordCancellation` writes, and `revokeCancelledAtClerk`
+ *    calls Clerk after that caller's commit.
  *
  * A caller may add a check to each (`InviteAuthorization`,
  * `InvitationAuthorization`), run in the transaction with the membership
@@ -34,9 +41,11 @@
  * `not_sent`. In both cases the membership stays `invited` and the action
  * succeeds; a resend tries again.
  *
- * Clerk gets the e-mail and, in `public_metadata`, only the membership id.
- * No log line, error or audit event carries a name or an e-mail: ids, status
- * and codes only.
+ * Clerk gets the e-mail, in `public_metadata` only the membership id, and,
+ * when `CLERK_INVITE_REDIRECT_URL` is set, that address with the
+ * organization's id (`invitationReturnUrl`). No log line, error or audit
+ * event carries a name, an e-mail or that address: ids, status and codes
+ * only.
  */
 
 import type { FastifyBaseLogger } from "fastify";
@@ -70,6 +79,7 @@ import {
 } from "@/modules/team/invitations.repository.js";
 import { PLATFORM_PROFILES } from "@/modules/team/platform-profiles.js";
 import { findOrCreatePersonByEmail, type TeamDbOrTx } from "@/modules/team/repository.js";
+import { ownerWithoutTeam } from "@/modules/team/team-policy.js";
 import { type AuditAuthor, writeAuditEvent } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
@@ -125,6 +135,7 @@ export type InviteAuthor = AuditAuthor;
 export interface InvitationDeps {
   /** Null: Clerk is not configured, and nothing is sent. */
   clerk: ClerkClient | null;
+  /** The configured return address, as it is; each invitation adds its organization. */
   redirectUrl: string | undefined;
   now: () => Date;
   log: Pick<FastifyBaseLogger, "info" | "warn">;
@@ -296,6 +307,11 @@ export async function recordInvitation(
       ? role
       : effectiveAccess({ profile: { role: held.role, modules: [] }, adjustments }).role;
   if (authorize) await authorize(tx, null, newRole);
+  // Nobody is invited as an owner without the module `team`, whoever invites
+  // (a route, the command line, the owner at an organization's creation).
+  if (ownerWithoutTeam({ profile: held, adjustments })) {
+    throw errors.teamInvalidState("owner_needs_team", { profile_id: held.id });
+  }
   const membershipId = uuidv7();
   await insertInvitedMembership(tx, {
     id: membershipId,
@@ -347,6 +363,24 @@ export async function recordInvitation(
 }
 
 /**
+ * Where an invitation's link lands: the configured address with the
+ * organization's id in the `organization_id` parameter, in place of any
+ * already there. The other parameters keep their values, and a fragment stays
+ * after the query. Undefined when no address is configured. The parameter is
+ * a shortcut for the page only: nothing in the backend reads it back, and no
+ * permission depends on it.
+ */
+export function invitationReturnUrl(
+  configured: string | undefined,
+  organizationId: string,
+): string | undefined {
+  if (configured === undefined) return undefined;
+  const url = new URL(configured);
+  url.searchParams.set("organization_id", organizationId);
+  return url.href;
+}
+
+/**
  * Sends a recorded invitation through Clerk, after the commit, and updates
  * its row. A resend first revokes the invitation it replaces; a failure
  * there is recorded on that row (`error_code`) and the resend goes on.
@@ -388,10 +422,11 @@ export async function deliverInvitation(
   }
 
   try {
+    const redirectUrl = invitationReturnUrl(deps.redirectUrl, pending.organizationId);
     const sent = await deps.clerk.createInvitation({
       emailAddress: pending.email,
       membershipId: pending.membershipId,
-      ...(deps.redirectUrl !== undefined ? { redirectUrl: deps.redirectUrl } : {}),
+      ...(redirectUrl !== undefined ? { redirectUrl } : {}),
     });
     await updateInvitation(db, pending.invitationId, {
       status: "sent",
@@ -456,45 +491,64 @@ export interface CancelResult {
   failed: Array<{ invitationId: string; code: string }>;
 }
 
-/** Cancels the invitation of an `invited` membership: the membership goes. */
-export async function cancel(
-  organizationId: string,
-  membershipId: string,
-  author: InviteAuthor,
-  deps: InvitationDeps = defaultDeps(),
-  options: InvitationActionOptions = {},
-): Promise<CancelResult> {
-  const toRevoke = await getDb().transaction(async (tx) => {
-    const membership = await lockMembership(tx, organizationId, membershipId);
-    if (!membership) throw errors.notFound("Membership", membershipId);
-    if (membership.status !== "invited") {
-      throw errors.teamInvalidState("not_invited", { membership_id: membershipId });
-    }
-    if (options.authorize) await options.authorize(tx, membership);
-    if (await membershipHasPartnerPerson(tx, membershipId)) {
-      throw errors.teamInvalidState("in_use", { membership_id: membershipId });
-    }
-    const rows = await revokeOpenInvitations(tx, membershipId);
-    await deleteMembership(tx, organizationId, membershipId);
-    await writeAuditEvent(
-      tx,
-      {
-        organizationId,
-        entityType: "membership",
-        entityId: membershipId,
-        action: "team.invitation_cancelled",
-        ...(options.reason ? { reason: options.reason } : {}),
-        before: { person_id: membership.person_id, status: "invited" },
-      },
-      author,
-    );
-    return rows;
-  });
+/** A cancellation recorded in the database: what is left to revoke at Clerk after the commit. */
+export interface CancelledInvitation {
+  organizationId: string;
+  membershipId: string;
+  /** The invitation rows Clerk had taken, with Clerk's id of each. */
+  rows: Array<{ id: string; clerk_invitation_id: string }>;
+}
 
-  const result: CancelResult = { membershipId, revoked: 0, failed: [] };
+/**
+ * Records the cancellation of an `invited` membership in the caller's
+ * transaction: its open invitation rows become `revoked`, the membership is
+ * deleted (it was never active) and `team.invitation_cancelled` is written,
+ * with the reason when there is one. The caller holds the membership's row
+ * lock and knows it is `invited`. Nothing is asked of Clerk here:
+ * `revokeCancelledAtClerk` does it after the commit.
+ *
+ * Null, with nothing written, when a partner's person points at the
+ * membership: it cannot be deleted.
+ */
+export async function recordCancellation(
+  tx: TeamDbOrTx,
+  organizationId: string,
+  membership: Pick<LockedMembership, "id" | "person_id">,
+  author: InviteAuthor,
+  reason: string | null,
+): Promise<CancelledInvitation | null> {
+  if (await membershipHasPartnerPerson(tx, membership.id)) return null;
+  const rows = await revokeOpenInvitations(tx, membership.id);
+  await deleteMembership(tx, organizationId, membership.id);
+  await writeAuditEvent(
+    tx,
+    {
+      organizationId,
+      entityType: "membership",
+      entityId: membership.id,
+      action: "team.invitation_cancelled",
+      ...(reason ? { reason } : {}),
+      before: { person_id: membership.person_id, status: "invited" },
+    },
+    author,
+  );
+  return { organizationId, membershipId: membership.id, rows };
+}
+
+/**
+ * Revokes at Clerk the invitations of a cancellation already committed. A
+ * failure is recorded on its row (`error_code`) and logged with ids and the
+ * code; it never throws for Clerk, and the cancellation stands. Without
+ * Clerk configured, nothing is asked.
+ */
+export async function revokeCancelledAtClerk(
+  cancelled: CancelledInvitation,
+  deps: Pick<InvitationDeps, "clerk" | "log">,
+): Promise<CancelResult> {
+  const result: CancelResult = { membershipId: cancelled.membershipId, revoked: 0, failed: [] };
   if (deps.clerk === null) return result;
   const db = getDb();
-  for (const row of toRevoke) {
+  for (const row of cancelled.rows) {
     try {
       await deps.clerk.revokeInvitation(row.clerk_invitation_id);
       result.revoked += 1;
@@ -504,8 +558,8 @@ export async function cancel(
       result.failed.push({ invitationId: row.id, code });
       deps.log.warn(
         {
-          organization_id: organizationId,
-          membership_id: membershipId,
+          organization_id: cancelled.organizationId,
+          membership_id: cancelled.membershipId,
           invitation_id: row.id,
           code,
         },
@@ -514,4 +568,34 @@ export async function cancel(
     }
   }
   return result;
+}
+
+/** Cancels the invitation of an `invited` membership: the membership goes. */
+export async function cancel(
+  organizationId: string,
+  membershipId: string,
+  author: InviteAuthor,
+  deps: InvitationDeps = defaultDeps(),
+  options: InvitationActionOptions = {},
+): Promise<CancelResult> {
+  const cancelled = await getDb().transaction(async (tx) => {
+    const membership = await lockMembership(tx, organizationId, membershipId);
+    if (!membership) throw errors.notFound("Membership", membershipId);
+    if (membership.status !== "invited") {
+      throw errors.teamInvalidState("not_invited", { membership_id: membershipId });
+    }
+    if (options.authorize) await options.authorize(tx, membership);
+    const recorded = await recordCancellation(
+      tx,
+      organizationId,
+      membership,
+      author,
+      options.reason ?? null,
+    );
+    if (recorded === null) {
+      throw errors.teamInvalidState("in_use", { membership_id: membershipId });
+    }
+    return recorded;
+  });
+  return revokeCancelledAtClerk(cancelled, deps);
 }

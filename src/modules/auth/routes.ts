@@ -197,7 +197,8 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
       return reply.status(200).send({ ok: true });
     }
 
-    // Updates, links or disables the person of the login; creates no person
+    // Updates or links the person of the login, or deletes its account when
+    // the login was deleted; creates no person
     // (`src/modules/team/clerk-sync.ts`).
     try {
       await applyClerkUserEvent(event, req.log);

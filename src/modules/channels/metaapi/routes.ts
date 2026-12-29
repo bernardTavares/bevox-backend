@@ -58,6 +58,7 @@ import {
   type MetaApiEventEnvelope,
 } from "./schemas.js";
 import { handleVerificationChallenge, validateBevoxSignature } from "./service.js";
+import { errorSummary } from "@/shared/error-log.js";
 
 const DEDUPE_PREFIX = "metaapi:event:";
 const DEDUPE_TTL_SECONDS = 24 * 60 * 60; // 24h
@@ -346,7 +347,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         }
       } catch (e) {
         checks.subscription_active = false;
-        checks.subscription_error = (e as Error).message;
+        checks.subscription_error = errorSummary(e);
       }
 
       // (c) tenant mapping integrity — toda organization tem 1 row em
@@ -357,7 +358,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         checks.tenant_mapping_gaps = gaps;
       } catch (e) {
         checks.tenant_mapping_complete = false;
-        checks.tenant_mapping_error = (e as Error).message;
+        checks.tenant_mapping_error = errorSummary(e);
       }
 
       const allOk =

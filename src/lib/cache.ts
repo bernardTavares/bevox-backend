@@ -22,6 +22,7 @@
 import { getRedis } from "@/lib/redis.js";
 import { logger } from "@/shared/logger.js";
 import { cacheInvalidationsTotal, cacheLookupsTotal } from "@/shared/metrics.js";
+import { errorForLog } from "@/shared/error-log.js";
 
 const NULL_SENTINEL = "__NULL__";
 
@@ -43,7 +44,10 @@ export async function cacheAside(key: string, opts: CacheOptions): Promise<unkno
   try {
     cached = await getRedis().get(redisKey);
   } catch (err) {
-    log.warn({ err, namespace: opts.namespace }, "cache.aside GET failed (fail-open)");
+    log.warn(
+      { err: errorForLog(err), namespace: opts.namespace },
+      "cache.aside GET failed (fail-open)",
+    );
     cacheLookupsTotal.inc({ namespace: opts.namespace, outcome: "fail" });
     return opts.fetch();
   }
@@ -58,7 +62,10 @@ export async function cacheAside(key: string, opts: CacheOptions): Promise<unkno
       cacheLookupsTotal.inc({ namespace: opts.namespace, outcome: "hit" });
       return parsed;
     } catch (err) {
-      log.warn({ err, namespace: opts.namespace }, "cache.aside JSON.parse failed (refetch)");
+      log.warn(
+        { err: errorForLog(err), namespace: opts.namespace },
+        "cache.aside JSON.parse failed (refetch)",
+      );
     }
   }
 
@@ -69,7 +76,11 @@ export async function cacheAside(key: string, opts: CacheOptions): Promise<unkno
   try {
     await getRedis().set(redisKey, payload, "EX", opts.ttlSeconds);
   } catch (err) {
-    log.warn({ err, namespace: opts.namespace }, "cache.aside SET failed (fail-open)");
+    // The client's error of a SET carries the command with the value cached.
+    log.warn(
+      { err: errorForLog(err), namespace: opts.namespace },
+      "cache.aside SET failed (fail-open)",
+    );
   }
 
   return value;
@@ -81,7 +92,7 @@ export async function cacheInvalidate(namespace: string, key: string): Promise<v
   try {
     await getRedis().del(redisKey);
   } catch (err) {
-    log.warn({ err, namespace }, "cache.invalidate DEL failed (fail-open)");
+    log.warn({ err: errorForLog(err), namespace }, "cache.invalidate DEL failed (fail-open)");
   }
   cacheInvalidationsTotal.inc({ namespace });
 }

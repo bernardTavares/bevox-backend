@@ -19,7 +19,7 @@ import sensible from "@fastify/sensible";
 import * as Sentry from "@sentry/node";
 import fastify, { type FastifyInstance } from "fastify";
 
-import { env } from "@/config/env.js";
+import { env, startupWarnings } from "@/config/env.js";
 import { httpRequestDuration, httpRequestsTotal } from "@/shared/metrics.js";
 import { runWithContext, type RequestContext } from "@/shared/request-context.js";
 import { buildRedactionConfig } from "@/shared/redactors.js";
@@ -72,6 +72,7 @@ import { staffFaqStarterSetRoutes } from "@/modules/faq/starter-sets.staff.route
 import { teamRoutes } from "@/modules/team/routes.js";
 import { staffTeamRoutes } from "@/modules/team/staff.routes.js";
 import { staffPeopleRoutes } from "@/modules/team/people.staff.routes.js";
+import { meRoutes } from "@/modules/me/routes.js";
 import { embedServiceRoutes } from "@/modules/embed/service.routes.js";
 import { calendarRoutes } from "@/modules/calendar/routes.js";
 import { waitlistRoutes } from "@/modules/calendar/waitlist/routes.js";
@@ -88,6 +89,7 @@ import {
 } from "@/integration/harness-callbacks.repository.js";
 
 import { registerOpenApiDocs } from "@/bootstrap/openapi-docs.js";
+import { errorForLog } from "@/shared/error-log.js";
 
 export async function buildServer(): Promise<FastifyInstance> {
   const cfg = env();
@@ -119,6 +121,9 @@ export async function buildServer(): Promise<FastifyInstance> {
     bodyLimit: 1_048_576,
     trustProxy: true,
   });
+
+  // A setting that loosens a check is said once, by its name and no value.
+  for (const warning of startupWarnings(cfg)) app.log.warn(warning);
 
   // -------------------------------------------------------------------------
   // Plugins de segurança e ergonomia
@@ -259,6 +264,9 @@ export async function buildServer(): Promise<FastifyInstance> {
   // The staff's search for a person by exact e-mail or id, across the
   // organizations (a platform route).
   await app.register(staffPeopleRoutes);
+  // A login's own routes, without an organization: "who am I", with the
+  // person of a first login made there.
+  await app.register(meRoutes);
   // Embedded access: a partner's server asks for a one-time grant (partner key).
   await app.register(partnerEmbedRoutes);
   // A partner's server creates and manages its own organizations (partner key).
@@ -321,7 +329,7 @@ export async function buildServer(): Promise<FastifyInstance> {
       });
       app.log.info({ ...result }, "metaapi.subscription.bootstrap");
     } catch (err) {
-      app.log.error({ err }, "metaapi.subscription.bootstrap_failed");
+      app.log.error({ err: errorForLog(err) }, "metaapi.subscription.bootstrap_failed");
       // Non-fatal: backend boots; health-check surfaces the gap.
     }
   });

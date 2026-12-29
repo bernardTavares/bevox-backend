@@ -15,7 +15,12 @@
 import "fastify";
 import type { preHandlerHookHandler } from "fastify";
 
-import type { LocalUserRow, PartnerPersonAccess } from "@/modules/team/repository.js";
+import type {
+  DeletedLoginPersonRow,
+  LocalUserRow,
+  LoginPersonRow,
+  PartnerPersonAccess,
+} from "@/modules/team/repository.js";
 import type { OrgActor } from "@/plugins/organization-actor.js";
 import type { LoginAccess } from "@/plugins/organization-role.js";
 
@@ -31,6 +36,11 @@ declare module "fastify" {
       clerk_user_id: string;
       organization_id?: string;
       role: string;
+      /**
+       * Minutes since the session's first factor was verified, as the
+       * verified token told it; absent when it told nothing that can be read.
+       */
+      first_factor_age_minutes?: number;
     };
     /**
      * The login's `active` membership in the organization of the request
@@ -42,8 +52,24 @@ declare module "fastify" {
      */
     user?: LocalUserRow | null;
     /**
+     * The person of the login, on the login's own routes (`requireLogin()`,
+     * no organization): `{ id, name, email, language }`. Always set once that
+     * guard lets a request through; `undefined` elsewhere.
+     */
+    loginPerson?: LoginPersonRow;
+    /**
+     * The person of the login when its account was deleted, on a route of
+     * `requireLogin({ admitDeletedAccount: true })`: its id and where the
+     * deletion stands, and nothing of what it was. Never set together with
+     * `loginPerson`; `undefined` on every other route, which refuses such a
+     * login.
+     */
+    deletedLoginPerson?: DeletedLoginPersonRow;
+    /**
      * What the login guard read of the login's membership, kept so that the
-     * organization role guard does not read it again in the same request.
+     * organization role guard does not read it again in the same request. The
+     * profile's role and modules and the adjustments are as stored, not
+     * checked: that guard checks them (`readStoredAccess`) when it needs them.
      */
     loginAccess?: LoginAccess;
     /**
@@ -90,12 +116,28 @@ declare module "fastify" {
      */
     requireClerkAuth: () => preHandlerHookHandler;
     /**
+     * The guard of the login's own routes (`/api/v1/me`), which have no
+     * organization: a Bevox login only (401 for anything else, a partner
+     * key, an embed access token and a staff token included), then the
+     * per-login rate limit when given, then the person of the login (403
+     * `email_not_verified`, 409 `login_conflict`, 502 when Clerk cannot be
+     * asked); sets `req.auth` and `req.loginPerson`. A login whose account
+     * was deleted is 401, unless `admitDeletedAccount` lets it through as
+     * `req.deletedLoginPerson`.
+     */
+    requireLogin: (opts?: {
+      limit?: { max: number; windowSeconds: number };
+      limitScope?: string;
+      admitDeletedAccount?: boolean;
+    }) => preHandlerHookHandler;
+    /**
      * A Bevox login, a partner's person with an embed access token, or a
      * partner key on a route with `:organization_id` of one of the partner's
      * organizations (401 if none; 404 for an organization not the
-     * partner's); sets `req.orgActor`. Used route by route.
+     * partner's); sets `req.orgActor`. Used route by route. With
+     * `loginOnly`, a Bevox login only (401 for the other two).
      */
-    requireOrganizationActor: () => preHandlerHookHandler;
+    requireOrganizationActor: (requirement?: { loginOnly?: boolean }) => preHandlerHookHandler;
     /** Staff HS256 auth preHandler enforcing global roles. */
     requireStaff: (opts?: {
       roles?: Array<"bevox_admin" | "bevox_support" | "bevox_observer">;

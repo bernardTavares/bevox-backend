@@ -444,6 +444,184 @@ describe("updateMember", () => {
   });
 });
 
+describe("updateMember: an owner always has the team module", () => {
+  const OWNER_NO_TEAM = "00000000-0000-7000-8000-0000000000e2";
+  const ownerCard = (over: Partial<LockedTeamMember> = {}) =>
+    locked({ role: "owner", profile_id: platform("owner").id, ...over });
+
+  beforeEach(() => {
+    const known = m.resolveProfile.getMockImplementation()!;
+    m.resolveProfile.mockImplementation(async (db, org, keyOrId: string, lock) => {
+      if (keyOrId === OWNER_NO_TEAM) {
+        return {
+          id: OWNER_NO_TEAM,
+          key: null,
+          name: "Founders",
+          role: "owner",
+          modules: [{ module: "faq", hidden: [] }],
+        };
+      }
+      return known(db, org, keyOrId, lock);
+    });
+    m.lockActiveOwners.mockResolvedValue([TARGET, OTHER_OWNER]);
+  });
+
+  it("owner_needs_team: an owner does not take the module out of its own access", async () => {
+    m.lockMember.mockResolvedValue(ownerCard({ membership_id: ME }));
+    const e = await refusal(
+      updateMember(
+        ORG,
+        ME,
+        { base_revision: 5, adjustments: { remove_modules: ["team"] } },
+        asOwner,
+      ),
+    );
+    expect(e).toMatchObject({
+      code: "TEAM_INVALID_STATE",
+      details: { reason: "owner_needs_team", membership_id: ME },
+    });
+    expectNothingWritten();
+  });
+
+  it("by every author: another owner, the partner key and staff are refused the same", async () => {
+    m.lockMember.mockResolvedValue(ownerCard());
+    for (const caller of [asOwner, asPartner, asStaff("bevox_admin")]) {
+      const e = await refusal(
+        updateMember(
+          ORG,
+          TARGET,
+          { base_revision: 5, adjustments: { remove_modules: ["team"] } },
+          caller,
+        ),
+      );
+      expect(e.details?.["reason"], caller.actor.kind).toBe("owner_needs_team");
+    }
+    expectNothingWritten();
+  });
+
+  it("a profile with the role owner and without the module is not given to anybody", async () => {
+    // To an owner, and to somebody it would make an owner.
+    for (const current of [ownerCard(), locked()]) {
+      m.lockMember.mockResolvedValue(current);
+      const e = await refusal(
+        updateMember(ORG, TARGET, { base_revision: 5, profile: OWNER_NO_TEAM }, asOwner),
+      );
+      expect(e.details?.["reason"]).toBe("owner_needs_team");
+    }
+    expectNothingWritten();
+  });
+
+  it("the role owner by adjustment over a profile without the module is refused", async () => {
+    m.lockMember.mockResolvedValue(locked());
+    const e = await refusal(
+      updateMember(ORG, TARGET, { base_revision: 5, adjustments: { role: "owner" } }, asOwner),
+    );
+    expect(e.details?.["reason"]).toBe("owner_needs_team");
+    // With the module added by the same adjustments it goes.
+    await updateMember(
+      ORG,
+      TARGET,
+      { base_revision: 5, adjustments: { role: "owner", add_modules: ["team"] } },
+      asOwner,
+    );
+    expect(m.updateMember).toHaveBeenCalledOnce();
+  });
+
+  it("hiding parts of the module is not taking the module", async () => {
+    m.lockMember.mockResolvedValue(ownerCard());
+    await updateMember(
+      ORG,
+      TARGET,
+      { base_revision: 5, adjustments: { hide: ["team.profiles", "team.agenda"] } },
+      asOwner,
+    );
+    expect(m.updateMember).toHaveBeenCalledOnce();
+  });
+
+  it("the rules and the revision come first", async () => {
+    m.lockMember.mockResolvedValue(ownerCard());
+    let e = await refusal(
+      updateMember(
+        ORG,
+        TARGET,
+        { base_revision: 5, adjustments: { remove_modules: ["team"] } },
+        asAdmin,
+      ),
+    );
+    expect(e.details?.["reason"]).toBe("owner_only");
+    e = await refusal(
+      updateMember(
+        ORG,
+        TARGET,
+        { base_revision: 4, adjustments: { remove_modules: ["team"] } },
+        asOwner,
+      ),
+    );
+    expect(e.code).toBe("TEAM_VERSION_CONFLICT");
+  });
+
+  it("a card already in that state: a write that leaves its access alone is not blocked", async () => {
+    m.lockMember.mockResolvedValue(ownerCard({ adjustments: { remove_modules: ["team"] } }));
+    await updateMember(
+      ORG,
+      TARGET,
+      { base_revision: 5, business_function: "Founder" },
+      asStaff("bevox_admin"),
+    );
+    expect(m.updateMember.mock.calls[0]![3]).toMatchObject({
+      adjustments: { remove_modules: ["team"] },
+      role: "owner",
+      businessFunction: "Founder",
+    });
+    // Nor a patch that repeats the stored access with another business function.
+    m.updateMember.mockClear();
+    await updateMember(
+      ORG,
+      TARGET,
+      {
+        base_revision: 5,
+        profile: "owner",
+        adjustments: { remove_modules: ["team"] },
+        business_function: "Partner",
+      },
+      asStaff("bevox_admin"),
+    );
+    expect(m.updateMember).toHaveBeenCalledOnce();
+  });
+
+  it("a card already in that state is repaired, and is not written into the state again", async () => {
+    m.lockMember.mockResolvedValue(ownerCard({ adjustments: { remove_modules: ["team"] } }));
+    const e = await refusal(
+      updateMember(
+        ORG,
+        TARGET,
+        { base_revision: 5, adjustments: { remove_modules: ["team", "faq"] } },
+        asStaff("bevox_admin"),
+      ),
+    );
+    expect(e.details?.["reason"]).toBe("owner_needs_team");
+    expectNothingWritten();
+
+    await updateMember(ORG, TARGET, { base_revision: 5, adjustments: {} }, asStaff("bevox_admin"));
+    expect(m.updateMember.mock.calls[0]![3]).toMatchObject({ adjustments: {}, role: "owner" });
+    // Taking the role owner away is the other way out (another owner stays).
+    m.updateMember.mockClear();
+    await updateMember(ORG, TARGET, { base_revision: 5, profile: "admin" }, asStaff("bevox_admin"));
+    expect(m.updateMember.mock.calls[0]![3]).toMatchObject({ role: "admin" });
+  });
+
+  it("an admin without the module stays possible", async () => {
+    m.lockMember.mockResolvedValue(locked({ role: "admin", profile_id: platform("admin").id }));
+    await updateMember(
+      ORG,
+      TARGET,
+      { base_revision: 5, adjustments: { remove_modules: ["team"] } },
+      asOwner,
+    );
+    expect(m.updateMember).toHaveBeenCalledOnce();
+  });
+});
+
 describe("changeMemberStatus", () => {
   it("disables an active member: the status by the author, the revision, the audit event", async () => {
     await changeMemberStatus(ORG, TARGET, "disable", 5, asAdmin);

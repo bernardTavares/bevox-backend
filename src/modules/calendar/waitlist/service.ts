@@ -17,6 +17,7 @@ import { WAITLIST_MATCH_LOCK_TTL_SECONDS, waitlistMatchLockKey } from "./constan
 import { selectBestCandidates } from "./match.js";
 import { parseWaitlistPolicy } from "./policy.js";
 import * as repo from "./repository.js";
+import { errorSummary } from "@/shared/error-log.js";
 
 const DEAD_LETTER_FALLBACK = 5;
 
@@ -38,7 +39,9 @@ export async function runWaitlistMatch(
     }
     await repo.finishMatch(row.id, "done");
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "unknown";
+    // What is stored of the failure: the class and codes, never the message
+    // (a failed query's is the statement with its parameters).
+    const msg = errorSummary(err);
     if (row.attempts + 1 >= deadLetterMax) {
       // PII-safe: só ids + msg de erro, nunca dados de cliente.
       log.error(

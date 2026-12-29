@@ -12,7 +12,13 @@
  * `{request}` is a digest of the organization, the method and the path: a
  * key belongs to one request. The caller chooses the key, so two callers may
  * choose the same one; without the request in the record's key, the second
- * would get the first one's answer and its own request would not run.
+ * would get the first one's answer and its own request would not run. On a
+ * route without an organization (a login's own routes, `requireLogin()`) the
+ * digest also carries the person's id, for the same reason; a person whose
+ * account was deleted is that same person here, so a repeat of the request
+ * that deleted it still gets its answer. The guard that sets either one runs
+ * before this one; a request with neither is a server fault, never a record
+ * shared by everyone.
  *
  * Redis vem de `@/lib/redis.ts getRedis()`. Para testes, o plugin honra um
  * override app-level: `app.decorate('__idempotencyRedis', fakeRedis)`.
@@ -53,15 +59,24 @@ const MUTATION_METHODS = new Set(["POST", "PATCH"]);
 const KEY_PATTERN = /^[A-Za-z0-9._\-:/=+]{1,128}$/;
 
 /**
- * The record's key for this request: the caller's key under a digest of the
- * organization (set by the scope guard, when the route has one), the method
- * and the path without its query string.
+ * Whose request this is and which one, as the digest reads it: the
+ * organization (set by the scope guard), the method and the path without its
+ * query string. The live records depend on this text: it never changes.
+ * Without an organization, the person of the login (set by the login guard)
+ * is a line of its own at the end, which no text with an organization has.
  */
-function recordKey(req: FastifyRequest, key: string): string {
+function requestText(req: FastifyRequest): string {
   const path = req.url.split("?")[0] ?? "";
-  const request = createHash("sha256")
-    .update(`${req.organizationId ?? ""}\n${req.method}\n${path}`)
-    .digest("hex");
+  if (req.organizationId) return `${req.organizationId}\n${req.method}\n${path}`;
+  // The person of the login, deleted or not: the id is the same.
+  const person = req.loginPerson ?? req.deletedLoginPerson;
+  if (person) return `\n${req.method}\n${path}\nperson:${person.id}`;
+  throw errors.internal("idempotency: the request has neither an organization nor a person");
+}
+
+/** The record's key for this request: the caller's key under the request's digest. */
+function recordKey(req: FastifyRequest, key: string): string {
+  const request = createHash("sha256").update(requestText(req)).digest("hex");
   return `idempotency:${request}:${key}`;
 }
 
@@ -146,7 +161,15 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         IDEMPOTENCY_TTL_SECONDS,
       );
     } catch (err) {
-      req.log.warn({ err, idempotency_key: state.key }, "failed to persist idempotency record");
+      // The class only: the client's error carries the refused command, whose
+      // arguments hold the answer (names and e-mails, on some routes).
+      req.log.warn(
+        {
+          err_name: err instanceof Error ? err.name : "unknown",
+          idempotency_key: state.key,
+        },
+        "failed to persist idempotency record",
+      );
     }
     return payload;
   });

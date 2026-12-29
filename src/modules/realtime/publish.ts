@@ -9,6 +9,7 @@
  */
 import { getRedis } from "@/lib/redis.js";
 import { logger } from "@/shared/logger.js";
+import { errorSummary } from "@/shared/error-log.js";
 
 export type RealtimeEventType =
   | "execution.updated"
@@ -65,7 +66,7 @@ export async function publishExecutionUpdated(
       {
         execution_id: executionId,
         status,
-        error: err instanceof Error ? err.message : String(err),
+        error: errorSummary(err),
       },
       "realtime: execution.updated publish failed",
     );
@@ -93,7 +94,7 @@ export async function publishStaffRealtime(
       {
         type,
         alert_id: alertId,
-        error: err instanceof Error ? err.message : String(err),
+        error: errorSummary(err),
       },
       "realtime: staff event publish failed",
     );

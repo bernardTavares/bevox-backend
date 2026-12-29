@@ -19,10 +19,12 @@
  *  - `starterSetChanges`: which fields a patch changes, compared with the
  *    set as it is: nothing changed means nothing is written.
  *  - `suggestStarterSets`: the active sets as an organization sees them,
- *    the ones of its niche first.
+ *    the ones of its niche first; a niche still to be defined
+ *    (`NICHE_TO_BE_DEFINED`) counts as none.
  */
 import type { z } from "zod";
 
+import { NICHE_TO_BE_DEFINED } from "@/modules/organizations/policy.js";
 import { errors } from "@/shared/errors.js";
 
 import { normalizeQuestion } from "./policy.js";
@@ -194,7 +196,8 @@ export function nicheKey(niche: string | null): string {
 /**
  * Pure: the sets as an organization sees them. Each is `suggested` when its
  * niche is the organization's (trimmed, ignoring case; an organization with
- * no niche has no suggestion); the suggested come first, and each group
+ * no niche, or with the reserved one of a niche still to be defined, has no
+ * suggestion); the suggested come first, and each group
  * keeps the order it came in (by name).
  */
 export function suggestStarterSets<T extends { niche: string }>(
@@ -202,9 +205,10 @@ export function suggestStarterSets<T extends { niche: string }>(
   sets: readonly T[],
 ): Array<T & { suggested: boolean }> {
   const own = nicheKey(organizationNiche);
+  const defined = own !== "" && own !== NICHE_TO_BE_DEFINED;
   const marked = sets.map((set) => ({
     ...set,
-    suggested: own !== "" && nicheKey(set.niche) === own,
+    suggested: defined && nicheKey(set.niche) === own,
   }));
   return [...marked.filter((s) => s.suggested), ...marked.filter((s) => !s.suggested)];
 }

@@ -29,6 +29,7 @@ import { enqueueMatchIntentTx } from "./waitlist/repository.js";
 
 import { getAvailableSlots, formatTime, parseMinutes } from "./availability.js";
 import { getServicePolicy } from "./repository.js";
+import { errorForLog, errorSummary } from "@/shared/error-log.js";
 
 export interface BookResult {
   status: "booked" | "slot_conflict";
@@ -319,7 +320,7 @@ export async function createAppointment(input: {
       try {
         const { logger } = await import("@/shared/logger.js");
         logger().warn(
-          { appointmentId: id, err },
+          { appointmentId: id, err: errorForLog(err) },
           "requires_prepayment charge hook failed (non-fatal; appointment kept)",
         );
         const repo = await import("@/modules/payments/repository.js");
@@ -330,7 +331,8 @@ export async function createAppointment(input: {
           actorType: "system",
           afterJson: {
             appointment_id: id,
-            error: err instanceof Error ? err.message : String(err),
+            // The class and codes of the error: its message may carry the query.
+            error: errorSummary(err),
           },
         });
       } catch {
@@ -503,7 +505,7 @@ export async function transitionAppointment(
       try {
         const { logger } = await import("@/shared/logger.js");
         logger().error(
-          { orgId, appointmentId: id, err },
+          { orgId, appointmentId: id, err: errorForLog(err) },
           "P4 package decrement hook unexpected throw (transition NOT regressed)",
         );
       } catch {

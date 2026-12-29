@@ -8,13 +8,20 @@
  *    one refused (`already_member`); an `invited` one resent; the row, the
  *    audit event (ids only) and then Clerk, with only the membership id in
  *    the metadata and the redirect;
+ *  - the return address: the configured one with the organization's id, in
+ *    each of its forms; an invitation, a resend and the owner at creation
+ *    each carry the id of their own organization, and no log line has it;
  *  - Clerk not configured: the row stays `not_sent`, the call succeeds;
  *  - Clerk failing: the row `failed` with the code, the call succeeds;
  *  - resend: the previous invitation revoked at Clerk (a failure there is
  *    recorded and the resend goes on), a new row; `not_invited` otherwise;
  *  - cancel: rows revoked, the membership deleted, Clerk revokes;
- *    `not_invited`, `in_use`, not found;
- *  - no name or e-mail in a log line, an error or an audit event.
+ *    `not_invited`, `in_use`, not found; and its two halves on their own, for
+ *    a caller that cancels inside its own transaction (an account's
+ *    deletion): what is written there, and what is revoked at Clerk after;
+ *  - no name or e-mail in a log line, an error or an audit event;
+ *  - the pause Clerk's 429 puts on the lookups of logins does not hold an
+ *    invitation, and an invitation's own 429 starts no pause.
  *
  * The database handle, the repositories and the audit trail are mocked; the
  * Clerk client is injected.
@@ -22,6 +29,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ClerkApiError, type ClerkClient } from "@/modules/team/clerk-client.js";
+import { clerkLookupMemory } from "@/modules/team/clerk-lookup-memory.js";
 import type { LockedMembership } from "@/modules/team/invitations.repository.js";
 
 const repo = vi.hoisted(() => ({
@@ -63,14 +71,19 @@ vi.mock("@/shared/audit-trail.js", () => ({ writeAuditEvent: repo.writeAuditEven
 
 import {
   cancel,
+  deliverInvitation,
   type InvitationDeps,
+  invitationReturnUrl,
   invite,
+  recordCancellation,
   recordInvitation,
   resend,
+  revokeCancelledAtClerk,
   teamAuthorRef,
 } from "@/modules/team/invitations.js";
 
 const ORG = "00000000-0000-7000-8000-0000000000c1";
+const OTHER_ORG = "00000000-0000-7000-8000-0000000000c2";
 const PERSON = "00000000-0000-7000-8000-0000000000a1";
 const MEMBERSHIP = "00000000-0000-7000-8000-0000000000b1";
 const ORG_PROFILE = "00000000-0000-7000-8000-0000000000e1";
@@ -80,6 +93,12 @@ const EMAIL = "invited@example.com";
 const REDIRECT = "https://console.example.com/sign-up";
 const STAFF = { kind: "staff", staffId: STAFF_ID, role: "bevox_admin" } as const;
 const CLI = { kind: "cli" } as const;
+/** The modules of the platform's owner and admin profiles. */
+const FULL_MODULES = [
+  { module: "diagnostic", hidden: [] },
+  { module: "faq", hidden: [] },
+  { module: "team", hidden: [] },
+];
 
 const lines: unknown[][] = [];
 let createInvitation: ReturnType<typeof vi.fn<ClerkClient["createInvitation"]>>;
@@ -133,11 +152,11 @@ beforeEach(() => {
   repo.organizationExists.mockResolvedValue(true);
   repo.resolveInviteProfile.mockImplementation(async (_db, _org, key: string) =>
     key === "admin"
-      ? { id: "01a28651-b950-7b9f-952b-4428731dd7e8", role: "admin" }
+      ? { id: "01a28651-b950-7b9f-952b-4428731dd7e8", role: "admin", modules: FULL_MODULES }
       : key === "owner"
-        ? { id: "01a28651-b94f-7f5c-84ca-60fcfddfad8b", role: "owner" }
+        ? { id: "01a28651-b94f-7f5c-84ca-60fcfddfad8b", role: "owner", modules: FULL_MODULES }
         : key === ORG_PROFILE
-          ? { id: ORG_PROFILE, role: "operator" }
+          ? { id: ORG_PROFILE, role: "operator", modules: [{ module: "faq", hidden: [] }] }
           : null,
   );
   repo.findOrCreatePersonByEmail.mockResolvedValue(PERSON);
@@ -208,7 +227,7 @@ describe("invite", () => {
     expect(createInvitation).toHaveBeenCalledExactlyOnceWith({
       emailAddress: EMAIL,
       membershipId: membership.id,
-      redirectUrl: REDIRECT,
+      redirectUrl: `${REDIRECT}?organization_id=${ORG}`,
     });
     expect(repo.updateInvitation).toHaveBeenCalledExactlyOnceWith(
       expect.anything(),
@@ -231,7 +250,7 @@ describe("invite", () => {
   it("a profile of the organization is held (FOR SHARE) for a new membership, and its role is the one held", async () => {
     repo.resolveInviteProfile.mockImplementation(async (_db, _org, key: string, lock?: string) =>
       key === ORG_PROFILE
-        ? { id: ORG_PROFILE, role: lock === "share" ? "admin" : "operator" }
+        ? { id: ORG_PROFILE, role: lock === "share" ? "admin" : "operator", modules: [] }
         : null,
     );
     await invite(ORG, CLI, { name: NAME, email: EMAIL, profileKeyOrId: ORG_PROFILE }, deps());
@@ -342,6 +361,113 @@ describe("invite", () => {
       expectNoPersonalData();
     });
   }
+});
+
+describe("invitationReturnUrl", () => {
+  const cases: Array<[string, string, string]> = [
+    [
+      "no query: the parameter is added",
+      "https://console.example.com/invite",
+      `https://console.example.com/invite?organization_id=${ORG}`,
+    ],
+    [
+      "another query: it stays",
+      "https://console.example.com/invite?lang=pt-BR&from=email",
+      `https://console.example.com/invite?lang=pt-BR&from=email&organization_id=${ORG}`,
+    ],
+    [
+      "an organization_id already there: replaced",
+      `https://console.example.com/invite?organization_id=${OTHER_ORG}&lang=en`,
+      `https://console.example.com/invite?organization_id=${ORG}&lang=en`,
+    ],
+    [
+      "organization_id there twice: exactly one is left",
+      `https://console.example.com/invite?organization_id=${OTHER_ORG}&lang=en&organization_id=x`,
+      `https://console.example.com/invite?organization_id=${ORG}&lang=en`,
+    ],
+    [
+      "a fragment: it stays, after the query",
+      "https://console.example.com/invite#start",
+      `https://console.example.com/invite?organization_id=${ORG}#start`,
+    ],
+    [
+      "no path: the root",
+      "https://console.example.com",
+      `https://console.example.com/?organization_id=${ORG}`,
+    ],
+    [
+      "http and a port: they stay",
+      "http://127.0.0.1:13999/invite",
+      `http://127.0.0.1:13999/invite?organization_id=${ORG}`,
+    ],
+  ];
+  for (const [name, configured, expected] of cases) {
+    it(name, () => {
+      expect(invitationReturnUrl(configured, ORG)).toBe(expected);
+    });
+  }
+
+  it("not configured: no address", () => {
+    expect(invitationReturnUrl(undefined, ORG)).toBeUndefined();
+  });
+});
+
+describe("the return address of each invitation", () => {
+  const INPUT = { name: NAME, email: EMAIL, profileKeyOrId: "admin" };
+  const sentAddresses = () => createInvitation.mock.calls.map(([input]) => input.redirectUrl);
+
+  it("invitations of two organizations carry each its own id", async () => {
+    await invite(ORG, CLI, INPUT, deps());
+    await invite(OTHER_ORG, CLI, INPUT, deps());
+    expect(sentAddresses()).toEqual([
+      `${REDIRECT}?organization_id=${ORG}`,
+      `${REDIRECT}?organization_id=${OTHER_ORG}`,
+    ]);
+  });
+
+  it("a resend carries the organization's id", async () => {
+    repo.lockMembership.mockResolvedValue(locked());
+    await resend(OTHER_ORG, MEMBERSHIP, CLI, deps());
+    expect(sentAddresses()).toEqual([`${REDIRECT}?organization_id=${OTHER_ORG}`]);
+  });
+
+  it("the owner recorded at creation carries the new organization's id", async () => {
+    const pending = await recordInvitation(
+      "tx" as unknown as Parameters<typeof recordInvitation>[0],
+      OTHER_ORG,
+      STAFF,
+      { ...INPUT, profileKeyOrId: "owner" },
+      new Date("2026-01-02T03:04:05.000Z"),
+    );
+    await deliverInvitation(pending, deps());
+    expect(sentAddresses()).toEqual([`${REDIRECT}?organization_id=${OTHER_ORG}`]);
+  });
+
+  it("not configured: no address is sent", async () => {
+    await invite(ORG, CLI, INPUT, { ...deps(), redirectUrl: undefined });
+    expect(createInvitation).toHaveBeenCalledOnce();
+    expect(createInvitation.mock.calls[0]![0]).not.toHaveProperty("redirectUrl");
+  });
+
+  it("no log line has the address: sent, failed, previous one not revoked, Clerk absent", async () => {
+    await invite(ORG, CLI, INPUT, deps());
+    createInvitation.mockRejectedValue(new ClerkApiError("http_4xx"));
+    revokeInvitation.mockRejectedValue(new ClerkApiError("timeout"));
+    repo.lockMembership.mockResolvedValue(locked());
+    repo.latestSentInvitation.mockResolvedValue({
+      id: "row-previous",
+      clerk_invitation_id: "inv_test_old",
+    });
+    await resend(ORG, MEMBERSHIP, CLI, deps());
+    await invite(ORG, CLI, INPUT, deps("absent"));
+
+    expect(lines).toHaveLength(4);
+    const text = JSON.stringify(lines);
+    expect(text).toContain(ORG);
+    expect(text).not.toContain("console.example.com");
+    expect(text).not.toContain("organization_id=");
+    expectNoPersonalData();
+  });
 });
 
 describe("recordInvitation (the owner at creation)", () => {
@@ -511,6 +637,108 @@ describe("cancel", () => {
   });
 });
 
+describe("a cancellation inside a caller's transaction", () => {
+  const USER = { kind: "user", userId: MEMBERSHIP } as const;
+
+  it("recordCancellation writes in the transaction given, with the reason, and calls nothing outside", async () => {
+    repo.revokeOpenInvitations.mockResolvedValue([
+      { id: "row-1", clerk_invitation_id: "inv_test_1" },
+    ]);
+
+    const cancelled = await recordCancellation(
+      "other-tx" as never,
+      ORG,
+      { id: MEMBERSHIP, person_id: PERSON },
+      USER,
+      "account_deleted",
+    );
+
+    expect(cancelled).toEqual({
+      organizationId: ORG,
+      membershipId: MEMBERSHIP,
+      rows: [{ id: "row-1", clerk_invitation_id: "inv_test_1" }],
+    });
+    expect(repo.membershipHasPartnerPerson).toHaveBeenCalledWith("other-tx", MEMBERSHIP);
+    expect(repo.revokeOpenInvitations).toHaveBeenCalledWith("other-tx", MEMBERSHIP);
+    expect(repo.deleteMembership).toHaveBeenCalledWith("other-tx", ORG, MEMBERSHIP);
+    expect(repo.writeAuditEvent).toHaveBeenCalledExactlyOnceWith(
+      "other-tx",
+      {
+        organizationId: ORG,
+        entityType: "membership",
+        entityId: MEMBERSHIP,
+        action: "team.invitation_cancelled",
+        reason: "account_deleted",
+        before: { person_id: PERSON, status: "invited" },
+      },
+      USER,
+    );
+    // The membership is not locked again: the caller holds it.
+    expect(repo.lockMembership).not.toHaveBeenCalled();
+    expect(revokeInvitation).not.toHaveBeenCalled();
+    expectNoPersonalData();
+  });
+
+  it("a membership a partner's person points at: null, and nothing is written", async () => {
+    repo.membershipHasPartnerPerson.mockResolvedValue(true);
+    expect(
+      await recordCancellation(
+        "other-tx" as never,
+        ORG,
+        { id: MEMBERSHIP, person_id: PERSON },
+        USER,
+        null,
+      ),
+    ).toBeNull();
+    expect(repo.revokeOpenInvitations).not.toHaveBeenCalled();
+    expect(repo.deleteMembership).not.toHaveBeenCalled();
+    expect(repo.writeAuditEvent).not.toHaveBeenCalled();
+  });
+
+  it("revokeCancelledAtClerk revokes each row; a failure is recorded on its row and does not throw", async () => {
+    revokeInvitation
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new ClerkApiError("http_5xx"));
+
+    const result = await revokeCancelledAtClerk(
+      {
+        organizationId: ORG,
+        membershipId: MEMBERSHIP,
+        rows: [
+          { id: "row-1", clerk_invitation_id: "inv_test_1" },
+          { id: "row-2", clerk_invitation_id: "inv_test_2" },
+        ],
+      },
+      deps(),
+    );
+
+    expect(result).toEqual({
+      membershipId: MEMBERSHIP,
+      revoked: 1,
+      failed: [{ invitationId: "row-2", code: "http_5xx" }],
+    });
+    expect(repo.updateInvitation).toHaveBeenCalledExactlyOnceWith(expect.anything(), "row-2", {
+      status: "revoked",
+      errorCode: "http_5xx",
+    });
+    expect(lines).toHaveLength(1);
+    expectNoPersonalData();
+  });
+
+  it("revokeCancelledAtClerk without Clerk asks nothing", async () => {
+    const result = await revokeCancelledAtClerk(
+      {
+        organizationId: ORG,
+        membershipId: MEMBERSHIP,
+        rows: [{ id: "row-1", clerk_invitation_id: "inv_test_1" }],
+      },
+      deps("absent"),
+    );
+    expect(result).toEqual({ membershipId: MEMBERSHIP, revoked: 0, failed: [] });
+    expect(repo.updateInvitation).not.toHaveBeenCalled();
+  });
+});
+
 describe("the caller's checks, the adjustments and the reason", () => {
   it("a new invitation: the check runs before anything is written, with the role the adjustments give", async () => {
     const authorize = vi.fn(async () => undefined);
@@ -621,6 +849,183 @@ describe("the caller's checks, the adjustments and the reason", () => {
       details: { reason: "not_invited" },
     });
     expect(authorize).not.toHaveBeenCalled();
+  });
+});
+
+describe("an owner always has the team module", () => {
+  const OWNER_NO_TEAM = "00000000-0000-7000-8000-0000000000e2";
+  const nothingWritten = () => {
+    expect(repo.insertInvitedMembership).not.toHaveBeenCalled();
+    expect(repo.insertInvitation).not.toHaveBeenCalled();
+    expect(repo.writeAuditEvent).not.toHaveBeenCalled();
+    expect(createInvitation).not.toHaveBeenCalled();
+  };
+
+  beforeEach(() => {
+    const known = repo.resolveInviteProfile.getMockImplementation()!;
+    repo.resolveInviteProfile.mockImplementation(async (db, org, key: string, lock) =>
+      key === OWNER_NO_TEAM
+        ? { id: OWNER_NO_TEAM, role: "owner", modules: [{ module: "faq", hidden: [] }] }
+        : known(db, org, key, lock),
+    );
+  });
+
+  it("owner_needs_team: no invitation as an owner whose adjustments take the module out", async () => {
+    for (const author of [STAFF, CLI]) {
+      const e = await refusal(
+        invite(
+          ORG,
+          author,
+          {
+            name: NAME,
+            email: EMAIL,
+            profileKeyOrId: "owner",
+            adjustments: { remove_modules: ["team"] },
+          },
+          deps(),
+        ),
+      );
+      expect(e, author.kind).toMatchObject({
+        code: "TEAM_INVALID_STATE",
+        details: { reason: "owner_needs_team" },
+      });
+    }
+    nothingWritten();
+  });
+
+  it("nor with a profile of the organization that is an owner's without the module", async () => {
+    const e = await refusal(
+      invite(ORG, CLI, { name: NAME, email: EMAIL, profileKeyOrId: OWNER_NO_TEAM }, deps()),
+    );
+    expect(e.details?.["reason"]).toBe("owner_needs_team");
+    // The profile is judged as it is held, not as it was first read.
+    expect(repo.resolveInviteProfile).toHaveBeenLastCalledWith("tx", ORG, OWNER_NO_TEAM, "share");
+    nothingWritten();
+  });
+
+  it("nor the role owner by adjustment over a profile without the module", async () => {
+    const e = await refusal(
+      invite(
+        ORG,
+        STAFF,
+        { name: NAME, email: EMAIL, profileKeyOrId: ORG_PROFILE, adjustments: { role: "owner" } },
+        deps(),
+      ),
+    );
+    expect(e.details?.["reason"]).toBe("owner_needs_team");
+    nothingWritten();
+  });
+
+  it("the caller's check comes first", async () => {
+    const refused = new Error("refused");
+    await expect(
+      invite(
+        ORG,
+        STAFF,
+        { name: NAME, email: EMAIL, profileKeyOrId: OWNER_NO_TEAM },
+        deps(),
+        null,
+        async () => {
+          throw refused;
+        },
+      ),
+    ).rejects.toBe(refused);
+  });
+
+  it("an owner with the module is invited: the profile's, or added by the adjustments", async () => {
+    await invite(
+      ORG,
+      STAFF,
+      {
+        name: NAME,
+        email: EMAIL,
+        profileKeyOrId: "owner",
+        adjustments: { hide: ["team.profiles"] },
+      },
+      deps(),
+    );
+    await invite(
+      ORG,
+      STAFF,
+      {
+        name: NAME,
+        email: EMAIL,
+        profileKeyOrId: OWNER_NO_TEAM,
+        adjustments: { add_modules: ["team"] },
+      },
+      deps(),
+    );
+    expect(repo.insertInvitedMembership).toHaveBeenCalledTimes(2);
+  });
+
+  it("the owner at creation is the same recording, in the caller's transaction", async () => {
+    const e = await refusal(
+      recordInvitation(
+        "creation-tx" as never,
+        ORG,
+        CLI,
+        {
+          name: NAME,
+          email: EMAIL,
+          profileKeyOrId: "owner",
+          adjustments: { remove_modules: ["team"] },
+        },
+        new Date("2026-01-02T03:04:05.000Z"),
+      ),
+    );
+    expect(e.details?.["reason"]).toBe("owner_needs_team");
+    nothingWritten();
+  });
+
+  it("a resend does not touch the access: an invited owner already in that state is not blocked", async () => {
+    repo.lockPersonMembership.mockResolvedValue(locked());
+    await invite(
+      ORG,
+      STAFF,
+      {
+        name: NAME,
+        email: EMAIL,
+        profileKeyOrId: "owner",
+        adjustments: { remove_modules: ["team"] },
+      },
+      deps(),
+    );
+    repo.lockMembership.mockResolvedValue(locked());
+    await resend(ORG, MEMBERSHIP, STAFF, deps());
+    expect(repo.insertInvitation).toHaveBeenCalledTimes(2);
+    expect(repo.insertInvitedMembership).not.toHaveBeenCalled();
+  });
+});
+
+describe("the pause of the lookups at Clerk does not hold invitations", () => {
+  it("an invitation is sent while every login's lookup waits, and its own 429 pauses nobody", async () => {
+    clerkLookupMemory.clear();
+    try {
+      // Clerk told the lookups to wait a minute.
+      clerkLookupMemory.pause(60);
+      const sent = await invite(
+        ORG,
+        STAFF,
+        { name: NAME, email: EMAIL, profileKeyOrId: "admin" },
+        deps(),
+      );
+      expect(sent.status).toBe("sent");
+      expect(createInvitation).toHaveBeenCalledOnce();
+
+      // And an invitation Clerk refuses for its rate starts no pause.
+      clerkLookupMemory.clear();
+      createInvitation.mockRejectedValueOnce(new ClerkApiError("rate_limited", 120));
+      const refused = await invite(
+        ORG,
+        STAFF,
+        { name: NAME, email: EMAIL, profileKeyOrId: "admin" },
+        deps(),
+      );
+      expect(refused).toMatchObject({ status: "failed", errorCode: "rate_limited" });
+      expect(clerkLookupMemory.pausedSeconds()).toBe(0);
+    } finally {
+      clerkLookupMemory.clear();
+    }
   });
 });
 

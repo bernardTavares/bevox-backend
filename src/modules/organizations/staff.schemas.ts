@@ -16,6 +16,10 @@
  *  - `toStaffOrganization`, `toStaffOrganizationPage`: the answers, built by
  *    functions that end in a parse, so only the declared keys leave and a
  *    value of the wrong shape is a server fault rather than invalid input.
+ *    `status_changed_by` is one of the four the column stores: `staff` and
+ *    `partner` for a status change, `user` and `system` for an organization
+ *    disabled because the account of its only owner was deleted (by the
+ *    person's own request, or not), which staff reads to reopen it.
  *
  * The same shapes are declared in openapi/bevox-backend-v1.yaml
  * (components.schemas.StaffReasonRequest, StaffOrganization*);
@@ -27,6 +31,7 @@ import { z } from "zod";
 import { paginated } from "@/modules/staff-ops/schemas.js";
 import { errors } from "@/shared/errors.js";
 
+import { ORGANIZATION_STATUS_CHANGED_BY } from "./policy.js";
 import type { StaffOrganizationRow } from "./repository.js";
 import { organizationCreateFields } from "./schemas.js";
 
@@ -121,7 +126,7 @@ export const StaffOrganizationSchema = z.object({
   onboarding_stage: z.string(),
   ai_mode: z.string(),
   status: z.enum(STAFF_ORGANIZATION_STATUSES),
-  status_changed_by: z.enum(["staff", "partner"]).nullable(),
+  status_changed_by: z.enum(ORGANIZATION_STATUS_CHANGED_BY).nullable(),
   status_changed_at: isoDate.nullable(),
   status_reason: z.string().nullable(),
   created_at: isoDate,

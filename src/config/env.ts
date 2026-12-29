@@ -113,7 +113,8 @@ const baseSchema = z.object({
   CLERK_JWKS_URL: optionalString,
   CLERK_WEBHOOK_SECRET: optionalString,
   // Optional checks of a login token. When set, the token's `iss` must be
-  // exactly CLERK_ISSUER, and its `azp` must be present and one of
+  // exactly CLERK_ISSUER, and its `azp` must be present (but for
+  // CLERK_ACCEPT_TOKENS_WITHOUT_AZP, below) and one of
   // CLERK_AUTHORIZED_PARTIES (comma-separated origins). Unset: not checked.
   CLERK_ISSUER: optionalString,
   CLERK_AUTHORIZED_PARTIES: z
@@ -126,6 +127,12 @@ const baseSchema = z.object({
         .filter((v) => v.length > 0);
       return parties.length === 0 ? undefined : parties;
     }),
+  // Off by default. On: a login token with no `azp` claim at all (a native
+  // app's: its requests carry no Origin) is accepted when it is a session
+  // token, with `exp` and `sid`. A token that carries `azp` is held to
+  // CLERK_AUTHORIZED_PARTIES all the same. On, the configuration does not
+  // load without the issuer, the key set and the parties (refinement below).
+  CLERK_ACCEPT_TOKENS_WITHOUT_AZP: booleanFlag(false),
   // Clerk's Backend API (src/modules/team/clerk-client.ts): invitations to an
   // organization's team, and the read of a login's verified e-mail when it is
   // linked to its person. Not required: without the secret key an invitation
@@ -137,8 +144,9 @@ const baseSchema = z.object({
     (v) => (typeof v === "string" && v.trim().length === 0 ? undefined : v),
     z.url({ protocol: /^https?$/ }).default("https://api.clerk.com"),
   ),
-  // Where the invitation's link lands (Clerk's `redirect_url`); the page must
-  // run the sign-up. Unset: Clerk's own sign-up page.
+  // Where the invitation's link lands (Clerk's `redirect_url`, sent with the
+  // organization's id added as `organization_id`); the page must run the
+  // sign-up. Unset: Clerk's own sign-up page.
   CLERK_INVITE_REDIRECT_URL: optionalHttpUrl,
 
   // Staff auth — autenticação de staff Bevox (HS256, painel staff — ADR-013).
@@ -428,6 +436,23 @@ const envSchema = baseSchema.superRefine((val, ctx) => {
     });
   }
 
+  // A login token without an authorized party is accepted only where the
+  // other checks of a token are all configured, in every NODE_ENV: without
+  // the list nothing of `azp` is checked, and without the issuer such a token
+  // would be held to the signature and the expiry alone. The message names
+  // the variable and carries no value.
+  if (val.CLERK_ACCEPT_TOKENS_WITHOUT_AZP) {
+    for (const key of ["CLERK_ISSUER", "CLERK_JWKS_URL", "CLERK_AUTHORIZED_PARTIES"] as const) {
+      if (!val[key]) {
+        ctx.addIssue({
+          code: "custom",
+          path: [key],
+          message: `${key} is required when CLERK_ACCEPT_TOKENS_WITHOUT_AZP is on`,
+        });
+      }
+    }
+  }
+
   // Em produção, restrições adicionais.
   if (val.NODE_ENV === "production") {
     const requiredInProd: Array<keyof typeof val> = [
@@ -534,6 +559,20 @@ export function env(): Env {
 export function embedEnabled(): boolean {
   const cfg = env();
   return Boolean(cfg.EMBED_JWT_SECRET && cfg.EMBED_SERVICE_SECRET);
+}
+
+/**
+ * What a process says once when it starts, as warnings: one line for each
+ * setting that loosens a check. A line names the setting and never a value.
+ */
+export function startupWarnings(cfg: Env): string[] {
+  const warnings: string[] = [];
+  if (cfg.CLERK_ACCEPT_TOKENS_WITHOUT_AZP) {
+    warnings.push(
+      "CLERK_ACCEPT_TOKENS_WITHOUT_AZP is on: a login token without an authorized party is accepted",
+    );
+  }
+  return warnings;
 }
 
 /**

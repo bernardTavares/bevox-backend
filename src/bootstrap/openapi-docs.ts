@@ -20,6 +20,7 @@ import type { FastifyInstance } from "fastify";
 
 import { env } from "@/config/env.js";
 import { logger } from "@/shared/logger.js";
+import { errorForLog } from "@/shared/error-log.js";
 
 export async function registerOpenApiDocs(app: FastifyInstance): Promise<void> {
   const cfg = env();
@@ -40,6 +41,9 @@ export async function registerOpenApiDocs(app: FastifyInstance): Promise<void> {
       staticCSP: true,
     });
   } catch (err) {
-    logger().warn({ err, specPath }, "OpenAPI docs setup falhou; /docs desabilitado");
+    logger().warn(
+      { err: errorForLog(err), specPath },
+      "OpenAPI docs setup falhou; /docs desabilitado",
+    );
   }
 }
