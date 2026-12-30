@@ -482,6 +482,22 @@ async function personOf(
 const successOf = (route: Route) => (route.method === "POST" ? 201 : 200);
 const labelOf = (route: Route) => `${route.method} /services${route.path}`;
 
+/**
+ * The minimum role of each route, written here and not read from the table:
+ * a table that asked less of a route would otherwise be believed.
+ */
+const MINIMUM: Record<string, Role> = {
+  "GET /services": "operator",
+  "POST /services": "admin",
+  "GET /services/:id": "operator",
+  "PATCH /services/:id": "admin",
+  "DELETE /services/:id": "admin",
+  "GET /services/:id/professionals": "operator",
+};
+const minimumOf = (route: Route): Role => MINIMUM[labelOf(route)]!;
+/** The routes that write, by their method: never by what the table says of itself. */
+const writes = (route: Route) => route.method !== "GET";
+
 /** A concrete URL and a body the route takes, for a service of the organization. */
 function sample(
   route: Route,
@@ -503,7 +519,8 @@ function sample(
  */
 function garbage(route: Route, organizationId: string): { url: string; body: unknown } {
   const url = servicesUrl(organizationId, route.path.replace(":id", "not-a-uuid"));
-  return { url, body: route.write && route.method !== "DELETE" ? { nonsense: true } : undefined };
+  const takesBody = route.method === "POST" || route.method === "PATCH";
+  return { url, body: takesBody ? { nonsense: true } : undefined };
 }
 
 /** Calls a route as its sample says, with an Idempotency-Key on a POST and a PATCH. */
@@ -519,7 +536,7 @@ function callSample(
 // ----- The table -----
 
 describe("the table these cases walk", () => {
-  it("has the six routes", () => {
+  it("has the six routes, and every one has its minimum written in this file", () => {
     expect(routes.map(labelOf)).toEqual([
       "GET /services",
       "POST /services",
@@ -528,6 +545,7 @@ describe("the table these cases walk", () => {
       "DELETE /services/:id",
       "GET /services/:id/professionals",
     ]);
+    expect(routes.map(labelOf).sort()).toEqual(Object.keys(MINIMUM).sort());
   });
 });
 
@@ -540,7 +558,7 @@ describe("a Bevox login, by its role", () => {
       await seedLogin(org, role);
       for (const route of routes) {
         const serviceId = await seedService(org);
-        const allowed = reaches(role, route.minimum);
+        const allowed = reaches(role, minimumOf(route));
         const before = await written(org);
         const res = await callSample(route, asRole(org, role), sample(route, org, serviceId));
         if (allowed) {
@@ -550,9 +568,9 @@ describe("a Bevox login, by its role", () => {
         expect(res.statusCode, `${labelOf(route)}: ${res.body}`).toBe(403);
         expect(errorOf(res), labelOf(route)).toMatchObject({
           code: "FORBIDDEN",
-          details: { required_role: route.minimum },
+          details: { required_role: minimumOf(route) },
         });
-        expect(errorOf(res).details, labelOf(route)).toEqual({ required_role: route.minimum });
+        expect(errorOf(res).details, labelOf(route)).toEqual({ required_role: minimumOf(route) });
         expect(await written(org), labelOf(route)).toBe(before);
 
         // Refused before anything of the request is looked at: not a 400, not a 404.
@@ -563,7 +581,7 @@ describe("a Bevox login, by its role", () => {
           garbage(route, org).body,
         );
         expect(blind.statusCode, `${labelOf(route)} blind: ${blind.body}`).toBe(403);
-        expect(errorOf(blind).details, labelOf(route)).toEqual({ required_role: route.minimum });
+        expect(errorOf(blind).details, labelOf(route)).toEqual({ required_role: minimumOf(route) });
       }
     });
   }
@@ -717,7 +735,7 @@ describe("a partner's person", () => {
     const before = await written(org);
     for (const route of routes) {
       const res = await callSample(route, bearer(person.token), sample(route, org, serviceId));
-      if (!route.write) {
+      if (!writes(route)) {
         expect(res.statusCode, `${labelOf(route)}: ${res.body}`).toBe(200);
         continue;
       }
