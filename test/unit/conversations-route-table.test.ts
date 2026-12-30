@@ -6,11 +6,12 @@
  *
  *  - the reads of the table: the list of the conversations that wait, its
  *    count, one conversation and its older messages, each asking the role
- *    `operator`, none writing;
+ *    `operator`, none writing; and the writes: a message a person writes, and
+ *    giving a conversation back to the AI;
  *  - how every route of the table is guarded on the real server: the actor,
  *    then a guard that refuses a partner key, then the scope, then the role
  *    with the `conversations` module and, on a write, the idempotency guard;
- *  - every route of the table is declared in the contract, and every read the
+ *  - every route of the table is declared in the contract, and every one the
  *    contract declares under `/conversations` is served;
  *  - the staff's own routes over a conversation are not of this table, and
  *    keep the staff's guard;
@@ -71,7 +72,11 @@ import {
   type ConversationEventSchema,
   type ConversationHolderSchema,
   type ConversationLastReplySchema,
+  conversationMessageBodySchema,
+  conversationReturnBodySchema,
   type ConversationMessagePageSchema,
+  type ConversationMessageSentSchema,
+  type ConversationReturnedSchema,
   type ConversationMessageSchema,
   type ConversationPageSchema,
   type ConversationSummarySchema,
@@ -156,6 +161,14 @@ describe("the conversations' table of routes", () => {
       ["GET /summary", "operator", false],
       ["GET /:id", "operator", false],
       ["GET /:id/messages", "operator", false],
+    ]);
+  });
+
+  it("has the two writes, each for an operator", () => {
+    const writes = CONVERSATION_ROUTES.filter((route) => route.write);
+    expect(writes.map((route) => [label(route), route.minimum])).toEqual([
+      ["POST /:id/messages", "operator"],
+      ["POST /:id/return-to-ai", "operator"],
     ]);
   });
 
@@ -277,6 +290,45 @@ describe("what the reads take", () => {
   });
 });
 
+describe("what the writes take", () => {
+  const id = "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f21";
+  const message = { text: "hello", client_message_id: id, last_seen_message_id: id };
+
+  it("a message with its text as written, its name and what was seen, and nothing else", () => {
+    const spaced = { ...message, text: " two\nlines " };
+    expect(conversationMessageBodySchema.parse(spaced)).toEqual(spaced);
+    const takes = (body: object) => conversationMessageBodySchema.safeParse(body).success;
+    expect(takes({ ...message, text: "a".repeat(4096) })).toBe(true);
+    for (const wrong of [
+      { ...message, text: "" },
+      { ...message, text: " \n " },
+      { ...message, text: "a".repeat(4097) },
+      { ...message, client_message_id: "one" },
+      { ...message, last_seen_message_id: undefined },
+      { ...message, sender: id },
+    ]) {
+      expect(takes(wrong)).toBe(false);
+    }
+  });
+
+  it("one name is one name, however it was spelled", () => {
+    expect(
+      conversationMessageBodySchema.parse({ ...message, client_message_id: id.toUpperCase() })
+        .client_message_id,
+    ).toBe(id);
+    expect(conversationReturnBodySchema.parse({ last_seen_message_id: id.toUpperCase() })).toEqual({
+      last_seen_message_id: id,
+    });
+  });
+
+  it("giving back says what was seen, and nothing else", () => {
+    expect(conversationReturnBodySchema.safeParse({}).success).toBe(false);
+    expect(
+      conversationReturnBodySchema.safeParse({ last_seen_message_id: id, reason: "x" }).success,
+    ).toBe(false);
+  });
+});
+
 describe("the table against the contract", () => {
   it("is mounted under the prefix the contract declares", () => {
     expect(contractPath(CONVERSATIONS_ORGANIZATION_PREFIX)).toBe(PREFIX);
@@ -289,7 +341,7 @@ describe("the table against the contract", () => {
     expect(missing).toEqual([]);
   });
 
-  it("serves every read the contract declares under the prefix", () => {
+  it("serves every route the contract declares under the prefix", () => {
     const declared: string[] = [];
     yamlLines.forEach((line, index) => {
       const path =
@@ -298,13 +350,12 @@ describe("the table against the contract", () => {
         )?.[1];
       if (path === undefined) return;
       for (let i = index + 1; i < yamlLines.length && !/^ {0,2}\S/.test(yamlLines[i]!); i++) {
-        if (yamlLines[i] === "    get:") declared.push(`GET ${path}`);
+        const method = /^ {4}(get|post|patch|put|delete):$/.exec(yamlLines[i]!)?.[1];
+        if (method) declared.push(`${method.toUpperCase()} ${path}`);
       }
     });
     expect(declared.sort()).toEqual(
-      reads()
-        .map((route) => `GET ${pathOf(route)}`)
-        .sort(),
+      CONVERSATION_ROUTES.map((route) => `${route.method} ${pathOf(route)}`).sort(),
     );
   });
 
@@ -353,6 +404,10 @@ type List = paths["/api/v1/organizations/{organization_id}/conversations/waiting
 type Count = paths["/api/v1/organizations/{organization_id}/conversations/summary"]["get"];
 type One = paths["/api/v1/organizations/{organization_id}/conversations/{id}"]["get"];
 type Older = paths["/api/v1/organizations/{organization_id}/conversations/{id}/messages"]["get"];
+type Send = paths["/api/v1/organizations/{organization_id}/conversations/{id}/messages"]["post"];
+type Return =
+  paths["/api/v1/organizations/{organization_id}/conversations/{id}/return-to-ai"]["post"];
+type Body<T> = T extends { requestBody: { content: { "application/json": infer B } } } ? B : never;
 
 /** What a list of the two areas may never carry: a text, a whole phone, anybody's own words. */
 type NeverInAList =
@@ -384,6 +439,12 @@ export type ConversationsContractAssertions = [
   Expect<Same<Json<Count["responses"]["200"]>, Api["ConversationCounts"]>>,
   Expect<Same<Json<One["responses"]["200"]>, Api["ConversationDetail"]>>,
   Expect<Same<Json<Older["responses"]["200"]>, Api["ConversationMessagePage"]>>,
+  // Each write takes and answers its own, and no answer has a text.
+  Expect<Same<Body<Send>, z.input<typeof conversationMessageBodySchema>>>,
+  Expect<Same<Body<Return>, z.input<typeof conversationReturnBodySchema>>>,
+  Expect<Same<Json<Send["responses"]["201"]>, z.infer<typeof ConversationMessageSentSchema>>>,
+  Expect<Same<Json<Return["responses"]["200"]>, z.infer<typeof ConversationReturnedSchema>>>,
+  Expect<Without<z.infer<typeof ConversationMessageSentSchema>["message"], NeverInAList>>,
   // The fixed words are the rules' own.
   Expect<Equal<Api["ConversationSummary"]["why"], (typeof WAITING_REASONS)[number]>>,
   Expect<Equal<NonNullable<Api["ConversationEvent"]["why"]>, (typeof WAITING_REASONS)[number]>>,

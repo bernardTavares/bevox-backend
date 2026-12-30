@@ -306,3 +306,18 @@ fastify.post('/customers', {
 - Recusas, todas com `details` só de ids e códigos, e nenhuma com nada enviado: 404 para resposta de outra organização, inexistente ou execução que nunca esperou uma pessoa (nas rotas antigas esta última é 409 `APPROVAL_NOT_WAITING` com `state` nulo); 403 com `details.required_role` `admin` numa resposta que cobra ou reembolsa; 409 `APPROVAL_BEING_DECIDED` (outra decisão agora, ou um envio ainda sem fim conhecido, então com `retry_after_seconds`), `APPROVAL_NOT_WAITING` (`state`), `APPROVAL_CONVERSATION_NOT_WITH_AI` (`owner`), `APPROVAL_CONVERSATION_MOVED` (`newer_messages`), `MESSAGE_CANNOT_BE_SENT` (`reason`), `APPROVAL_ACTION_FAILED` (`action` em palavras, `reason`, e `partial` quando outra ação da mesma resposta já tinha sido feita); 429 quando o processo já segura os envios que pode; 502 `UPSTREAM_UNAVAILABLE` quando o gateway não confirmou (a resposta continua esperando). O canal recusar não é erro: a resposta é 200 com `state` `not_delivered` (nas rotas antigas, `status` `error`).
 - Rejeitar só é recusado por `APPROVAL_BEING_DECIDED`, `APPROVAL_NOT_WAITING` e `APPROVAL_CONVERSATION_MOVED`. `then: "take"` pede o módulo `conversations` (403 com `details.module`) e ainda responde 501 `NOT_IMPLEMENTED`, sem rejeitar nada.
 - A resposta de uma decisão não leva texto: fica guardada um dia para repetir a mesma `Idempotency-Key`.
+
+## Conversas: escrever (`…/conversations/:id/messages` e `…/conversations/:id/return-to-ai`)
+
+- As duas escritas são linhas da tabela das conversas (`WRITES`, `src/modules/conversations/route-table.ts`), mínimo `operator`, módulo `conversations`, com a guarda de idempotência, pela mesma porta das leituras: o profissional, quem não tem o módulo e a chave de um parceiro são recusados antes de qualquer leitura.
+
+| Rota (depois de `/conversations`) | Corpo | Resposta |
+|---|---|---|
+| `POST /:id/messages` | `text` (1 a 4.096, não só espaço), `client_message_id`, `last_seen_message_id` | 201 `{ message: { id, at, day, time }, owner }` |
+| `POST /:id/return-to-ai` | `last_seen_message_id` | 200 `{ id, owner: "ai" }` |
+
+- Corpos estritos (`schemas.ts`); nenhuma resposta leva o texto, porque fica guardada um dia para repetir a mesma `Idempotency-Key`. As regras estão em `CLAUDE.md` §18.
+- **Uma leitura só para mostrar e para julgar** (`readConversationStanding`, `standing.ts`): o que `can` permite é o que a escrita aceita, a não ser pelo que mudou entre as duas.
+- Recusas, todas com `details` só de ids e códigos: 404 igual para conversa desconhecida e de outra organização; 400 para `last_seen_message_id` que não é mensagem da conversa e para `client_message_id` que o gateway já entregou com outro texto (`details.field`); 409 `CONVERSATION_NOT_WITH_PEOPLE` (`owner`), `CONVERSATION_MOVED` (`newer_messages`, de quem for), `MESSAGE_CANNOT_BE_SENT` (`reason`), `MESSAGE_REFUSED_BY_CHANNEL`, `ORGANIZATION_NOT_ACTIVE` (só ao devolver); 429 com `Retry-After` quando outra mensagem da conversa está saindo; 502 `UPSTREAM_UNAVAILABLE` quando ninguém sabe se a mensagem chegou, com `retry_after_seconds` enquanto a primeira tentativa ainda pode estar rodando no gateway.
+- Uma falha do gateway sobre a conta do negócio (`CONFLICT`, `NOT_FOUND`, `FORBIDDEN`, `UNAUTHENTICATED`) é `MESSAGE_CANNOT_BE_SENT` com `channel_not_connected`: não é a mensagem que foi recusada.
+- **De quem lê ou não:** toda mensagem de uma conversa, nas leituras das duas áreas, diz `by_me`: verdadeiro só na que o próprio leitor escreveu, pelo vínculo guardado com a mensagem (`membershipOf` acha o de um login e o da pessoa de um parceiro). O id do vínculo nunca sai.

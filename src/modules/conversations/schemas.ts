@@ -1,5 +1,5 @@
 /**
- * What the conversations' reads take and answer, and the formats both areas
+ * What the conversations' routes take and answer, and the formats both areas
  * that show a conversation share: its customer, one message and the clock of
  * an answer.
  *
@@ -9,6 +9,12 @@
  * refusal: what is missing or out of range is brought into range, as the
  * other lists do. The address takes no search term and no filter. A message
  * to come before that is no id is refused.
+ *
+ * What the writes take is a closed body: what the person had seen
+ * (`last_seen_message_id`) and, for a message, its text and the name its
+ * screen gave it. An unknown field is refused, and no refusal repeats a text.
+ * What they answer carries none either: it is kept for a day to answer a
+ * repeat of the same `Idempotency-Key`.
  *
  * What they answer is closed: every format is a strict object, built field by
  * field from what was read. A row of the database is never passed on, so a
@@ -22,6 +28,7 @@
  */
 import { z } from "zod";
 
+import { MESSAGE_TEXT_MAX } from "@/modules/approvals/decide.schemas.js";
 import { paginated } from "@/modules/staff-ops/schemas.js";
 import { errors } from "@/shared/errors.js";
 
@@ -70,6 +77,31 @@ export const conversationMessagesQuerySchema = z
   }));
 export type ConversationMessagesQuery = z.output<typeof conversationMessagesQuerySchema>;
 
+// ----- What a write takes -----
+
+/** An id as the database spells it, so that one name is one name however it was typed. */
+const givenId = z
+  .string()
+  .uuid()
+  .transform((id) => id.toLowerCase());
+
+/** A message a person writes. */
+export const conversationMessageBodySchema = z
+  .object({
+    // Sent as it is written; a text with nothing but white space is refused.
+    text: z
+      .string()
+      .min(1)
+      .max(MESSAGE_TEXT_MAX)
+      .refine((text) => text.trim().length > 0, "text must not be blank"),
+    client_message_id: givenId,
+    last_seen_message_id: givenId,
+  })
+  .strict();
+
+/** Giving a conversation back to the AI. */
+export const conversationReturnBodySchema = z.object({ last_seen_message_id: givenId }).strict();
+
 // ----- What both areas answer -----
 
 export const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -91,6 +123,7 @@ export const ConversationMessageSchema = z.strictObject({
   id: z.string(),
   from: z.enum(MESSAGE_FROM),
   person_name: z.string().nullable(),
+  by_me: z.boolean(),
   text: z.string().nullable(),
   media: z.enum(MESSAGE_MEDIA).nullable(),
   at: instant,
@@ -205,6 +238,19 @@ export const ConversationMessagePageSchema = z.strictObject({
 });
 export type ConversationMessagePage = z.infer<typeof ConversationMessagePageSchema>;
 
+/** What sending a person's message did: ids and the moment, never the text. */
+export const ConversationMessageSentSchema = z.strictObject({
+  message: z.strictObject({ id: z.string(), at: instant, day, time }),
+  owner: z.enum(CONVERSATION_OWNERS),
+});
+export type ConversationMessageSent = z.infer<typeof ConversationMessageSentSchema>;
+
+export const ConversationReturnedSchema = z.strictObject({
+  id: z.string(),
+  owner: z.literal("ai"),
+});
+export type ConversationReturned = z.infer<typeof ConversationReturnedSchema>;
+
 // ----- Builders -----
 
 function parseOrFault<S extends z.ZodType>(schema: S, value: unknown, what: string): z.output<S> {
@@ -250,6 +296,14 @@ export function toConversationDetail(
   clock: AnswerClock,
 ): ConversationDetail {
   return parseOrFault(ConversationDetailSchema, { ...detail, ...clockOf(clock) }, "conversation");
+}
+
+export function toConversationMessageSent(sent: ConversationMessageSent): ConversationMessageSent {
+  return parseOrFault(ConversationMessageSentSchema, sent, "sent message");
+}
+
+export function toConversationReturned(id: string): ConversationReturned {
+  return parseOrFault(ConversationReturnedSchema, { id, owner: "ai" }, "returned conversation");
 }
 
 export function toConversationMessagePage(

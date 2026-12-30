@@ -4,12 +4,14 @@
  * `/api/v1/organizations/:organization_id/conversations`, which adds the
  * guards and builds the caller.
  *
- * | Method and path   | Minimum  | Answer                                        |
- * |-------------------|----------|-----------------------------------------------|
- * | GET /waiting      | operator | 200 a page of the conversations that wait     |
- * | GET /summary      | operator | 200 the counts                                |
- * | GET /:id          | operator | 200 one conversation, with its last messages  |
- * | GET /:id/messages | operator | 200 its older messages                        |
+ * | Method and path         | Minimum  | Answer                                        |
+ * |-------------------------|----------|-----------------------------------------------|
+ * | GET /waiting            | operator | 200 a page of the conversations that wait     |
+ * | GET /summary            | operator | 200 the counts                                |
+ * | GET /:id                | operator | 200 one conversation, with its last messages  |
+ * | GET /:id/messages       | operator | 200 its older messages                        |
+ * | POST /:id/messages      | operator | 201 the message sent, without its text        |
+ * | POST /:id/return-to-ai  | operator | 200 the conversation, back with the AI        |
  *
  * The table is two lists, joined at the end: the reads and the writes (a
  * message a person writes, and giving a conversation back to the AI). A route
@@ -29,6 +31,7 @@
  * `INVALID_INPUT` before anything is read), calls its service and answers
  * with a function that builds the answer field by field.
  */
+import { returnConversation } from "./owner.js";
 import type { PersonRoute, PersonRouteContext } from "./person-routes.js";
 import { CONVERSATIONS_MINIMUM } from "./policy.js";
 import {
@@ -37,10 +40,14 @@ import {
   readConversation,
   readOlderMessages,
 } from "./read.js";
+import { sendPersonMessage } from "./reply.js";
 import {
   conversationListQuerySchema,
+  conversationMessageBodySchema,
   conversationMessagesQuerySchema,
   conversationParamsSchema,
+  conversationReturnBodySchema,
+  toConversationReturned,
 } from "./schemas.js";
 
 export type ConversationRouteContext = PersonRouteContext;
@@ -95,7 +102,39 @@ const READS: readonly ConversationRoute[] = [
 ];
 
 /** A message written by a person, and giving the conversation back to the AI. */
-const WRITES: readonly ConversationRoute[] = [];
+const WRITES: readonly ConversationRoute[] = [
+  {
+    method: "POST",
+    path: "/:id/messages",
+    minimum: CONVERSATIONS_MINIMUM.write,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const { id } = conversationParamsSchema.parse(params);
+      const message = conversationMessageBodySchema.parse(body);
+      const sent = await sendPersonMessage({
+        organizationId,
+        conversationId: id,
+        text: message.text,
+        clientMessageId: message.client_message_id,
+        lastSeenMessageId: message.last_seen_message_id,
+        caller,
+      });
+      return { status: 201, body: sent };
+    },
+  },
+  {
+    method: "POST",
+    path: "/:id/return-to-ai",
+    minimum: CONVERSATIONS_MINIMUM.write,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const { id } = conversationParamsSchema.parse(params);
+      const { last_seen_message_id: lastSeenMessageId } = conversationReturnBodySchema.parse(body);
+      await returnConversation({ organizationId, conversationId: id, lastSeenMessageId, caller });
+      return { status: 200, body: toConversationReturned(id) };
+    },
+  },
+];
 
 export const CONVERSATION_ROUTES: readonly ConversationRoute[] = Object.freeze([
   ...READS,

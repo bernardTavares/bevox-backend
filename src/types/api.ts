@@ -7912,14 +7912,15 @@ export interface paths {
          *     refused, with nothing sent, when the AI has the conversation
          *     (`CONVERSATION_NOT_WITH_PEOPLE`), when a message arrived after `last_seen_message_id`, the
          *     customer's or somebody else's of the team (`CONVERSATION_MOVED`), and when the message
-         *     cannot go (`MESSAGE_CANNOT_BE_SENT`). Then it is sent, with the server's own retries, and
+         *     cannot go (`MESSAGE_CANNOT_BE_SENT`). Then it is sent, once, and
          *     recorded in the conversation with its author's membership. A conversation that was in the
          *     queue passes to the writer's name; one in another person's name stays there. The AI is not
          *     called: it reads this message as an answer already given if the conversation goes back to
          *     it.
          *     `client_message_id` names the text to the channel's gateway: a retry of the same text
          *     carries the same one, so that it is not delivered twice, and a `client_message_id` already
-         *     recorded in this conversation sends nothing and answers that message. Repeating the request with the
+         *     recorded in this conversation sends nothing and answers that message, before
+         *     `last_seen_message_id` and who has the conversation are asked. Repeating the request with the
          *     same `Idempotency-Key` answers what the first one answered. The answer carries no text.
          *     Recorded as `conversation.person_replied` (and `conversation.taken_by_person` when the
          *     conversation changes hands), with the author's membership, the conversation and the
@@ -7966,7 +7967,8 @@ export interface paths {
                 /**
                  * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its
                  *     format (a field missing, out of its bounds, or unknown; a `text` of white space only),
-                 *     or a `last_seen_message_id` that is no message of this conversation. The answer does
+                 *     a `last_seen_message_id` that is no message of this conversation, or a
+                 *     `client_message_id` the gateway already delivered with another text. The answer does
                  *     not repeat `text`
                  */
                 400: {
@@ -8022,10 +8024,25 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                429: components["responses"]["TooManyRequests"];
                 /**
-                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
-                 *     sent: the same request may be sent again, with the same `client_message_id`
+                 * @description RATE_LIMITED: another message of this conversation is on its way to the customer
+                 *     (`details.scope` `conversation_writes`), and nothing was done; or (partner key) the
+                 *     per-key limit. `Retry-After` and `details.retry_after_seconds` say when to try again
+                 */
+                429: {
+                    headers: {
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message, and nobody
+                 *     knows whether the customer received it. No message is recorded as sent: the same
+                 *     request may be sent again, with the same `client_message_id`, after
+                 *     `details.retry_after_seconds` when it is there
                  */
                 502: {
                     headers: {
@@ -8061,9 +8078,12 @@ export interface paths {
          *     left with no answer. It is also refused when the AI already has the conversation
          *     (`CONVERSATION_NOT_WITH_PEOPLE`) and when the business is suspended
          *     (`ORGANIZATION_NOT_ACTIVE`). An answer of the AI that waited for approval in the
-         *     conversation can be approved again after it. Repeating the request with the same
+         *     conversation can be approved again after it, and the customer's next message waits for that
+         *     decision. A person's message nobody knows the end of does not refuse it: the record says
+         *     so (`send_unconfirmed`). Repeating the request with the same
          *     `Idempotency-Key` answers what the first one answered. Recorded as
-         *     `conversation.returned_to_ai`, with the membership of who did it and the conversation's id.
+         *     `conversation.returned_to_ai`, with the membership of who did it, the conversation's id and
+         *     `last_seen_message_id`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, each only with the `conversations` module in its
          *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
@@ -8157,7 +8177,20 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                429: components["responses"]["TooManyRequests"];
+                /**
+                 * @description RATE_LIMITED: another message of this conversation is on its way to the customer
+                 *     (`details.scope` `conversation_writes`), and nothing was done; or (partner key) the
+                 *     per-key limit. `Retry-After` and `details.retry_after_seconds` say when to try again
+                 */
+                429: {
+                    headers: {
+                        "Retry-After"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -26992,6 +27025,7 @@ export interface components {
          *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f21",
          *       "from": "customer",
          *       "person_name": null,
+         *       "by_me": false,
          *       "text": "Bom dia! Vocês abrem no sábado?",
          *       "media": null,
          *       "at": "2027-01-05T17:31:00.000Z",
@@ -27014,6 +27048,12 @@ export interface components {
              *     `customer` and `ai`.
              */
             person_name: string | null;
+            /**
+             * @description Whether whoever reads is the member of the team who wrote it.
+             *     False for every other message: a colleague's, the customer's and
+             *     the AI's.
+             */
+            by_me: boolean;
             /** @description The text, or the caption of a media; null for a media with none. */
             text: string | null;
             /**
@@ -27871,7 +27911,9 @@ export interface components {
              * @description An id the screen makes once for each text and sends again on every
              *     retry of that text. It names the message to the channel's gateway,
              *     so that a retry is not delivered twice; a text the person changed
-             *     gets a new one.
+             *     gets a new one. One the gateway already delivered with another
+             *     text is 400 (`details.field` `client_message_id`), and nothing is
+             *     sent.
              */
             client_message_id: string;
             /**
@@ -27896,14 +27938,18 @@ export interface components {
          * @description What sending a person's message did: the message as it was recorded,
          *     without its text, and who has the conversation now. It has no text: it
          *     is kept for a day to answer a repeat of the same `Idempotency-Key`.
+         *     The message is with the customer whoever has the conversation.
          */
         ConversationMessageSent: {
             message: components["schemas"]["ConversationMessageReceipt"];
             /**
-             * @description The conversation is in a person's name once a person wrote in it.
+             * @description A conversation is in a person's name once a person wrote in it.
+             *     `ai` when it went back to the AI since: a message sent before and
+             *     asked again with the same `client_message_id`, or one that was on
+             *     its way when the Bevox staff gave the conversation to the AI.
              * @enum {string}
              */
-            owner: "person";
+            owner: "ai" | "queue" | "person";
         };
         /** @description The body of giving a conversation back to the AI, which says what the person had seen. */
         ConversationReturnRequest: {

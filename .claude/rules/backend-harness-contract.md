@@ -23,8 +23,11 @@ Schema em `src/integration/harness-dispatch.schema.ts`. Campos obrigatórios:
 - `execution_mode: "manual_assisted" | "copilot" | "autonomous_supervised"` (ADR-006)
 - `messages: Array<...>` (histórico recente, em ordem). `role`: `user` = fala do
   cliente; `assistant` = resposta enviada; `system` = evento da conversa (foi
-  para a equipe humana, voltou para a IA), montado por `buildDispatchMessages`
-  a partir da auditoria da conversa (`modules/orchestration/dispatch-history.ts`)
+  para a equipe humana, uma pessoa assumiu, voltou para a IA; e, antes de cada
+  resposta escrita por uma pessoa da equipe, que foi ela quem a escreveu),
+  montado por `buildDispatchMessages` a partir da auditoria da conversa e de
+  quem gravou cada mensagem (`modules/orchestration/dispatch-history.ts`). No
+  máximo 100 entradas, os eventos incluídos
 - `agent_config: { system_prompt, default_model?, agents?, routing? }`. `agents`
   (perfis da organização) e `routing` (cada intenção, ou `default`, para um
   perfil ou para `human`) são do contrato 1.1.0, opcionais e sempre enviados

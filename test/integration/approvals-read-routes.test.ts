@@ -1372,6 +1372,7 @@ describe("one answer, with its conversation", () => {
     expect(detail.conversation.messages).toHaveLength(1);
     expect(sorted(detail.conversation.messages[0]!)).toEqual([
       "at",
+      "by_me",
       "day",
       "from",
       "id",

@@ -15,9 +15,9 @@
  *     the conversation's connection: the oldest one with a number;
  *  3. the phone on the customer's card.
  *
- * The delivery of a message reads its number in a statement of its own
- * (`findExecutionDeliveryContext`). The two must follow the same order:
- * whoever changes one changes the other.
+ * The delivery of a message (`findConversationDeliveryContext`) finds the
+ * channels by the fragments below and puts them in this same order: whoever
+ * changes one changes the other.
  *
  * How a statement uses it: it joins the conversation's own channel
  * (`ownChannel`) and the primary channels of its customers

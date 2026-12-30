@@ -875,6 +875,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "id",
       "from",
       "person_name",
+      "by_me",
       "text",
       "media",
       "at",
@@ -1056,7 +1057,7 @@ export type ApprovalsContractAssertions = [
   Expect<Without<Api["ApprovalDecision"], "text" | "customer" | "now" | "today" | "timezone">>,
   Expect<Without<Api["ApprovalRejection"], "text" | "reason_text" | "now" | "today" | "timezone">>,
   Expect<Equal<keyof SendAnswer["message"], "id" | "at" | "day" | "time">>,
-  Expect<Equal<SendAnswer["owner"], "person">>,
+  Expect<Equal<SendAnswer["owner"], "ai" | "queue" | "person">>,
   Expect<Equal<Api["ConversationReturned"]["owner"], "ai">>,
   // Every write says which last message the person saw.
   Expect<Equal<Api["ApprovalApproveRequest"]["last_seen_message_id"], string>>,

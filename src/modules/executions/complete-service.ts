@@ -112,7 +112,8 @@ const FAILURE_STRATEGIES = new Set(["failed", "aborted_timeout", "aborted_cost"]
  *    'done'. When the delivery fails: 'error' and conversation to the queue,
  *    the same rule as a failed run. When the organization is suspended or
  *    disabled: nothing runs or is sent, 'error' and conversation to the
- *    queue.
+ *    queue. When the team has the conversation by then: nothing runs or is
+ *    sent, 'error', and it stays with whoever has it.
  *  - otherwise                            → 'waiting_approval'. In every
  *    mode, what touches the agenda or money waits for a person, and so does
  *    an action this server does not know.
@@ -206,6 +207,22 @@ export async function resolveComplete(input: {
           escalated,
           failure_reason: "organization_not_active",
           organization_status: organizationStatus,
+        },
+        releaseConversationGuard: true,
+      };
+    }
+
+    // The team took the conversation while the harness worked: the AI does
+    // not speak in it, and what it proposes does not run. Whoever has it
+    // keeps it, and answers what the customer wrote.
+    if (ctx?.conversation_owner && ctx.conversation_owner !== "ai") {
+      return {
+        finalStatus: "error",
+        suggestionType,
+        resultPayloadExtra: {
+          suggestion_type: suggestionType,
+          escalated: "skipped_owner",
+          failure_reason: "conversation_with_people",
         },
         releaseConversationGuard: true,
       };

@@ -18,6 +18,13 @@ export interface SendMessageInput {
   executionId: string;
 }
 
+/** A message a person of the team wrote, which no execution stands behind. */
+export type PersonMessageInput = Omit<SendMessageInput, "executionId"> & {
+  conversationId: string;
+  /** The name the screen gave the text, the same on every try of it. */
+  clientMessageId: string;
+};
+
 export interface MetaApiSendBody {
   channel: "whatsapp" | "instagram";
   to: string;
@@ -34,7 +41,17 @@ export function buildIdempotencyKey(executionId: string): string {
   return `delivery:${executionId}`;
 }
 
-export function validateAndBuild(input: SendMessageInput): ValidationOutcome {
+/**
+ * The gateway's key of a person's message: the name its screen gave the text,
+ * inside its conversation, so that the same name in two conversations is two
+ * messages. A prefix of its own: a name chosen by a screen is never the key of
+ * an AI's answer.
+ */
+export function buildPersonMessageKey(conversationId: string, clientMessageId: string): string {
+  return `person:${conversationId}:${clientMessageId}`;
+}
+
+export function validateAndBuild(input: SendMessageInput | PersonMessageInput): ValidationOutcome {
   const trimmedText = input.responseText.trim();
   if (trimmedText.length === 0) {
     return { kind: "skip", reason: "empty_text" };
@@ -56,7 +73,10 @@ export function validateAndBuild(input: SendMessageInput): ValidationOutcome {
 
   return {
     kind: "ok",
-    idempotencyKey: buildIdempotencyKey(input.executionId),
+    idempotencyKey:
+      "executionId" in input
+        ? buildIdempotencyKey(input.executionId)
+        : buildPersonMessageKey(input.conversationId, input.clientMessageId),
     payload,
   };
 }

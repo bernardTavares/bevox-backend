@@ -10,12 +10,14 @@
 import { env } from "@/config/env.js";
 import { sendMessage } from "@/modules/channels/metaapi/client.js";
 import {
+  findConversationDeliveryContext,
   findMetaApiTenant,
   findExecutionDeliveryContext,
   insertMessageAudit,
   insertMessageRecord,
 } from "@/modules/channels/metaapi/repository.js";
 import { validateAndBuild } from "@/modules/channels/metaapi/send-message-intent.js";
+import { personMessageSender } from "@/modules/conversations/thread.js";
 import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 import { logger } from "@/shared/logger.js";
 import {
@@ -428,11 +430,21 @@ export async function executeProposals(input: {
   };
 }
 
-export async function deliverToChannel(input: {
+/** What is being sent: an answer of the AI, by its execution, or a message a person wrote. */
+type Outgoing =
+  | { kind: "answer"; executionId: string }
+  | {
+      kind: "person";
+      /** The id of the try's own record, which the server made. */
+      tryId: string;
+      clientMessageId: string;
+      membershipId: string;
+    };
+
+interface DeliveryInput {
   organizationId: string;
   conversationId: string;
   responseText: string;
-  executionId: string;
   // M5-P2a Item 9 — optional AbortSignal threaded por BullMQ worker.
   // Gated por env RETRY_ABORTABLE (default false em V1 — Marco 4 baseline
   // preserved). Quando true + signal provided, retry sleeps são abortable
@@ -441,20 +453,56 @@ export async function deliverToChannel(input: {
   /**
    * Which failed tries are tried again. `any` (the default, the AI sending by
    * itself): every code that may pass on another try. `not_sent_only` (a
-   * person approving, who can press again): only the gateway's rate limit,
-   * the one failure that says nothing was sent. After any other, the message
-   * may have reached the channel, or the request may still be running at the
-   * gateway, which records a message's key only when it ends: a second
-   * request then would deliver the message twice.
+   * person approving or writing, who can press again): only the gateway's
+   * rate limit, the one failure that says nothing was sent. After any other,
+   * the message may have reached the channel, or the request may still be
+   * running at the gateway, which records a message's key only when it ends:
+   * a second request then would deliver the message twice.
    */
   retryOn?: "any" | "not_sent_only";
+}
+
+/** Sends the answer of an execution to its customer. */
+export async function deliverToChannel(
+  input: DeliveryInput & { executionId: string },
+): Promise<DeliveryResult> {
+  const { executionId, ...delivery } = input;
+  return deliver(delivery, { kind: "answer", executionId });
+}
+
+/**
+ * Sends a message a person of the team wrote: the same delivery as an
+ * answer's, under the message's own name, recorded in the conversation as
+ * that person's, and tried again only when nothing was sent. Of what the
+ * gateway says only the code is kept: its sentence may repeat the message.
+ */
+export async function deliverPersonMessage(input: {
+  organizationId: string;
+  conversationId: string;
+  text: string;
+  tryId: string;
+  clientMessageId: string;
+  membershipId: string;
 }): Promise<DeliveryResult> {
+  const { organizationId, conversationId, tryId, clientMessageId, membershipId } = input;
+  return deliver(
+    { organizationId, conversationId, responseText: input.text, retryOn: "not_sent_only" },
+    { kind: "person", tryId, clientMessageId, membershipId },
+  );
+}
+
+async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<DeliveryResult> {
+  /** What the delivery is recorded under, and what the gateway's own log names it by. */
+  const recordedAs = outgoing.kind === "answer" ? outgoing.executionId : outgoing.tryId;
+  const sentence = (text: string): { reason?: string } =>
+    outgoing.kind === "answer" ? { reason: text } : {};
+
   // Step 0: a disabled organization sends nothing, whoever asks (the AI, a
   // person, an approved suggestion). A suspended one still sends.
   if ((await getOrganizationStatus(input.organizationId)) === "disabled") {
     await insertMessageAudit({
       organizationId: input.organizationId,
-      executionId: input.executionId,
+      executionId: recordedAs,
       conversationId: input.conversationId,
       action: "metaapi.send.skipped",
       channel: null,
@@ -473,7 +521,7 @@ export async function deliverToChannel(input: {
   if (input.responseText.trim().length === 0) {
     await insertMessageAudit({
       organizationId: input.organizationId,
-      executionId: input.executionId,
+      executionId: recordedAs,
       conversationId: input.conversationId,
       action: "metaapi.send.skipped",
       channel: null,
@@ -501,11 +549,14 @@ export async function deliverToChannel(input: {
   // blips; return failed_rejected aqui mask retryable error e adds
   // double-retry indirection. Após attempts exhausted, BullMQ DLQs job
   // → audit action='retry_exhausted' (entity_type='execution').
-  const ctx = await findExecutionDeliveryContext(input.executionId);
+  const ctx =
+    outgoing.kind === "answer"
+      ? await findExecutionDeliveryContext(outgoing.executionId)
+      : await findConversationDeliveryContext(input.organizationId, input.conversationId);
   if (!ctx || !ctx.provider || !ctx.customerPhone) {
     await insertMessageAudit({
       organizationId: input.organizationId,
-      executionId: input.executionId,
+      executionId: recordedAs,
       conversationId: input.conversationId,
       action: "metaapi.send.skipped",
       channel: ctx?.provider ?? null,
@@ -534,7 +585,7 @@ export async function deliverToChannel(input: {
   if (!tenantId) {
     await insertMessageAudit({
       organizationId: input.organizationId,
-      executionId: input.executionId,
+      executionId: recordedAs,
       conversationId: input.conversationId,
       action: "metaapi.send.skipped",
       channel: ctx.provider,
@@ -559,13 +610,15 @@ export async function deliverToChannel(input: {
     to: ctx.customerPhone,
     from: ctx.externalAccountId ?? undefined,
     responseText: input.responseText,
-    executionId: input.executionId,
+    ...(outgoing.kind === "answer"
+      ? { executionId: outgoing.executionId }
+      : { conversationId: input.conversationId, clientMessageId: outgoing.clientMessageId }),
   });
   if (built.kind !== "ok") {
     // Defensive — race condition or invariant violation
     await insertMessageAudit({
       organizationId: input.organizationId,
-      executionId: input.executionId,
+      executionId: recordedAs,
       conversationId: input.conversationId,
       action: "metaapi.send.skipped",
       channel: ctx.provider,
@@ -597,7 +650,7 @@ export async function deliverToChannel(input: {
       metaApiTenantId: tenantId,
       body: built.payload,
       idempotencyKey: built.idempotencyKey,
-      requestId: input.executionId,
+      requestId: recordedAs,
     });
     const latencyS = (Date.now() - start) / 1000;
     attempt++;
@@ -653,15 +706,17 @@ export async function deliverToChannel(input: {
           direction: "outgoing",
           contentText: input.responseText,
           messageCreatedAt: new Date().toISOString(),
-          senderSnapshotJson: {
-            actor: "ai",
-            execution_id: input.executionId,
-          },
+          senderSnapshotJson:
+            outgoing.kind === "answer"
+              ? { actor: "ai", execution_id: outgoing.executionId }
+              : personMessageSender(outgoing.membershipId, outgoing.clientMessageId),
         });
       } catch (err) {
         logger().warn(
           {
-            execution_id: input.executionId,
+            ...(outgoing.kind === "answer"
+              ? { execution_id: outgoing.executionId }
+              : { try_id: outgoing.tryId }),
             conversation_id: input.conversationId,
             organization_id: input.organizationId,
             provider_message_id: lastResult.provider_message_id,
@@ -674,7 +729,7 @@ export async function deliverToChannel(input: {
 
     await insertMessageAudit({
       organizationId: input.organizationId,
-      executionId: input.executionId,
+      executionId: recordedAs,
       conversationId: input.conversationId,
       action: "metaapi.send.success",
       channel: ctx.provider,
@@ -697,12 +752,12 @@ export async function deliverToChannel(input: {
   if (retryable) {
     await insertMessageAudit({
       organizationId: input.organizationId,
-      executionId: input.executionId,
+      executionId: recordedAs,
       conversationId: input.conversationId,
       action: "metaapi.send.error",
       channel: ctx.provider,
       errorCode: lastResult.code,
-      reason: lastResult.message,
+      ...sentence(lastResult.message),
       attemptCount: attempt,
     });
     metaapiOutboundMessagesTotal.inc({
@@ -722,12 +777,12 @@ export async function deliverToChannel(input: {
   // UNAUTHENTICATED / FORBIDDEN / NOT_FOUND / CONFLICT
   await insertMessageAudit({
     organizationId: input.organizationId,
-    executionId: input.executionId,
+    executionId: recordedAs,
     conversationId: input.conversationId,
     action: "metaapi.send.error",
     channel: ctx.provider,
     errorCode: lastResult.code,
-    reason: lastResult.message,
+    ...sentence(lastResult.message),
     attemptCount: attempt,
   });
   metaapiOutboundMessagesTotal.inc({ channel: ctx.provider, status: "failed_rejected" });

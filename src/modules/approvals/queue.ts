@@ -35,6 +35,7 @@ import {
 } from "@/modules/channels/metaapi/provider-vocabulary.js";
 import { clockAt } from "@/modules/conversations/clock.js";
 import { channelCanSend, replyWindow } from "@/modules/conversations/reply-window.js";
+import { membershipOf } from "@/modules/conversations/repository.js";
 import {
   lastCustomerMessages,
   readThread,
@@ -278,6 +279,7 @@ export async function readApproval(
 
   const clock = await clockAt(organizationId, now);
   const thread = await readThread(db, { organizationId, conversationId: row.conversation_id });
+  const reader = await membershipOf(db, organizationId, caller.author);
   const lastOfCustomer = (
     await lastCustomerMessages(db, organizationId, [row.conversation_id])
   ).get(row.conversation_id);
@@ -334,7 +336,7 @@ export async function readApproval(
         id: row.conversation_id,
         owner,
         messages: thread.messages.map((message) =>
-          toConversationMessage(message, clock.timezone, thread.personNames),
+          toConversationMessage(message, clock.timezone, thread.personNames, reader),
         ),
         has_more: thread.hasMore,
         prepared_through_message_id: preparedThrough(thread.messages, row.dispatched_at),

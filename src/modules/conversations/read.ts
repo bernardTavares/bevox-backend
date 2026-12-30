@@ -30,21 +30,20 @@ import { uuidv7Timestamp } from "@/shared/uuid.js";
 
 import { clockAt } from "./clock.js";
 import {
-  conversationCan,
   conversationEvent,
   eventWindow,
   requireConversationsMinimum,
   waitingReason,
   type ConversationsCaller,
 } from "./policy.js";
-import { channelCanSend, replyWindow } from "./reply-window.js";
+import { replyWindow } from "./reply-window.js";
 import {
   conversationExists,
   countWaiting,
-  findConversation,
   findPendingApproval,
   isMessageOf,
   listWaiting,
+  membershipOf,
   readOwnerChanges,
   type RecordedOwnerChange,
   type WaitingConversationRow,
@@ -63,6 +62,7 @@ import {
   type ConversationPage,
   type ConversationSummary,
 } from "./schemas.js";
+import { readConversationStanding } from "./standing.js";
 import {
   lastCustomerMessages,
   messageFrom,
@@ -72,7 +72,7 @@ import {
   type LastCustomerMessage,
   type Thread,
 } from "./thread.js";
-import { conversationOwner, countWaitingPerson } from "./waiting.js";
+import { countWaitingPerson } from "./waiting.js";
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -213,12 +213,13 @@ export async function readConversation(
 ): Promise<ConversationDetail> {
   requireConversationsMinimum(caller, "read");
   const db = getDb();
-  const row = await findConversation(db, organizationId, id);
-  if (!row) throw errors.notFound("Conversation", id);
+  const standing = await readConversationStanding(db, organizationId, id, now);
+  if (!standing) throw errors.notFound("Conversation", id);
+  const { row, owner, channel, window } = standing;
 
   const clock = await clockAt(organizationId, now);
   const thread = await readThread(db, { organizationId, conversationId: id });
-  const lastOfCustomer = (await lastCustomerMessages(db, organizationId, [id])).get(id);
+  const reader = await membershipOf(db, organizationId, caller.author);
   const events = await eventsBeside(organizationId, id, thread, undefined, clock.timezone);
   const pendingApprovalId = await findPendingApproval(db, {
     organizationId,
@@ -227,9 +228,6 @@ export async function readConversation(
     expiredBefore: new Date(now.getTime() - env().AI_SUGGESTION_TTL_HOURS * HOUR_MS),
   });
 
-  const owner = conversationOwner(row.owner);
-  const channel = toMetaApiChannel(row.channel_provider);
-  const window = replyWindow(channel, lastOfCustomer?.at ?? null);
   const reply = localDayTimeOrNull(window.until, clock.timezone);
   // The first name of the member the conversation is in the name of, when one is named.
   const holderNames =
@@ -251,23 +249,12 @@ export async function readConversation(
       reply_until_day: reply.day,
       reply_until_time: reply.time,
       messages: thread.messages.map((message) =>
-        toConversationMessage(message, clock.timezone, thread.personNames),
+        toConversationMessage(message, clock.timezone, thread.personNames, reader),
       ),
       has_more: thread.hasMore,
       events,
       pending_approval_id: pendingApprovalId,
-      can: conversationCan({
-        owner,
-        organizationStatus: row.organization_status,
-        hasRecipient: row.has_recipient,
-        channelConnected: channelCanSend({
-          channel,
-          connectionStatus: row.channel_status,
-          hasGatewayAccount: row.has_gateway_account,
-        }),
-        window,
-        now,
-      }),
+      can: standing.can,
     },
     clock,
   );
@@ -306,10 +293,11 @@ export async function readOlderMessages(
     limit: query.limit,
     ...(query.before === undefined ? {} : { before: query.before }),
   });
+  const reader = await membershipOf(db, organizationId, caller.author);
   return toConversationMessagePage(
     {
       messages: thread.messages.map((message) =>
-        toConversationMessage(message, clock.timezone, thread.personNames),
+        toConversationMessage(message, clock.timezone, thread.personNames, reader),
       ),
       has_more: thread.hasMore,
       events: await eventsBeside(organizationId, id, thread, query.before, clock.timezone),
