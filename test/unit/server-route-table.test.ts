@@ -170,8 +170,8 @@ const PUBLIC = [
  * it asks and its module (`-` for none), and whether only a Bevox login opens
  * it. The module tables (`FAQ_ROUTES`, `TEAM_ROUTES`, `SERVICE_ROUTES`,
  * `PROFESSIONALS_ROUTES`, `CUSTOMER_ROUTES`, `AGENDA_ROUTES`,
- * `AUTONOMY_ROUTES`, `APPROVAL_ROUTES`, `CALENDAR_ROUTES`) have their own
- * tests, table by table.
+ * `AUTONOMY_ROUTES`, `APPROVAL_ROUTES`, `CONVERSATION_ROUTES`,
+ * `CALENDAR_ROUTES`) have their own tests, table by table.
  */
 const LOOSE: Array<[route: string, asks: string, loginOnly: boolean]> = [
   // The organization's own data, settings and first steps.
@@ -229,6 +229,7 @@ const TABLE_PREFIXES = [
   "/agenda",
   "/autonomy",
   "/approvals",
+  "/conversations",
   "/calendars",
   "/appointments",
 ];

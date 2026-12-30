@@ -50,6 +50,7 @@ import {
   findSubscriptionByUrl,
   insertSubscription,
 } from "@/modules/channels/metaapi/repository.js";
+import { conversationsRoutes } from "@/modules/conversations/routes.js";
 import { healthRoutes } from "@/modules/health/routes.js";
 import { organizationsRoutes } from "@/modules/organizations/routes.js";
 import { professionalsRoutes } from "@/modules/professionals/routes.js";
@@ -256,6 +257,8 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   await app.register(executionsRoutes);
   // The answers that wait for a person, under the `approvals` module.
   await app.register(approvalsRoutes);
+  // The conversations that wait for a person, under the `conversations` module.
+  await app.register(conversationsRoutes);
   await app.register(staffOpsReadRoutes);
   await app.register(staffOpsRealtimeRoutes);
   await app.register(staffOpsActionsRoutes);
