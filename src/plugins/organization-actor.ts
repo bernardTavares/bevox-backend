@@ -77,6 +77,7 @@ import {
 } from "@/plugins/partner-auth.js";
 import type { ReadPartnerPersonAccess } from "@/plugins/organization-role.js";
 import { errors } from "@/shared/errors.js";
+import { describeGuard } from "@/shared/route-guards.js";
 
 /** What a route may read after `requireOrganizationActor()`. */
 export interface OrgActor {
@@ -260,10 +261,18 @@ const plugin: FastifyPluginAsync<OrganizationActorOptions> = async (
   app.decorate(
     "requireOrganizationActor",
     (requirement: OrganizationActorRequirement = {}): preHandlerHookHandler => {
-      if (requirement.loginOnly === true) return authenticateLoginActor;
-      return async (req, reply) => {
+      if (requirement.loginOnly === true) {
+        // One function for every route of the login alone: a guard of its own
+        // each time, so each is described as what its route asked.
+        const loginOnly: preHandlerHookHandler = async (req) => {
+          await authenticateLoginActor(req);
+        };
+        return describeGuard(loginOnly, { kind: "organization_actor", loginOnly: true });
+      }
+      const guard: preHandlerHookHandler = async (req, reply) => {
         await authenticate(req, reply, partnerPath, readPartnerPersonAccess);
       };
+      return describeGuard(guard, { kind: "organization_actor", loginOnly: false });
     },
   );
 };

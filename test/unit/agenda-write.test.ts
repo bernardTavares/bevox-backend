@@ -53,7 +53,7 @@ vi.mock("@/modules/calendar/booking.js", async () => {
   return { ...actual, ...booking };
 });
 const availability = vi.hoisted(() => ({
-  getServiceDaySlots: vi.fn(),
+  getServicePeriodSlots: vi.fn(),
   getAvailableSlots: vi.fn(),
 }));
 vi.mock("@/modules/calendar/availability.js", () => availability);
@@ -124,7 +124,10 @@ beforeEach(() => {
     appointment_id: NEW_APPOINTMENT,
     replaces: APPOINTMENT,
   });
-  availability.getServiceDaySlots.mockResolvedValue({ service: { id: SERVICE }, slots: [] });
+  availability.getServicePeriodSlots.mockImplementation(async (input: { dates: string[] }) => ({
+    service: { id: SERVICE },
+    days: input.dates.map((date) => ({ date, slots: [] })),
+  }));
 });
 
 afterEach(() => {
@@ -220,16 +223,27 @@ describe("the free slots", () => {
   });
   const QUERY = { service_id: SERVICE, from: "2027-01-12", to: "2027-01-14" };
 
-  it("are one calculation a day of the period, in the business's time zone, with no calendar", async () => {
+  /** The period's days as the calculation answers them: the slots given, in the order of the days. */
+  const periodOf =
+    (...slotsByDay: unknown[][]) =>
+    async (input: { dates: string[] }) => ({
+      service: { id: SERVICE },
+      days: input.dates.map((date, index) => ({
+        date,
+        slots: slotsByDay[Math.min(index, slotsByDay.length - 1)] ?? [],
+      })),
+    });
+
+  it("are one calculation for the whole period, in the business's time zone, with no calendar", async () => {
     await readAvailability(ORG, QUERY, WHOLE);
-    expect(availability.getServiceDaySlots.mock.calls.map((call) => call[0])).toEqual(
-      ["2027-01-12", "2027-01-13", "2027-01-14"].map((date) => ({
+    expect(availability.getServicePeriodSlots.mock.calls.map((call) => call[0])).toEqual([
+      {
         organizationId: ORG,
         serviceId: SERVICE,
-        date,
+        dates: ["2027-01-12", "2027-01-13", "2027-01-14"],
         timezone: FRAME.timezone,
-      })),
-    );
+      },
+    ]);
     // The calculation that asks for a calendar is not the one used, and none is made.
     expect(availability.getAvailableSlots).not.toHaveBeenCalled();
     expect(calendar.ensureBusinessCalendar).not.toHaveBeenCalled();
@@ -241,10 +255,9 @@ describe("the free slots", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const now = new Date("2027-01-12T13:10:00.000Z");
     vi.setSystemTime(now);
-    availability.getServiceDaySlots
-      .mockResolvedValueOnce({ slots: [slot("09:00", "09:45"), slot("10:30", "11:15")] })
-      .mockResolvedValueOnce({ slots: [slot("09:00", "09:45")] })
-      .mockResolvedValueOnce({ slots: [] });
+    availability.getServicePeriodSlots.mockImplementation(
+      periodOf([slot("09:00", "09:45"), slot("10:30", "11:15")], [slot("09:00", "09:45")], []),
+    );
     repo.listSlotsNotStarted.mockResolvedValue(new Set(["2027-01-12 10:30", "2027-01-13 09:00"]));
 
     const view = await readAvailability(ORG, QUERY, WHOLE);
@@ -286,23 +299,23 @@ describe("the free slots", () => {
   });
 
   it("a slot of the same time on another day is not taken for the one that started", async () => {
-    availability.getServiceDaySlots.mockResolvedValue({ slots: [slot("09:00", "09:45")] });
+    availability.getServicePeriodSlots.mockImplementation(periodOf([slot("09:00", "09:45")]));
     repo.listSlotsNotStarted.mockResolvedValue(new Set(["2027-01-13 09:00", "2027-01-14 09:00"]));
     const view = await readAvailability(ORG, QUERY, WHOLE);
     expect(view.days.map((day) => day.slots.length)).toEqual([0, 1, 1]);
   });
 
   it("name who is free, by name whatever the order they came in, and nothing of how many places", async () => {
-    availability.getServiceDaySlots.mockResolvedValue({
-      slots: [
+    availability.getServicePeriodSlots.mockImplementation(
+      periodOf([
         slot("09:00", "09:45", [
           member(OTHER_PROFESSIONAL, "zoe", 3),
           member(PROFESSIONAL, "Bruno", 1),
           member(SERVICE, "ana", 2),
           member(CUSTOMER, "Ana", 2),
         ]),
-      ],
-    });
+      ]),
+    );
     repo.listSlotsNotStarted.mockResolvedValue(new Set(["2027-01-12 09:00"]));
     const view = await readAvailability(
       ORG,
@@ -318,7 +331,7 @@ describe("the free slots", () => {
   });
 
   it("a slot that ends with the day ends at 00:00 on the clock", async () => {
-    availability.getServiceDaySlots.mockResolvedValue({ slots: [slot("23:00", "24:00")] });
+    availability.getServicePeriodSlots.mockImplementation(periodOf([slot("23:00", "24:00")]));
     repo.listSlotsNotStarted.mockResolvedValue(new Set(["2027-01-12 23:00"]));
     const view = await readAvailability(
       ORG,
@@ -330,7 +343,7 @@ describe("the free slots", () => {
 
   it("the 404 of a service that is not the organization's passes as it came", async () => {
     const notFound = errors.notFound("Service", SERVICE);
-    availability.getServiceDaySlots.mockRejectedValue(notFound);
+    availability.getServicePeriodSlots.mockRejectedValue(notFound);
     await expect(readAvailability(ORG, QUERY, WHOLE)).rejects.toBe(notFound);
     expect(repo.listSlotsNotStarted).not.toHaveBeenCalled();
   });
@@ -434,6 +447,21 @@ describe("a booking", () => {
       details: { reason: "slot_conflict" },
     });
     expect(repo.findAppointmentRow).not.toHaveBeenCalled();
+  });
+
+  it("the refusal says which of the two it is: taken by somebody, or offered by nobody", async () => {
+    for (const reason of ["slot_conflict", "slot_not_offered"] as const) {
+      booking.createAppointment.mockResolvedValue({ status: "slot_conflict", reason });
+      const err = await refusal(() =>
+        bookAppointment(ORG, { ...BOOKING, customer_id: CUSTOMER }, KEY, WHOLE),
+      );
+      expect(err, reason).toMatchObject({
+        code: "CONFLICT",
+        httpStatus: 409,
+        message: "slot_conflict",
+        details: { reason },
+      });
+    }
   });
 
   it("the booking's own refusal passes as it came", async () => {

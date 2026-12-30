@@ -49,6 +49,14 @@
  * (`appointments_calendar_start_idx`) and, with a professional, by it
  * (`appointments_prof_start_idx`); both end in `start_at`.
  *
+ * Where a reschedule took an appointment. The row of the old appointment
+ * does not say which one replaced it. The audit trail does: the reschedule
+ * writes, in its own transaction, the event `appointment.rescheduled` of the
+ * old appointment, with the new one's id (`findRecordedReplacement`). It is
+ * read only for the answer of one appointment, by the index of an entity's
+ * events, and what it names is trusted only as an id to look for: the
+ * appointment it names is then read like any other, through the reader.
+ *
  * What the form of a new appointment reads is here too, and reads only: the
  * active services and the professionals that receive appointments (never a
  * professional's e-mail or phone), whether a service or a customer's card is
@@ -452,6 +460,35 @@ export async function findAppointmentRow(
   );
   const row = res.rows[0] as Raw | undefined;
   return row ? rowOf(row, reader) : null;
+}
+
+/**
+ * The id of the appointment that took this one's place in a reschedule, as
+ * the reschedule recorded it in the organization's audit trail; null when no
+ * reschedule of it was recorded. A reschedule is recorded when its caller
+ * names its author: the routes do, the AI's booking seam does not.
+ *
+ * Only an id comes back, and only when the record holds one: whether such an
+ * appointment exists, is the organization's, and may be read by whoever asks,
+ * is for the caller to ask next (`findAppointmentRow`).
+ */
+export async function findRecordedReplacement(
+  db: AgendaDbOrTx,
+  organizationId: string,
+  appointmentId: string,
+): Promise<string | null> {
+  const res = await db.execute(
+    sql`SELECT e.after_json->>'replaced_by' AS replaced_by
+          FROM audit_events e
+         WHERE e.entity_type = 'appointment'
+           AND e.entity_id = ${appointmentId}
+           AND e.organization_id = ${organizationId}
+           AND e.action = 'appointment.rescheduled'
+         ORDER BY e.created_at DESC, e.id DESC
+         LIMIT 1`,
+  );
+  const value = (res.rows[0] as Raw | undefined)?.["replaced_by"];
+  return typeof value === "string" && UUID.test(value) ? value.toLowerCase() : null;
 }
 
 // ---------------------------------------------------------------------------

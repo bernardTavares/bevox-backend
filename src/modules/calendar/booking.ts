@@ -6,11 +6,37 @@
  * Capacity. A service takes `max_concurrent` appointments of one professional
  * at the same time. That is not something a constraint can say, so it is kept
  * by serializing: `pg_advisory_xact_lock(hashtext(professional_id || date))`,
- * then a count of the overlapping appointments under that lock, then the
- * insert. The lock is by professional and day, not by slot: the count matches
- * any appointment that overlaps in time, so two different starts that overlap
- * must not run side by side. The count is by professional, whatever the
- * calendar, as the free slots are computed (`availability.ts`).
+ * then the slot judged under that lock, then the insert. The lock is by
+ * professional and day, not by slot: the judgement counts any appointment
+ * that overlaps in time, so two different starts that overlap must not run
+ * side by side. The count is by professional, whatever the calendar, as the
+ * free slots are computed (`availability.ts`).
+ *
+ * The slot is judged twice. Before the transaction, with no lock, to choose
+ * the professional and to refuse early. And again inside it, under the
+ * locks, by the same calculation (`judgeSlot`): what the first reading saw
+ * may be minutes old, and a day off, a change of the working hours or of the
+ * services attended, or a professional turned off, committed in between, is
+ * seen by the second. Only the second one decides.
+ *
+ * Anyone available. A booking that names no professional is planned for the
+ * first one free in the slot, and remembers the others free in it. When the
+ * judgement under the locks finds the one chosen taken, or no longer
+ * offering the slot, the next one is tried, each in a transaction of its
+ * own, and the slot is refused only when nobody is left. So of several
+ * requests for anyone sent at the same instant, as many are booked as there
+ * are people free. A booking that names its professional is never given
+ * another.
+ *
+ * Why a slot is refused. The answer `slot_conflict` carries a `reason`:
+ * `slot_conflict` when somebody took the slot (the professional asked for
+ * has no place left in it, or, asked for anyone, some professional that
+ * offers it has none), and `slot_not_offered` when nobody took it and it
+ * still cannot be booked: the professional is not active, does not receive
+ * appointments, does not attend the service, does not work then or is off
+ * that day, the service's slots do not start there, or the slot is sooner
+ * than the service's booking notice. The status stays `slot_conflict` in
+ * both, so whoever reads only the status decides as before.
  *
  * The same booking twice. A caller's `idempotencyKey` answers the first
  * appointment again: from Redis for a day, and from the appointment that
@@ -27,12 +53,32 @@
  * appointment, in the transaction that writes, so two changes at the same
  * time are judged one after the other and never by what was read before.
  *
- * Locks, and their order. A change of status takes the appointment's row
- * lock and nothing else. A booking takes the lock of the professional's day
- * and nothing else. A reschedule takes both, always the appointment first and
- * then the day of the new slot, and never the day of the old slot. No path
- * asks for an appointment's row while it holds a day, so two reschedules that
- * cross (each into the other's day) cannot wait for each other.
+ * Locks, and their order. Always this one, each path taking the part of it
+ * that it needs:
+ *
+ *  1. the appointment's row (`FOR NO KEY UPDATE`): a change of status, and a
+ *     reschedule, of the appointment it moves;
+ *  2. the professional's row, shared (`FOR SHARE`): a booking and a
+ *     reschedule, of the professional of the new slot;
+ *  3. the professional's day (the advisory lock): a booking and a reschedule,
+ *     of the day of the new slot, never of the old one.
+ *
+ * The professional's row is what its writers take first and exclusively
+ * (`lockProfessional`, `FOR UPDATE`): a change of the professional, of its
+ * working hours, of the services it attends, a day off or a blocked period.
+ * So a writer and a booking of the same professional run one after the
+ * other: the booking that came first is committed when the writer reads (a
+ * day off counts it), and the writer that came first is committed when the
+ * booking judges its slot. Bookings share the row among themselves and are
+ * put in a line by the day.
+ *
+ * Why it cannot deadlock. A writer of a professional holds that row and waits
+ * for nothing a booking holds: it takes no day and no appointment. A booking
+ * asks for the row before the day, so the booking that holds a day already
+ * has the row and waits for nothing. No path asks for an appointment's row
+ * while it holds a professional's row or a day, so two reschedules that
+ * cross (each into the other's day) cannot wait for each other. A booking
+ * holds one professional's row and one day at a time.
  *
  * The audit trail. A caller that names the author of a write (`author`) gets
  * the event of that write in the write's own transaction, with ids and codes
@@ -51,7 +97,7 @@ import { GOOGLE_PUSH_JOB_NAME } from "./google/constants.js";
 import { WAITLIST_MATCH_JOB_NAME } from "./waitlist/constants.js";
 import { enqueueMatchIntentTx } from "./waitlist/repository.js";
 
-import { getAvailableSlots, formatTime, parseMinutes } from "./availability.js";
+import { formatTime, judgeSlot, parseMinutes, readSlotOffers } from "./availability.js";
 import { getServicePolicy } from "./repository.js";
 import { isCalendarDate, isClockTime } from "./schemas.js";
 import { errorForLog, errorSummary } from "@/shared/error-log.js";
@@ -147,9 +193,17 @@ const ACTION_TO: Record<TransitionTarget, Exclude<AppointmentAction, "reschedule
 // Answers
 // ---------------------------------------------------------------------------
 
+/**
+ * Why a slot was refused: `slot_conflict`, somebody took it; `slot_not_offered`,
+ * nobody offers it (the professional, the hours, the services or a day off).
+ */
+export type SlotRefusal = "slot_conflict" | "slot_not_offered";
+
 export interface BookResult {
   status: "booked" | "slot_conflict";
   appointment_id?: string;
+  /** Why, when the status is `slot_conflict`. */
+  reason?: SlotRefusal;
 }
 
 /**
@@ -158,7 +212,8 @@ export interface BookResult {
  *  - `invalid_state`: the appointment is not `scheduled` nor `confirmed`
  *    (`current_status`), also when another reschedule got there first;
  *  - `reschedule_notice`: the service's notice to reschedule has passed;
- *  - `slot_conflict`: the new slot is not free;
+ *  - `slot_conflict`: the new slot cannot be booked, and `reason` says why,
+ *    as in a booking;
  *  - `time_required`: the day or the time is missing, or is none.
  *
  * These are answers, not errors thrown, on purpose: the AI's booking seam
@@ -174,6 +229,8 @@ export interface RescheduleResult {
   replaces?: string;
   /** The status that refused, when `invalid_state`. */
   current_status?: AppointmentStatus;
+  /** Why, when the status is `slot_conflict`. */
+  reason?: SlotRefusal;
 }
 
 export interface TransitionResult {
@@ -195,8 +252,9 @@ export interface BookingWriteOptions {
 
 /**
  * The refusal a route answers for a reschedule that booked nothing, or null
- * when it booked. The slot conflict keeps the message the calendar routes
- * always gave it; `details.reason` says which of the two conflicts it is.
+ * when it booked. The refusal of a slot keeps the message the calendar routes
+ * always gave it; `details.reason` says why: `slot_conflict`,
+ * `slot_not_offered` or, for the notice, `reschedule_notice`.
  */
 export function rescheduleRefusal(
   appointmentId: string,
@@ -223,7 +281,7 @@ export function rescheduleRefusal(
     case "slot_conflict":
       return errors.conflict("slot_conflict", {
         appointment_id: appointmentId,
-        reason: "slot_conflict",
+        reason: result.reason ?? "slot_conflict",
       });
   }
 }
@@ -316,10 +374,14 @@ interface BookingPlan {
   input: CreateAppointmentInput;
   /** The professional asked for, or the first one free in the slot. */
   professionalId: string;
+  /**
+   * When no professional was asked for: the others free in the slot, in the
+   * order they are tried if the first one cannot be booked. Empty otherwise.
+   */
+  others: string[];
   startTime: string;
   endTime: string;
   timezone: string;
-  maxConcurrent: number;
   requiresPrepayment: boolean;
   priceAmount: string | null;
   /** The appointment this one replaces, in a reschedule. */
@@ -331,7 +393,8 @@ interface BookingPlan {
  * service and the calendar are the organization's and active, the customer is
  * the organization's, the package can be used, the slot is not sooner than
  * the service's notice, and the slot is free for the professional by the
- * computation of the free slots. Null when the slot cannot be booked.
+ * computation of the free slots. When the slot cannot be booked, the answer
+ * is why (`refused`).
  *
  * `checkCustomer` is false only for a reschedule, whose customer was read
  * from the old appointment with its organization, not sent by a caller.
@@ -339,16 +402,15 @@ interface BookingPlan {
 async function planBooking(
   input: CreateAppointmentInput,
   checkCustomer: boolean,
-): Promise<BookingPlan | null> {
+): Promise<BookingPlan | { refused: SlotRefusal }> {
   const db = getDb();
 
   const svcR = await db.execute(
-    sql`SELECT duration_minutes, max_concurrent, requires_prepayment, price_amount FROM services WHERE id = ${input.serviceId} AND organization_id = ${input.organizationId} AND is_active = true LIMIT 1`,
+    sql`SELECT duration_minutes, requires_prepayment, price_amount FROM services WHERE id = ${input.serviceId} AND organization_id = ${input.organizationId} AND is_active = true LIMIT 1`,
   );
   const svc = svcR.rows[0] as
     | {
         duration_minutes: number;
-        max_concurrent: number;
         requires_prepayment: boolean | null;
         price_amount: string | null;
       }
@@ -408,7 +470,7 @@ async function planBooking(
   const endTime = formatTime(parseMinutes(input.startTime) + svc.duration_minutes);
 
   // A slot sooner than the service's booking notice is a slot that cannot be
-  // booked: the same answer as a taken one.
+  // booked, and nobody took it: it is not offered.
   const policy = await getServicePolicy(input.organizationId, input.serviceId);
   const bookingNotice = Number(policy?.booking_notice_minutes ?? 0);
   if (bookingNotice > 0) {
@@ -416,62 +478,91 @@ async function planBooking(
     const tooSoonR = await db.execute(
       sql`SELECT (${startTs} < now() + (${bookingNotice} || ' minutes')::interval) AS too_soon`,
     );
-    if ((tooSoonR.rows[0] as { too_soon: boolean }).too_soon) return null;
+    if ((tooSoonR.rows[0] as { too_soon: boolean }).too_soon) {
+      return { refused: "slot_not_offered" };
+    }
   }
 
-  const avail = await getAvailableSlots({
-    organizationId: input.organizationId,
-    calendarId: input.calendarId,
-    serviceId: input.serviceId,
-    date: input.date,
-  });
-  const slot = avail.slots.find((s) => s.start_time === startTime);
-  if (!slot) return null;
-  let professionalId = input.professionalId ?? null;
-  if (professionalId) {
-    // The free members are the organization's professionals: one of another
+  // The slot as each professional that attends the service offers it, taken
+  // or not, by the calculation of the free slots.
+  const offers = (
+    await readSlotOffers(db, {
+      organizationId: input.organizationId,
+      serviceId: input.serviceId,
+      date: input.date,
+      timezone: cal.timezone,
+      startTime,
+    })
+  ).filter((offer) => offer.end_time === endTime);
+  let professionalId: string;
+  let others: string[] = [];
+  if (input.professionalId) {
+    // Those who offer it are the organization's professionals: one of another
     // organization, like one that does not exist, is not among them.
-    const pid = professionalId;
-    const m = slot.available_members.find((x) => x.professional_id === pid);
-    if (!m || m.remaining_capacity <= 0) return null;
+    const offer = offers.find((candidate) => candidate.professional_id === input.professionalId);
+    if (!offer) return { refused: "slot_not_offered" };
+    if (offer.remaining <= 0) return { refused: "slot_conflict" };
+    professionalId = input.professionalId;
   } else {
-    const first = slot.available_members[0];
-    if (!first) return null;
+    if (offers.length === 0) return { refused: "slot_not_offered" };
+    // Somebody offers it: with no place left in any, it was taken.
+    const [first, ...rest] = offers.filter((offer) => offer.remaining > 0);
+    if (!first) return { refused: "slot_conflict" };
     professionalId = first.professional_id;
+    others = rest.map((offer) => offer.professional_id);
   }
 
   return {
     id: uuidv7(),
     input,
     professionalId,
+    others,
     startTime,
     endTime,
     timezone: cal.timezone,
-    maxConcurrent: svc.max_concurrent,
     requiresPrepayment: svc.requires_prepayment === true,
     priceAmount: svc.price_amount,
   };
 }
 
+/** What became of a planned appointment under its locks; only `booked` wrote anything. */
+type Planted = "booked" | "taken" | "not_offered";
+
 /**
- * Inserts the planned appointment under the lock of the professional's day,
- * with its intent for the Google queue. False when the slot filled up since
- * the plan was made; nothing is written then.
+ * Inserts the planned appointment, with its intent for the Google queue,
+ * under the professional's row (shared) and then the professional's day, and
+ * only if the slot is still free when judged there, by the calculation of
+ * free slots, on this transaction. Otherwise nothing is written: `taken` when
+ * the slot filled up since the plan was made, `not_offered` when the
+ * professional no longer offers it.
  */
-async function insertPlanned(tx: Tx, plan: BookingPlan): Promise<boolean> {
+async function insertPlanned(tx: Tx, plan: BookingPlan): Promise<Planted> {
   const { input } = plan;
   const startTs = sql`((${input.date} || ' ' || ${plan.startTime})::timestamp AT TIME ZONE ${plan.timezone})`;
   const endTs = sql`((${input.date} || ' ' || ${plan.endTime})::timestamp AT TIME ZONE ${plan.timezone})`;
 
+  // First the professional's row, shared: a writer of the professional that
+  // holds it is waited for here, and one that comes later waits for this
+  // booking. Then the day, which puts the professional's bookings in a line.
+  const held = await tx.execute(
+    sql`SELECT id FROM professionals WHERE id = ${plan.professionalId} AND organization_id = ${input.organizationId} FOR SHARE`,
+  );
+  if (held.rows.length === 0) return "not_offered";
   await tx.execute(
     sql`SELECT pg_advisory_xact_lock(hashtext(${plan.professionalId + "|" + input.date}))`,
   );
-  const reR = await tx.execute(sql`
-    SELECT COUNT(*)::int AS count FROM appointments
-    WHERE professional_id = ${plan.professionalId} AND status NOT IN ('cancelled')
-      AND start_at < ${endTs} AND end_at > ${startTs}`);
-  const booked = Number((reR.rows[0] as { count: number }).count ?? 0);
-  if (booked >= plan.maxConcurrent) return false;
+
+  // The slot as it is now, whatever the plan read.
+  const verdict = await judgeSlot(tx, {
+    organizationId: input.organizationId,
+    serviceId: input.serviceId,
+    date: input.date,
+    timezone: plan.timezone,
+    professionalId: plan.professionalId,
+    startTime: plan.startTime,
+    endTime: plan.endTime,
+  });
+  if (verdict !== "free") return verdict;
 
   await tx.execute(sql`
     INSERT INTO appointments
@@ -487,7 +578,7 @@ async function insertPlanned(tx: Tx, plan: BookingPlan): Promise<boolean> {
   await tx.execute(sql`
     INSERT INTO google_sync_outbox (id, organization_id, appointment_id, op, status)
     VALUES (${uuidv7()}, ${input.organizationId}, ${plan.id}, 'create', 'pending')`);
-  return true;
+  return "booked";
 }
 
 /** The event of a booked appointment: ids and the source, nothing of the customer but its id. */
@@ -595,10 +686,13 @@ async function afterBooked(plan: BookingPlan): Promise<void> {
  * The answer of a booking whose slot cannot be booked. With a key that an
  * appointment of the organization already holds, this is that booking sent
  * again, and the slot it found taken is the one its first sending took: the
- * first appointment is answered, as any later repeat is. Otherwise the slot
- * conflict.
+ * first appointment is answered, as any later repeat is. Otherwise the
+ * refusal of the slot, with why.
  */
-async function repeatOrConflict(input: CreateAppointmentInput): Promise<BookResult> {
+async function repeatOrConflict(
+  input: CreateAppointmentInput,
+  reason: SlotRefusal,
+): Promise<BookResult> {
   if (input.idempotencyKey) {
     const existing = await findByIdempotencyKey(input.organizationId, input.idempotencyKey);
     if (existing) {
@@ -606,29 +700,22 @@ async function repeatOrConflict(input: CreateAppointmentInput): Promise<BookResu
       return { status: "booked", appointment_id: existing };
     }
   }
-  return { status: "slot_conflict" };
+  return { status: "slot_conflict", reason };
 }
 
 /**
- * Books an appointment as `scheduled`. Answers `slot_conflict` when the slot
- * cannot be booked (taken, not a slot of the service on that day, sooner
- * than the booking notice, or the professional asked for is not free in it).
- * Throws 404 for a service, a calendar, a customer or a package that is not
- * the organization's.
+ * Writes one planned appointment, and its event when the author is named, in
+ * a transaction of its own: every lock it took is given back when it ends,
+ * whatever it answers. `repeatOf` is the appointment that already holds the
+ * booking's key, when the insert met it: the same booking sent again.
  */
-export async function createAppointment(input: CreateAppointmentInput): Promise<BookResult> {
-  const cached = await idemHit(input.organizationId, input.idempotencyKey);
-  if (cached) return { status: "booked", appointment_id: cached };
-
-  const plan = await planBooking(input, true);
-  if (!plan) return repeatOrConflict(input);
-
-  let booked: boolean;
+async function writePlanned(plan: BookingPlan): Promise<Planted | { repeatOf: string }> {
+  const { input } = plan;
   try {
-    booked = await getDb().transaction(async (tx) => {
-      if (!(await insertPlanned(tx, plan))) return false;
-      if (input.author) await writeCreatedEvent(tx, plan, input.author);
-      return true;
+    return await getDb().transaction(async (tx) => {
+      const planted = await insertPlanned(tx, plan);
+      if (planted === "booked" && input.author) await writeCreatedEvent(tx, plan, input.author);
+      return planted;
     });
   } catch (err) {
     // The database's net under Redis: a second insert with the same key hits
@@ -636,17 +723,55 @@ export async function createAppointment(input: CreateAppointmentInput): Promise<
     // it made the first time is answered, and nothing is written.
     if (input.idempotencyKey && isIdempotencyUniqueViolation(err)) {
       const existing = await findByIdempotencyKey(input.organizationId, input.idempotencyKey);
-      if (existing) {
-        await idemStore(input.organizationId, input.idempotencyKey, existing);
-        return { status: "booked", appointment_id: existing };
-      }
+      if (existing) return { repeatOf: existing };
     }
     throw err;
   }
-  if (!booked) return repeatOrConflict(input);
+}
 
-  await afterBooked(plan);
-  return { status: "booked", appointment_id: plan.id };
+/**
+ * Books an appointment as `scheduled`. Answers `slot_conflict` when the slot
+ * cannot be booked, with why in `reason`: somebody took it (`slot_conflict`),
+ * or nobody offers it (`slot_not_offered`: not a slot of the service on that
+ * day, sooner than the booking notice, or a professional that does not offer
+ * it). With no professional asked for, each one free in the slot is tried in
+ * turn before that answer. Throws 404 for a service, a calendar, a customer
+ * or a package that is not the organization's.
+ */
+export async function createAppointment(input: CreateAppointmentInput): Promise<BookResult> {
+  const cached = await idemHit(input.organizationId, input.idempotencyKey);
+  if (cached) return { status: "booked", appointment_id: cached };
+
+  const plan = await planBooking(input, true);
+  if ("refused" in plan) return repeatOrConflict(input, plan.refused);
+
+  // The professional asked for, or the ones free in the slot, one at a time:
+  // each in its own transaction, so that no two professionals are ever held
+  // together and two requests that try them cannot wait for each other.
+  const candidates = [plan.professionalId, ...plan.others];
+  let taken = false;
+  for (const [tried, professionalId] of candidates.entries()) {
+    if (tried > 0 && input.idempotencyKey) {
+      // The one before was not free. If that was this same booking, sent at
+      // the same instant, taking it, no second professional is booked.
+      const existing = await findByIdempotencyKey(input.organizationId, input.idempotencyKey);
+      if (existing) break;
+    }
+    const attempt: BookingPlan = { ...plan, professionalId };
+    const outcome = await writePlanned(attempt);
+    if (typeof outcome === "object") {
+      await idemStore(input.organizationId, input.idempotencyKey, outcome.repeatOf);
+      return { status: "booked", appointment_id: outcome.repeatOf };
+    }
+    if (outcome === "booked") {
+      await afterBooked(attempt);
+      return { status: "booked", appointment_id: attempt.id };
+    }
+    if (outcome === "taken") taken = true;
+  }
+  // Everyone tried was free a moment ago. Taken, when somebody took the
+  // place of one of them meanwhile; otherwise they stopped offering the slot.
+  return repeatOrConflict(input, taken ? "slot_conflict" : "slot_not_offered");
 }
 
 // ---------------------------------------------------------------------------
@@ -716,8 +841,9 @@ async function readRescheduleSource(
  *  2. in the transaction, the old appointment's row is locked and its status
  *     is judged there: what step 1 read decides nothing. If what step 1
  *     copied changed meanwhile, the work starts again;
- *  3. still under that lock, the lock of the new slot's day is taken, the
- *     new appointment inserted and the old one cancelled.
+ *  3. still under that lock, the professional's row and then the lock of the
+ *     new slot's day are taken, the slot is judged again, the new appointment
+ *     inserted and the old one cancelled.
  *
  * The answer says what happened (`RescheduleResult`); only an appointment
  * that is not the organization's throws (404). The fourth argument is not
@@ -742,9 +868,10 @@ export async function rescheduleAppointment(
     // The plan is made only for an appointment that looks reschedulable; the
     // status that counts is the one under the lock, below.
     let plan: BookingPlan | null = null;
+    let refused: SlotRefusal = "slot_conflict";
     let planned = false;
     if (decideAppointmentAction(read.status, "reschedule") === "apply") {
-      plan = await planBooking(
+      const made = await planBooking(
         {
           organizationId: orgId,
           calendarId: read.calendar_id,
@@ -763,7 +890,8 @@ export async function rescheduleAppointment(
         },
         false,
       );
-      if (plan) plan.replaces = id;
+      if ("refused" in made) refused = made.refused;
+      else plan = { ...made, replaces: id };
       planned = true;
     }
 
@@ -783,10 +911,17 @@ export async function rescheduleAppointment(
       if (late.rows.length > 0) return { status: "reschedule_notice" };
 
       if (!planned || COPIED.some((field) => locked[field] !== read[field])) return "again";
-      if (!plan) return { status: "slot_conflict" };
+      if (!plan) return { status: "slot_conflict", reason: refused };
 
-      // Second lock, inside `insertPlanned`: the day of the new slot.
-      if (!(await insertPlanned(tx, plan))) return { status: "slot_conflict" };
+      // The other locks, inside `insertPlanned`: the professional's row, then
+      // the day of the new slot, where the slot is judged again.
+      const planted = await insertPlanned(tx, plan);
+      if (planted !== "booked") {
+        return {
+          status: "slot_conflict",
+          reason: planted === "taken" ? "slot_conflict" : "slot_not_offered",
+        };
+      }
 
       const cancelled = await tx.execute(sql`
         UPDATE appointments
@@ -836,7 +971,7 @@ export async function rescheduleAppointment(
     return outcome;
   }
   // The appointment kept changing under the reschedule. Nothing was written.
-  return { status: "slot_conflict" };
+  return { status: "slot_conflict", reason: "slot_conflict" };
 }
 
 // ---------------------------------------------------------------------------

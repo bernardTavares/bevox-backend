@@ -8,7 +8,7 @@
  * a reschedule, the capacity of a slot and the audit event of each write are
  * the booking's (`src/modules/calendar/booking.ts`), the same for every
  * caller; the free slots are the one calculation of them
- * (`getServiceDaySlots`, `src/modules/calendar/availability.ts`). This file
+ * (`getServicePeriodSlots`, `src/modules/calendar/availability.ts`). This file
  * names the author of each write, so the booking records the event in the
  * write's own transaction, with ids and codes only.
  *
@@ -39,11 +39,12 @@
  * reads read it. Nothing here logs.
  */
 import { getDb } from "@/db/client.js";
-import { getServiceDaySlots, type Slot } from "@/modules/calendar/availability.js";
+import { getServicePeriodSlots, type Slot } from "@/modules/calendar/availability.js";
 import {
   createAppointment,
   rescheduleAppointment as moveAppointment,
   rescheduleRefusal,
+  type SlotRefusal,
   transitionAppointment,
 } from "@/modules/calendar/booking.js";
 import { errors } from "@/shared/errors.js";
@@ -77,9 +78,13 @@ import type {
 /** Who writes reads the whole agenda: `requireAgendaMinimum` let nobody else in. */
 const WHOLE: AgendaReader = { kind: "organization", professionalId: null };
 
-/** The refusal of a slot that cannot be booked: read the free slots again. */
-function slotConflict() {
-  return errors.conflict("slot_conflict", { reason: "slot_conflict" });
+/**
+ * The refusal of a slot that cannot be booked, with why for the screen:
+ * `slot_conflict` when somebody took it, `slot_not_offered` when nobody
+ * offers it. Either way: read the free slots again.
+ */
+function slotRefusal(reason: SlotRefusal = "slot_conflict") {
+  return errors.conflict("slot_conflict", { reason });
 }
 
 /**
@@ -169,16 +174,13 @@ export async function readAvailability(
   const now = new Date();
   const frame = await readBusinessFrame(db, organizationId, now);
 
-  const days: Array<{ date: string; slots: Slot[] }> = [];
-  for (const date of agendaDaysOf(query.from, query.to)) {
-    const day = await getServiceDaySlots({
-      organizationId,
-      serviceId: query.service_id,
-      date,
-      timezone: frame.timezone,
-    });
-    days.push({ date, slots: day.slots });
-  }
+  // The whole period in one laying: the statements do not grow with its days.
+  const { days } = await getServicePeriodSlots({
+    organizationId,
+    serviceId: query.service_id,
+    dates: agendaDaysOf(query.from, query.to),
+    timezone: frame.timezone,
+  });
 
   const notStarted = await listSlotsNotStarted(
     db,
@@ -209,8 +211,9 @@ export async function readAvailability(
  *
  * Throws 404 for a service that is not an active one of the organization and
  * for a customer's card that is not the organization's or is deleted, and 409
- * `CONFLICT` with `details.reason` `slot_conflict` when the slot cannot be
- * booked.
+ * `CONFLICT` when the slot cannot be booked, with `details.reason`
+ * `slot_conflict` (somebody took it) or `slot_not_offered` (nobody offers
+ * it).
  */
 export async function bookAppointment(
   organizationId: string,
@@ -247,7 +250,7 @@ export async function bookAppointment(
     idempotencyKey,
     author: caller.author,
   });
-  if (result.status !== "booked" || !result.appointment_id) throw slotConflict();
+  if (result.status !== "booked" || !result.appointment_id) throw slotRefusal(result.reason);
 
   // Read after the booking: the calendar may be minutes old.
   const frame = await readBusinessFrame(db, organizationId, new Date());
@@ -309,8 +312,9 @@ export interface RescheduledAppointment {
  * new appointment. Throws 404 for an appointment the agenda does not show,
  * 409 `APPOINTMENT_INVALID_STATE` with the current status when it is not
  * `scheduled` nor `confirmed` (also when another reschedule got there first),
- * and 409 `CONFLICT` with `details.reason` `slot_conflict` or
- * `reschedule_notice`. Nothing is written in any of them.
+ * and 409 `CONFLICT` with `details.reason` `slot_conflict`,
+ * `slot_not_offered` or `reschedule_notice`. Nothing is written in any of
+ * them.
  */
 export async function rescheduleAppointment(
   organizationId: string,

@@ -7,7 +7,7 @@
  * |-----------------------------------|---------------------|--------------------------------------------|
  * | GET  /appointments                | professional_viewer | 200 the appointments of a period, by start |
  * | GET  /summary                     | professional_viewer | 200 how many each day of a period has      |
- * | GET  /appointments/:id            | professional_viewer | 200 the appointment                        |
+ * | GET  /appointments/:id            | professional_viewer | 200 the appointment, with `replaced_by`    |
  * | GET  /options                     | operator            | 200 what the form of a new one offers      |
  * | GET  /availability                | operator            | 200 the free slots of a service, by day    |
  * | POST /appointments                | operator            | 201 the appointment booked                 |
@@ -42,11 +42,12 @@ import {
   agendaSummaryQuerySchema,
   toAgendaAppointment,
   toAgendaAppointmentList,
+  toAgendaAppointmentRead,
   toAgendaAvailability,
   toAgendaOptions,
   toAgendaSummary,
 } from "./schemas.js";
-import { getAppointment, listAppointments, summarizeAppointments } from "./service.js";
+import { listAppointments, readAppointment, summarizeAppointments } from "./service.js";
 import {
   bookAppointment,
   cancelAppointment,
@@ -116,7 +117,8 @@ export const AGENDA_ROUTES: readonly AgendaRoute[] = Object.freeze([
     write: false,
     async handle({ organizationId, params, caller }) {
       const { id } = agendaAppointmentParamsSchema.parse(params);
-      return ok(toAgendaAppointment(await getAppointment(organizationId, id, caller)));
+      const read = await readAppointment(organizationId, id, caller);
+      return ok(toAgendaAppointmentRead(read.appointment, read.replacedBy));
     },
   },
   {

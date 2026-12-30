@@ -3584,6 +3584,9 @@ export interface paths {
          *     and not deleted (404 otherwise, the same for another partner's, one
          *     with no partner and one that does not exist), and the request counts
          *     against the per-key limit (429).
+         *     A Bevox login and a partner's person need the organization role `professional_viewer` or above (403 `FORBIDDEN` with
+         *     `details.required_role` below it). No module is asked.
+         *     Every active member has it.
          */
         get: {
             parameters: {
@@ -3639,6 +3642,8 @@ export interface paths {
          *     and not deleted (404 otherwise, the same for another partner's, one
          *     with no partner and one that does not exist), and the request counts
          *     against the per-key limit (429).
+         *     A Bevox login needs the organization role `admin` or above (403 `FORBIDDEN` with
+         *     `details.required_role` below it). No module is asked.
          */
         patch: {
             parameters: {
@@ -3705,6 +3710,8 @@ export interface paths {
          *     and not deleted (404 otherwise, the same for another partner's, one
          *     with no partner and one that does not exist), and the request counts
          *     against the per-key limit (429).
+         *     A Bevox login needs the organization role `admin` or above (403 `FORBIDDEN` with
+         *     `details.required_role` below it). No module is asked.
          */
         get: {
             parameters: {
@@ -3760,6 +3767,8 @@ export interface paths {
          *     and not deleted (404 otherwise, the same for another partner's, one
          *     with no partner and one that does not exist), and the request counts
          *     against the per-key limit (429).
+         *     A Bevox login needs the organization role `admin` or above (403 `FORBIDDEN` with
+         *     `details.required_role` below it). No module is asked.
          */
         patch: {
             parameters: {
@@ -3826,7 +3835,7 @@ export interface paths {
          *     Who may call: a Bevox login only, with the organization role `admin` or above (403
          *     `FORBIDDEN` with `details.required_role` below it) and the `team` module in its effective
          *     access (403 `FORBIDDEN` with `details.module` without it), as for that list. The role is
-         *     checked first.
+         *     checked first. A partner key and an embed access token are not taken here: 401.
          */
         get: {
             parameters: {
@@ -3873,6 +3882,56 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/organizations/{organization_id}/channel-connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The channels the organization is reached by
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The organization's channel connections */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            items: {
+                                [key: string]: unknown;
+                            }[];
+                        };
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/organizations/{organization_id}/onboarding": {
         parameters: {
             query?: never;
@@ -3888,6 +3947,8 @@ export interface paths {
          *     and not deleted (404 otherwise, the same for another partner's, one
          *     with no partner and one that does not exist), and the request counts
          *     against the per-key limit (429).
+         *     A Bevox login needs the organization role `admin` or above (403 `FORBIDDEN` with
+         *     `details.required_role` below it). No module is asked.
          */
         get: {
             parameters: {
@@ -3955,6 +4016,8 @@ export interface paths {
          *     and not deleted (404 otherwise, the same for another partner's, one
          *     with no partner and one that does not exist), and the request counts
          *     against the per-key limit (429).
+         *     A Bevox login needs the organization role `admin` or above (403 `FORBIDDEN` with
+         *     `details.required_role` below it). No module is asked.
          */
         post: {
             parameters: {
@@ -6372,6 +6435,61 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/realtime": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The live events of the organization (server-sent events)
+         * @description A stream of `text/event-stream`: each event is one `data:` line holding
+         *     `{ type, data, ts }`, and a comment line keeps the connection open.
+         *     There is no organization in the path: a Bevox login's organization is its
+         *     token's `organization_id` claim (403 without it), a partner's person's is its
+         *     token's. A partner key is not taken here: 401.
+         *     Who may call: a Bevox login and a partner's person with an active membership
+         *     and the organization role `professional_viewer` or above, which every active
+         *     member has. No module is asked.
+         *     What each receives: `execution.updated`, `execution.traces` and
+         *     `waitlist.offered` carry ids, statuses, counts and times, and go whole to
+         *     every member. `execution.stream` carries in `data.chunk` the text the AI is
+         *     writing to a customer: it goes whole to the role `operator` and above, and
+         *     without the text (only `data.execution_id` and `data.index`) to the role
+         *     `professional_viewer`, which also gets an event of any other type with its
+         *     `type` and `ts` and an empty `data`.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The stream, open until the caller leaves */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "text/event-stream": string;
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/organizations/{organization_id}/executions": {
         parameters: {
             query?: never;
@@ -6381,7 +6499,10 @@ export interface paths {
         };
         /**
          * Listar execuções aguardando aprovação humana
-         * @description Fila de execuções `waiting_approval` (default) ou outro status
+         * @description Who may call: a Bevox login with the organization role `operator` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         *     Fila de execuções `waiting_approval` (default) ou outro status
          *     explícito, opcionalmente filtradas por `suggestion_type`
          *     (`reply|slot|charge|refund`). LIMIT 200 hardcoded no repository;
          *     paginação real é follow-on. Scoped pelo `organizationId` do
@@ -6440,7 +6561,10 @@ export interface paths {
         put?: never;
         /**
          * Aprovar execução (transição waiting_approval → done)
-         * @description Aprova a execução pendente. Roda os seams (proposals +
+         * @description Who may call: a Bevox login with the organization role `operator` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         *     Aprova a execução pendente. Roda os seams (proposals +
          *     delivery) e transiciona para `done`. 409 se a execução não
          *     estiver em `waiting_approval` (reaprovar = conflict; idempotência
          *     de transição é guarded). 409 também em `slot_conflict` quando o
@@ -6499,7 +6623,10 @@ export interface paths {
         put?: never;
         /**
          * Editar response_text antes de aprovar
-         * @description Substitui o `response_text` proposto pela IA e aprova a execução
+         * @description Who may call: a Bevox login with the organization role `operator` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         *     Substitui o `response_text` proposto pela IA e aprova a execução
          *     no mesmo passo (transição waiting_approval → done). Mesmas
          *     semânticas de conflito do approve.
          */
@@ -6556,7 +6683,10 @@ export interface paths {
         put?: never;
         /**
          * Rejeitar execução (transição waiting_approval → rejected)
-         * @description Rejeita a execução pendente com motivo canônico
+         * @description Who may call: a Bevox login with the organization role `operator` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         *     Rejeita a execução pendente com motivo canônico
          *     (`rejection_reason_code`) e opcionalmente texto livre
          *     (`rejection_reason_text`). 409 se não estiver em
          *     `waiting_approval`.
@@ -7043,10 +7173,14 @@ export interface paths {
                     };
                 };
                 /**
-                 * @description CONFLICT with `details.reason` `slot_conflict`: the slot is not free (somebody booked it
-                 *     first, it is not a slot of the service on that day, it is sooner than the service's booking
-                 *     notice allows, or the professional asked for is not free in it, is not bookable, or is no
-                 *     professional of the organization). Nothing is written: read the free slots again
+                 * @description CONFLICT with `details.reason` `slot_conflict`: somebody booked the slot first (the
+                 *     professional asked for has no place left in it or, with no professional asked for, none of
+                 *     those who offer it has); or with `details.reason` `slot_not_offered`: nobody took it and
+                 *     nobody offers it (it is not a slot of the service on that day, it is in the hour a clock
+                 *     change skips, it is sooner than the service's booking notice allows, or the professional
+                 *     asked for does not work then, is off that day, does not attend the service, is not
+                 *     bookable, or is no professional of the organization). The message is `slot_conflict` in
+                 *     both. Nothing is written: read the free slots again
                  */
                 409: {
                     headers: {
@@ -7181,7 +7315,8 @@ export interface paths {
          * Read an appointment
          * @description One appointment of the organization, cancelled or not, with its service, its professional
          *     and its customer. `date`, `start_time` and `end_time` are in the business's time zone.
-         *     Writes nothing.
+         *     `replaced_by` says where a reschedule took it: the id of the appointment that took its
+         *     place, or null. Writes nothing.
          *     A caller with the role `professional_viewer` reads only an appointment of the professional
          *     its membership is linked to, with `customer.phone` and `cancellation_reason` null. Another
          *     professional's appointment, and any appointment while its membership is linked to no
@@ -7785,7 +7920,8 @@ export interface paths {
                  * @description APPOINTMENT_INVALID_STATE: the appointment's status does not allow this (`details.status` is
                  *     the current one, with `details.appointment_id` and `details.action`): it is `cancelled`
                  *     (also when another reschedule got there first), `completed` or `no_show`. CONFLICT with
-                 *     `details.reason` `slot_conflict`: the new slot is not free, as in a booking; or with
+                 *     `details.reason` `slot_conflict`: somebody has the new slot, as in a booking; or with
+                 *     `details.reason` `slot_not_offered`: nobody offers it, as in a booking; or with
                  *     `details.reason` `reschedule_notice`: the service's notice to reschedule has passed (no
                  *     route sets such a notice today)
                  */
@@ -8367,7 +8503,11 @@ export interface paths {
                     };
                 };
                 404: components["responses"]["NotFound"];
-                /** @description CONFLICT, with the message `slot_conflict`: the slot is not free. Nothing is written */
+                /**
+                 * @description CONFLICT, with the message `slot_conflict`: the slot cannot be booked. `details.reason` is
+                 *     `slot_conflict` when somebody took it and `slot_not_offered` when nobody offers it (the
+                 *     professional, the working hours, the services or a day off). Nothing is written
+                 */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -8474,8 +8614,10 @@ export interface paths {
                 404: components["responses"]["NotFound"];
                 /**
                  * @description APPOINTMENT_INVALID_STATE: the appointment is `cancelled`, `completed` or `no_show`
-                 *     (`details.status`). CONFLICT, with the message `slot_conflict`: the new slot is not free; or
-                 *     the service's notice to reschedule has passed. Nothing is written
+                 *     (`details.status`). CONFLICT, with the message `slot_conflict`: the new slot cannot be
+                 *     booked, and `details.reason` is `slot_conflict` when somebody has it and `slot_not_offered`
+                 *     when nobody offers it; or the service's notice to reschedule has passed
+                 *     (`details.reason` `reschedule_notice`). Nothing is written
                  */
                 409: {
                     headers: {
@@ -8820,7 +8962,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Listar waitlist entries do calendar */
+        /**
+         * Listar waitlist entries do calendar
+         * @description Who may call: a Bevox login with the organization role `operator` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it) and the `agenda` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it). The role is checked
+         *     first. A partner key and an embed access token are not taken here: 401.
+         */
         get: {
             parameters: {
                 query?: {
@@ -8854,7 +9002,13 @@ export interface paths {
             };
         };
         put?: never;
-        /** Criar waitlist entry */
+        /**
+         * Criar waitlist entry
+         * @description Who may call: a Bevox login with the organization role `operator` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it) and the `agenda` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it). The role is checked
+         *     first. A partner key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -8924,7 +9078,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Obter waitlist entry */
+        /**
+         * Obter waitlist entry
+         * @description Who may call: a Bevox login with the organization role `operator` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it) and the `agenda` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it). The role is checked
+         *     first. A partner key and an embed access token are not taken here: 401.
+         */
         get: {
             parameters: {
                 query?: never;
@@ -8961,7 +9121,13 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Atualizar waitlist entry (prioridade/contato/cancelar) */
+        /**
+         * Atualizar waitlist entry (prioridade/contato/cancelar)
+         * @description Who may call: a Bevox login with the organization role `operator` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it) and the `agenda` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it). The role is checked
+         *     first. A partner key and an embed access token are not taken here: 401.
+         */
         patch: {
             parameters: {
                 query?: never;
@@ -9019,7 +9185,13 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Aceitar oferta de waitlist (cria appointment; slot_conflict ⇒ 409) */
+        /**
+         * Aceitar oferta de waitlist (cria appointment; slot_conflict ⇒ 409)
+         * @description Who may call: a Bevox login with the organization role `operator` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it) and the `agenda` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it). The role is checked
+         *     first. A partner key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -9068,7 +9240,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Iniciar conexão Google Calendar (retorna authorize_url) */
+        /**
+         * Iniciar conexão Google Calendar (retorna authorize_url)
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it) and the `agenda` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it). The role is checked
+         *     first. A partner key and an embed access token are not taken here: 401.
+         */
         get: {
             parameters: {
                 query?: {
@@ -9115,7 +9293,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Listar conexões Google Calendar do calendar */
+        /**
+         * Listar conexões Google Calendar do calendar
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it) and the `agenda` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it). The role is checked
+         *     first. A partner key and an embed access token are not taken here: 401.
+         */
         get: {
             parameters: {
                 query?: never;
@@ -9163,7 +9347,13 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Desconectar (revogar) conexão Google Calendar */
+        /**
+         * Desconectar (revogar) conexão Google Calendar
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it) and the `agenda` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it). The role is checked
+         *     first. A partner key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -9208,7 +9398,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Criar/retomar onboarding Stripe Connect da organização */
+        /**
+         * Criar/retomar onboarding Stripe Connect da organização
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -9268,7 +9463,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Obter payment account org-level (reconcile-on-read se stale) */
+        /**
+         * Obter payment account org-level (reconcile-on-read se stale)
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
         get: {
             parameters: {
                 query?: never;
@@ -9316,6 +9516,93 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/organizations/{organization_id}/payment-account/policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The payment rules of the organization
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The rules in force */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PaymentAccountPolicyAnswer"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Change the payment rules of the organization
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         *     Takes no `Idempotency-Key`: the same change sent again leaves the same rules.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        no_show_consumes_session?: boolean;
+                        platform_fee_percent?: number;
+                    };
+                };
+            };
+            responses: {
+                /** @description The rules after the change */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PaymentAccountPolicyAnswer"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        trace?: never;
+    };
     "/api/v1/organizations/{organization_id}/charges": {
         parameters: {
             query?: never;
@@ -9325,7 +9612,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Criar charge Pix (destination charge + application_fee) */
+        /**
+         * Criar charge Pix (destination charge + application_fee)
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -9426,7 +9718,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Obter charge por id (status expired derivado on-read) */
+        /**
+         * Obter charge por id (status expired derivado on-read)
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
         get: {
             parameters: {
                 query?: never;
@@ -9503,7 +9800,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Iniciar estorno (full ou partial) de uma charge paga */
+        /**
+         * Iniciar estorno (full ou partial) de uma charge paga
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -9583,7 +9885,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Listar ServicePackages da org (default active-only) */
+        /**
+         * Listar ServicePackages da org (default active-only)
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
         get: {
             parameters: {
                 query?: {
@@ -9630,7 +9937,12 @@ export interface paths {
             };
         };
         put?: never;
-        /** Criar ServicePackage no catálogo da org */
+        /**
+         * Criar ServicePackage no catálogo da org
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -9702,7 +10014,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Listar CustomerPackages por cliente (effective-on-read expiry) */
+        /**
+         * Listar CustomerPackages por cliente (effective-on-read expiry)
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
         get: {
             parameters: {
                 query: {
@@ -9775,7 +10092,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Configurar (idempotente) o modo de pagamento manual da organização */
+        /**
+         * Configurar (idempotente) o modo de pagamento manual da organização
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -9822,7 +10144,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Criar charge manual (pending; sem Stripe/Pix) */
+        /**
+         * Criar charge manual (pending; sem Stripe/Pix)
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -9897,7 +10224,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Marcar charge manual como paga (converge p/ efeitos paid do Stripe) */
+        /**
+         * Marcar charge manual como paga (converge p/ efeitos paid do Stripe)
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -9965,7 +10297,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Registrar estorno manual de uma charge manual paga (ledger-only) */
+        /**
+         * Registrar estorno manual de uma charge manual paga (ledger-only)
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -10034,7 +10371,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Expirar manualmente uma charge manual pending (único caminho de expiry) */
+        /**
+         * Expirar manualmente uma charge manual pending (único caminho de expiry)
+         * @description Who may call: a Bevox login with the organization role `admin` or above (403
+         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
+         *     A partner key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -20656,6 +20998,12 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        PaymentAccountPolicyAnswer: {
+            policy: {
+                no_show_consumes_session: boolean;
+                platform_fee_percent: number;
+            };
+        };
         Error: {
             error: {
                 /**
@@ -24943,6 +25291,19 @@ export interface components {
              *     took the place of. Null in every other answer.
              */
             replaces: string | null;
+            /**
+             * Format: uuid
+             * @description Only in the answer of the read of one appointment
+             *     (`GET …/agenda/appointments/{id}`); no list and no write's answer
+             *     has this key. The id of the appointment that took this one's place
+             *     in a reschedule, when the reschedule was recorded and the caller
+             *     may read that appointment; null otherwise. A reschedule made
+             *     through the routes is recorded, with its author; one made by the AI
+             *     is not, and answers null, as does one a caller with the role
+             *     `professional_viewer` may not follow because the new appointment
+             *     is another professional's.
+             */
+            replaced_by?: string | null;
         };
         /**
          * @description The appointments of a period, with the business's time zone, its

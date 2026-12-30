@@ -216,6 +216,8 @@ describe("openapi contract — the calendar routes from before the areas", () =>
       ),
     );
     expect(text(conflict)).toContain("CONFLICT, with the message `slot_conflict`");
+    expect(text(conflict)).toContain("`details.reason` is `slot_conflict`");
+    expect(text(conflict)).toContain("`slot_not_offered`");
     expect(text(answerOf(operation, "400"))).toContain(
       "`date` and `start_time` are both required to reschedule",
     );
@@ -226,6 +228,8 @@ describe("openapi contract — the calendar routes from before the areas", () =>
     expect(text(answerOf(operation, "409"))).toContain(
       "CONFLICT, with the message `slot_conflict`",
     );
+    expect(text(answerOf(operation, "409"))).toContain("`details.reason` is `slot_conflict`");
+    expect(text(answerOf(operation, "409"))).toContain("`slot_not_offered`");
     expect(answerOf(operation, "404")).not.toBe("");
     expect(operation).toContain("customer_package_id: { type: string, format: uuid }");
   });

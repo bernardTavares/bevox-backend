@@ -211,7 +211,8 @@ export const CALENDAR_ROUTES: readonly CalendarRoute[] = [
       });
       if (r.status === "slot_conflict") {
         throw errors.conflict("slot_conflict", {
-          reason: "slot_conflict",
+          // Somebody took it, or nobody offers it; the message stays the old one.
+          reason: r.reason ?? "slot_conflict",
           hint: "request a new suggestion / pick another slot",
         });
       }

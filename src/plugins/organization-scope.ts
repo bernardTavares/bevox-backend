@@ -45,6 +45,7 @@ import type {
 
 import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 import { AppError, errors } from "@/shared/errors.js";
+import { describeGuard } from "@/shared/route-guards.js";
 
 export interface OrganizationScopeOptions {
   /** Reads an organization's status (null: no such organization). */
@@ -127,7 +128,7 @@ const plugin: FastifyPluginAsync<OrganizationScopeOptions> = async (
   app.decorateRequest("organizationId", undefined);
 
   app.decorate("requireOrganizationScope", (): preHandlerHookHandler => {
-    return async (req, reply) => {
+    const guard: preHandlerHookHandler = async (req, reply) => {
       const claim = claimOrganizationId(req);
       if (!claim) {
         return denyWith(
@@ -163,6 +164,7 @@ const plugin: FastifyPluginAsync<OrganizationScopeOptions> = async (
       req.organizationId = claim;
       return undefined;
     };
+    return describeGuard(guard, { kind: "organization_scope" });
   });
 };
 

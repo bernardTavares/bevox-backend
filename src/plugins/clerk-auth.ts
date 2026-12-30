@@ -152,6 +152,7 @@ import {
 import { findMembershipWithProfileByClerkUser } from "@/modules/team/repository.js";
 import { enforceRateLimit, type RateLimitConfig } from "@/plugins/rate-limit.js";
 import { AppError, errors } from "@/shared/errors.js";
+import { describeGuard } from "@/shared/route-guards.js";
 
 interface ClerkAuth {
   clerk_user_id: string;
@@ -619,15 +620,17 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.decorateRequest("deletedLoginPerson", undefined);
 
   app.decorate("requireClerkAuth", (): preHandlerHookHandler => {
-    return async (req) => {
+    const guard: preHandlerHookHandler = async (req) => {
       await authenticateClerkLogin(req);
     };
+    return describeGuard(guard, { kind: "login" });
   });
 
   app.decorate("requireLogin", (options: RequireLoginOptions = {}): preHandlerHookHandler => {
-    return async (req, reply) => {
+    const guard: preHandlerHookHandler = async (req, reply) => {
       await authenticateLogin(req, reply, options);
     };
+    return describeGuard(guard, { kind: "own_login" });
   });
 };
 

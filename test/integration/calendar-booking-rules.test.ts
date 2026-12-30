@@ -689,7 +689,7 @@ describe("a reschedule", () => {
       start_time: "15:00",
     });
 
-    expect(result).toEqual({ status: "slot_conflict" });
+    expect(result).toEqual({ status: "slot_conflict", reason: "slot_conflict" });
     expect(await rowOf(id)).toEqual(rowBefore);
     expect(await written(w.orgId)).toEqual(before);
   });
@@ -725,7 +725,8 @@ describe("a reschedule", () => {
       start_time: "15:00",
       professional_id: stranger.professionalId,
     });
-    expect(refused).toEqual({ status: "slot_conflict" });
+    // Nobody took it: a professional of another organization offers nothing here.
+    expect(refused).toEqual({ status: "slot_conflict", reason: "slot_not_offered" });
     expect((await rowOf(id)).status).toBe("scheduled");
 
     const moved = await booking.rescheduleAppointment(w.orgId, id, {
@@ -1074,7 +1075,7 @@ describe("a booking", () => {
 
     // Another key for the same slot is another booking: the slot is taken.
     const other = await booking.createAppointment({ ...input, idempotencyKey: `test-${newId()}` });
-    expect(other).toEqual({ status: "slot_conflict" });
+    expect(other).toEqual({ status: "slot_conflict", reason: "slot_conflict" });
     expect(await written(w.orgId)).toEqual(before);
   });
 

@@ -17,7 +17,7 @@ import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import sensible from "@fastify/sensible";
 import * as Sentry from "@sentry/node";
-import fastify, { type FastifyInstance } from "fastify";
+import fastify, { type FastifyInstance, type RouteOptions } from "fastify";
 
 import { env, startupWarnings } from "@/config/env.js";
 import { httpRequestDuration, httpRequestsTotal } from "@/shared/metrics.js";
@@ -92,7 +92,16 @@ import {
 import { registerOpenApiDocs } from "@/bootstrap/openapi-docs.js";
 import { errorForLog } from "@/shared/error-log.js";
 
-export async function buildServer(): Promise<FastifyInstance> {
+export interface BuildServerOptions {
+  /**
+   * Called with every route as it is registered, its guards included
+   * (`preHandler`). For the test that walks the server's whole table; the
+   * server itself never asks for it.
+   */
+  onRoute?: (route: RouteOptions) => void;
+}
+
+export async function buildServer(options: BuildServerOptions = {}): Promise<FastifyInstance> {
   const cfg = env();
 
   const app = fastify({
@@ -122,6 +131,9 @@ export async function buildServer(): Promise<FastifyInstance> {
     bodyLimit: 1_048_576,
     trustProxy: true,
   });
+
+  // Before any route is registered, so that none is missed.
+  if (options.onRoute) app.addHook("onRoute", options.onRoute);
 
   // A setting that loosens a check is said once, by its name and no value.
   for (const warning of startupWarnings(cfg)) app.log.warn(warning);

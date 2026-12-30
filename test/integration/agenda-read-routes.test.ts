@@ -2046,12 +2046,18 @@ describe("the reads", () => {
       customer: { id: null, name: TYPED_NAME, phone: TYPED_PHONE },
       cancellation_reason: CANCEL_REASON,
       replaces: null,
+      // Cancelled, not rescheduled: nothing took its place.
+      replaced_by: null,
     });
     for (const value of NEVER_ANSWERED) expect(cancelled.body, value).not.toContain(value);
-    // It is the same appointment the list shows.
+    // It is the same appointment the list shows; only the read of one says what replaced it.
     const list = await listOf(w.org, reception);
     for (const item of list.items) {
-      expect(bodyOf<AppointmentBody>(await oneOf(w.org, reception, item.id))).toEqual(item);
+      expect(item).not.toHaveProperty("replaced_by");
+      expect(bodyOf<AppointmentBody>(await oneOf(w.org, reception, item.id))).toEqual({
+        ...item,
+        replaced_by: null,
+      });
     }
   });
 

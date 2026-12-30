@@ -194,6 +194,13 @@ describe("what a route answers for a reschedule that booked nothing", () => {
   });
 
   it("the slot conflict, by its old message and by a reason", () => {
+    expect(
+      rescheduleRefusal(APPOINTMENT, { status: "slot_conflict", reason: "slot_not_offered" }),
+    ).toMatchObject({
+      code: "CONFLICT",
+      message: "slot_conflict",
+      details: { appointment_id: APPOINTMENT, reason: "slot_not_offered" },
+    });
     const err = rescheduleRefusal(APPOINTMENT, { status: "slot_conflict" });
     expect(err).toMatchObject({
       code: "CONFLICT",

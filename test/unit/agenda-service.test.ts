@@ -24,6 +24,7 @@ const repo = vi.hoisted(() => ({
   listAppointmentRows: vi.fn(),
   countAppointmentDays: vi.fn(),
   findAppointmentRow: vi.fn(),
+  findRecordedReplacement: vi.fn(),
 }));
 vi.mock("@/modules/agenda/repository.js", () => repo);
 
@@ -32,8 +33,8 @@ vi.mock("@/db/client.js", () => ({ getDb: () => DB }));
 
 import type { AgendaCaller, AgendaReach } from "@/modules/agenda/policy.js";
 import {
-  getAppointment,
   listAppointments,
+  readAppointment,
   summarizeAppointments,
 } from "@/modules/agenda/service.js";
 import { AppError } from "@/shared/errors.js";
@@ -65,6 +66,7 @@ beforeEach(() => {
   repo.listAppointmentRows.mockResolvedValue([ROW]);
   repo.countAppointmentDays.mockResolvedValue([{ date: "2027-01-12", total: 2 }]);
   repo.findAppointmentRow.mockResolvedValue(ROW);
+  repo.findRecordedReplacement.mockResolvedValue(null);
 });
 
 afterEach(() => {
@@ -87,7 +89,7 @@ describe("a caller below the minimum", () => {
     const calls = [
       () => listAppointments(ORG, {}, below),
       () => summarizeAppointments(ORG, { from: "2027-01-01", to: "2027-01-31" }, below),
-      () => getAppointment(ORG, APPOINTMENT, below),
+      () => readAppointment(ORG, APPOINTMENT, below),
     ];
     for (const run of calls) {
       const err = await refusal(run);
@@ -237,7 +239,7 @@ describe("the summary of a period", () => {
 
 describe("one appointment", () => {
   it("the whole agenda: read by its id, with no professional named", async () => {
-    expect(await getAppointment(ORG, APPOINTMENT, WHOLE)).toBe(ROW);
+    expect((await readAppointment(ORG, APPOINTMENT, WHOLE)).appointment).toBe(ROW);
     expect(repo.findAppointmentRow).toHaveBeenCalledExactlyOnceWith(DB, ORG, APPOINTMENT, FRAME, {
       kind: "organization",
       professionalId: null,
@@ -245,7 +247,7 @@ describe("one appointment", () => {
   });
 
   it("a restricted caller: only through its own professional", async () => {
-    expect(await getAppointment(ORG, APPOINTMENT, OWN)).toBe(ROW);
+    expect((await readAppointment(ORG, APPOINTMENT, OWN)).appointment).toBe(ROW);
     expect(repo.findAppointmentRow).toHaveBeenCalledExactlyOnceWith(
       DB,
       ORG,
@@ -257,12 +259,12 @@ describe("one appointment", () => {
 
   it("the same 404 when none is found and when a restricted caller is linked to none", async () => {
     repo.findAppointmentRow.mockResolvedValue(null);
-    const unknown = await refusal(() => getAppointment(ORG, APPOINTMENT, WHOLE));
-    const another = await refusal(() => getAppointment(ORG, APPOINTMENT, OWN));
+    const unknown = await refusal(() => readAppointment(ORG, APPOINTMENT, WHOLE));
+    const another = await refusal(() => readAppointment(ORG, APPOINTMENT, OWN));
 
     repo.findAppointmentRow.mockClear();
     repo.findLinkedProfessional.mockResolvedValue(null);
-    const unlinked = await refusal(() => getAppointment(ORG, APPOINTMENT, OWN));
+    const unlinked = await refusal(() => readAppointment(ORG, APPOINTMENT, OWN));
     // Linked to none: not even the appointment is looked for.
     expect(repo.findAppointmentRow).not.toHaveBeenCalled();
 
@@ -280,5 +282,54 @@ describe("one appointment", () => {
     });
     expect(shape(another)).toEqual(shape(unknown));
     expect(shape(unlinked)).toEqual(shape(unknown));
+  });
+});
+
+describe("where a rescheduled appointment went", () => {
+  const REPLACEMENT = "00000000-0000-7000-8000-0000000000b2";
+  const CANCELLED = { id: APPOINTMENT, status: "cancelled" };
+  const NEW = { id: REPLACEMENT, status: "scheduled" };
+
+  /** The first read is the appointment asked for; the second, the one that replaced it. */
+  const found = (replacement: unknown) =>
+    repo.findAppointmentRow.mockImplementation(async (_db, _org, id) =>
+      id === APPOINTMENT ? CANCELLED : replacement,
+    );
+
+  it("an appointment that is not cancelled was replaced by none: nothing is looked for", async () => {
+    repo.findAppointmentRow.mockResolvedValue({ id: APPOINTMENT, status: "scheduled" });
+    expect((await readAppointment(ORG, APPOINTMENT, WHOLE)).replacedBy).toBeNull();
+    expect(repo.findRecordedReplacement).not.toHaveBeenCalled();
+    expect(repo.findAppointmentRow).toHaveBeenCalledTimes(1);
+  });
+
+  it("a cancelled one with no record names none", async () => {
+    found(NEW);
+    expect(await readAppointment(ORG, APPOINTMENT, WHOLE)).toEqual({
+      appointment: CANCELLED,
+      replacedBy: null,
+    });
+    expect(repo.findRecordedReplacement).toHaveBeenCalledExactlyOnceWith(DB, ORG, APPOINTMENT);
+    expect(repo.findAppointmentRow).toHaveBeenCalledTimes(1);
+  });
+
+  it("a recorded one is named when the caller may read it, through the caller's own reader", async () => {
+    found(NEW);
+    repo.findRecordedReplacement.mockResolvedValue(REPLACEMENT);
+    expect((await readAppointment(ORG, APPOINTMENT, OWN)).replacedBy).toBe(REPLACEMENT);
+    expect(repo.findAppointmentRow).toHaveBeenLastCalledWith(
+      DB,
+      ORG,
+      REPLACEMENT,
+      FRAME,
+      OWN_READER,
+    );
+  });
+
+  it("a recorded one the caller may not read, or that is not there, is not named", async () => {
+    found(null);
+    repo.findRecordedReplacement.mockResolvedValue(REPLACEMENT);
+    expect((await readAppointment(ORG, APPOINTMENT, OWN)).replacedBy).toBeNull();
+    expect((await readAppointment(ORG, APPOINTMENT, WHOLE)).replacedBy).toBeNull();
   });
 });
