@@ -7,10 +7,13 @@
  * `0042_team_module_in_profiles` then gives `owner` and `admin` the module
  * `team`, and migration `0046_areas_in_profiles` gives each profile the
  * areas of a business its role reaches: `owner` and `admin` the five,
- * `reception` four (not `autonomy`), `professional` only `agenda`. The ids
- * are fixed so that code and tests can name a platform profile without
- * reading the database. A unit test pins this list to the three migrations
- * and to the module catalog.
+ * `reception` four (not `autonomy`), `professional` only `agenda`. Migration
+ * `0047_approvals_conversations_in_profiles` gives `owner`, `admin` and
+ * `reception` the approvals and the conversations; `professional` gets
+ * neither, and its id is not in that migration. The ids are fixed so that
+ * code and tests can name a platform profile without reading the database.
+ * A unit test pins this list to the four migrations and to the module
+ * catalog.
  *
  * A person's access is computed from the stored profile (the role guard and
  * the reads of an access), so it is the migration that gives an area, and a
@@ -50,6 +53,8 @@ export const PLATFORM_PROFILES: readonly PlatformProfile[] = [
       { module: "customers", hidden: [] },
       { module: "agenda", hidden: [] },
       { module: "autonomy", hidden: [] },
+      { module: "approvals", hidden: [] },
+      { module: "conversations", hidden: [] },
     ],
   },
   {
@@ -66,6 +71,8 @@ export const PLATFORM_PROFILES: readonly PlatformProfile[] = [
       { module: "customers", hidden: [] },
       { module: "agenda", hidden: [] },
       { module: "autonomy", hidden: [] },
+      { module: "approvals", hidden: [] },
+      { module: "conversations", hidden: [] },
     ],
   },
   {
@@ -83,6 +90,8 @@ export const PLATFORM_PROFILES: readonly PlatformProfile[] = [
       { module: "professionals", hidden: [] },
       { module: "customers", hidden: [] },
       { module: "agenda", hidden: [] },
+      { module: "approvals", hidden: [] },
+      { module: "conversations", hidden: [] },
     ],
   },
   {
@@ -90,6 +99,8 @@ export const PLATFORM_PROFILES: readonly PlatformProfile[] = [
     key: "professional",
     name: "Profissional",
     role: "professional_viewer",
+    // No approvals and no conversations: a professional sees its own agenda
+    // and nothing a customer wrote.
     modules: [
       { module: "diagnostic", hidden: [] },
       { module: "agenda", hidden: [] },

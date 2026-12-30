@@ -1135,7 +1135,13 @@ perfis da plataforma as áreas do negócio que o papel de cada um alcança
 (a `0045_areas_revision_and_indexes.sql`, de esquema, dá a revisão a
 `services`, `professionals`, `customers` e `autonomy_profiles` e dois
 índices: os clientes de uma organização por nome e os agendamentos de um
-cliente por horário). Código em
+cliente por horário); `0047_approvals_conversations_in_profiles.sql` (de
+dados, escrita à mão) dá aos perfis da plataforma Dono, Admin e Recepção as
+áreas `approvals` e `conversations`, e ao Profissional nenhuma das duas; e
+`0048_executions_waiting_approval_index.sql` (de esquema) dá a `executions`
+um índice parcial, `executions_org_waiting_approval_idx`: as respostas que
+esperam aprovação de uma organização, pela hora em que passaram a esperar
+(`completed_at`). Código em
 `src/modules/team/` (`repository.ts`, `access.ts`, `platform-profiles.ts`,
 `clerk-sync.ts`, `clerk-client.ts`, `invitations.ts`,
 `invitations.repository.ts`, `login-link.ts`, `cli.ts`,
@@ -1181,14 +1187,14 @@ próprio login, em `src/modules/me/`.
   cada escrita, como em `faq_items`. Os quatro perfis da plataforma têm
   ids fixos, os mesmos no código e na migration `0037`
   (`PLATFORM_PROFILES` em `platform-profiles.ts`; um teste de unidade
-  prende o código e as três migrations que os gravam, `0037`, `0042` e
-  `0046`):
+  prende o código e as quatro migrations que os gravam, `0037`, `0042`,
+  `0046` e `0047`):
 
   | Chave | Nome | Papel | Módulos |
   |---|---|---|---|
-  | `owner` | Dono | `owner` | `diagnostic`, `faq`, `team`, `services`, `professionals`, `customers`, `agenda`, `autonomy` |
+  | `owner` | Dono | `owner` | `diagnostic`, `faq`, `team`, `services`, `professionals`, `customers`, `agenda`, `autonomy`, `approvals`, `conversations` |
   | `admin` | Admin | `admin` | os mesmos de Dono |
-  | `reception` | Recepção | `operator` | `diagnostic`, `faq` sem `faq.import`, `faq.evaluation`, `faq.audit`, `faq.audit.chat` e `faq.starter`, `services`, `professionals`, `customers`, `agenda` |
+  | `reception` | Recepção | `operator` | `diagnostic`, `faq` sem `faq.import`, `faq.evaluation`, `faq.audit`, `faq.audit.chat` e `faq.starter`, `services`, `professionals`, `customers`, `agenda`, `approvals`, `conversations` |
   | `professional` | Profissional | `professional_viewer` | `diagnostic`, `agenda` |
 
   O perfil da plataforma de cada papel está em
@@ -1206,6 +1212,13 @@ próprio login, em `src/modules/me/`.
   organização não é tocado:** ganha uma área só quando quem gere o time a
   marca nele. O acesso de uma pessoa é calculado do perfil guardado, então
   é a migration que dá a área, não a lista do código.
+  As áreas `approvals` e `conversations` entraram pela migration `0047`, de
+  dados e do mesmo jeito, só nos perfis Dono, Admin e Recepção. **O
+  Profissional não ganha nenhuma das duas**, e o id dele não está naquela
+  migration: as duas mostram o que o cliente escreveu, e esse papel vê só a
+  própria agenda. Quem segue um desses três perfis passa a tê-las pelo
+  perfil, inclusive quem tem ajustes próprios: `remove_modules` tira só os
+  módulos que nomeia.
 - **O catálogo de módulos** (`MODULE_CATALOG`): os módulos do console, as
   partes de cada um que podem ser escondidas e o menor papel que vê cada
   um. Hoje `diagnostic` (`diagnostic.details`, `diagnostic.notify`; a
@@ -1213,11 +1226,18 @@ próprio login, em `src/modules/me/`.
   `faq.suggest`, `faq.validate`, `faq.evaluation`, `faq.audit`,
   `faq.audit.chat`, `faq.starter`; a partir de `operator`) e `team` (o
   time: `team.profiles`, os perfis de acesso, e `team.agenda`, a ligação
-  com a agenda; a partir de `admin`), mais as cinco áreas do negócio, sem
+  com a agenda; a partir de `admin`), mais as áreas do negócio, sem
   parte para esconder: `services`, `professionals` e `customers` (a partir
-  de `operator`), `agenda` (a partir de `professional_viewer`) e `autonomy`
-  (a partir de `admin`). A parte `team.agenda` é do time, não da área
-  `agenda`. Espelha as
+  de `operator`), `agenda` (a partir de `professional_viewer`), `autonomy`
+  (a partir de `admin`) e as duas em que um cliente espera uma pessoa,
+  `approvals` (as respostas da IA que esperam a aprovação de alguém) e
+  `conversations` (as conversas com os clientes), as duas a partir de
+  `operator`. **O papel do profissional nunca alcança essas duas:** é o
+  mínimo do catálogo que impede um perfil ou um ajuste de dar uma delas a
+  esse papel (`effectiveAccess` corta, e `checkOrganizationProfile` recusa
+  o perfil). Cada uma é um módulo próprio, que se dá ou se tira sozinho, e
+  ainda não há rota de nenhuma das duas.
+  A parte `team.agenda` é do time, não da área `agenda`. Espelha as
   definições do console à mão: módulo ou parte nova entra dos dois lados
   (`team` entrou aqui primeiro; o console o ganha depois).
   `profileModulesSchema` confere os módulos de um perfil contra o

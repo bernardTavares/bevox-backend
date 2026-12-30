@@ -218,6 +218,8 @@ describe("resolveInviteProfile", () => {
       "customers",
       "agenda",
       "autonomy",
+      "approvals",
+      "conversations",
     ]);
     expect(execute).not.toHaveBeenCalled();
   });

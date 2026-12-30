@@ -68,6 +68,15 @@ function databaseUrl(database: string): string {
 const WRITTEN_BY_0037: readonly string[] = ["diagnostic", "faq"];
 /** Those and the one migration 0042 added to owner and admin. */
 const WRITTEN_BY_0042: readonly string[] = ["diagnostic", "faq", "team"];
+/** Those and the five areas migration 0046 added, each to the profiles whose role reaches it. */
+const WRITTEN_BY_0046: readonly string[] = [
+  ...WRITTEN_BY_0042,
+  "services",
+  "professionals",
+  "customers",
+  "agenda",
+  "autonomy",
+];
 
 /** A copy of the migrations folder whose journal stops before `tag`. */
 function migrationsBefore(tag: string): string {
@@ -7816,8 +7825,9 @@ describe("0046 gives each platform profile the areas of a business its role reac
         role: p.role,
         modules: p.modules,
         organization_id: null,
-        // 0037 wrote 1; 0042 bumped owner and admin; 0046 bumped the four.
-        revision: p.key === "owner" || p.key === "admin" ? 3 : 2,
+        // 0037 wrote 1; 0042 bumped owner and admin; 0046 bumped the four;
+        // 0047 bumped owner, admin and reception.
+        revision: { owner: 4, admin: 4, reception: 3, professional: 2 }[p.key],
       }));
   // The database of this file holds other profiles, made by the blocks above:
   // the four are read by their fixed ids.
@@ -7867,6 +7877,9 @@ describe("0046 gives each platform profile the areas of a business its role reac
     await pool.query(`CREATE DATABASE ${AREAS_DB}`);
     const areasPool = new pg.Pool({ connectionString: databaseUrl(AREAS_DB), max: 2 });
     const before = migrationsBefore("0045_areas_revision_and_indexes");
+    // Through 0046 only: 0047 writes three of the same profiles again, and
+    // its own block covers that.
+    const through = migrationsBefore("0047_approvals_conversations_in_profiles");
     try {
       await migrate(drizzle(areasPool), { migrationsFolder: before });
       const profilesNow = async () =>
@@ -7972,15 +7985,17 @@ describe("0046 gives each platform profile the areas of a business its role reac
       expect(membershipsBefore).toHaveLength(3);
 
       // 0045 and 0046 through the migrator.
-      await migrate(drizzle(areasPool), { migrationsFolder: "./db/migrations" });
+      await migrate(drizzle(areasPool), { migrationsFolder: through });
       const profilesAfter = await profilesNow();
       expect(profilesAfter).toHaveLength(8);
 
       for (const p of PLATFORM_PROFILES) {
         const after = byKey(profilesAfter, p.key);
         const was = byKey(profilesBefore, p.key);
-        // The stored list is the code's: what was there, then the areas.
-        expect(after["modules"], p.key).toEqual(p.modules);
+        // The stored list is the code's up to here: what was there, then the areas.
+        expect(after["modules"], p.key).toEqual(
+          p.modules.filter((m) => WRITTEN_BY_0046.includes(m.module)),
+        );
         expect(after["modules"], p.key).toEqual([
           ...(was["modules"] as unknown[]),
           ...AREAS_OF[p.key]!.map((module) => ({ module, hidden: [] })),
@@ -8015,6 +8030,7 @@ describe("0046 gives each platform profile the areas of a business its role reac
       expect(await membershipsNow()).toEqual(membershipsBefore);
     } finally {
       rmSync(before, { recursive: true, force: true });
+      rmSync(through, { recursive: true, force: true });
       await areasPool.end();
     }
   });
@@ -8099,6 +8115,567 @@ describe("0046 gives each platform profile the areas of a business its role reac
       expect(namesOf(byId(wasOwned, idOf("professional")))).toEqual(["diagnostic"]);
     } finally {
       await partialPool.end();
+    }
+  });
+});
+
+describe("0047 gives the platform profiles owner, admin and reception the approvals and the conversations", () => {
+  const WAITING_TAG = "0047_approvals_conversations_in_profiles";
+  const WAITING_SQL = `./db/migrations/${WAITING_TAG}.sql`;
+  /** The two areas, in the order they are appended. */
+  const WAITING = ["approvals", "conversations"];
+  const BOTH = WAITING.map((module) => ({ module, hidden: [] }));
+  /** The platform profiles that get them. The professional is not one. */
+  const HOLDERS = ["owner", "admin", "reception"];
+
+  const idOf = (key: string) => PLATFORM_PROFILES.find((p) => p.key === key)!.id;
+  const FOUR_IDS = PLATFORM_PROFILES.map((p) => p.id);
+  const statementsOf = () =>
+    readFileSync(WAITING_SQL, "utf8")
+      .split("--> statement-breakpoint")
+      .map((statement) => statement.trim())
+      .filter((statement) => statement.length > 0);
+  const namesOf = (row: Record<string, unknown>) =>
+    (row["modules"] as Array<{ module: string }>).map((m) => m.module);
+  const waitingOf = (row: Record<string, unknown>) =>
+    namesOf(row).filter((name) => WAITING.includes(name));
+
+  /**
+   * Two organizations with what a business makes for itself: profiles of its
+   * own (one with the name and the modules of the platform's reception, one
+   * for its professionals, one of a manager, one with no module) and
+   * memberships of every kind (of a platform profile with adjustments of its
+   * own, of a profile of the organization, of the platform's professional,
+   * and an invited one).
+   */
+  async function seedBusinesses(target: pg.Pool): Promise<void> {
+    const ids = (
+      await target.query<
+        Record<
+          | "orgA"
+          | "orgB"
+          | "ana"
+          | "bruno"
+          | "carla"
+          | "davi"
+          | "elisa"
+          | "anaM"
+          | "brunoM"
+          | "carlaM"
+          | "daviM"
+          | "elisaM"
+          | "desk"
+          | "namesake"
+          | "chairs"
+          | "empty"
+          | "manager",
+          string
+        >
+      >(
+        `SELECT uuid_generate_v7() AS "orgA", uuid_generate_v7() AS "orgB",
+                uuid_generate_v7() AS ana, uuid_generate_v7() AS bruno,
+                uuid_generate_v7() AS carla, uuid_generate_v7() AS davi,
+                uuid_generate_v7() AS elisa, uuid_generate_v7() AS "anaM",
+                uuid_generate_v7() AS "brunoM", uuid_generate_v7() AS "carlaM",
+                uuid_generate_v7() AS "daviM", uuid_generate_v7() AS "elisaM",
+                uuid_generate_v7() AS desk, uuid_generate_v7() AS namesake,
+                uuid_generate_v7() AS chairs, uuid_generate_v7() AS empty,
+                uuid_generate_v7() AS manager`,
+      )
+    ).rows[0]!;
+    await target.query(
+      `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+       VALUES ($1,'Org Waiting A','Org Waiting A','clinic','America/Sao_Paulo','BRL','pt-BR'),
+              ($2,'Org Waiting B','Org Waiting B','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+      [ids.orgA, ids.orgB],
+    );
+    await target.query(
+      `INSERT INTO access_profiles (id, organization_id, name, role, modules, revision)
+       VALUES ($1, $6, 'Front desk', 'operator',
+               '[{"module": "faq", "hidden": ["faq.import"]}]'::jsonb, 4),
+              ($2, $6, 'Recepção', 'operator',
+               '[{"module": "diagnostic", "hidden": []}, {"module": "faq", "hidden": ["faq.import", "faq.evaluation", "faq.audit", "faq.audit.chat", "faq.starter"]}]'::jsonb, 1),
+              ($3, $6, 'Chairs', 'professional_viewer',
+               '[{"module": "diagnostic", "hidden": []}]'::jsonb, 3),
+              ($4, $7, 'Empty', 'professional_viewer', '[]'::jsonb, 1),
+              ($5, $7, 'Manager', 'owner',
+               '[{"module": "diagnostic", "hidden": []}, {"module": "faq", "hidden": []}, {"module": "team", "hidden": []}]'::jsonb, 2)`,
+      [ids.desk, ids.namesake, ids.chairs, ids.empty, ids.manager, ids.orgA, ids.orgB],
+    );
+    await target.query(
+      `INSERT INTO people (id, name)
+       VALUES ($1, 'Ana Example'), ($2, 'Bruno Example'), ($3, 'Carla Example'),
+              ($4, 'Davi Example'), ($5, 'Elisa Example')`,
+      [ids.ana, ids.bruno, ids.carla, ids.davi, ids.elisa],
+    );
+    await target.query(
+      `INSERT INTO memberships
+         (id, person_id, organization_id, profile_id, adjustments, role, status)
+       VALUES ($1, $2, $11, $13, '{"remove_modules": ["faq"]}'::jsonb, 'operator', 'active'),
+              ($3, $4, $11, $14, '{}'::jsonb, 'operator', 'active'),
+              ($5, $6, $11, $15, '{}'::jsonb, 'professional_viewer', 'active'),
+              ($7, $8, $12, $16, '{"hide": ["team.profiles"]}'::jsonb, 'owner', 'active'),
+              ($9, $10, $12, $13, '{}'::jsonb, 'operator', 'invited')`,
+      [
+        ids.anaM,
+        ids.ana,
+        ids.brunoM,
+        ids.bruno,
+        ids.carlaM,
+        ids.carla,
+        ids.daviM,
+        ids.davi,
+        ids.elisaM,
+        ids.elisa,
+        ids.orgA,
+        ids.orgB,
+        idOf("reception"),
+        ids.desk,
+        idOf("professional"),
+        idOf("owner"),
+      ],
+    );
+    // The revision goes up by one from whatever it is, not to a fixed number.
+    await target.query(`UPDATE access_profiles SET revision = 7 WHERE id = $1`, [
+      idOf("reception"),
+    ]);
+  }
+
+  const profilesOf = async (target: pg.Pool) =>
+    (await target.query<Record<string, unknown>>(`SELECT * FROM access_profiles ORDER BY id`)).rows;
+  const membershipsOf = async (target: pg.Pool) =>
+    (await target.query(`SELECT * FROM memberships ORDER BY id`)).rows;
+  const byKey = (rows: Array<Record<string, unknown>>, key: string) =>
+    rows.find((r) => r["key"] === key)!;
+  const ofOrganizations = (rows: Array<Record<string, unknown>>) =>
+    rows.filter((r) => r["organization_id"] !== null);
+
+  it("from zero: owner, admin and reception hold both, last in their list, and the professional holds neither", async () => {
+    const { rows } = await pool.query<Record<string, unknown>>(
+      `SELECT id, key, role, modules FROM access_profiles WHERE id = ANY($1) ORDER BY key`,
+      [FOUR_IDS],
+    );
+    expect(rows.map((r) => r["key"])).toEqual(["admin", "owner", "professional", "reception"]);
+    for (const key of HOLDERS) {
+      const row = byKey(rows, key);
+      expect(row["modules"], key).toEqual(PLATFORM_PROFILES.find((p) => p.key === key)!.modules);
+      expect((row["modules"] as unknown[]).slice(-2), key).toEqual(BOTH);
+      expect(waitingOf(row), key).toEqual(WAITING);
+      expect(["owner", "admin", "operator"], key).toContain(row["role"]);
+    }
+    const professional = byKey(rows, "professional");
+    expect(professional["role"]).toBe("professional_viewer");
+    expect(professional["modules"]).toEqual([
+      { module: "diagnostic", hidden: [] },
+      { module: "agenda", hidden: [] },
+    ]);
+    // No platform profile below the reception's role holds either.
+    const { rows: below } = await pool.query(
+      `SELECT key FROM access_profiles
+        WHERE organization_id IS NULL
+          AND role = 'professional_viewer'
+          AND (modules @> '[{"module": "approvals"}]'::jsonb
+               OR modules @> '[{"module": "conversations"}]'::jsonb)`,
+    );
+    expect(below).toEqual([]);
+  });
+
+  it("on a database with businesses in it: gives both once to the three, leaves the professional, every profile of a business and every membership as they were, and runs twice without a change", async () => {
+    const WAITING_DB = "bevox_waiting_in_profiles_test";
+    await pool.query(`CREATE DATABASE ${WAITING_DB}`);
+    const waitingPool = new pg.Pool({ connectionString: databaseUrl(WAITING_DB), max: 2 });
+    const before = migrationsBefore(WAITING_TAG);
+    try {
+      await migrate(drizzle(waitingPool), { migrationsFolder: before });
+      await seedBusinesses(waitingPool);
+
+      // Before 0047: the platform profiles as 0046 left them.
+      const profilesBefore = await profilesOf(waitingPool);
+      expect(profilesBefore).toHaveLength(9);
+      for (const p of PLATFORM_PROFILES) {
+        expect(byKey(profilesBefore, p.key)["modules"], p.key).toEqual(
+          p.modules.filter((m) => WRITTEN_BY_0046.includes(m.module)),
+        );
+        expect(waitingOf(byKey(profilesBefore, p.key)), p.key).toEqual([]);
+      }
+      const membershipsBefore = await membershipsOf(waitingPool);
+      expect(membershipsBefore).toHaveLength(5);
+
+      // 0047 (and the index of 0048) through the migrator.
+      await migrate(drizzle(waitingPool), { migrationsFolder: "./db/migrations" });
+      const profilesAfter = await profilesOf(waitingPool);
+      expect(profilesAfter).toHaveLength(9);
+
+      for (const key of HOLDERS) {
+        const after = byKey(profilesAfter, key);
+        const was = byKey(profilesBefore, key);
+        // What was there, in its order, then the two: the code's list.
+        expect(after["modules"], key).toEqual([...(was["modules"] as unknown[]), ...BOTH]);
+        expect(after["modules"], key).toEqual(
+          PLATFORM_PROFILES.find((p) => p.key === key)!.modules,
+        );
+        expect(after["revision"], key).toBe((was["revision"] as number) + 1);
+        expect((after["updated_at"] as Date).getTime(), key).toBeGreaterThanOrEqual(
+          (was["updated_at"] as Date).getTime(),
+        );
+        const { modules: _m, revision: _r, updated_at: _u, ...rest } = after;
+        const { modules: _wm, revision: _wr, updated_at: _wu, ...wasRest } = was;
+        expect(rest, key).toEqual(wasRest);
+      }
+      expect(byKey(profilesAfter, "reception")["revision"]).toBe(8);
+      expect(byKey(profilesAfter, "owner")["revision"]).toBe(4);
+
+      // The professional's profile is as it was, row for row: not even its
+      // revision or its time of change moved.
+      expect(byKey(profilesAfter, "professional")).toEqual(byKey(profilesBefore, "professional"));
+      expect(waitingOf(byKey(profilesAfter, "professional"))).toEqual([]);
+
+      // The profiles the two organizations made are as they were, row for
+      // row: none gained either area, not the one named and filled as the
+      // platform's reception, not the manager's.
+      expect(ofOrganizations(profilesAfter)).toHaveLength(5);
+      expect(ofOrganizations(profilesAfter)).toEqual(ofOrganizations(profilesBefore));
+      for (const row of ofOrganizations(profilesAfter)) {
+        expect(waitingOf(row), String(row["name"])).toEqual([]);
+      }
+      // The memberships need nothing: same rows, same roles, same adjustments.
+      expect(await membershipsOf(waitingPool)).toEqual(membershipsBefore);
+
+      // Run the migration's SQL a second time: nothing changes.
+      const statements = statementsOf();
+      expect(statements).toHaveLength(1);
+      for (const statement of statements) {
+        const result = await waitingPool.query(statement);
+        expect(result.rowCount).toBe(0);
+      }
+      expect(await profilesOf(waitingPool)).toEqual(profilesAfter);
+      expect(await membershipsOf(waitingPool)).toEqual(membershipsBefore);
+
+      // Run the migrator a second time: it has nothing left to apply.
+      await migrate(drizzle(waitingPool), { migrationsFolder: "./db/migrations" });
+      expect(await profilesOf(waitingPool)).toEqual(profilesAfter);
+      expect(await membershipsOf(waitingPool)).toEqual(membershipsBefore);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await waitingPool.end();
+    }
+  });
+
+  it("on a database two releases behind, with rows: 0045 to 0048 in one run end in the code's profiles and touch nothing a business made", async () => {
+    const BEHIND_DB = "bevox_waiting_behind_test";
+    await pool.query(`CREATE DATABASE ${BEHIND_DB}`);
+    const behindPool = new pg.Pool({ connectionString: databaseUrl(BEHIND_DB), max: 2 });
+    const before = migrationsBefore("0045_areas_revision_and_indexes");
+    try {
+      await migrate(drizzle(behindPool), { migrationsFolder: before });
+      await seedBusinesses(behindPool);
+      const profilesBefore = await profilesOf(behindPool);
+      for (const p of PLATFORM_PROFILES) {
+        expect(byKey(profilesBefore, p.key)["modules"], p.key).toEqual(
+          p.modules.filter((m) => WRITTEN_BY_0042.includes(m.module)),
+        );
+      }
+      const membershipsBefore = await membershipsOf(behindPool);
+
+      await migrate(drizzle(behindPool), { migrationsFolder: "./db/migrations" });
+      const profilesAfter = await profilesOf(behindPool);
+      for (const p of PLATFORM_PROFILES) {
+        const after = byKey(profilesAfter, p.key);
+        const was = byKey(profilesBefore, p.key);
+        expect(after["modules"], p.key).toEqual(p.modules);
+        // 0046 wrote the four; 0047 wrote three of them.
+        expect(after["revision"], p.key).toBe(
+          (was["revision"] as number) + (HOLDERS.includes(p.key) ? 2 : 1),
+        );
+      }
+      expect(waitingOf(byKey(profilesAfter, "professional"))).toEqual([]);
+      expect(ofOrganizations(profilesAfter)).toEqual(ofOrganizations(profilesBefore));
+      expect(await membershipsOf(behindPool)).toEqual(membershipsBefore);
+
+      // The migrator again, and the SQL of 0047 again: nothing changes.
+      await migrate(drizzle(behindPool), { migrationsFolder: "./db/migrations" });
+      for (const statement of statementsOf()) {
+        expect((await behindPool.query(statement)).rowCount).toBe(0);
+      }
+      expect(await profilesOf(behindPool)).toEqual(profilesAfter);
+      expect(await membershipsOf(behindPool)).toEqual(membershipsBefore);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await behindPool.end();
+    }
+  });
+
+  it("gives a profile only the one it lacks, never writes the professional's, and writes only a profile of the platform", async () => {
+    const PARTIAL_DB = "bevox_waiting_partial_test";
+    await pool.query(`CREATE DATABASE ${PARTIAL_DB}`);
+    const partialPool = new pg.Pool({ connectionString: databaseUrl(PARTIAL_DB), max: 2 });
+    try {
+      await migrate(drizzle(partialPool), { migrationsFolder: "./db/migrations" });
+      const byId = (rows: Array<Record<string, unknown>>, id: string) =>
+        rows.find((r) => r["id"] === id)!;
+      const [statement] = statementsOf();
+
+      // From zero the SQL has nothing to do.
+      const fresh = await profilesOf(partialPool);
+      expect(fresh).toHaveLength(4);
+      expect((await partialPool.query(statement!)).rowCount).toBe(0);
+      expect(await profilesOf(partialPool)).toEqual(fresh);
+
+      // Reception holds the conversations already and lacks the approvals:
+      // only the one it lacks comes, once, after what it holds.
+      await partialPool.query(
+        `UPDATE access_profiles
+            SET modules = '[{"module": "conversations", "hidden": []}, {"module": "diagnostic", "hidden": []}]'::jsonb
+          WHERE id = $1`,
+        [idOf("reception")],
+      );
+      // The owner lacks both: both come, the approvals first.
+      await partialPool.query(
+        `UPDATE access_profiles
+            SET modules = '[{"module": "team", "hidden": ["team.agenda"]}]'::jsonb
+          WHERE id = $1`,
+        [idOf("owner")],
+      );
+      // The professional's profile lost everything: it is never written.
+      await partialPool.query(`UPDATE access_profiles SET modules = '[]'::jsonb WHERE id = $1`, [
+        idOf("professional"),
+      ]);
+      const wasPartial = await profilesOf(partialPool);
+      const first = await partialPool.query(statement!);
+      expect(first.rowCount).toBe(2);
+      const afterPartial = await profilesOf(partialPool);
+      const reception = byId(afterPartial, idOf("reception"));
+      expect(namesOf(reception)).toEqual(["conversations", "diagnostic", "approvals"]);
+      expect(reception["revision"]).toBe(
+        (byId(wasPartial, idOf("reception"))["revision"] as number) + 1,
+      );
+      const owner = byId(afterPartial, idOf("owner"));
+      expect(owner["modules"]).toEqual([{ module: "team", hidden: ["team.agenda"] }, ...BOTH]);
+      expect(owner["revision"]).toBe((byId(wasPartial, idOf("owner"))["revision"] as number) + 1);
+      for (const key of ["admin", "professional"]) {
+        expect(byId(afterPartial, idOf(key)), key).toEqual(byId(wasPartial, idOf(key)));
+      }
+      expect(byId(afterPartial, idOf("professional"))["modules"]).toEqual([]);
+      expect((await partialPool.query(statement!)).rowCount).toBe(0);
+      expect(await profilesOf(partialPool)).toEqual(afterPartial);
+
+      // A row with the id of a platform profile that belongs to an
+      // organization is not a platform profile: it is left alone, lacking
+      // both. (No such row exists outside this test.)
+      const org = (
+        await partialPool.query<{ id: string }>(
+          `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+           VALUES (uuid_generate_v7(),'Org Waiting C','Org Waiting C','clinic','America/Sao_Paulo',
+                   'BRL','pt-BR')
+           RETURNING id`,
+        )
+      ).rows[0]!.id;
+      await partialPool.query(
+        `UPDATE access_profiles
+            SET organization_id = $2, key = NULL,
+                modules = '[{"module": "diagnostic", "hidden": []}]'::jsonb
+          WHERE id = $1`,
+        [idOf("admin"), org],
+      );
+      const wasOwned = await profilesOf(partialPool);
+      expect((await partialPool.query(statement!)).rowCount).toBe(0);
+      expect(await profilesOf(partialPool)).toEqual(wasOwned);
+      expect(namesOf(byId(wasOwned, idOf("admin")))).toEqual(["diagnostic"]);
+    } finally {
+      await partialPool.end();
+    }
+  });
+});
+
+describe("0048 an index for the answers that wait for a person's approval", () => {
+  const INDEX_TAG = "0048_executions_waiting_approval_index";
+  const INDEX_NAME = "executions_org_waiting_approval_idx";
+  const statementsOf = () =>
+    readFileSync(`./db/migrations/${INDEX_TAG}.sql`, "utf8")
+      .split("--> statement-breakpoint")
+      .map((statement) => statement.trim())
+      .filter((statement) => statement.length > 0);
+
+  it("executions has the partial index of organization and completion time, only of what waits for approval", async () => {
+    const { rows } = await pool.query<{
+      indexdef: string;
+      indisunique: boolean;
+      predicate: string | null;
+    }>(
+      `SELECT i.indexdef, x.indisunique, pg_get_expr(x.indpred, x.indrelid) AS predicate
+         FROM pg_indexes i
+         JOIN pg_class c ON c.relname = i.indexname
+         JOIN pg_index x ON x.indexrelid = c.oid
+        WHERE i.tablename = 'executions' AND i.indexname = $1`,
+      [INDEX_NAME],
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.indexdef).toMatch(
+      /ON public\.executions USING btree \(organization_id, completed_at\) WHERE \(status = 'waiting_approval'::text\)$/,
+    );
+    expect(rows[0]!.indisunique).toBe(false);
+    expect(rows[0]!.predicate).toBe("(status = 'waiting_approval'::text)");
+    // The status it names is one the table accepts.
+    const { rows: check } = await pool.query<{ definition: string }>(
+      `SELECT pg_get_constraintdef(oid) AS definition
+         FROM pg_constraint WHERE conname = 'executions_status_check'`,
+    );
+    expect(check[0]!.definition).toContain("'waiting_approval'");
+  });
+
+  it("the conversations that wait for a person keep the index they had", async () => {
+    const { rows } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes
+        WHERE tablename = 'conversations' AND indexname = 'conversations_org_status_idx'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.indexdef).toMatch(
+      /ON public\.conversations USING btree \(organization_id, status\)$/,
+    );
+  });
+
+  it("the migration only adds: one index, nothing dropped or changed, no column", () => {
+    const statements = statementsOf();
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).toMatch(
+      new RegExp(`^CREATE INDEX "${INDEX_NAME}" ON "executions" USING btree `),
+    );
+    expect(statements[0]).not.toMatch(
+      /\b(DROP|DELETE|UPDATE|TRUNCATE|RENAME|INSERT|ALTER|UNIQUE)\b/,
+    );
+  });
+
+  it("applies on a database that already holds executions, keeps each as it was, serves the queue's read, and the migrator runs twice without a change", async () => {
+    const INDEX_DB = "bevox_waiting_approval_index_test";
+    await pool.query(`CREATE DATABASE ${INDEX_DB}`);
+    const indexPool = new pg.Pool({ connectionString: databaseUrl(INDEX_DB), max: 2 });
+    const before = migrationsBefore(INDEX_TAG);
+    try {
+      await migrate(drizzle(indexPool), { migrationsFolder: before });
+      const ids = (
+        await indexPool.query<
+          Record<"orgA" | "orgB" | "customerA" | "customerB" | "talkA" | "talkB", string>
+        >(
+          `SELECT uuid_generate_v7() AS "orgA", uuid_generate_v7() AS "orgB",
+                  uuid_generate_v7() AS "customerA", uuid_generate_v7() AS "customerB",
+                  uuid_generate_v7() AS "talkA", uuid_generate_v7() AS "talkB"`,
+        )
+      ).rows[0]!;
+      await indexPool.query(
+        `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+         VALUES ($1,'Org Queue A','Org Queue A','clinic','America/Sao_Paulo','BRL','pt-BR'),
+                ($2,'Org Queue B','Org Queue B','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+        [ids.orgA, ids.orgB],
+      );
+      await indexPool.query(
+        `INSERT INTO customers (id, organization_id, full_name)
+         VALUES ($1, $3, 'Ana Example'), ($2, $4, 'Bruno Example')`,
+        [ids.customerA, ids.customerB, ids.orgA, ids.orgB],
+      );
+      await indexPool.query(
+        `INSERT INTO conversations (id, organization_id, customer_id, status, current_owner_type)
+         VALUES ($1, $3, $5, 'open', 'ai'), ($2, $4, $6, 'waiting_human', 'queue')`,
+        [ids.talkA, ids.talkB, ids.orgA, ids.orgB, ids.customerA, ids.customerB],
+      );
+      // Answers in every state a queue meets: three that wait in A (written
+      // out of order), one that waits in B, and others that are over or not
+      // yet answered.
+      const seed = async (
+        org: string,
+        talk: string,
+        status: string,
+        completedAt: string | null,
+      ): Promise<string> =>
+        (
+          await indexPool.query<{ id: string }>(
+            `INSERT INTO executions
+               (id, organization_id, conversation_id, execution_mode, status,
+                execution_token_hash, processing_endpoint_url, processing_timeout_ms,
+                completed_at, result_payload)
+             VALUES (uuid_generate_v7(), $1, $2, 'copilot', $3,
+                     md5(random()::text) || md5(random()::text), 'http://h.local', 120000,
+                     $4, '{"suggestion_type": "reply"}'::jsonb)
+             RETURNING id`,
+            [org, talk, status, completedAt],
+          )
+        ).rows[0]!.id;
+      const second = await seed(ids.orgA, ids.talkA, "waiting_approval", "2026-03-02T12:10:00Z");
+      const third = await seed(ids.orgA, ids.talkA, "waiting_approval", "2026-03-02T12:20:00Z");
+      const first = await seed(ids.orgA, ids.talkA, "waiting_approval", "2026-03-02T12:00:00Z");
+      const other = await seed(ids.orgB, ids.talkB, "waiting_approval", "2026-03-02T11:00:00Z");
+      await seed(ids.orgA, ids.talkA, "done", "2026-03-02T10:00:00Z");
+      await seed(ids.orgA, ids.talkA, "rejected", "2026-03-02T10:30:00Z");
+      await seed(ids.orgA, ids.talkA, "expired", "2026-03-01T10:00:00Z");
+      await seed(ids.orgA, ids.talkA, "processing", null);
+
+      const rowsNow = async () =>
+        (await indexPool.query(`SELECT * FROM executions ORDER BY id`)).rows;
+      const indexThere = async () =>
+        (await indexPool.query(`SELECT 1 FROM pg_indexes WHERE indexname = $1`, [INDEX_NAME]))
+          .rowCount;
+      const was = await rowsNow();
+      expect(was).toHaveLength(8);
+      expect(await indexThere()).toBe(0);
+
+      // 0048 through the migrator.
+      await migrate(drizzle(indexPool), { migrationsFolder: "./db/migrations" });
+      expect(await indexThere()).toBe(1);
+      expect(await rowsNow()).toEqual(was);
+
+      // The read the index is for: what waits in one organization, the
+      // oldest first. Never a row of another organization.
+      const queueOf = async (org: string) =>
+        (
+          await indexPool.query<{ id: string }>(
+            `SELECT id FROM executions
+              WHERE organization_id = $1 AND status = 'waiting_approval'
+              ORDER BY completed_at`,
+            [org],
+          )
+        ).rows.map((r) => r.id);
+      expect(await queueOf(ids.orgA)).toEqual([first, second, third]);
+      expect(await queueOf(ids.orgB)).toEqual([other]);
+
+      // The planner can answer that read from the index alone, in its order.
+      const client = await indexPool.connect();
+      try {
+        await client.query("BEGIN");
+        await client.query("SET LOCAL enable_seqscan = off");
+        await client.query("SET LOCAL enable_bitmapscan = off");
+        await client.query("SET LOCAL enable_sort = off");
+        const plan = await client.query<{ "QUERY PLAN": string }>(
+          `EXPLAIN SELECT id FROM executions
+            WHERE organization_id = '${ids.orgA}' AND status = 'waiting_approval'
+            ORDER BY completed_at LIMIT 25`,
+        );
+        const text = plan.rows.map((r) => r["QUERY PLAN"]).join("\n");
+        expect(text).toContain(`Index Scan using ${INDEX_NAME}`);
+        expect(text).not.toContain("Sort");
+        await client.query("ROLLBACK");
+      } finally {
+        client.release();
+      }
+
+      // An answer that stops waiting leaves the queue, and one that starts
+      // waiting enters it: the index follows the status.
+      await indexPool.query(`UPDATE executions SET status = 'done' WHERE id = $1`, [first]);
+      expect(await queueOf(ids.orgA)).toEqual([second, third]);
+
+      // The migrator a second time has nothing left to apply.
+      const settled = await rowsNow();
+      await migrate(drizzle(indexPool), { migrationsFolder: "./db/migrations" });
+      expect(await rowsNow()).toEqual(settled);
+      expect(await indexThere()).toBe(1);
+
+      // The statement itself, run again by hand, is refused by the database
+      // (the index is there) and changes nothing.
+      const [statement] = statementsOf();
+      await expect(indexPool.query(statement!)).rejects.toMatchObject({ code: "42P07" });
+      expect(await rowsNow()).toEqual(settled);
+      expect(await indexThere()).toBe(1);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await indexPool.end();
     }
   });
 });
