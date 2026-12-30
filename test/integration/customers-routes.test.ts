@@ -4,6 +4,10 @@
  *   /api/v1/organizations/{organization_id}/customers          GET, POST
  *   /api/v1/organizations/{organization_id}/customers/search   POST
  *   /api/v1/organizations/{organization_id}/customers/{id}     GET, PATCH
+ *   /api/v1/organizations/{organization_id}/customers/{id}/appointments   GET
+ *
+ * (What the appointments answer, the older reads without an organization in
+ * the path and the channel's phone are in customers-card-reads.test.ts.)
  *
  * What it holds:
  *
@@ -132,6 +136,7 @@ interface CardBody {
   full_name: string;
   preferred_name: string | null;
   primary_phone: string | null;
+  channel_phone: string | null;
   primary_email: string | null;
   notes_internal: string | null;
   ai_opt_out: boolean;
@@ -546,6 +551,7 @@ const MINIMUM: Record<string, Role> = {
   "POST /customers": "operator",
   "GET /customers/:id": "operator",
   "PATCH /customers/:id": "operator",
+  "GET /customers/:id/appointments": "operator",
 };
 const minimumOf = (route: Route): Role => MINIMUM[labelOf(route)]!;
 /** The routes that write, by what they are: never by what the table says of itself. */
@@ -602,13 +608,14 @@ async function withBroken<T>(breakIt: string, mendIt: string, work: () => Promis
 // ----- The table -----
 
 describe("the table these cases walk", () => {
-  it("has the five routes, and every one has its minimum written in this file", () => {
+  it("has the six routes, and every one has its minimum written in this file", () => {
     expect(routes.map(labelOf)).toEqual([
       "GET /customers",
       "POST /customers/search",
       "POST /customers",
       "GET /customers/:id",
       "PATCH /customers/:id",
+      "GET /customers/:id/appointments",
     ]);
     expect(routes.map(labelOf).sort()).toEqual(Object.keys(MINIMUM).sort());
     expect(routes.filter(writes).map(labelOf)).toEqual(["POST /customers", "PATCH /customers/:id"]);
@@ -947,7 +954,11 @@ describe("a customer of another organization", () => {
     const beforeB = await written(orgB);
 
     const withId = routes.filter((route) => route.path.includes(":id"));
-    expect(withId.map(labelOf)).toEqual(["GET /customers/:id", "PATCH /customers/:id"]);
+    expect(withId.map(labelOf)).toEqual([
+      "GET /customers/:id",
+      "PATCH /customers/:id",
+      "GET /customers/:id/appointments",
+    ]);
     const callers: Array<[string, Record<string, string>]> = [
       ["login", asRole(orgA, "owner")],
       ["partner key", bearer(p.key)],
@@ -1132,6 +1143,7 @@ describe("a line of a list", () => {
       full_name: CUSTOMER_NAME,
       preferred_name: null,
       primary_phone: PHONE,
+      channel_phone: null,
       primary_email: EMAIL,
       notes_internal: NOTES,
       ai_opt_out: false,
@@ -2200,6 +2212,7 @@ describe("what a write touches", () => {
       full_name: CUSTOMER_NAME,
       preferred_name: "Tester",
       primary_phone: PHONE,
+      channel_phone: null,
       primary_email: null,
       notes_internal: null,
       ai_opt_out: false,
@@ -2398,18 +2411,19 @@ describe("who else writes and reads a customer keeps getting what it got", () =>
     const card = bodyOf<CardBody>(
       await call("GET", customersUrl(org, `/${first.customerId}`), operator),
     );
-    // The channel keeps its phone in its own table: the card has none yet.
+    // The channel keeps its phone in its own table: the card shows it apart from its own.
     expect(card).toMatchObject({
       id: first.customerId,
       full_name: CUSTOMER_NAME,
       primary_phone: null,
+      channel_phone: PHONE_DIGITS,
       primary_email: null,
       status: "active",
       revision: 1,
     });
-    expect(bodyOf<PageBody>(await call("GET", customersUrl(org), operator)).data).toEqual([
-      { id: first.customerId, full_name: CUSTOMER_NAME, phone_tail: null },
-    ]);
+    const line = { id: first.customerId, full_name: CUSTOMER_NAME, phone_tail: "7890" };
+    expect(bodyOf<PageBody>(await call("GET", customersUrl(org), operator)).data).toEqual([line]);
+    expect(bodyOf<PageBody>(await search(org, operator, { q: "3456-7890" })).data).toEqual([line]);
 
     // The front desk completes it, with the revision it read.
     const completed = bodyOf<CardBody>(
