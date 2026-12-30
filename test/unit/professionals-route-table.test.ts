@@ -3,9 +3,9 @@
  * (src/modules/professionals/route-table.ts), its mount (routes.ts) and its
  * answers (schemas.ts):
  *
- *  - the five routes, each once, with the minimum the policy gives it:
- *    reads ask `operator`, writes `admin`; a write is a POST, a PATCH or a
- *    DELETE, a read a GET;
+ *  - the seven routes, each once, with the minimum the policy gives it:
+ *    reads ask `operator`, writes `admin`; a write is a POST, a PATCH, a PUT
+ *    or a DELETE, a read a GET;
  *  - what each `handle` does with its params, query and body: parsed with
  *    the module's schemas (a bad one throws the Zod error the error handler
  *    turns into a 400, before the service runs), the service called with the
@@ -19,8 +19,13 @@
  *  - the caller of each kind of actor: a partner key reaches every minimum,
  *    a partner's person and a login are judged by the role the guard set.
  *
+ *  - the two PUTs: the working week and the services attended, each with
+ *    the revision the caller read; a week or a list out of its format, or
+ *    against the rules of a week, is a 400 before the service runs.
+ *
  * The service is replaced here; the real one runs in
- * professionals-service.test.ts and in the integration tests.
+ * professionals-service.test.ts, professionals-hours.test.ts,
+ * professionals-links.test.ts and in the integration tests.
  */
 import type { FastifyInstance } from "fastify";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -32,8 +37,16 @@ const svc = vi.hoisted(() => ({
   createProfessional: vi.fn(),
   updateProfessional: vi.fn(),
   deactivateProfessional: vi.fn(),
+  setProfessionalHours: vi.fn(),
+  setProfessionalServices: vi.fn(),
 }));
 vi.mock("@/modules/professionals/service.js", () => svc);
+vi.mock("@/modules/professionals/hours.js", () => ({
+  setProfessionalHours: svc.setProfessionalHours,
+}));
+vi.mock("@/modules/professionals/links.js", () => ({
+  setProfessionalServices: svc.setProfessionalServices,
+}));
 
 import {
   PROFESSIONALS_MINIMUM,
@@ -159,10 +172,12 @@ beforeEach(() => {
   svc.createProfessional.mockResolvedValue(cardView());
   svc.updateProfessional.mockResolvedValue(cardView());
   svc.deactivateProfessional.mockResolvedValue(undefined);
+  svc.setProfessionalHours.mockResolvedValue(cardView());
+  svc.setProfessionalServices.mockResolvedValue(cardView());
 });
 
 describe("the table", () => {
-  it("has the five routes, each once, with the minimum the policy gives it", () => {
+  it("has the seven routes, each once, with the minimum the policy gives it", () => {
     expect(
       PROFESSIONALS_ROUTES.map((r) => `${r.method} ${r.path} ${r.minimum} ${r.write}`),
     ).toEqual([
@@ -171,12 +186,16 @@ describe("the table", () => {
       "GET /:id operator false",
       "PATCH /:id admin true",
       "DELETE /:id admin true",
+      "PUT /:id/hours admin true",
+      "PUT /:id/services admin true",
     ]);
     expect(route("GET", "").minimum).toBe(PROFESSIONALS_MINIMUM.read);
     expect(route("GET", "/:id").minimum).toBe(PROFESSIONALS_MINIMUM.read);
     expect(route("POST", "").minimum).toBe(PROFESSIONALS_MINIMUM.create);
     expect(route("PATCH", "/:id").minimum).toBe(PROFESSIONALS_MINIMUM.update);
     expect(route("DELETE", "/:id").minimum).toBe(PROFESSIONALS_MINIMUM.deactivate);
+    expect(route("PUT", "/:id/hours").minimum).toBe(PROFESSIONALS_MINIMUM.set_hours);
+    expect(route("PUT", "/:id/services").minimum).toBe(PROFESSIONALS_MINIMUM.set_services);
   });
 
   it("a read is a GET and writes nothing; every other method is a write", () => {
@@ -396,6 +415,16 @@ describe("GET /:id (the card)", () => {
         ),
       );
       await zodRefusal(route("DELETE", "/:id").handle(ctx({ params: { id } })));
+      await zodRefusal(
+        route("PUT", "/:id/hours").handle(
+          ctx({ params: { id }, body: { base_revision: 1, days: [] } }),
+        ),
+      );
+      await zodRefusal(
+        route("PUT", "/:id/services").handle(
+          ctx({ params: { id }, body: { base_revision: 1, service_ids: [] } }),
+        ),
+      );
     }
     expectServiceNotCalled();
   });
@@ -446,6 +475,225 @@ describe("DELETE /:id (a deactivation)", () => {
     const res = await route("DELETE", "/:id").handle(ctx({ params: { id: ID } }));
     expect(svc.deactivateProfessional).toHaveBeenCalledWith(ORG, ID, CALLER);
     expect(res).toEqual({ status: 200, body: { ok: true } });
+  });
+});
+
+describe("PUT /:id/hours (the working week)", () => {
+  const monday = { day_of_week: 1, start_time: "09:00", end_time: "18:00" };
+
+  it("hands the revision and the week to the service, as it was sent, and answers the card", async () => {
+    const body = {
+      base_revision: 4,
+      days: [
+        { ...monday, break_start: "12:00", break_end: "13:00" },
+        { day_of_week: 6, start_time: "08:00", end_time: "12:00", break_start: null },
+      ],
+    };
+    const res = await route("PUT", "/:id/hours").handle(ctx({ params: { id: ID }, body }));
+    expect(svc.setProfessionalHours).toHaveBeenCalledTimes(1);
+    expect(svc.setProfessionalHours).toHaveBeenCalledWith(ORG, ID, body, CALLER);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(toProfessionalCard(cardView()));
+  });
+
+  it("takes a week with no working day, and one of the seven", async () => {
+    await route("PUT", "/:id/hours").handle(
+      ctx({ params: { id: ID }, body: { base_revision: 1, days: [] } }),
+    );
+    expect(svc.setProfessionalHours).toHaveBeenLastCalledWith(
+      ORG,
+      ID,
+      { base_revision: 1, days: [] },
+      CALLER,
+    );
+    const seven = [0, 1, 2, 3, 4, 5, 6].map((day) => ({ ...monday, day_of_week: day }));
+    await route("PUT", "/:id/hours").handle(
+      ctx({ params: { id: ID }, body: { base_revision: 1, days: seven } }),
+    );
+    expect(svc.setProfessionalHours).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses a body out of its format, before the service", async () => {
+    const bad: unknown[] = [
+      undefined,
+      {},
+      { days: [monday] },
+      { base_revision: 4 },
+      { base_revision: 0, days: [monday] },
+      { base_revision: "4", days: [monday] },
+      { base_revision: 4, days: null },
+      { base_revision: 4, days: monday },
+      { base_revision: 4, days: [null] },
+      { base_revision: 4, days: [{ day_of_week: 1, start_time: "09:00" }] },
+      { base_revision: 4, days: [{ start_time: "09:00", end_time: "18:00" }] },
+      { base_revision: 4, days: [{ ...monday, day_of_week: "1" }] },
+      { base_revision: 4, days: [{ ...monday, start_time: 900 }] },
+      { base_revision: 4, days: [{ ...monday, start_time: null }] },
+      { base_revision: 4, days: [{ ...monday, break_start: 12 }] },
+      { base_revision: 4, days: [{ ...monday, note: "a word" }] },
+      { base_revision: 4, days: [{ ...monday, professional_id: SERVICE }] },
+      { base_revision: 4, days: [{ ...monday, organization_id: ORG }] },
+      { base_revision: 4, days: [monday], organization_id: ORG },
+      { base_revision: 4, days: [monday], timezone: "America/Sao_Paulo" },
+      { base_revision: 4, days: [monday], name: NAME },
+    ];
+    for (const body of bad) {
+      await zodRefusal(route("PUT", "/:id/hours").handle(ctx({ params: { id: ID }, body })));
+    }
+    expectServiceNotCalled();
+  });
+
+  it("refuses a week against its rules, naming the day and the field, before the service", async () => {
+    const cases: Array<[unknown[], string[]]> = [
+      [[monday, monday], ["days.1.day_of_week"]],
+      [[{ ...monday, day_of_week: 7 }], ["days.0.day_of_week"]],
+      [[{ ...monday, day_of_week: -1 }], ["days.0.day_of_week"]],
+      [[{ ...monday, day_of_week: 1.5 }], ["days.0.day_of_week"]],
+      [[{ ...monday, start_time: "09:01" }], ["days.0.start_time"]],
+      [[{ ...monday, start_time: "9:00" }], ["days.0.start_time"]],
+      [[{ ...monday, end_time: "24:00" }], ["days.0.end_time"]],
+      [[{ ...monday, end_time: "18:00:00" }], ["days.0.end_time"]],
+      [[{ ...monday, start_time: "18:00", end_time: "09:00" }], ["days.0.end_time"]],
+      [[{ ...monday, end_time: "09:00" }], ["days.0.end_time"]],
+      [[{ ...monday, break_start: "12:00" }], ["days.0.break_end"]],
+      [[{ ...monday, break_end: "13:00" }], ["days.0.break_start"]],
+      [[{ ...monday, break_start: "12:00", break_end: null }], ["days.0.break_end"]],
+      [[{ ...monday, break_start: "13:00", break_end: "12:00" }], ["days.0.break_end"]],
+      [[{ ...monday, break_start: "08:00", break_end: "10:00" }], ["days.0.break_start"]],
+      [[{ ...monday, break_start: "17:00", break_end: "18:05" }], ["days.0.break_end"]],
+      [[{ ...monday, break_start: "12:02", break_end: "13:00" }], ["days.0.break_start"]],
+      [
+        [monday, { ...monday, day_of_week: 2, end_time: "08:00" }, { ...monday, day_of_week: 2 }],
+        ["days.1.end_time", "days.2.day_of_week"],
+      ],
+    ];
+    for (const [days, paths] of cases) {
+      const err = await zodRefusal(
+        route("PUT", "/:id/hours").handle(
+          ctx({ params: { id: ID }, body: { base_revision: 4, days } }),
+        ),
+      );
+      expect(
+        err.issues.map((issue) => issue.path.join(".")),
+        JSON.stringify(days),
+      ).toEqual(paths);
+    }
+    // Eight days: more than a week holds.
+    await zodRefusal(
+      route("PUT", "/:id/hours").handle(
+        ctx({
+          params: { id: ID },
+          body: {
+            base_revision: 4,
+            days: [0, 1, 2, 3, 4, 5, 6, 0].map((day) => ({ ...monday, day_of_week: day })),
+          },
+        }),
+      ),
+    );
+    expectServiceNotCalled();
+  });
+
+  it("takes a break that touches the ends of the period", async () => {
+    for (const [breakStart, breakEnd] of [
+      ["09:00", "10:00"],
+      ["17:00", "18:00"],
+      ["09:00", "18:00"],
+    ]) {
+      await route("PUT", "/:id/hours").handle(
+        ctx({
+          params: { id: ID },
+          body: {
+            base_revision: 4,
+            days: [{ ...monday, break_start: breakStart, break_end: breakEnd }],
+          },
+        }),
+      );
+    }
+    expect(svc.setProfessionalHours).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("PUT /:id/services (what a professional attends)", () => {
+  const OTHER_SERVICE = "00000000-0000-7000-8000-0000000000a8";
+
+  it("hands the revision and the ids to the service, and answers the card", async () => {
+    const body = { base_revision: 4, service_ids: [SERVICE, OTHER_SERVICE] };
+    const res = await route("PUT", "/:id/services").handle(ctx({ params: { id: ID }, body }));
+    expect(svc.setProfessionalServices).toHaveBeenCalledTimes(1);
+    expect(svc.setProfessionalServices).toHaveBeenCalledWith(ORG, ID, body, CALLER);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(toProfessionalCard(cardView()));
+  });
+
+  it("takes an empty list, and reads an id whatever its letters' case", async () => {
+    await route("PUT", "/:id/services").handle(
+      ctx({ params: { id: ID }, body: { base_revision: 1, service_ids: [] } }),
+    );
+    expect(svc.setProfessionalServices).toHaveBeenLastCalledWith(
+      ORG,
+      ID,
+      { base_revision: 1, service_ids: [] },
+      CALLER,
+    );
+    await route("PUT", "/:id/services").handle(
+      ctx({ params: { id: ID }, body: { base_revision: 1, service_ids: [SERVICE.toUpperCase()] } }),
+    );
+    expect(svc.setProfessionalServices).toHaveBeenLastCalledWith(
+      ORG,
+      ID,
+      { base_revision: 1, service_ids: [SERVICE] },
+      CALLER,
+    );
+  });
+
+  it("refuses a body out of its format, an id twice and more than 200 ids, before the service", async () => {
+    const many = Array.from(
+      { length: 201 },
+      (_unused, index) => `00000000-0000-7000-8000-${String(index).padStart(12, "0")}`,
+    );
+    const bad: unknown[] = [
+      undefined,
+      {},
+      { service_ids: [SERVICE] },
+      { base_revision: 4 },
+      { base_revision: 0, service_ids: [SERVICE] },
+      { base_revision: "4", service_ids: [SERVICE] },
+      { base_revision: 4, service_ids: null },
+      { base_revision: 4, service_ids: SERVICE },
+      { base_revision: 4, service_ids: ["not-a-uuid"] },
+      { base_revision: 4, service_ids: [7] },
+      { base_revision: 4, service_ids: [null] },
+      { base_revision: 4, service_ids: [{ id: SERVICE }] },
+      { base_revision: 4, service_ids: [SERVICE, OTHER_SERVICE, SERVICE] },
+      { base_revision: 4, service_ids: [SERVICE, SERVICE.toUpperCase()] },
+      { base_revision: 4, service_ids: many },
+      { base_revision: 4, service_ids: [SERVICE], organization_id: ORG },
+      { base_revision: 4, service_ids: [SERVICE], is_primary: true },
+      { base_revision: 4, service_ids: [SERVICE], professional_id: ID },
+    ];
+    for (const body of bad) {
+      await zodRefusal(route("PUT", "/:id/services").handle(ctx({ params: { id: ID }, body })));
+    }
+    expectServiceNotCalled();
+    // 200 are taken.
+    await route("PUT", "/:id/services").handle(
+      ctx({ params: { id: ID }, body: { base_revision: 4, service_ids: many.slice(0, 200) } }),
+    );
+    expect(svc.setProfessionalServices).toHaveBeenCalledTimes(1);
+  });
+
+  it("names the place of an id that comes twice", async () => {
+    const err = await zodRefusal(
+      route("PUT", "/:id/services").handle(
+        ctx({
+          params: { id: ID },
+          body: { base_revision: 4, service_ids: [SERVICE, OTHER_SERVICE, SERVICE] },
+        }),
+      ),
+    );
+    expect(err.issues.map((issue) => issue.path.join("."))).toEqual(["service_ids.2"]);
+    // The id itself is not repeated in the refusal.
+    expect(JSON.stringify(err.issues.map((i) => i.message))).not.toContain(SERVICE);
   });
 });
 

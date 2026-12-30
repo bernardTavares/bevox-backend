@@ -2,8 +2,9 @@
  * The rules of an organization's professionals that need no database: the
  * module the routes belong to, the lowest organization role for each thing
  * the module does, who calls, the version conflict, which fields a change
- * really changes, and how stored hours are shown. Pure functions;
- * `service.ts` applies them inside one transaction per write.
+ * really changes, how stored hours are shown, and what a working week must
+ * be to be written. Pure functions; `service.ts`, `hours.ts` and `links.ts`
+ * apply them inside one transaction per write.
  *
  * A professional has one revision, for itself, its working hours and the
  * services it attends: it goes up by one on every write of any of them, and
@@ -43,6 +44,8 @@ export const PROFESSIONALS_MINIMUM = Object.freeze({
   create: "admin",
   update: "admin",
   deactivate: "admin",
+  set_hours: "admin",
+  set_services: "admin",
 } as const satisfies Record<string, "operator" | "admin">);
 export type ProfessionalsAction = keyof typeof PROFESSIONALS_MINIMUM;
 
@@ -92,6 +95,8 @@ export function professionalVersionConflict(
 export const PROFESSIONAL_AUDIT_ENTITY = "professional";
 export const PROFESSIONAL_CREATED = "professional.created";
 export const PROFESSIONAL_UPDATED = "professional.updated";
+export const PROFESSIONAL_HOURS_CHANGED = "professional.hours_changed";
+export const PROFESSIONAL_SERVICES_CHANGED = "professional.services_changed";
 
 /**
  * The fields a change may write, in the order an audit event names them.
@@ -167,4 +172,123 @@ export function hoursSummary(
       end_time: day ? clockTime(day.end_time) : null,
     };
   });
+}
+
+// ---------------------------------------------------------------------------
+// A working week as it is written
+// ---------------------------------------------------------------------------
+
+/**
+ * A time of day as a working week is written: `HH:MM`, on the five-minute
+ * step. The table stores a time of day and nothing else constrains it, so
+ * this is what keeps a week readable by the screen that edits it.
+ */
+export const WORKING_TIME = /^([01]\d|2[0-3]):[0-5][05]$/;
+
+/** One working day of the week as a caller sends it: an absent break is absent or null. */
+export interface WorkingDayInput {
+  day_of_week: number;
+  start_time: string;
+  end_time: string;
+  break_start?: string | null | undefined;
+  break_end?: string | null | undefined;
+}
+
+/** One working day of the week as it is written: one period and at most one break. */
+export interface WorkingDay {
+  day_of_week: number;
+  start_time: string;
+  end_time: string;
+  break_start: string | null;
+  break_end: string | null;
+}
+
+/** The fields of a working day. */
+export type WorkingDayField = keyof WorkingDay;
+
+/** What is wrong with a week: the place of the day in the list sent, the field, and why. */
+export interface WeekProblem {
+  index: number;
+  field: WorkingDayField;
+  message: string;
+}
+
+const WEEK_RULES = {
+  day: "A day of the week is a whole number from 0 (Sunday) to 6 (Saturday)",
+  once: "Each day of the week comes at most once",
+  time: "A time of day is HH:MM, in steps of five minutes",
+  order: "The end comes after the start",
+  whole: "A break has both its ends or none",
+  breakOrder: "The end of the break comes after its start",
+  breakStart: "The break does not start before the period",
+  breakEnd: "The break does not end after the period",
+} as const;
+
+/**
+ * Everything that keeps a week from being written, in the order of the days
+ * sent: each day of the week at most once, from Sunday (0) to Saturday (6);
+ * every time on the five-minute step; the start before the end; a break
+ * whole or absent, its start before its end, inside the period (it may touch
+ * either end). An empty list is a week that may be written.
+ *
+ * Every rule of a week is here and nowhere else: the wire format asks this
+ * function (a 400 that names the day and the field), and so does the write,
+ * whoever calls it. A message never repeats what was sent.
+ */
+export function weekProblems(days: readonly WorkingDayInput[]): WeekProblem[] {
+  const problems: WeekProblem[] = [];
+  const seen = new Set<number>();
+
+  days.forEach((day, index) => {
+    const problem = (field: WorkingDayField, message: string) =>
+      void problems.push({ index, field, message });
+    /** The time of a field: null when absent, undefined when it is no time (and said so). */
+    const timeOf = (field: Exclude<WorkingDayField, "day_of_week">) => {
+      const value = day[field];
+      if (value === null || value === undefined) return null;
+      if (typeof value === "string" && WORKING_TIME.test(value)) return value;
+      problem(field, WEEK_RULES.time);
+      return undefined;
+    };
+
+    const dayOfWeek = day.day_of_week;
+    if (!Number.isInteger(dayOfWeek) || dayOfWeek < 0 || dayOfWeek > 6) {
+      problem("day_of_week", WEEK_RULES.day);
+    } else if (seen.has(dayOfWeek)) {
+      problem("day_of_week", WEEK_RULES.once);
+    } else {
+      seen.add(dayOfWeek);
+    }
+
+    // `HH:MM` of a fixed width: the order of the text is the order of the clock.
+    const start = timeOf("start_time");
+    const end = timeOf("end_time");
+    if (start === null) problem("start_time", WEEK_RULES.time);
+    if (end === null) problem("end_time", WEEK_RULES.time);
+    if (start && end && !(start < end)) problem("end_time", WEEK_RULES.order);
+
+    const breakStart = timeOf("break_start");
+    const breakEnd = timeOf("break_end");
+    if (breakStart === null && breakEnd !== null) problem("break_start", WEEK_RULES.whole);
+    if (breakEnd === null && breakStart !== null) problem("break_end", WEEK_RULES.whole);
+    if (breakStart && breakEnd) {
+      if (start && breakStart < start) problem("break_start", WEEK_RULES.breakStart);
+      if (!(breakStart < breakEnd)) problem("break_end", WEEK_RULES.breakOrder);
+      else if (end && breakEnd > end) problem("break_end", WEEK_RULES.breakEnd);
+    }
+  });
+  return problems;
+}
+
+/** A week without a problem as it is written: by day, an absent break as null. */
+export function workingWeek(days: readonly WorkingDayInput[]): WorkingDay[] {
+  return days
+    .map((day) => ({
+      day_of_week: day.day_of_week,
+      start_time: day.start_time,
+      end_time: day.end_time,
+      break_start: day.break_start ?? null,
+      break_end: day.break_end ?? null,
+    }))
+    .sort((a, b) => a.day_of_week - b.day_of_week);
 }

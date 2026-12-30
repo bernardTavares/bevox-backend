@@ -2,13 +2,15 @@
  * Every route of an organization's professionals, once, mounted by
  * `routes.ts` under `/api/v1/organizations/:organization_id/professionals`.
  *
- * | Method and path | `PROFESSIONALS_MINIMUM` of | Answer            |
- * |-----------------|----------------------------|-------------------|
- * | GET    (none)   | read                       | 200 `{ items }`   |
- * | POST   (none)   | create                     | 201 the card      |
- * | GET    /:id     | read                       | 200 the card      |
- * | PATCH  /:id     | update                     | 200 the card      |
- * | DELETE /:id     | deactivate                 | 200 `{ ok }`      |
+ * | Method and path      | `PROFESSIONALS_MINIMUM` of | Answer            |
+ * |----------------------|----------------------------|-------------------|
+ * | GET    (none)        | read                       | 200 `{ items }`   |
+ * | POST   (none)        | create                     | 201 the card      |
+ * | GET    /:id          | read                       | 200 the card      |
+ * | PATCH  /:id          | update                     | 200 the card      |
+ * | DELETE /:id          | deactivate                 | 200 `{ ok }`      |
+ * | PUT    /:id/hours    | set_hours                  | 200 the card      |
+ * | PUT    /:id/services | set_services               | 200 the card      |
  *
  * Every route belongs to the module `professionals`: a Bevox login and a
  * partner's person reach it only with that module in their effective access
@@ -30,13 +32,21 @@
  * and phone never leave.
  *
  * A deactivation takes no body: one that is sent is not read.
+ *
+ * The two PUTs replace a whole (the working week, `hours.ts`; the services
+ * attended, `links.ts`) and carry the professional's revision, which is what
+ * keeps a repeat from writing twice: they take no `Idempotency-Key`.
  */
+import { setProfessionalHours } from "./hours.js";
+import { setProfessionalServices } from "./links.js";
 import { PROFESSIONALS_MINIMUM, type ProfessionalsCaller } from "./policy.js";
 import {
   professionalCreateSchema,
+  professionalHoursPutSchema,
   professionalIdParamsSchema,
   professionalListQuerySchema,
   professionalPatchSchema,
+  professionalServicesPutSchema,
   toProfessionalCard,
   toProfessionalDeactivated,
   toProfessionalList,
@@ -127,6 +137,30 @@ export const PROFESSIONALS_ROUTES: readonly ProfessionalsRoute[] = Object.freeze
     async handle({ organizationId, params, caller }) {
       await deactivateProfessional(organizationId, professionalIdOf(params), caller);
       return ok(toProfessionalDeactivated());
+    },
+  },
+  {
+    method: "PUT",
+    path: "/:id/hours",
+    minimum: PROFESSIONALS_MINIMUM.set_hours,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const professionalId = professionalIdOf(params);
+      const week = professionalHoursPutSchema.parse(body);
+      const view = await setProfessionalHours(organizationId, professionalId, week, caller);
+      return ok(toProfessionalCard(view));
+    },
+  },
+  {
+    method: "PUT",
+    path: "/:id/services",
+    minimum: PROFESSIONALS_MINIMUM.set_services,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const professionalId = professionalIdOf(params);
+      const set = professionalServicesPutSchema.parse(body);
+      const view = await setProfessionalServices(organizationId, professionalId, set, caller);
+      return ok(toProfessionalCard(view));
     },
   },
 ]);
