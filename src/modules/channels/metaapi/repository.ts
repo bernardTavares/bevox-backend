@@ -146,12 +146,18 @@ export interface DeliveryContext {
   conversationKey: string | null;
 }
 
+/** A number that is there: null for none and for one that is blank. */
+function filled(value: string | null): string | null {
+  return value !== null && value.trim().length > 0 ? value : null;
+}
+
 interface DeliveryContextRow {
   channel_connection_id: string | null;
   provider: string | null;
   external_account_id: string | null;
   customer_id: string | null;
   primary_phone: string | null;
+  wrote_from: string | null;
   channel_phone: string | null;
   conversation_key: string | null;
 }
@@ -160,8 +166,14 @@ interface DeliveryContextRow {
  * Resolve outbound delivery context for an execution.
  *
  * Joins: executions → conversations → channel_connections + customers
- *      → customer_channels (fallback phone for WA-onboarded customers
- *        sem primary_phone backfill).
+ *      → customer_channels.
+ *
+ * The answer goes to the number the customer wrote from: the number of the
+ * conversation's own channel (`conversations.customer_channel_id`). When the
+ * conversation has none, the number of the customer's primary channel of the
+ * same provider; only when there is neither, the phone typed on the
+ * customer's card. A number the team typed never wins over the one the
+ * messages came from.
  *
  * Parallels findExecutionContext (harness-callbacks.repository.ts:144) which
  * returns subset {conversation_id, channel_connection_id}; this lookup is
@@ -179,12 +191,16 @@ export async function findExecutionDeliveryContext(
           cc.external_account_id AS external_account_id,
           cu.id AS customer_id,
           cu.primary_phone AS primary_phone,
+          wf.phone_number AS wrote_from,
           ch.phone_number AS channel_phone,
           cps.conversation_key AS conversation_key
         FROM executions e
         JOIN conversations co ON co.id = e.conversation_id
         LEFT JOIN channel_connections cc ON cc.id = co.channel_connection_id
         LEFT JOIN customers cu ON cu.id = co.customer_id
+        LEFT JOIN customer_channels wf
+          ON wf.id = co.customer_channel_id
+         AND wf.customer_id = co.customer_id
         LEFT JOIN customer_channels ch
           ON ch.customer_id = cu.id
          AND ch.provider = cc.provider
@@ -202,8 +218,8 @@ export async function findExecutionDeliveryContext(
     provider: toMetaApiChannel(r.provider),
     externalAccountId: r.external_account_id,
     customerId: r.customer_id,
-    // primary_phone PRIMARY; customer_channels.phone_number fallback (per spec §3.8)
-    customerPhone: r.primary_phone ?? r.channel_phone,
+    // The number written from first; the card's phone only when there is none.
+    customerPhone: filled(r.wrote_from) ?? filled(r.channel_phone) ?? filled(r.primary_phone),
     conversationKey: r.conversation_key,
   };
 }
