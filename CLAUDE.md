@@ -1118,7 +1118,12 @@ dá a revisão ao vínculo e o índice único de `professionals.membership_id`;
 `team` aos perfis da plataforma Dono e Admin; `0043_people_language.sql` dá
 o idioma à pessoa; `0044_account_deletion.sql` dá à pessoa as três colunas
 da conta apagada e deixa `organizations.status_changed_by` aceitar `user` e
-`system`. Código em
+`system`; `0046_areas_in_profiles.sql` (de dados, escrita à mão) dá aos
+perfis da plataforma as áreas do negócio que o papel de cada um alcança
+(a `0045_areas_revision_and_indexes.sql`, de esquema, dá a revisão a
+`services`, `professionals`, `customers` e `autonomy_profiles` e dois
+índices: os clientes de uma organização por nome e os agendamentos de um
+cliente por horário). Código em
 `src/modules/team/` (`repository.ts`, `access.ts`, `platform-profiles.ts`,
 `clerk-sync.ts`, `clerk-client.ts`, `invitations.ts`,
 `invitations.repository.ts`, `login-link.ts`, `cli.ts`,
@@ -1164,14 +1169,15 @@ próprio login, em `src/modules/me/`.
   cada escrita, como em `faq_items`. Os quatro perfis da plataforma têm
   ids fixos, os mesmos no código e na migration `0037`
   (`PLATFORM_PROFILES` em `platform-profiles.ts`; um teste de unidade
-  prende os três juntos):
+  prende o código e as três migrations que os gravam, `0037`, `0042` e
+  `0046`):
 
   | Chave | Nome | Papel | Módulos |
   |---|---|---|---|
-  | `owner` | Dono | `owner` | `diagnostic`, `faq`, `team` |
-  | `admin` | Admin | `admin` | `diagnostic`, `faq`, `team` |
-  | `reception` | Recepção | `operator` | `diagnostic`, `faq` sem `faq.import`, `faq.evaluation`, `faq.audit`, `faq.audit.chat` e `faq.starter` |
-  | `professional` | Profissional | `professional_viewer` | `diagnostic` |
+  | `owner` | Dono | `owner` | `diagnostic`, `faq`, `team`, `services`, `professionals`, `customers`, `agenda`, `autonomy` |
+  | `admin` | Admin | `admin` | os mesmos de Dono |
+  | `reception` | Recepção | `operator` | `diagnostic`, `faq` sem `faq.import`, `faq.evaluation`, `faq.audit`, `faq.audit.chat` e `faq.starter`, `services`, `professionals`, `customers`, `agenda` |
+  | `professional` | Profissional | `professional_viewer` | `diagnostic`, `agenda` |
 
   O perfil da plataforma de cada papel está em
   `PLATFORM_PROFILE_KEY_BY_ROLE` (`operator` segue `reception`,
@@ -1181,6 +1187,13 @@ próprio login, em `src/modules/me/`.
   lista, sem nada escondido, só onde ainda falta, e sobe a revisão dos dois
   perfis; rodar de novo não muda nada. Os vínculos não precisam de nada: um
   módulo nunca muda um papel guardado. Recepção e Profissional não o têm.
+  As cinco áreas do negócio entraram pela migration `0046`, também de
+  dados e do mesmo jeito: cada perfil da plataforma, pelo id fixo, ganha no
+  fim da lista só as áreas que ainda não tem, sem nada escondido, e a
+  revisão dele sobe um; rodar de novo não muda nada. **Um perfil de uma
+  organização não é tocado:** ganha uma área só quando quem gere o time a
+  marca nele. O acesso de uma pessoa é calculado do perfil guardado, então
+  é a migration que dá a área, não a lista do código.
 - **O catálogo de módulos** (`MODULE_CATALOG`): os módulos do console, as
   partes de cada um que podem ser escondidas e o menor papel que vê cada
   um. Hoje `diagnostic` (`diagnostic.details`, `diagnostic.notify`; a
@@ -1188,7 +1201,11 @@ próprio login, em `src/modules/me/`.
   `faq.suggest`, `faq.validate`, `faq.evaluation`, `faq.audit`,
   `faq.audit.chat`, `faq.starter`; a partir de `operator`) e `team` (o
   time: `team.profiles`, os perfis de acesso, e `team.agenda`, a ligação
-  com a agenda; a partir de `admin`). Espelha as
+  com a agenda; a partir de `admin`), mais as cinco áreas do negócio, sem
+  parte para esconder: `services`, `professionals` e `customers` (a partir
+  de `operator`), `agenda` (a partir de `professional_viewer`) e `autonomy`
+  (a partir de `admin`). A parte `team.agenda` é do time, não da área
+  `agenda`. Espelha as
   definições do console à mão: módulo ou parte nova entra dos dois lados
   (`team` entrou aqui primeiro; o console o ganha depois).
   `profileModulesSchema` confere os módulos de um perfil contra o
