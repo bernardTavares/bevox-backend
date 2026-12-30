@@ -1387,6 +1387,7 @@ describe("the AI never speaks in a conversation a person has", () => {
       responseText: "",
       proposals: [],
       handoffReason: "asked again",
+      recordTry: async () => true,
     });
     expect(outcome).toMatchObject({
       finalStatus: "done",
