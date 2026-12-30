@@ -29,11 +29,11 @@
  */
 import { env } from "@/config/env.js";
 import { getDb } from "@/db/client.js";
-import { readBusinessFrame } from "@/modules/agenda/repository.js";
 import {
   toMetaApiChannel,
   type MetaApiChannel,
 } from "@/modules/channels/metaapi/provider-vocabulary.js";
+import { clockAt } from "@/modules/conversations/clock.js";
 import { channelCanSend, replyWindow } from "@/modules/conversations/reply-window.js";
 import {
   lastCustomerMessages,
@@ -72,7 +72,6 @@ import {
   toApprovalCounts,
   toApprovalDetail,
   toApprovalPage,
-  type AnswerClock,
   type ApprovalActionView,
   type ApprovalCounts,
   type ApprovalDetail,
@@ -82,12 +81,6 @@ import {
 } from "./schemas.js";
 
 const HOUR_MS = 60 * 60 * 1000;
-
-/** The clock of an answer: the instant given, and the business's today and time zone at it. */
-async function clockAt(organizationId: string, now: Date): Promise<AnswerClock> {
-  const frame = await readBusinessFrame(getDb(), organizationId, now);
-  return { now, today: frame.today, timezone: frame.timezone };
-}
 
 /** What a line of the queue is built from. */
 interface Waited {

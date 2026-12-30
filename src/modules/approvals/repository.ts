@@ -19,6 +19,12 @@
  * digits (`phoneTail`, the customers' own rule). What is not selected cannot
  * leak from a line.
  *
+ * **The phone is the number the answer goes to** (`recipientPhone`,
+ * `src/modules/conversations/recipient.ts`): the number the customer wrote
+ * from first, the phone on the card only when the conversation has none. The
+ * end of it is what a line shows, and whether there is one is what says that
+ * an answer has somewhere to go.
+ *
  * One answer reads the AI's text and its proposals, for the route that
  * answers one. The proposals are handed to the reader that puts them in
  * words and go no further.
@@ -32,7 +38,12 @@
 import { sql, type SQL } from "drizzle-orm";
 
 import type { getDb } from "@/db/client.js";
-import { cardOrChannelPhone, channelPhones, phoneTail } from "@/modules/customers/repository.js";
+import {
+  ownChannel,
+  primaryChannelPhones,
+  recipientPhone,
+} from "@/modules/conversations/recipient.js";
+import { phoneTail } from "@/modules/customers/repository.js";
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -59,6 +70,17 @@ const ACTION_NAMES = sql`CASE WHEN jsonb_typeof(e.result_payload->'proposals') =
 
 const namesOf = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((name): name is string => typeof name === "string") : [];
+
+/**
+ * The number the answer goes to, in a statement that joins the conversation's
+ * own channel as `own`, its customers' primary channels as `main` and the
+ * customer as `cu`.
+ */
+const RECIPIENT = recipientPhone({
+  own: sql`own.phone_number`,
+  primary: sql`main.phone_number`,
+  card: sql`cu.primary_phone`,
+});
 
 // ---------------------------------------------------------------------------
 // The queue and its count
@@ -140,7 +162,8 @@ export async function listWaiting(
   const res = await db.execute(
     sql`WITH page AS MATERIALIZED (
           SELECT e.id, e.conversation_id, e.completed_at, e.dispatched_at,
-                 ${ACTION_NAMES} AS actions, co.customer_id, co.channel_connection_id
+                 ${ACTION_NAMES} AS actions, co.customer_id, co.channel_connection_id,
+                 co.customer_channel_id
             FROM executions e
             JOIN conversations co
               ON co.id = e.conversation_id AND co.organization_id = e.organization_id
@@ -152,19 +175,18 @@ export async function listWaiting(
                ${ms(sql`page.completed_at`)} AS waiting_ms,
                ${ms(sql`page.dispatched_at`)} AS dispatched_ms,
                cu.id AS customer_id, cu.full_name AS customer_name,
-               ${phoneTail(
-                 cardOrChannelPhone(sql`cu.primary_phone`, sql`channel.phone_number`),
-               )} AS phone_tail,
+               ${phoneTail(RECIPIENT)} AS phone_tail,
                cc.provider AS channel_provider
           FROM page
           JOIN customers cu
             ON cu.id = page.customer_id AND cu.organization_id = ${organizationId}
           LEFT JOIN channel_connections cc
             ON cc.id = page.channel_connection_id AND cc.organization_id = ${organizationId}
-          LEFT JOIN (${channelPhones(
+          LEFT JOIN customer_channels own ON ${ownChannel(sql`own`, sql`page`, organizationId)}
+          LEFT JOIN (${primaryChannelPhones(
             organizationId,
             sql` AND customer_id IN (SELECT customer_id FROM page)`,
-          )}) channel ON channel.customer_id = cu.id
+          )}) main ON main.customer_id = cu.id AND main.provider = cc.provider
          ORDER BY page.completed_at ASC, page.id ASC`,
   );
   return (res.rows as Raw[]).map(toWaitingRow);
@@ -217,7 +239,7 @@ export interface ApprovalRow {
   customer_id: string;
   customer_name: string;
   phone_tail: string | null;
-  /** Whether a number of the customer is known: the one written from, or the card's. */
+  /** Whether the answer has a number to go to: the one written from, or the card's. */
   has_recipient: boolean;
   channel_provider: string | null;
   channel_status: string | null;
@@ -327,11 +349,8 @@ export async function findApproval(
                e.result_payload->'proposal_execution'->'results' AS action_results,
                co.current_owner_type AS conversation_owner,
                cu.id AS customer_id, cu.full_name AS customer_name,
-               ${phoneTail(
-                 cardOrChannelPhone(sql`cu.primary_phone`, sql`channel.phone_number`),
-               )} AS phone_tail,
-               (btrim(coalesce(own.phone_number, '')) <> ''
-                OR btrim(coalesce(cu.primary_phone, '')) <> '') AS has_recipient,
+               ${phoneTail(RECIPIENT)} AS phone_tail,
+               (${RECIPIENT} IS NOT NULL) AS has_recipient,
                cc.provider AS channel_provider, cc.status AS channel_status,
                EXISTS (SELECT 1 FROM organization_meta_api_tenant gateway
                         WHERE gateway.organization_id = e.organization_id) AS has_gateway_account,
@@ -350,16 +369,15 @@ export async function findApproval(
             ON cu.id = co.customer_id AND cu.organization_id = e.organization_id
           LEFT JOIN channel_connections cc
             ON cc.id = co.channel_connection_id AND cc.organization_id = e.organization_id
-          LEFT JOIN customer_channels own
-            ON own.id = co.customer_channel_id AND own.organization_id = e.organization_id
-          LEFT JOIN (${channelPhones(
+          LEFT JOIN customer_channels own ON ${ownChannel(sql`own`, sql`co`, organizationId)}
+          LEFT JOIN (${primaryChannelPhones(
             organizationId,
             sql` AND customer_id IN (SELECT c2.customer_id
                                        FROM executions e2
                                        JOIN conversations c2 ON c2.id = e2.conversation_id
                                       WHERE e2.id = ${id}
                                         AND e2.organization_id = ${organizationId})`,
-          )}) channel ON channel.customer_id = cu.id
+          )}) main ON main.customer_id = cu.id AND main.provider = cc.provider
           LEFT JOIN LATERAL (
                  SELECT ${ms(sql`a.created_at`)} AS at_ms, a.actor_type, a.actor_id::text AS actor_id,
                         a.after_json->>'partner_person_id' AS partner_person_id

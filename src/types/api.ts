@@ -26954,8 +26954,9 @@ export interface components {
         };
         /**
          * @description The customer of a conversation, as a list and a conversation show it:
-         *     the name on its card and the end of its phone. Never the whole phone,
-         *     an e-mail or the team's notes: those are only in the customer's card
+         *     the name on its card and the end of the number a message of the
+         *     conversation goes to. Never a whole phone, an e-mail or the team's
+         *     notes: those are only in the customer's card
          *     (`GET …/customers/{id}`, under the `customers` module).
          * @example {
          *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e03",
@@ -26969,8 +26970,11 @@ export interface components {
             /** @description The name on the customer's card, the one the customers' list answers as `full_name`. */
             name: string;
             /**
-             * @description The last four digits of the customer's phone, as the customers'
-             *     list answers them; null when there is none, or one with fewer than
+             * @description The last four digits of the number a message of this conversation
+             *     goes to: the number the customer wrote from and, only when the
+             *     conversation has none, the phone on the customer's card. So it
+             *     may differ from the `phone_tail` of the customers' list, which is
+             *     the card's. Null when there is no number, or one with fewer than
              *     four digits.
              */
             phone_tail: string | null;
@@ -27728,7 +27732,11 @@ export interface components {
         };
         /** @description The person of the team a conversation is in the name of. A first name, nothing else. */
         ConversationHolder: {
-            /** @description The member's first name; null when that person's account was deleted. */
+            /**
+             * @description The member's first name; null when that person's account was
+             *     deleted, and when the conversation is in a person's hands with no
+             *     member named.
+             */
             person_name: string | null;
         };
         /**
@@ -27785,14 +27793,18 @@ export interface components {
             reply_until_day: string | null;
             /** @description The time of `reply_until`, in the business's time zone; null with it. */
             reply_until_time: string | null;
-            /** @description The last 50 messages, the oldest first. Never empty. */
+            /**
+             * @description The last 50 messages, the oldest first; none for a conversation
+             *     in which nothing was written yet.
+             */
             messages: components["schemas"]["ConversationMessage"][];
             /** @description Whether the conversation has messages older than these. */
             has_more: boolean;
             /**
              * @description What happened to the conversation from its oldest message here on
              *     (all of it when `has_more` is false), the oldest first. A screen
-             *     places each among the messages by `at`.
+             *     places each among the messages by `at`. At most 100, the newest
+             *     of them.
              */
             events: components["schemas"]["ConversationEvent"][];
             /**
@@ -27825,7 +27837,8 @@ export interface components {
             /**
              * @description What happened to the conversation between the oldest message here
              *     and the message asked before (and before the oldest, when
-             *     `has_more` is false), the oldest first.
+             *     `has_more` is false), the oldest first. At most 100, the newest
+             *     of them.
              */
             events: components["schemas"]["ConversationEvent"][];
             /**

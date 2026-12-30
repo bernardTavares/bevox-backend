@@ -31,17 +31,21 @@ import {
   type DeliveryFacts,
   type SendProblem,
 } from "@/modules/conversations/reply-window.js";
+import {
+  requirePerson,
+  type PersonAuthor,
+  type PersonCaller,
+} from "@/modules/conversations/person-routes.js";
+import { CONVERSATIONS_MODULE } from "@/modules/conversations/policy.js";
 import type { ConversationOwner } from "@/modules/conversations/waiting.js";
 import { proposalActionKind } from "@/modules/executions/complete-service.js";
-import type { OrgActor } from "@/plugins/organization-actor.js";
-import type { AuditAuthor } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
 
 /** The module a login and a partner's person must have been given to reach these routes. */
 export const APPROVALS_MODULE = "approvals";
 
 /** The module of the conversations, which taking a conversation asks as well. */
-export const CONVERSATIONS_MODULE = "conversations";
+export { CONVERSATIONS_MODULE };
 
 /**
  * The lowest organization role for each thing the module does. A route that
@@ -57,31 +61,17 @@ export const APPROVALS_MINIMUM = Object.freeze({
 export type ApprovalsAction = keyof typeof APPROVALS_MINIMUM;
 
 /** Who a decision is recorded as: a login's membership or a partner's person. Never a key. */
-export type ApprovalsAuthor = Extract<AuditAuthor, { kind: "user" | "partner_person" }>;
-
-/** Who calls a route of the approvals, as the mount builds it from the guards. */
-export interface ApprovalsCaller {
-  /** The author the audit trail records, and the one `decided_by_me` is asked of. */
-  author: ApprovalsAuthor;
-  /** Whether the caller reaches a minimum role. */
-  atLeast(minimum: "operator" | "admin"): boolean;
-  /** Whether the caller's effective access has the module. */
-  hasModule(module: string): boolean;
-}
+export type ApprovalsAuthor = PersonAuthor;
 
 /**
- * Refuses a partner key: 403 `FORBIDDEN` with `details.reason`
- * `person_required`. The key passes the role guard on every module, so the
- * routes of this module refuse it themselves, before the scope, the role and
- * anything of an answer is read.
+ * Who calls a route of the approvals, as the mount builds it from the guards:
+ * the caller of the door both areas that show a conversation share. Its
+ * author is the one `decided_by_me` is asked of.
  */
-export function requirePerson(actor: OrgActor | undefined): void {
-  if (actor?.kind === "partner") {
-    throw errors.forbidden("These routes take a person, not a partner key", {
-      reason: "person_required",
-    });
-  }
-}
+export type ApprovalsCaller = PersonCaller;
+
+/** The guard that refuses a partner key, which is that door's. */
+export { requirePerson };
 
 /**
  * Throws `FORBIDDEN` (`details: { required_role }`) when the caller does not

@@ -307,6 +307,7 @@ describe("every route a login reaches in an organization", () => {
         "agenda",
         "approvals",
         "autonomy",
+        "conversations",
         "customers",
         "faq",
         "professionals",
