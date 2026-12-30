@@ -2228,6 +2228,268 @@ describe("the reads", () => {
   });
 });
 
+// ----- The phone of a customer that came in by a channel -----
+
+describe("the phone of a customer whose card has none", () => {
+  const CHANNEL_PHONE = "+5500000000011";
+  const OLDER_CHANNEL_PHONE = "+5500000000012";
+  const FOREIGN_CHANNEL_PHONE = "+5500000000013";
+  const DAY = "2027-01-15";
+  const DAY_QUERY = `?from=${DAY}&to=${DAY}`;
+
+  /** A channel of the customer; `age` puts its creation that many days in the past. */
+  async function seedChannel(
+    organizationId: string,
+    customerId: string,
+    phone: string | null,
+    over: { primary?: boolean; age?: number; provider?: string } = {},
+  ): Promise<void> {
+    await pool.query(
+      `INSERT INTO customer_channels
+         (id, organization_id, customer_id, provider, external_user_id, phone_number, is_primary,
+          created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7, now() - ($8 || ' days')::interval)`,
+      [
+        newId(),
+        organizationId,
+        customerId,
+        over.provider ?? "whatsapp",
+        `external-${newId()}`,
+        phone,
+        over.primary ?? false,
+        String(over.age ?? 0),
+      ],
+    );
+  }
+
+  /** An appointment of the first professional on the day, for the customer's card. */
+  const appointmentFor = (w: World, customerId: string | null, time: string) =>
+    seedAppointment({
+      organizationId: w.org,
+      calendarId: w.calendar,
+      serviceId: w.service,
+      professionalId: w.one,
+      startAt: sp(DAY, time),
+      customerId,
+      // What was typed before the card existed is never what a card answers.
+      typedPhone: customerId === null ? TYPED_PHONE : STALE_PHONE,
+    });
+
+  const phonesOf = async (organizationId: string, headers: Record<string, string>) =>
+    (await listOf(organizationId, headers, DAY_QUERY)).items.map((item) => item.customer.phone);
+
+  it("is the phone of its channel, in the list and in the appointment, for whoever reads the customers' contact", async () => {
+    const w = await seedWorld();
+    await seedLogin(w.org, "operator");
+    const viaChannel = await seedCustomer(w.org, {
+      name: "Synthetic Channel Customer",
+      phone: null,
+    });
+    await seedChannel(w.org, viaChannel, CHANNEL_PHONE);
+    const id = await appointmentFor(w, viaChannel, "09:00");
+    const p = await partnerOwning(w.org);
+    const person = await personOf(p, w.org, "operator", ["agenda"]);
+
+    for (const headers of [asRole(w.org, "operator"), bearer(p.key), bearer(person.token)]) {
+      expect(await phonesOf(w.org, headers)).toEqual([CHANNEL_PHONE]);
+      expect(bodyOf<AppointmentBody>(await oneOf(w.org, headers, id)).customer).toEqual({
+        id: viaChannel,
+        name: "Synthetic Channel Customer",
+        phone: CHANNEL_PHONE,
+      });
+    }
+    // The count of the day does not change, and nothing was written.
+    expect((await summaryOf(w.org, asRole(w.org, "operator"), DAY_QUERY)).days).toEqual([
+      { date: DAY, total: 1 },
+    ]);
+    const logged = logLines.join("\n");
+    for (const value of [CHANNEL_PHONE, STALE_PHONE]) expect(logged, value).not.toContain(value);
+  });
+
+  it("is chosen as the customers module chooses it: the primary channel that has one, then the oldest", async () => {
+    const w = await seedWorld();
+    await seedLogin(w.org, "operator");
+    const card = (name: string) => seedCustomer(w.org, { name, phone: null });
+
+    // The oldest channel with a phone, when none is primary.
+    const byAge = await card("Synthetic Customer By Age");
+    await seedChannel(w.org, byAge, CHANNEL_PHONE, { age: 1 });
+    await seedChannel(w.org, byAge, OLDER_CHANNEL_PHONE, { age: 9 });
+    // The primary one, though it is the newest.
+    const byPrimary = await card("Synthetic Customer By Primary");
+    await seedChannel(w.org, byPrimary, OLDER_CHANNEL_PHONE, { age: 9 });
+    await seedChannel(w.org, byPrimary, CHANNEL_PHONE, { age: 1, primary: true });
+    // A primary channel with no phone, or one of spaces, is passed over.
+    const pastEmpty = await card("Synthetic Customer Past Empty");
+    await seedChannel(w.org, pastEmpty, null, { age: 9, primary: true, provider: "instagram" });
+    await seedChannel(w.org, pastEmpty, "   ", { age: 8, primary: true });
+    await seedChannel(w.org, pastEmpty, CHANNEL_PHONE, { age: 1 });
+    // Channels with no phone at all: no phone.
+    const none = await card("Synthetic Customer No Phone Anywhere");
+    await seedChannel(w.org, none, null, { provider: "instagram" });
+
+    await appointmentFor(w, byAge, "09:00");
+    await appointmentFor(w, byPrimary, "10:00");
+    await appointmentFor(w, pastEmpty, "11:00");
+    await appointmentFor(w, none, "12:00");
+    expect(await phonesOf(w.org, asRole(w.org, "operator"))).toEqual([
+      OLDER_CHANNEL_PHONE,
+      CHANNEL_PHONE,
+      CHANNEL_PHONE,
+      null,
+    ]);
+  });
+
+  it("the card's own phone comes first; a card's phone of spaces only is none", async () => {
+    const w = await seedWorld();
+    await seedLogin(w.org, "operator");
+    const withPhone = await seedCustomer(w.org, { name: "Synthetic Customer With Phone" });
+    const blank = await seedCustomer(w.org, { name: "Synthetic Customer Blank", phone: "  " });
+    const empty = await seedCustomer(w.org, { name: "Synthetic Customer Empty", phone: "" });
+    for (const customerId of [withPhone, blank, empty]) {
+      await seedChannel(w.org, customerId, CHANNEL_PHONE);
+    }
+    await appointmentFor(w, withPhone, "09:00");
+    await appointmentFor(w, blank, "10:00");
+    await appointmentFor(w, empty, "11:00");
+    expect(await phonesOf(w.org, asRole(w.org, "operator"))).toEqual([
+      CUSTOMER_PHONE,
+      CHANNEL_PHONE,
+      CHANNEL_PHONE,
+    ]);
+  });
+
+  it("is only for a card: what was typed stays what was typed, and a deleted card has no channel to show", async () => {
+    const w = await seedWorld();
+    await seedLogin(w.org, "operator");
+    const deleted = await seedCustomer(w.org, {
+      name: "Synthetic Deleted Card",
+      phone: null,
+      deleted: true,
+    });
+    await seedChannel(w.org, deleted, CHANNEL_PHONE);
+    const other = await seedCustomer(w.org, { name: "Synthetic Somebody Else", phone: null });
+    await seedChannel(w.org, other, OLDER_CHANNEL_PHONE);
+
+    await appointmentFor(w, null, "09:00");
+    await seedAppointment({
+      organizationId: w.org,
+      calendarId: w.calendar,
+      serviceId: w.service,
+      professionalId: w.one,
+      startAt: sp(DAY, "10:00"),
+      customerId: null,
+      typedPhone: null,
+    });
+    await appointmentFor(w, deleted, "11:00");
+    const raw = await get(agendaUrl(w.org, `/appointments${DAY_QUERY}`), asRole(w.org, "operator"));
+    expect(bodyOf<ListBody>(raw).items.map((item) => item.customer.phone)).toEqual([
+      TYPED_PHONE,
+      null,
+      // A deleted card is no card: what the appointment kept, never its channel's.
+      STALE_PHONE,
+    ]);
+    expect(raw.body).not.toContain(CHANNEL_PHONE);
+    expect(raw.body).not.toContain(OLDER_CHANNEL_PHONE);
+  });
+
+  it("is never answered to a caller with the role professional_viewer", async () => {
+    const w = await seedWorld();
+    const p = await partnerOwning(w.org);
+    const person = await personOf(p, w.org, "professional_viewer", ["agenda"]);
+    await linkProfessional(w.one, person.membershipId);
+    const membershipId = await seedLogin(w.org, "professional_viewer");
+    const viaChannel = await seedCustomer(w.org, {
+      name: "Synthetic Channel Customer",
+      phone: null,
+    });
+    await seedChannel(w.org, viaChannel, CHANNEL_PHONE, { primary: true });
+    const id = await appointmentFor(w, viaChannel, "09:00");
+
+    const asPerson = bearer(person.token);
+    const asViewer = asRole(w.org, "professional_viewer");
+    for (const [headers, link] of [
+      [asPerson, person.membershipId],
+      [asViewer, membershipId],
+    ] as const) {
+      await linkProfessional(w.one, link);
+      const list = await get(agendaUrl(w.org, `/appointments${DAY_QUERY}`), headers);
+      expect(bodyOf<ListBody>(list).items.map((item) => item.customer)).toEqual([
+        { id: viaChannel, name: "Synthetic Channel Customer", phone: null },
+      ]);
+      const one = await oneOf(w.org, headers, id);
+      expect(bodyOf<AppointmentBody>(one).customer.phone).toBeNull();
+      for (const res of [list, one]) {
+        expect(res.body).not.toContain(CHANNEL_PHONE);
+        expect(res.body).not.toContain(STALE_PHONE);
+      }
+    }
+  });
+
+  it("never crosses organizations: a channel that names another organization than its customer's is shown to nobody", async () => {
+    const mine = await seedWorld();
+    const theirs = await seedWorld("Example Organization B");
+    await seedLogin(mine.org, "operator");
+    await seedLogin(theirs.org, "operator", OUTSIDER_LOGIN);
+    const myCustomer = await seedCustomer(mine.org, {
+      name: "Synthetic Customer Mine",
+      phone: null,
+    });
+    const theirCustomer = await seedCustomer(theirs.org, {
+      name: FOREIGN_CUSTOMER_NAME,
+      phone: null,
+    });
+    // A channel row of the other organization that points at this organization's customer.
+    await seedChannel(theirs.org, myCustomer, FOREIGN_CHANNEL_PHONE, { primary: true });
+    await seedChannel(theirs.org, theirCustomer, FOREIGN_CHANNEL_PHONE);
+    await appointmentFor(mine, myCustomer, "09:00");
+    await appointmentFor(theirs, theirCustomer, "09:00");
+
+    const mineRaw = await get(
+      agendaUrl(mine.org, `/appointments${DAY_QUERY}`),
+      asRole(mine.org, "operator"),
+    );
+    expect(bodyOf<ListBody>(mineRaw).items.map((item) => item.customer.phone)).toEqual([null]);
+    expect(mineRaw.body).not.toContain(FOREIGN_CHANNEL_PHONE);
+    // Each organization's own channel is its own to read.
+    expect(await phonesOf(theirs.org, asLogin(theirs.org, OUTSIDER_LOGIN))).toEqual([
+      FOREIGN_CHANNEL_PHONE,
+    ]);
+    await seedChannel(mine.org, myCustomer, CHANNEL_PHONE);
+    expect(await phonesOf(mine.org, asRole(mine.org, "operator"))).toEqual([CHANNEL_PHONE]);
+  });
+
+  it("leaves the list in its order, with channels for some of its customers and not for others", async () => {
+    const w = await seedWorld();
+    await seedLogin(w.org, "operator");
+    await seedChannel(w.org, w.customer, CHANNEL_PHONE);
+    const viaChannel = await seedCustomer(w.org, {
+      name: "Synthetic Channel Customer",
+      phone: null,
+    });
+    await seedChannel(w.org, viaChannel, CHANNEL_PHONE);
+    const extra = await seedAppointment({
+      organizationId: w.org,
+      calendarId: w.calendar,
+      serviceId: w.service,
+      professionalId: w.two,
+      startAt: sp("2027-01-12", "15:00"),
+      customerId: viaChannel,
+    });
+    const list = await listOf(w.org, asRole(w.org, "operator"));
+    const expected = weekOf(w);
+    expected.splice(2, 0, extra);
+    expect(idsOf(list)).toEqual(expected);
+    const starts = list.items.map((item) => item.start_at);
+    expect(starts).toEqual([...starts].sort());
+    // The card that has a phone keeps it; the one that has none gets its channel's.
+    expect(list.items.find((item) => item.id === w.a.tueOneCard)!.customer.phone).toBe(
+      CUSTOMER_PHONE,
+    );
+    expect(list.items.find((item) => item.id === extra)!.customer.phone).toBe(CHANNEL_PHONE);
+  });
+});
+
 // ----- No name where an id belongs -----
 
 describe("no name where an id belongs", () => {

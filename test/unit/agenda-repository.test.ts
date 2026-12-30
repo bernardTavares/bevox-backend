@@ -15,10 +15,19 @@
  *    carry neither;
  *  - no statement reads a customer's e-mail or notes, nor a professional's
  *    e-mail or phone;
+ *  - a customer whose card has no phone is answered the phone of its channel,
+ *    by the customers module's own choice of it, read once for the
+ *    appointments shown and never by the reader `own`;
  *  - a day is the business's: counted in the time zone given, never in the
  *    session's, on a range of instants a whole day wider on each side;
  *  - the business's time zone is the oldest active calendar's, or the
- *    organization's own, and its today is the instant given, in that zone.
+ *    organization's own, and its today is the instant given, in that zone;
+ *  - what the form of a new appointment reads: the active services and the
+ *    professionals that receive appointments, by the organization, without a
+ *    professional's contact; a service and a customer's card only when they
+ *    are the organization's (a deleted card is none); and which slots have
+ *    not started, by the instant the database gives a day and a time in the
+ *    business's zone. None of it writes.
  */
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
@@ -31,10 +40,16 @@ import {
   countAppointmentDays,
   findAppointmentRow,
   findLinkedProfessional,
+  hasActiveService,
+  hasCustomerCard,
+  listActiveServiceRows,
   listAppointmentRows,
+  listBookableProfessionalRows,
+  listSlotsNotStarted,
   periodListStatement,
   periodSummaryStatement,
   readBusinessFrame,
+  slotKey,
 } from "@/modules/agenda/repository.js";
 import { AppError } from "@/shared/errors.js";
 
@@ -176,14 +191,17 @@ describe("the list of a period", () => {
     expect(sql).toMatch(
       /WHERE a\.organization_id = \$\d+ AND a\.calendar_id = ANY\(\$\d+::uuid\[\]\)/,
     );
-    // The organization, four times; its calendars, as one array.
-    expect(count(params, ORG)).toBe(4);
+    // The organization: four times for the appointments, once for the channels
+    // of their customers; its calendars, as one array.
+    expect(count(params, ORG)).toBe(5);
     expect(params).toContain(`{${CALENDAR},${OTHER_CALENDAR}}`);
     // No join is by an id alone.
     const joins = sql.match(/JOIN \w+ \w+ ON .+?(?= JOIN| LEFT JOIN| WHERE)/g) ?? [];
     expect(joins).toHaveLength(3);
     for (const join of joins) expect(join, join).toContain(".organization_id = $");
-    expect(sql).toContain("ORDER BY a.start_at ASC, a.id ASC");
+    // The channels are read by their own organization, never through the customer alone.
+    expect(sql).toMatch(/FROM customer_channels WHERE organization_id = \$\d+ AND /);
+    expect(sql).toContain("ORDER BY shown.instant ASC, shown.id ASC");
     expect(sql).not.toContain("SELECT *");
     expect(sql).not.toContain("a.*");
   });
@@ -323,6 +341,103 @@ describe("the list of a period", () => {
   });
 });
 
+describe("the phone of a customer whose card has none", () => {
+  /** The customers module's choice of a channel's phone, narrowed to the customers shown. */
+  const channels = (n: number) =>
+    `SELECT DISTINCT ON (customer_id) customer_id, phone_number FROM customer_channels WHERE organization_id = $${n} AND btrim(phone_number) <> '' AND customer_id IN (SELECT customer_id FROM shown) ORDER BY customer_id, is_primary DESC, created_at, id`;
+  const PHONE_SHOWN =
+    "CASE WHEN shown.customer_id IS NULL THEN shown.customer_phone ELSE coalesce(nullif(btrim(shown.customer_phone), ''), channel.phone_number) END AS customer_phone";
+
+  it("in a list, is its channel's: the card's own first, and what was typed only when there is no card", () => {
+    const { sql, params } = render(periodListStatement(ORG, FRAME, PERIOD, WHOLE));
+    // The appointments are chosen first, as before, and only then are channels read.
+    expect(sql.startsWith("WITH shown AS MATERIALIZED (SELECT a.id, ")).toBe(true);
+    expect(sql).toContain(
+      "CASE WHEN cu.id IS NULL THEN a.customer_phone ELSE cu.primary_phone END AS customer_phone",
+    );
+    expect(sql).toContain(PHONE_SHOWN);
+    const organization = params.lastIndexOf(ORG) + 1;
+    expect(sql).toContain(
+      `FROM shown LEFT JOIN (${channels(organization)}) channel ON channel.customer_id = shown.customer_id`,
+    );
+    // Once for the statement, by the channel's own organization.
+    expect(sql.match(/customer_channels/g)).toHaveLength(1);
+    expect(count(params, ORG)).toBe(5);
+  });
+
+  it("a list keeps its order after the channels are read", () => {
+    const { sql } = render(periodListStatement(ORG, FRAME, PERIOD, WHOLE));
+    expect(sql).toContain("a.start_at AS instant");
+    expect(sql.endsWith("ORDER BY shown.instant ASC, shown.id ASC")).toBe(true);
+    // The instant that orders the list is not a column of the answer.
+    expect(sql).not.toContain('shown."instant"');
+    expect(sql).not.toContain("shown.*");
+  });
+
+  it("answers every column of the row, named one by one", () => {
+    const { sql } = render(periodListStatement(ORG, FRAME, PERIOD, WHOLE));
+    const outer = sql.slice(sql.indexOf(") SELECT ") + 2, sql.indexOf(" FROM shown LEFT JOIN"));
+    const names = [
+      "id",
+      "date",
+      "start_time",
+      "end_time",
+      "start_at",
+      "end_at",
+      "status",
+      "source",
+      "service_id",
+      "service_name",
+      "service_duration_minutes",
+      "service_price_amount",
+      "service_currency",
+      "professional_id",
+      "professional_name",
+      "customer_id",
+      "customer_name",
+      "cancellation_reason",
+    ];
+    expect(outer).toBe(
+      `SELECT ${names.map((name) => `shown."${name}"`).join(", ")}, ${PHONE_SHOWN}`,
+    );
+  });
+
+  it("one appointment is read the same way", async () => {
+    execute.mockResolvedValue({ rows: [RAW] });
+    expect(await findAppointmentRow(db, ORG, APPOINTMENT, FRAME, WHOLE)).toEqual(RAW);
+    const { sql, params } = sent();
+    expect(sql.startsWith("WITH shown AS MATERIALIZED (SELECT a.id, ")).toBe(true);
+    expect(sql).toContain(" LIMIT 1) SELECT ");
+    expect(sql).toContain(PHONE_SHOWN);
+    const organization = params.lastIndexOf(ORG) + 1;
+    expect(sql).toContain(
+      `LEFT JOIN (${channels(organization)}) channel ON channel.customer_id = shown.customer_id`,
+    );
+    expect(count(params, ORG)).toBe(5);
+  });
+
+  it("the reader `own` reads no channel: its statement still names no phone at all", async () => {
+    const list = render(periodListStatement(ORG, FRAME, PERIOD, OWN));
+    execute.mockResolvedValue({ rows: [RAW] });
+    await findAppointmentRow(db, ORG, APPOINTMENT, FRAME, OWN);
+    for (const { sql, params } of [list, sent()]) {
+      expect(sql).not.toMatch(/customer_channels|channel|shown|phone_number|primary_phone/);
+      expect(sql.match(/phone/g)).toEqual(["phone"]);
+      expect(sql).toContain("NULL::text AS customer_phone");
+      expect(count(params, ORG)).toBe(4);
+    }
+    // A list of its own is ordered as it always was.
+    expect(list.sql.endsWith("ORDER BY a.start_at ASC, a.id ASC")).toBe(true);
+  });
+
+  it("the count of a period reads no phone and no channel", () => {
+    for (const reader of [WHOLE, FILTERED, OWN]) {
+      const { sql } = render(periodSummaryStatement(ORG, FRAME, PERIOD, reader));
+      expect(sql, reader.kind).not.toMatch(/customer_channels|phone/);
+    }
+  });
+});
+
 describe("the summary of a period", () => {
   it("counts the same appointments the list shows, by business day", async () => {
     execute.mockResolvedValue({ rows: [{ date: "2027-01-12", total: 3, extra: "x" }] });
@@ -364,7 +479,8 @@ describe("one appointment", () => {
     expect(sql).toMatch(
       /WHERE a\.organization_id = \$\d+ AND a\.calendar_id = ANY\(\$\d+::uuid\[\]\) AND a\.id = \$\d+ LIMIT 1/,
     );
-    expect(count(params, ORG)).toBe(4);
+    // Four times for the appointment, once for the channel of its customer.
+    expect(count(params, ORG)).toBe(5);
     expect(count(params, APPOINTMENT)).toBe(1);
     // No status is left out, and no period is asked.
     expect(sql).not.toContain("cancelled");
@@ -389,5 +505,137 @@ describe("one appointment", () => {
 
   it("is null when the database finds none", async () => {
     expect(await findAppointmentRow(db, ORG, APPOINTMENT, FRAME, WHOLE)).toBeNull();
+  });
+});
+
+describe("what the form of a new appointment reads", () => {
+  const SERVICE = "01890a5d-ac96-774b-bcce-b302099f7008";
+  const CUSTOMER = "01890a5d-ac96-774b-bcce-b302099f7009";
+
+  it("the active services of the organization, by name, with the price as its decimal text", async () => {
+    execute.mockResolvedValue({
+      rows: [
+        {
+          id: SERVICE,
+          name: "Example service",
+          duration_minutes: 45,
+          price_amount: "90.00",
+          currency: "BRL",
+          max_concurrent: 2,
+        },
+        {
+          id: CUSTOMER,
+          name: "Free one",
+          duration_minutes: "30",
+          price_amount: null,
+          currency: "BRL",
+        },
+      ],
+    });
+    const rows = await listActiveServiceRows(db, ORG);
+    const { sql, params } = sent();
+    expect(sql).toBe(
+      "SELECT id, name, duration_minutes, price_amount::text AS price_amount, currency FROM services WHERE organization_id = $1 AND is_active = true ORDER BY lower(name) ASC, name ASC, id ASC",
+    );
+    expect(params).toEqual([ORG]);
+    // Field by field: what the statement did not ask for does not leave.
+    expect(rows).toEqual([
+      {
+        id: SERVICE,
+        name: "Example service",
+        duration_minutes: 45,
+        price_amount: "90.00",
+        currency: "BRL",
+      },
+      { id: CUSTOMER, name: "Free one", duration_minutes: 30, price_amount: null, currency: "BRL" },
+    ]);
+  });
+
+  it("the professionals that are active and receive appointments, by name, and never their contact", async () => {
+    execute.mockResolvedValue({
+      rows: [
+        { id: PROFESSIONAL, name: "Example professional", email: "x@example.com", phone: PHONE },
+      ],
+    });
+    const rows = await listBookableProfessionalRows(db, ORG);
+    const { sql, params } = sent();
+    expect(sql).toBe(
+      "SELECT id, name FROM professionals WHERE organization_id = $1 AND is_active = true AND is_bookable = true ORDER BY lower(name) ASC, name ASC, id ASC",
+    );
+    expect(params).toEqual([ORG]);
+    expect(sql).not.toMatch(/email|phone|membership/);
+    expect(rows).toEqual([{ id: PROFESSIONAL, name: "Example professional" }]);
+  });
+
+  it("a service is the organization's to book only when it is active there", async () => {
+    execute.mockResolvedValueOnce({ rows: [{ found: 1 }] }).mockResolvedValueOnce({ rows: [] });
+    expect(await hasActiveService(db, ORG, SERVICE)).toBe(true);
+    expect(await hasActiveService(db, ORG, SERVICE)).toBe(false);
+    const { sql, params } = sent();
+    expect(sql).toBe(
+      "SELECT 1 AS found FROM services WHERE id = $1 AND organization_id = $2 AND is_active = true LIMIT 1",
+    );
+    expect(params).toEqual([SERVICE, ORG]);
+  });
+
+  it("a customer's card is the organization's only when it is there and not deleted", async () => {
+    execute.mockResolvedValueOnce({ rows: [{ found: 1 }] }).mockResolvedValueOnce({ rows: [] });
+    expect(await hasCustomerCard(db, ORG, CUSTOMER)).toBe(true);
+    expect(await hasCustomerCard(db, ORG, CUSTOMER)).toBe(false);
+    const { sql, params } = sent();
+    expect(sql).toBe(
+      "SELECT 1 AS found FROM customers WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL LIMIT 1",
+    );
+    expect(params).toEqual([CUSTOMER, ORG]);
+    // Nothing of the customer is read: only whether it is there.
+    expect(sql).not.toMatch(/name|phone|email|notes/);
+  });
+
+  it("the slots that have not started are asked of the database, by the instant of each in the business's zone", async () => {
+    execute.mockResolvedValue({
+      rows: [
+        { day: "2027-01-12", start_time: "10:30" },
+        { day: "2027-01-13", start_time: "09:00" },
+      ],
+    });
+    const now = new Date("2027-01-12T13:10:00.000Z");
+    const open = await listSlotsNotStarted(db, ZONE, now, [
+      { date: "2027-01-12", start_time: "09:00" },
+      { date: "2027-01-12", start_time: "10:30" },
+      { date: "2027-01-13", start_time: "09:00" },
+    ]);
+    const { sql, params } = sent();
+    expect(sql).toBe(
+      "SELECT s.day, s.start_time FROM unnest($1::text[], $2::text[]) AS s(day, start_time) WHERE ((s.day || ' ' || s.start_time)::timestamp AT TIME ZONE $3::text) > $4::timestamptz",
+    );
+    expect(params).toEqual([
+      "{2027-01-12,2027-01-12,2027-01-13}",
+      "{09:00,10:30,09:00}",
+      ZONE,
+      "2027-01-12T13:10:00.000Z",
+    ]);
+    // The instant given, never the database's clock; a slot that starts at it has started.
+    expect(sql).not.toMatch(/now\(\)|CURRENT_DATE|CURRENT_TIMESTAMP|>=/i);
+    expect([...open].sort()).toEqual(["2027-01-12 10:30", "2027-01-13 09:00"]);
+    expect(open.has(slotKey({ date: "2027-01-12", start_time: "09:00" }))).toBe(false);
+    expect(open.has(slotKey({ date: "2027-01-13", start_time: "09:00" }))).toBe(true);
+  });
+
+  it("with no slot, nothing is asked", async () => {
+    expect(await listSlotsNotStarted(db, ZONE, new Date(), [])).toEqual(new Set());
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("none of these statements writes", async () => {
+    execute.mockResolvedValue({ rows: [] });
+    await listActiveServiceRows(db, ORG);
+    await listBookableProfessionalRows(db, ORG);
+    await hasActiveService(db, ORG, SERVICE);
+    await hasCustomerCard(db, ORG, CUSTOMER);
+    await listSlotsNotStarted(db, ZONE, new Date(), [{ date: "2027-01-12", start_time: "09:00" }]);
+    expect(execute).toHaveBeenCalledTimes(5);
+    for (let call = 0; call < 5; call++) {
+      expect(sent(call).sql, String(call)).not.toMatch(/INSERT|UPDATE|DELETE|FOR UPDATE/);
+    }
   });
 });

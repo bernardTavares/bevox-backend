@@ -64,14 +64,42 @@ export async function getAvailableSlots(input: {
   service: { id: string; name: string; duration_minutes: number };
   slots: Slot[];
 }> {
-  const db = getDb();
   const { organizationId, calendarId, serviceId, date } = input;
 
-  const calR = await db.execute(
+  const calR = await getDb().execute(
     sql`SELECT timezone FROM calendars WHERE id = ${calendarId} AND organization_id = ${organizationId} AND is_active = true LIMIT 1`,
   );
   const cal = calR.rows[0] as { timezone: string } | undefined;
   if (!cal) throw errors.notFound("Calendar", calendarId);
+
+  const day = await getServiceDaySlots({
+    organizationId,
+    serviceId,
+    date,
+    timezone: cal.timezone,
+  });
+  return { date, calendar_id: calendarId, service: day.service, slots: day.slots };
+}
+
+/**
+ * The free slots of one day of a service, in the time zone given: the one
+ * calculation of free slots. `getAvailableSlots` reads the time zone from a
+ * calendar and comes here; the agenda comes here with the business's time
+ * zone, which a business has before it has a calendar. No calendar is read:
+ * a professional's appointments are counted whatever calendar they are in.
+ */
+export async function getServiceDaySlots(input: {
+  organizationId: string;
+  serviceId: string;
+  date: string;
+  timezone: string;
+}): Promise<{
+  service: { id: string; name: string; duration_minutes: number };
+  slots: Slot[];
+}> {
+  const db = getDb();
+  const { organizationId, serviceId, date } = input;
+  const cal = { timezone: input.timezone };
 
   const svcR = await db.execute(
     sql`SELECT id, name, duration_minutes, max_concurrent FROM services WHERE id = ${serviceId} AND organization_id = ${organizationId} AND is_active = true LIMIT 1`,
@@ -95,8 +123,6 @@ export async function getAvailableSlots(input: {
   }
   if (members.length === 0)
     return {
-      date,
-      calendar_id: calendarId,
       service: { id: svc.id, name: svc.name, duration_minutes: svc.duration_minutes },
       slots: [],
     };
@@ -193,8 +219,6 @@ export async function getAvailableSlots(input: {
     })
     .sort((a, b) => a.start_time.localeCompare(b.start_time));
   return {
-    date,
-    calendar_id: calendarId,
     service: { id: svc.id, name: svc.name, duration_minutes: svc.duration_minutes },
     slots,
   };

@@ -106,11 +106,13 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
       url: `${AGENDA_ORGANIZATION_PREFIX}${route.path}`,
       preHandler: route.write ? [actor, scope, role, idempotency] : [actor, scope, role],
       handler: async (req, reply) => {
+        const key = req.headers["idempotency-key"];
         const { status, body } = await route.handle({
           organizationId: organizationIdOf(req),
           params: req.params as Record<string, string>,
           query: req.query,
           body: req.body,
+          idempotencyKey: Array.isArray(key) ? key[0] : key,
           caller: organizationAgendaCaller(req),
         });
         return reply.status(status).send(body);

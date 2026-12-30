@@ -1,11 +1,13 @@
 /**
- * The rules of the agenda's reads, without a database: who may read, how much
- * of the agenda a caller reaches, and the days of a period.
+ * The rules of the agenda, without a database: who may do what, how much of
+ * the agenda a caller reaches, and the days of a period.
  *
- * Who may read (`AGENDA_MINIMUM`): every organization role, down to
- * `professional_viewer`. The route table takes each route's minimum from
- * here, the role guard refuses below it before the route runs, and the
- * service asks again (`requireAgendaMinimum`).
+ * Who may do what (`AGENDA_MINIMUM`). Reading the agenda: every organization
+ * role, down to `professional_viewer`. Everything else (what the form of a
+ * new appointment offers, the free slots, booking, confirming, cancelling
+ * and rescheduling): `operator` or above. The route table takes each route's
+ * minimum from here, the role guard refuses below it before the route runs,
+ * and the module asks again (`requireAgendaMinimum`).
  *
  * How much a caller reaches (`agendaReach`), decided by the server from the
  * role the role guard established, never by the screen:
@@ -18,6 +20,10 @@
  *    rule is written as "does not reach `operator`", so that a role added
  *    below it later starts restricted.
  *
+ * A caller tied to its own professional does nothing but read: whatever it
+ * answers about the roles it reaches, `requireAgendaMinimum` refuses it
+ * everything else.
+ *
  * Days. A day is `YYYY-MM-DD` and is counted here as a whole number, with
  * integer arithmetic on the calendar: no clock and no time zone, so the
  * answer is the same wherever the process runs. Which day an instant falls on
@@ -27,13 +33,27 @@ import type { AuditAuthor } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
 import { type OrganizationRole, roleAtLeast } from "@/shared/organization-roles.js";
 
+/** What the module does: reading the agenda, and everything that is not a read of it. */
+export type AgendaAction =
+  | "read"
+  | "options"
+  | "availability"
+  | "book"
+  | "confirm"
+  | "cancel"
+  | "reschedule";
+
 /** The lowest organization role for each thing the module does. */
-export const AGENDA_MINIMUM: Readonly<Record<"read", "professional_viewer" | "operator">> =
+export const AGENDA_MINIMUM: Readonly<Record<AgendaAction, "professional_viewer" | "operator">> =
   Object.freeze({
     read: "professional_viewer",
+    options: "operator",
+    availability: "operator",
+    book: "operator",
+    confirm: "operator",
+    cancel: "operator",
+    reschedule: "operator",
   });
-
-export type AgendaAction = keyof typeof AGENDA_MINIMUM;
 
 /** The lowest role that reads every professional's appointments, and a customer's contact. */
 export const AGENDA_WHOLE_MINIMUM = "operator" satisfies OrganizationRole;
@@ -57,11 +77,15 @@ export interface AgendaCaller {
 
 /**
  * Throws `FORBIDDEN` (`details: { required_role }`) when the caller does not
- * reach the minimum for `what`.
+ * reach the minimum for `what`. A caller tied to its own professional is
+ * refused everything but the reads, whatever it answers about its role: the
+ * two are decided from the same role, and a caller in which they disagree
+ * must not write.
  */
 export function requireAgendaMinimum(caller: AgendaCaller, what: AgendaAction): void {
   const minimum = AGENDA_MINIMUM[what];
-  if (!caller.atLeast(minimum)) {
+  const tiedToItsOwn = what !== "read" && caller.reach.kind !== "organization";
+  if (!caller.atLeast(minimum) || tiedToItsOwn) {
     throw errors.forbidden(`This needs the organization role ${minimum} or above`, {
       required_role: minimum,
     });
@@ -97,6 +121,9 @@ export const AGENDA_LIST_MAX_DAYS = 7;
 
 /** The most days a summary takes, counting both ends: the six weeks of a month's grid. */
 export const AGENDA_SUMMARY_MAX_DAYS = 42;
+
+/** The most days the free slots of a service are asked for, counting both ends: a week. */
+export const AGENDA_AVAILABILITY_MAX_DAYS = 7;
 
 const DAY_TEXT = /^(\d{4})-(\d{2})-(\d{2})$/;
 
@@ -177,6 +204,14 @@ export function agendaPeriodProblem(
   const span = agendaDaySpan(from, to);
   if (span < 1) return "ends_before_it_begins";
   return span > maxDays ? "too_long" : null;
+}
+
+/** Every day of a period, in order, both ends counted; none when it ends before it begins. */
+export function agendaDaysOf(from: string, to: string): string[] {
+  const first = countOf(from);
+  const days: string[] = [];
+  for (let count = first; count <= countOf(to); count++) days.push(dayText(count));
+  return days;
 }
 
 /** The week of a day, from its Monday to its Sunday. */

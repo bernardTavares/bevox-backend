@@ -24836,10 +24836,12 @@ export interface components {
         /**
          * @description The customer of an appointment: its card when the appointment points
          *     at one (`id`, with the card's name and phone), otherwise the name and
-         *     the phone typed when it was booked (`id` null). Never an e-mail or
-         *     the team's notes. For a caller with the role `professional_viewer`
-         *     the server always answers `phone: null`: that role gets the
-         *     customer's name and no contact.
+         *     the phone typed when it was booked (`id` null). A customer that came
+         *     in by a channel may have its phone only there: a card with no phone
+         *     answers the phone of the customer's channel, the one its card shows
+         *     as `channel_phone`. Never an e-mail or the team's notes. For a caller
+         *     with the role `professional_viewer` the server always answers
+         *     `phone: null`: that role gets the customer's name and no contact.
          */
         AgendaCustomer: {
             /**
@@ -24850,7 +24852,9 @@ export interface components {
             /** @description Null only for an appointment that has neither a card nor a name. */
             name: string | null;
             /**
-             * @description The customer's phone. Always null for a caller with the role
+             * @description The customer's phone: the card's or, when the card has none, the
+             *     one of the customer's channel; what was typed at the booking for a
+             *     customer with no card. Always null for a caller with the role
              *     `professional_viewer`.
              */
             phone: string | null;

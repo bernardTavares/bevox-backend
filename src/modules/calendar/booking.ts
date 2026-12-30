@@ -13,8 +13,12 @@
  * calendar, as the free slots are computed (`availability.ts`).
  *
  * The same booking twice. A caller's `idempotencyKey` answers the first
- * appointment again: from Redis for a day, and from the unique index
- * `appointments_org_idempotency_uniq` when Redis has lost it.
+ * appointment again: from Redis for a day, and from the appointment that
+ * holds the key when Redis has lost it, or has not been told yet because the
+ * two were sent at the same time. The second one then finds its slot taken,
+ * by the first, or meets the unique index
+ * `appointments_org_idempotency_uniq`: either way it is answered the first
+ * appointment, never a taken slot.
  *
  * Statuses. `decideAppointmentAction` is the whole rule: from which statuses
  * an action applies, when it is a repeat (answered the same, nothing
@@ -116,6 +120,18 @@ export function decideAppointmentAction(
   if ((rule.from as readonly string[]).includes(current)) return "apply";
   if (rule.repeatable && current === rule.to) return "repeat";
   return "refuse";
+}
+
+/**
+ * The statuses from which an action applies. For a change that is one
+ * statement and cannot read the status first (what a synchronized calendar
+ * does to an appointment): the statement names these in its condition, and so
+ * holds this rule and no other.
+ */
+export function appointmentStatusesAllowing(
+  action: AppointmentAction,
+): readonly AppointmentStatus[] {
+  return STATUS_RULE[action].from;
 }
 
 type TransitionTarget = "cancelled" | "confirmed" | "completed" | "no_show";
@@ -576,6 +592,24 @@ async function afterBooked(plan: BookingPlan): Promise<void> {
 }
 
 /**
+ * The answer of a booking whose slot cannot be booked. With a key that an
+ * appointment of the organization already holds, this is that booking sent
+ * again, and the slot it found taken is the one its first sending took: the
+ * first appointment is answered, as any later repeat is. Otherwise the slot
+ * conflict.
+ */
+async function repeatOrConflict(input: CreateAppointmentInput): Promise<BookResult> {
+  if (input.idempotencyKey) {
+    const existing = await findByIdempotencyKey(input.organizationId, input.idempotencyKey);
+    if (existing) {
+      await idemStore(input.organizationId, input.idempotencyKey, existing);
+      return { status: "booked", appointment_id: existing };
+    }
+  }
+  return { status: "slot_conflict" };
+}
+
+/**
  * Books an appointment as `scheduled`. Answers `slot_conflict` when the slot
  * cannot be booked (taken, not a slot of the service on that day, sooner
  * than the booking notice, or the professional asked for is not free in it).
@@ -587,7 +621,7 @@ export async function createAppointment(input: CreateAppointmentInput): Promise<
   if (cached) return { status: "booked", appointment_id: cached };
 
   const plan = await planBooking(input, true);
-  if (!plan) return { status: "slot_conflict" };
+  if (!plan) return repeatOrConflict(input);
 
   let booked: boolean;
   try {
@@ -609,7 +643,7 @@ export async function createAppointment(input: CreateAppointmentInput): Promise<
     }
     throw err;
   }
-  if (!booked) return { status: "slot_conflict" };
+  if (!booked) return repeatOrConflict(input);
 
   await afterBooked(plan);
   return { status: "booked", appointment_id: plan.id };

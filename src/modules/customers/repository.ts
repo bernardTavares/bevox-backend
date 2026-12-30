@@ -88,12 +88,24 @@ export interface CustomerValues {
  * channel's, then the oldest one's, among the organization's channels that
  * have a phone (an Instagram channel has none). `which` narrows it to some
  * customers.
+ *
+ * Exported for whoever else shows a customer's phone (the agenda): the choice
+ * of the channel is made here and nowhere else.
  */
-function channelPhones(organizationId: string, which: SQL = sql``): SQL {
+export function channelPhones(organizationId: string, which: SQL = sql``): SQL {
   return sql`SELECT DISTINCT ON (customer_id) customer_id, phone_number
                FROM customer_channels
               WHERE organization_id = ${organizationId} AND btrim(phone_number) <> ''${which}
               ORDER BY customer_id, is_primary DESC, created_at, id`;
+}
+
+/**
+ * The phone a customer is reached at: the card's own when it has one,
+ * otherwise its channel's (`channelPhone`, a column of `channelPhones`). A
+ * card's phone of spaces only is none.
+ */
+export function cardOrChannelPhone(cardPhone: SQL, channelPhone: SQL): SQL {
+  return sql`coalesce(nullif(btrim(${cardPhone}), ''), ${channelPhone})`;
 }
 
 /** The digits of a phone, whatever else it was written with. */
@@ -194,7 +206,7 @@ export async function listCustomerPage(
         )
         SELECT page.id, page.full_name,
                substring(${digits(
-                 sql`coalesce(nullif(btrim(page.primary_phone), ''), channel.phone_number)`,
+                 cardOrChannelPhone(sql`page.primary_phone`, sql`channel.phone_number`),
                )} from '[0-9]{4}$') AS phone_tail
           FROM page
           LEFT JOIN (${channelPhones(

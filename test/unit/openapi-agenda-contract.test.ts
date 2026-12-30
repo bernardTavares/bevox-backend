@@ -359,6 +359,21 @@ describe("openapi contract — agenda reads", () => {
     );
   });
 
+  it("says whose phone a customer's is: the card's, its channel's when the card has none, or what was typed", () => {
+    const customer = text(componentBlock("AgendaCustomer"));
+    expect(customer).toContain(
+      "a card with no phone answers the phone of the customer's channel, the one its card shows as `channel_phone`",
+    );
+    expect(customer).toContain(
+      "The customer's phone: the card's or, when the card has none, the one of the customer's channel",
+    );
+    expect(customer).toContain("what was typed at the booking for a customer with no card");
+    // Still nothing of it for the lowest role.
+    expect(customer).toContain("the server always answers `phone: null`");
+    // The card says where that phone comes from.
+    expect(text(componentBlock("CustomerCard"))).toContain("channel_phone");
+  });
+
   it("answers an appointment that is not the caller's to read as one that does not exist", () => {
     const one = operationBlock(`${PREFIX}/appointments/{id}`, "GET") ?? "";
     expect(text(one)).toContain("answer 404, exactly as one that does not exist");

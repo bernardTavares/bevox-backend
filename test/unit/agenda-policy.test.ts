@@ -1,17 +1,21 @@
 /**
- * Unit — the rules of the agenda's reads (src/modules/agenda/policy.ts): the
- * minimum role, how much of the agenda a caller reaches (the whole
- * organization's, or only the appointments of the professional its membership
- * is linked to), and the days of a period, counted without a clock and without
- * a time zone. No database here.
+ * Unit — the rules of the agenda (src/modules/agenda/policy.ts): the minimum
+ * role of each thing the module does, how much of the agenda a caller reaches
+ * (the whole organization's, or only the appointments of the professional its
+ * membership is linked to), that a caller tied to its own professional does
+ * nothing but read, and the days of a period, counted without a clock and
+ * without a time zone. No database here.
  */
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  type AgendaAction,
+  AGENDA_AVAILABILITY_MAX_DAYS,
   AGENDA_LIST_MAX_DAYS,
   AGENDA_MINIMUM,
   AGENDA_SUMMARY_MAX_DAYS,
   AGENDA_WHOLE_MINIMUM,
+  agendaDaysOf,
   agendaDaySpan,
   agendaPeriodProblem,
   agendaReach,
@@ -36,6 +40,25 @@ function caller(role: Role | null): AgendaCaller {
   };
 }
 
+/** Everything the module does besides reading the agenda. */
+const BEYOND_READING: readonly AgendaAction[] = [
+  "options",
+  "availability",
+  "book",
+  "confirm",
+  "cancel",
+  "reschedule",
+];
+
+function refusalOf(run: () => void): unknown {
+  try {
+    run();
+  } catch (err) {
+    return err;
+  }
+  return undefined;
+}
+
 const realZone = process.env.TZ;
 afterEach(() => {
   if (realZone === undefined) delete process.env.TZ;
@@ -43,10 +66,19 @@ afterEach(() => {
 });
 
 describe("who may read", () => {
-  it("reading asks the lowest role; the whole agenda asks operator", () => {
-    expect(AGENDA_MINIMUM).toEqual({ read: "professional_viewer" });
+  it("reading asks the lowest role; the whole agenda, and everything that is not a read of it, asks operator", () => {
+    expect(AGENDA_MINIMUM).toEqual({
+      read: "professional_viewer",
+      options: "operator",
+      availability: "operator",
+      book: "operator",
+      confirm: "operator",
+      cancel: "operator",
+      reschedule: "operator",
+    });
     expect(Object.isFrozen(AGENDA_MINIMUM)).toBe(true);
     expect(AGENDA_WHOLE_MINIMUM).toBe("operator");
+    expect(Object.keys(AGENDA_MINIMUM).filter((what) => what !== "read")).toEqual(BEYOND_READING);
   });
 
   it("lets every role read, and refuses a role it does not know", () => {
@@ -65,6 +97,43 @@ describe("who may read", () => {
       httpStatus: 403,
       details: { required_role: "professional_viewer" },
     });
+  });
+});
+
+describe("who may do more than read", () => {
+  for (const what of BEYOND_READING) {
+    it(`${what}: the reception, the admin and the owner; never a professional_viewer`, () => {
+      for (const role of ["operator", "admin", "owner"] as const) {
+        expect(() => requireAgendaMinimum(caller(role), what), role).not.toThrow();
+      }
+      for (const role of ["professional_viewer", null] as const) {
+        const thrown = refusalOf(() => requireAgendaMinimum(caller(role), what));
+        expect(thrown, String(role)).toBeInstanceOf(AppError);
+        expect(thrown, String(role)).toMatchObject({
+          code: "FORBIDDEN",
+          httpStatus: 403,
+          details: { required_role: "operator" },
+        });
+      }
+    });
+  }
+
+  it("a caller tied to its own professional does nothing but read, whatever it says it reaches", () => {
+    // A caller built wrong: restricted to its own, and answering yes to every minimum.
+    const tied: AgendaCaller = {
+      author: { kind: "user", userId: MEMBERSHIP },
+      atLeast: () => true,
+      reach: { kind: "own", membershipId: MEMBERSHIP },
+    };
+    expect(() => requireAgendaMinimum(tied, "read")).not.toThrow();
+    for (const what of BEYOND_READING) {
+      const thrown = refusalOf(() => requireAgendaMinimum(tied, what));
+      expect(thrown, what).toBeInstanceOf(AppError);
+      expect(thrown, what).toMatchObject({
+        code: "FORBIDDEN",
+        details: { required_role: "operator" },
+      });
+    }
   });
 });
 
@@ -172,6 +241,50 @@ describe("a period", () => {
   it("a text that is no day is a fault here: the formats refuse it first", () => {
     expect(() => agendaDaySpan("2027-02-30", "2027-03-01")).toThrow(AppError);
     expect(() => agendaWeekOf("yesterday")).toThrow(AppError);
+  });
+});
+
+describe("the days of a period", () => {
+  it("are every day from the first to the last, both counted", () => {
+    expect(agendaDaysOf("2027-01-12", "2027-01-12")).toEqual(["2027-01-12"]);
+    expect(agendaDaysOf("2027-01-30", "2027-02-02")).toEqual([
+      "2027-01-30",
+      "2027-01-31",
+      "2027-02-01",
+      "2027-02-02",
+    ]);
+    expect(agendaDaysOf("2028-02-28", "2028-03-01")).toEqual([
+      "2028-02-28",
+      "2028-02-29",
+      "2028-03-01",
+    ]);
+    expect(agendaDaysOf("2026-12-31", "2027-01-01")).toEqual(["2026-12-31", "2027-01-01"]);
+    expect(agendaDaysOf("2027-01-11", "2027-01-17")).toHaveLength(7);
+  });
+
+  it("are none for a period that ends before it begins", () => {
+    expect(agendaDaysOf("2027-01-12", "2027-01-11")).toEqual([]);
+  });
+
+  it("are the same whatever the time zone of the process", () => {
+    for (const zone of ["Pacific/Kiritimati", "Pacific/Pago_Pago", "America/Sao_Paulo"]) {
+      process.env.TZ = zone;
+      expect(agendaDaysOf("2027-03-27", "2027-03-29"), zone).toEqual([
+        "2027-03-27",
+        "2027-03-28",
+        "2027-03-29",
+      ]);
+    }
+  });
+
+  it("a period of free slots takes a week at most", () => {
+    expect(AGENDA_AVAILABILITY_MAX_DAYS).toBe(7);
+    expect(
+      agendaPeriodProblem("2027-01-11", "2027-01-17", AGENDA_AVAILABILITY_MAX_DAYS),
+    ).toBeNull();
+    expect(agendaPeriodProblem("2027-01-11", "2027-01-18", AGENDA_AVAILABILITY_MAX_DAYS)).toBe(
+      "too_long",
+    );
   });
 });
 
