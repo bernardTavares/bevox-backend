@@ -8,7 +8,7 @@
  * a reschedule, the capacity of a slot and the audit event of each write are
  * the booking's (`src/modules/calendar/booking.ts`), the same for every
  * caller; the free slots are the one calculation of them
- * (`getServiceDaySlots`, `src/modules/calendar/availability.ts`). This file
+ * (`getServicePeriodSlots`, `src/modules/calendar/availability.ts`). This file
  * names the author of each write, so the booking records the event in the
  * write's own transaction, with ids and codes only.
  *
@@ -39,7 +39,7 @@
  * reads read it. Nothing here logs.
  */
 import { getDb } from "@/db/client.js";
-import { getServiceDaySlots, type Slot } from "@/modules/calendar/availability.js";
+import { getServicePeriodSlots, type Slot } from "@/modules/calendar/availability.js";
 import {
   createAppointment,
   rescheduleAppointment as moveAppointment,
@@ -174,16 +174,13 @@ export async function readAvailability(
   const now = new Date();
   const frame = await readBusinessFrame(db, organizationId, now);
 
-  const days: Array<{ date: string; slots: Slot[] }> = [];
-  for (const date of agendaDaysOf(query.from, query.to)) {
-    const day = await getServiceDaySlots({
-      organizationId,
-      serviceId: query.service_id,
-      date,
-      timezone: frame.timezone,
-    });
-    days.push({ date, slots: day.slots });
-  }
+  // The whole period in one laying: the statements do not grow with its days.
+  const { days } = await getServicePeriodSlots({
+    organizationId,
+    serviceId: query.service_id,
+    dates: agendaDaysOf(query.from, query.to),
+    timezone: frame.timezone,
+  });
 
   const notStarted = await listSlotsNotStarted(
     db,
