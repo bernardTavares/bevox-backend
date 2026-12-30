@@ -4,6 +4,13 @@
  * `/api/v1/organizations/:organization_id/conversations`, which adds the
  * guards and builds the caller.
  *
+ * | Method and path   | Minimum  | Answer                                        |
+ * |-------------------|----------|-----------------------------------------------|
+ * | GET /waiting      | operator | 200 a page of the conversations that wait     |
+ * | GET /summary      | operator | 200 the counts                                |
+ * | GET /:id          | operator | 200 one conversation, with its last messages  |
+ * | GET /:id/messages | operator | 200 its older messages                        |
+ *
  * The table is two lists, joined at the end: the reads and the writes (a
  * message a person writes, and giving a conversation back to the AI). A route
  * enters the list of what it does, never a mount.
@@ -23,7 +30,18 @@
  * with a function that builds the answer field by field.
  */
 import type { PersonRoute, PersonRouteContext } from "./person-routes.js";
-import type { CONVERSATIONS_MINIMUM } from "./policy.js";
+import { CONVERSATIONS_MINIMUM } from "./policy.js";
+import {
+  countWaitingConversations,
+  listWaitingConversations,
+  readConversation,
+  readOlderMessages,
+} from "./read.js";
+import {
+  conversationListQuerySchema,
+  conversationMessagesQuerySchema,
+  conversationParamsSchema,
+} from "./schemas.js";
 
 export type ConversationRouteContext = PersonRouteContext;
 
@@ -33,7 +51,48 @@ export interface ConversationRoute extends PersonRoute {
 }
 
 /** The list, its count, one conversation and its older messages: they write nothing. */
-const READS: readonly ConversationRoute[] = [];
+const READS: readonly ConversationRoute[] = [
+  {
+    method: "GET",
+    path: "/waiting",
+    minimum: CONVERSATIONS_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, query, caller }) {
+      const page = conversationListQuerySchema.parse(query);
+      return { status: 200, body: await listWaitingConversations(organizationId, page, caller) };
+    },
+  },
+  {
+    method: "GET",
+    path: "/summary",
+    minimum: CONVERSATIONS_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, caller }) {
+      return { status: 200, body: await countWaitingConversations(organizationId, caller) };
+    },
+  },
+  {
+    method: "GET",
+    path: "/:id",
+    minimum: CONVERSATIONS_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, params, caller }) {
+      const { id } = conversationParamsSchema.parse(params);
+      return { status: 200, body: await readConversation(organizationId, id, caller) };
+    },
+  },
+  {
+    method: "GET",
+    path: "/:id/messages",
+    minimum: CONVERSATIONS_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, params, query, caller }) {
+      const { id } = conversationParamsSchema.parse(params);
+      const which = conversationMessagesQuerySchema.parse(query);
+      return { status: 200, body: await readOlderMessages(organizationId, id, which, caller) };
+    },
+  },
+];
 
 /** A message written by a person, and giving the conversation back to the AI. */
 const WRITES: readonly ConversationRoute[] = [];

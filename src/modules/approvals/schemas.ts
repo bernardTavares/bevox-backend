@@ -13,13 +13,24 @@
  * has no field that could hold a text. A value that does not fit its format
  * is a server error that says nothing of the value: it may be a customer's.
  *
- * The formats are the contract's (`Approval*`, `ConversationCustomer`,
- * `ConversationMessage`); the contract test compares them at compile time.
+ * The formats are the contract's (`Approval*`); the contract test compares
+ * them at compile time. The customer of a conversation, one message and the
+ * clock of an answer are the formats both areas that show a conversation
+ * share (`src/modules/conversations/schemas.ts`).
  */
 import { z } from "zod";
 
 import { AgendaProfessionalSchema, AgendaServiceSchema } from "@/modules/agenda/schemas.js";
-import { MESSAGE_FROM, MESSAGE_MEDIA } from "@/modules/conversations/thread.js";
+import {
+  clockFields,
+  clockOf,
+  ConversationCustomerSchema,
+  ConversationMessageSchema,
+  day,
+  instant,
+  time,
+  type AnswerClock,
+} from "@/modules/conversations/schemas.js";
 import { CONVERSATION_OWNERS } from "@/modules/conversations/waiting.js";
 import { paginated } from "@/modules/staff-ops/schemas.js";
 import { errors } from "@/shared/errors.js";
@@ -53,30 +64,8 @@ export type ApprovalListPage = z.output<typeof approvalListQuerySchema>;
 
 // ----- What a read answers -----
 
-const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
-const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
-const instant = z.iso.datetime();
-
-/** The customer of a conversation: the name and the end of the phone, never the whole one. */
-export const ConversationCustomerSchema = z.strictObject({
-  id: z.string(),
-  name: z.string(),
-  phone_tail: z
-    .string()
-    .regex(/^\d{4}$/)
-    .nullable(),
-});
-
-export const ConversationMessageSchema = z.strictObject({
-  id: z.string(),
-  from: z.enum(MESSAGE_FROM),
-  person_name: z.string().nullable(),
-  text: z.string().nullable(),
-  media: z.enum(MESSAGE_MEDIA).nullable(),
-  at: instant,
-  day,
-  time,
-});
+export { ConversationCustomerSchema, ConversationMessageSchema };
+export type { AnswerClock };
 
 /** The fields of a line of the queue. None of them is a text of a conversation. */
 const summaryFields = {
@@ -96,8 +85,6 @@ const summaryFields = {
 
 export const ApprovalSummarySchema = z.strictObject(summaryFields);
 export type ApprovalSummary = z.infer<typeof ApprovalSummarySchema>;
-
-const clockFields = { now: instant, today: day, timezone: z.string() };
 
 export const ApprovalPageSchema = z.strictObject({
   data: z.array(ApprovalSummarySchema),
@@ -186,19 +173,6 @@ function parseOrFault<S extends z.ZodType>(schema: S, value: unknown, what: stri
   if (!result.success) throw errors.internal(`approvals: unexpected ${what} shape`);
   return result.data;
 }
-
-/** The clock of an answer: the server's now, and the business's today and time zone. */
-export interface AnswerClock {
-  now: Date;
-  today: string;
-  timezone: string;
-}
-
-const clockOf = (clock: AnswerClock) => ({
-  now: clock.now.toISOString(),
-  today: clock.today,
-  timezone: clock.timezone,
-});
 
 export function toApprovalPage(
   lines: readonly ApprovalSummary[],

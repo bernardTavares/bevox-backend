@@ -27728,7 +27728,11 @@ export interface components {
         };
         /** @description The person of the team a conversation is in the name of. A first name, nothing else. */
         ConversationHolder: {
-            /** @description The member's first name; null when that person's account was deleted. */
+            /**
+             * @description The member's first name; null when that person's account was
+             *     deleted, and when the conversation is in a person's hands with no
+             *     member named.
+             */
             person_name: string | null;
         };
         /**
@@ -27785,14 +27789,18 @@ export interface components {
             reply_until_day: string | null;
             /** @description The time of `reply_until`, in the business's time zone; null with it. */
             reply_until_time: string | null;
-            /** @description The last 50 messages, the oldest first. Never empty. */
+            /**
+             * @description The last 50 messages, the oldest first; none for a conversation
+             *     in which nothing was written yet.
+             */
             messages: components["schemas"]["ConversationMessage"][];
             /** @description Whether the conversation has messages older than these. */
             has_more: boolean;
             /**
              * @description What happened to the conversation from its oldest message here on
              *     (all of it when `has_more` is false), the oldest first. A screen
-             *     places each among the messages by `at`.
+             *     places each among the messages by `at`. At most 100, the newest
+             *     of them.
              */
             events: components["schemas"]["ConversationEvent"][];
             /**
@@ -27825,7 +27833,8 @@ export interface components {
             /**
              * @description What happened to the conversation between the oldest message here
              *     and the message asked before (and before the oldest, when
-             *     `has_more` is false), the oldest first.
+             *     `has_more` is false), the oldest first. At most 100, the newest
+             *     of them.
              */
             events: components["schemas"]["ConversationEvent"][];
             /**

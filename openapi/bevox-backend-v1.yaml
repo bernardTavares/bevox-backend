@@ -8243,7 +8243,10 @@ components:
       properties:
         person_name:
           type: [string, "null"]
-          description: The member's first name; null when that person's account was deleted.
+          description: |
+            The member's first name; null when that person's account was
+            deleted, and when the conversation is in a person's hands with no
+            member named.
     ConversationPermission:
       type: object
       description: |
@@ -8330,7 +8333,9 @@ components:
         messages:
           type: array
           maxItems: 50
-          description: The last 50 messages, the oldest first. Never empty.
+          description: |
+            The last 50 messages, the oldest first; none for a conversation
+            in which nothing was written yet.
           items:
             $ref: "#/components/schemas/ConversationMessage"
         has_more:
@@ -8341,7 +8346,8 @@ components:
           description: |
             What happened to the conversation from its oldest message here on
             (all of it when `has_more` is false), the oldest first. A screen
-            places each among the messages by `at`.
+            places each among the messages by `at`. At most 100, the newest
+            of them.
           items:
             $ref: "#/components/schemas/ConversationEvent"
         pending_approval_id:
@@ -8386,7 +8392,8 @@ components:
           description: |
             What happened to the conversation between the oldest message here
             and the message asked before (and before the oldest, when
-            `has_more` is false), the oldest first.
+            `has_more` is false), the oldest first. At most 100, the newest
+            of them.
           items:
             $ref: "#/components/schemas/ConversationEvent"
         now:
