@@ -508,6 +508,15 @@ interface Detail {
   can: Record<string, { allowed: boolean; because: string | null }>;
   pending_approval_id: string | null;
   send_unconfirmed: boolean;
+  unconfirmed_messages: Array<{
+    by_me: boolean;
+    person_name: string | null;
+    at: string;
+    day: string;
+    time: string;
+    running_until: string | null;
+  }>;
+  now: string;
 }
 async function detailOf(c: Pick<Case, "org" | "id" | "helena">): Promise<Detail> {
   const res = await app.inject({
@@ -531,6 +540,7 @@ async function waitingOf(c: Pick<Case, "org" | "helena">) {
       data: Array<{
         id: string;
         needs_reply: boolean;
+        send_unconfirmed: boolean;
         last_reply: { person_name: string | null } | null;
       }>;
     }
@@ -855,17 +865,42 @@ describe("the gateway does not confirm the message", () => {
   it("a colleague who opens the conversation is told, until that very message is known to have arrived", async () => {
     const c = await seedCase();
     const rui = await seedPerson(c.org, "operator", RUI);
-    const told = async () => (await detailOf({ ...c, helena: rui })).send_unconfirmed;
+    /** What the read of the conversation tells him; the list marks its line with the same. */
+    const told = async () => {
+      const detail = await detailOf({ ...c, helena: rui });
+      const line = (await waitingOf(c)).find((one) => one.id === c.id);
+      expect(line?.send_unconfirmed).toBe(detail.send_unconfirmed);
+      expect(detail.unconfirmed_messages.length > 0).toBe(detail.send_unconfirmed);
+      return detail.send_unconfirmed;
+    };
     expect(await told()).toBe(false);
 
     const body = messageOf(c);
     script(deliveredThenSilent);
+    const pressed = Date.now();
     expect((await reply(c, body)).statusCode).toBe(502);
     expect(await told()).toBe(true);
+    // Whose, since when, and until when it may still be on its way.
+    const [fresh] = (await detailOf({ ...c, helena: rui })).unconfirmed_messages;
+    expect(fresh).toMatchObject({ by_me: false, person_name: "Helena" });
+    expect(Math.abs(Date.parse(fresh!.at) - pressed)).toBeLessThan(5_000);
+    expect(new Date(Date.parse(fresh!.at) - 3 * 3_600_000).toISOString().slice(0, 16)).toBe(
+      `${fresh!.day}T${fresh!.time}`,
+    );
+    const runs = Date.parse(fresh!.running_until!) - Date.parse(fresh!.at);
+    expect(Math.abs(runs - 42_000)).toBeLessThan(1_000);
     await ageTheTries(c.id);
     expect(await told()).toBe(true);
-    // The same for who wrote it, and in no other conversation of the business.
-    expect((await detailOf(c)).send_unconfirmed).toBe(true);
+    // The same for who wrote it, as after a reload, and in no other conversation of the business.
+    const mine = await detailOf(c);
+    expect(mine.unconfirmed_messages).toMatchObject([
+      { by_me: true, person_name: "Helena", running_until: null },
+    ]);
+    // Neither its text, which is kept nowhere, nor any id.
+    expect(JSON.stringify(mine)).not.toContain(ANSWER);
+    for (const id of [body.client_message_id, c.helena.membershipId]) {
+      expect(JSON.stringify(mine)).not.toContain(id);
+    }
     const other = await seedTalk(c.org, { owner: "queue" });
     expect((await detailOf({ ...c, id: other.conversationId })).send_unconfirmed).toBe(false);
 
@@ -876,6 +911,42 @@ describe("the gateway does not confirm the message", () => {
     // The message itself, sent again by its name: known.
     sentOf(await reply(c, { ...body, last_seen_message_id: another.message.id }));
     expect(await told()).toBe(false);
+  });
+
+  it("several in one conversation, each with who tried it first, a partner's person too", async () => {
+    const c = await seedCase();
+    const partner = await partnerOwning(c.org);
+    const theirs = await personOf(partner, c.org, ["conversations"]);
+    const first = messageOf(c);
+    script(answers("META_UNAVAILABLE"), answers("META_UNAVAILABLE"), answers("INTERNAL"));
+    await reply(c, first, theirs.headers);
+    // Tried again by somebody else: still the message of who wrote it.
+    await reply(c, first);
+    await reply(c, messageOf(c, { text: OTHER_ANSWER }));
+    const names = async (headers: Record<string, string>) =>
+      (await detailOf({ ...c, helena: { ...c.helena, headers } })).unconfirmed_messages.map((m) => [
+        m.person_name,
+        m.by_me,
+      ]);
+    expect(await names(theirs.headers)).toEqual([
+      ["Rui", true],
+      ["Helena", false],
+    ]);
+    expect(await names(c.helena.headers)).toEqual([
+      ["Rui", false],
+      ["Helena", true],
+    ]);
+  });
+
+  it("one that arrived and that the conversation could not keep is told too: it is nowhere to be read", async () => {
+    const c = await seedCase();
+    script(deliveredThenWithout("message_records"));
+    await reply(c, messageOf(c));
+    await bringBack("message_records");
+    expect(await outgoingOf(c.talk)).toEqual([]);
+    expect((await detailOf(c)).unconfirmed_messages).toMatchObject([
+      { by_me: true, running_until: null },
+    ]);
   });
 
   it("a message the gateway or the channel said it did not take is no doubt", async () => {

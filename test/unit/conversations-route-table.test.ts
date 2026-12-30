@@ -79,6 +79,7 @@ import {
   type ConversationReturnedSchema,
   type ConversationMessageSchema,
   type ConversationPageSchema,
+  type ConversationMessageInDoubtSchema,
   type ConversationSummarySchema,
 } from "@/modules/conversations/schemas.js";
 import type { CONVERSATION_OWNERS } from "@/modules/conversations/waiting.js";
@@ -432,6 +433,10 @@ export type ConversationsContractAssertions = [
   Expect<Same<Api["ConversationHolder"], z.infer<typeof ConversationHolderSchema>>>,
   Expect<Same<Api["ConversationCan"], z.infer<typeof ConversationCanSchema>>>,
   Expect<Same<Api["ConversationEvent"], z.infer<typeof ConversationEventSchema>>>,
+  Expect<Same<Api["ConversationMessageInDoubt"], z.infer<typeof ConversationMessageInDoubtSchema>>>,
+  Expect<
+    Without<Api["ConversationMessageInDoubt"], "text" | "client_message_id" | "membership_id">
+  >,
   Expect<Same<Api["ConversationDetail"], z.infer<typeof ConversationDetailSchema>>>,
   Expect<Same<Api["ConversationMessagePage"], z.infer<typeof ConversationMessagePageSchema>>>,
   // Each read answers its own.

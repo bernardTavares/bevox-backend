@@ -369,7 +369,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
   });
 
   it("declares the formats of the two areas as closed components", () => {
-    expect(AREA_COMPONENTS.length).toBe(32);
+    expect(AREA_COMPONENTS.length).toBe(33);
     for (const name of AREA_COMPONENTS) {
       expect(componentBlock(name), name).toMatch(/^ {6}additionalProperties: false$/m);
       expect(componentBlock(name), name).not.toContain("additionalProperties: true");
@@ -539,6 +539,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "reply_until_day",
       "reply_until_time",
       "last_reply",
+      "send_unconfirmed",
     ]);
     expect(propertiesOf("ConversationLastReply")).toEqual(["person_name", "at", "day", "time"]);
     expect(propertiesOf("ConversationPage")).toEqual([
@@ -859,6 +860,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "messages",
       "has_more",
       "send_unconfirmed",
+      "unconfirmed_messages",
       "events",
       "pending_approval_id",
       "can",
@@ -966,6 +968,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "ApprovalDetail",
       "ApprovalSummary",
       "ApprovalDecision",
+      "ConversationSummary",
       "ConversationDetail",
     ]) {
       expect(componentBlock(name), name).toMatch(/^ {8}send_unconfirmed:\n {10}type: boolean$/m);
@@ -975,6 +978,23 @@ describe("openapi contract — approvals and the conversations that wait for a p
     for (const name of ["ApprovalDetail", "ApprovalDecision"]) {
       expect(text(componentBlock(name)), name).not.toContain("the customer received nothing and");
     }
+  });
+
+  it("a message in doubt says whose it is, since when and until when it may be on its way, not its text", () => {
+    expect(propertiesOf("ConversationMessageInDoubt")).toEqual([
+      "by_me",
+      "person_name",
+      "at",
+      "day",
+      "time",
+      "running_until",
+    ]);
+    expect(requiredOf("ConversationMessageInDoubt")).toEqual(
+      propertiesOf("ConversationMessageInDoubt"),
+    );
+    expect(text(componentBlock("ConversationMessageInDoubt"))).toContain("is kept nowhere");
+    // Of one conversation only: a line of the list has the boolean and nothing else of it.
+    expect(propertiesOf("ConversationSummary")).not.toContain("unconfirmed_messages");
   });
 
   it("a sending over one nobody confirmed says that the person was told, or is refused", () => {

@@ -222,8 +222,25 @@ export async function readSendTries(
   organizationId: string,
   conversationId: string,
 ): Promise<SendTry[]> {
+  return (await readSendTriesOf(db, organizationId, [conversationId])).get(conversationId) ?? [];
+}
+
+/**
+ * The same of several conversations of the organization, by conversation; one
+ * with no try has no entry. `since` reads back to an instant instead of a day.
+ */
+export async function readSendTriesOf(
+  db: DbOrTx,
+  organizationId: string,
+  conversationIds: readonly string[],
+  since?: Date,
+): Promise<Map<string, SendTry[]>> {
+  const found = new Map<string, SendTry[]>();
+  if (conversationIds.length === 0) return found;
+  const from =
+    since === undefined ? sql`now() - ${TRIES_KEPT}` : sql`${since.toISOString()}::timestamptz`;
   const res = await db.execute(
-    sql`SELECT a.id, a.actor_type, a.actor_id::text AS actor_id,
+    sql`SELECT a.id, a.entity_id AS conversation_id, a.actor_type, a.actor_id::text AS actor_id,
                a.after_json->>'partner_person_id' AS partner_person_id,
                a.after_json->>'client_message_id' AS client_message_id,
                (extract(epoch FROM a.created_at) * 1000)::float8 AS at_ms,
@@ -242,12 +259,19 @@ export async function readSendTries(
                   LIMIT 1
                ) ended ON TRUE
          WHERE a.organization_id = ${organizationId}
-           AND a.entity_type = 'conversation' AND a.entity_id = ${conversationId}
+           AND a.entity_type = 'conversation' AND a.entity_id IN (${sql.join(
+             conversationIds.map((id) => sql`${id}`),
+             sql`, `,
+           )})
            AND a.action = ${SEND_ATTEMPTED}
-           AND a.created_at > now() - ${TRIES_KEPT}
+           AND a.created_at > ${from}
          ORDER BY a.created_at DESC, a.id DESC`,
   );
-  return (res.rows as Raw[]).map(toSendTry);
+  for (const row of res.rows as Raw[]) {
+    const id = String(row["conversation_id"]);
+    found.set(id, [...(found.get(id) ?? []), toSendTry(row)]);
+  }
+  return found;
 }
 
 // ---------------------------------------------------------------------------
@@ -291,6 +315,33 @@ export async function findPersonMessage(
     at: new Date(Number(row["at_ms"])),
     membershipId: String(row["membership_id"]),
   };
+}
+
+/**
+ * Which of the names given (`client_message_id`) are of a message recorded in
+ * one of these conversations, as `<conversation> <name>`.
+ */
+export async function recordedNames(
+  db: DbOrTx,
+  organizationId: string,
+  names: ReadonlyMap<string, readonly string[]>,
+): Promise<Set<string>> {
+  const pairs = [...names].flatMap(([id, of]) => of.map((name) => sql`(${id}::uuid, ${name})`));
+  if (pairs.length === 0) return new Set();
+  const res = await db.execute(
+    sql`SELECT DISTINCT cps.conversation_id, tried.name
+          FROM (VALUES ${sql.join(pairs, sql`, `)}) AS tried(conversation_id, name)
+          JOIN conversation_pipeline_state cps
+            ON cps.conversation_id = tried.conversation_id
+           AND cps.organization_id = ${organizationId}
+          JOIN message_records m ON m.conversation_key = cps.conversation_key
+         WHERE m.direction = 'outgoing'
+           AND m.sender_snapshot_json->>'actor' = 'person'
+           AND m.sender_snapshot_json->>'client_message_id' = tried.name`,
+  );
+  return new Set(
+    (res.rows as Raw[]).map((row) => `${String(row["conversation_id"])} ${String(row["name"])}`),
+  );
 }
 
 /** The key the messages of a conversation are kept under; null for one that never had any. */

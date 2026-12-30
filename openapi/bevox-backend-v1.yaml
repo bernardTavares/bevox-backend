@@ -8215,6 +8215,7 @@ components:
         - reply_until_day
         - reply_until_time
         - last_reply
+        - send_unconfirmed
       additionalProperties: false
       properties:
         id: { type: string, format: uuid }
@@ -8261,6 +8262,11 @@ components:
             - $ref: "#/components/schemas/ConversationLastReply"
             - type: "null"
           description: The conversation's last message when a person of the team wrote it; null otherwise.
+        send_unconfirmed:
+          type: boolean
+          description: |
+            Whether the customer may have received a message a person wrote
+            that the conversation does not show, as in `ConversationDetail`.
       examples:
         - id: 0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f10
           customer:
@@ -8274,6 +8280,7 @@ components:
           reply_until_day: "2027-01-06"
           reply_until_time: "14:31"
           last_reply: null
+          send_unconfirmed: false
     ConversationLastReply:
       type: object
       description: Who of the team wrote a conversation's last message, and when. No text.
@@ -8394,6 +8401,43 @@ components:
           $ref: "#/components/schemas/ConversationPermission"
         return_to_ai:
           $ref: "#/components/schemas/ConversationPermission"
+    ConversationMessageInDoubt:
+      type: object
+      description: |
+        A message a person of the team wrote that the customer may have
+        received and that the conversation does not show: the channel's
+        gateway did not confirm it, or it was confirmed and could not be
+        recorded. Its text is not here: until the gateway takes a message it
+        is kept nowhere on the server.
+      required: [by_me, person_name, at, day, time, running_until]
+      additionalProperties: false
+      properties:
+        by_me:
+          type: boolean
+          description: Whether whoever reads is the member of the team who wrote it.
+        person_name:
+          type: [string, "null"]
+          description: The first name of who wrote it; null as in `ConversationMessage`.
+        at:
+          type: string
+          format: date-time
+          description: When it was first sent, in UTC.
+        day:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}$'
+          description: The day of `at`, in the business's time zone.
+        time:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          description: The time of `at`, in the business's time zone.
+        running_until:
+          type: [string, "null"]
+          format: date-time
+          description: |
+            Until when its sending may still be running, so that what is not
+            known may yet be; read the conversation again then. A message on
+            its way at this moment has it too. Null when nothing more is
+            expected of it.
     ConversationDetail:
       type: object
       description: |
@@ -8413,6 +8457,7 @@ components:
         - messages
         - has_more
         - send_unconfirmed
+        - unconfirmed_messages
         - events
         - pending_approval_id
         - can
@@ -8464,12 +8509,18 @@ components:
           type: boolean
           description: |
             Whether the customer may have received a message a person of the
-            team wrote that is not among these: a try at sending it was not
-            confirmed, by whoever wrote it, and nothing has cleared it up
-            since. A person should know it before writing. False again once
-            that message is known to have arrived, which shows it, and a day
-            after the try, when nothing more can be learned of it. An answer
-            of the AI in the same doubt is told by the `why` of its event.
+            team wrote that is not among these, whoever wrote it: whether
+            `unconfirmed_messages` has any. A person should know it before
+            writing. An answer of the AI in the same doubt is told by the
+            `why` of its event.
+        unconfirmed_messages:
+          type: array
+          description: |
+            Those messages, the oldest first. One leaves the list once it is
+            among the conversation's messages, and a day after it was last
+            tried, when nothing more can be learned of it.
+          items:
+            $ref: "#/components/schemas/ConversationMessageInDoubt"
         events:
           type: array
           description: |

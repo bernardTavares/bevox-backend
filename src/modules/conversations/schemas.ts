@@ -168,6 +168,7 @@ export const ConversationSummarySchema = z.strictObject({
   reply_until_day: day.nullable(),
   reply_until_time: time.nullable(),
   last_reply: ConversationLastReplySchema.nullable(),
+  send_unconfirmed: z.boolean(),
 });
 export type ConversationSummary = z.infer<typeof ConversationSummarySchema>;
 
@@ -212,6 +213,17 @@ export const ConversationEventSchema = z.strictObject({
 });
 export type ConversationEventView = z.infer<typeof ConversationEventSchema>;
 
+/** A message the customer may have and the conversation does not show. Never its text. */
+export const ConversationMessageInDoubtSchema = z.strictObject({
+  by_me: z.boolean(),
+  person_name: z.string().nullable(),
+  at: instant,
+  day,
+  time,
+  running_until: instant.nullable(),
+});
+export type ConversationMessageInDoubt = z.infer<typeof ConversationMessageInDoubtSchema>;
+
 export const ConversationDetailSchema = z.strictObject({
   id: z.string(),
   customer: ConversationCustomerSchema,
@@ -224,6 +236,7 @@ export const ConversationDetailSchema = z.strictObject({
   messages: z.array(ConversationMessageSchema).max(MESSAGES_PER_PAGE),
   has_more: z.boolean(),
   send_unconfirmed: z.boolean(),
+  unconfirmed_messages: z.array(ConversationMessageInDoubtSchema),
   events: z.array(ConversationEventSchema),
   pending_approval_id: z.string().nullable(),
   can: ConversationCanSchema,

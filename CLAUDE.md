@@ -1952,9 +1952,11 @@ conversa muda só em `owner.ts`, e nas ações de staff.
   grava quem ficou com a conversa. O que segura uma segunda escrita é a
   tentativa sem fim gravado: ela espera até `PATIENCE_MS` e depois recebe
   429 (`conversation_writes`), ou 502 quando é a mesma mensagem.
-- **A dúvida aparece para os colegas:** a leitura de uma conversa diz
-  `send_unconfirmed` enquanto alguma mensagem de uma pessoa, tentada no último
-  dia, não tiver fim conhecido (`unconfirmedMessages`) nem estiver na conversa.
+- **A dúvida aparece para quem abre a conversa** (`in-doubt.ts`), colega ou
+  quem escreveu e recarregou a página: `unconfirmed_messages` diz de quem é,
+  desde quando e até quando a tentativa ainda pode estar rodando, para toda
+  mensagem do último dia que o cliente pode ter e a conversa não mostra. O
+  texto não: ele não é guardado em lugar nenhum antes de o gateway aceitar.
 - **Enviada e não gravada:** a próxima tentativa da mesma mensagem acha a
   mensagem, ou o fim da tentativa, e completa o registro em nome de quem a
   enviou. Nada é enviado de novo.

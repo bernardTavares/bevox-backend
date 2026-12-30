@@ -29,6 +29,7 @@ import { errors } from "@/shared/errors.js";
 import { uuidv7Timestamp } from "@/shared/uuid.js";
 
 import { clockAt } from "./clock.js";
+import { messagesInDoubt, type MessageInDoubt } from "./in-doubt.js";
 import {
   conversationEvent,
   eventWindow,
@@ -57,12 +58,12 @@ import {
   type ConversationDetail,
   type ConversationEventView,
   type ConversationListPage,
+  type ConversationMessageInDoubt,
   type ConversationMessagePage,
   type ConversationMessagesQuery,
   type ConversationPage,
   type ConversationSummary,
 } from "./schemas.js";
-import { unconfirmedMessages } from "./send-tries.js";
 import { readConversationStanding } from "./standing.js";
 import {
   lastCustomerMessages,
@@ -74,7 +75,6 @@ import {
   type Thread,
 } from "./thread.js";
 import { countWaitingPerson } from "./waiting.js";
-import { findPersonMessage, readSendTries } from "./writes.repository.js";
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -84,6 +84,7 @@ function lineOf(
   lastOfCustomer: LastCustomerMessage | undefined,
   personNames: ReadonlyMap<string, string | null>,
   timezone: string,
+  sendUnconfirmed: boolean,
 ): ConversationSummary {
   const replyUntil = replyWindow(
     toMetaApiChannel(row.channel_provider),
@@ -122,6 +123,7 @@ function lineOf(
             ...localDayTime(last.at, timezone),
           }
         : null,
+    send_unconfirmed: sendUnconfirmed,
   };
 }
 
@@ -149,6 +151,11 @@ export async function listWaitingConversations(
     organizationId,
     rows.map((row) => row.id),
   );
+  const inDoubt = await messagesInDoubt(
+    db,
+    organizationId,
+    rows.map((row) => row.id),
+  );
   // The members whose message is the newest of a conversation on this page.
   const writers = [
     ...new Set(
@@ -167,7 +174,7 @@ export async function listWaitingConversations(
   const personNames = await readPersonNames(db, organizationId, writers);
   const clock = await clockAt(organizationId, now);
   const lines = rows.map((row) =>
-    lineOf(row, lastOfCustomer.get(row.id), personNames, clock.timezone),
+    lineOf(row, lastOfCustomer.get(row.id), personNames, clock.timezone, inDoubt.has(row.id)),
   );
   return toConversationPage(lines, page.page, page.perPage, total, clock);
 }
@@ -212,20 +219,30 @@ async function eventsBeside(
   return eventsOf(changes, timezone);
 }
 
-/**
- * Whether the customer may have a message a person wrote that the
- * conversation does not show: a try at it, in the last day, ended with
- * nobody knowing, and neither a later try nor the conversation says that it
- * arrived. A day is how long the tries are read back, for the writes as for
- * this: past it the gateway forgot the message's name, and nothing more can
- * be learned of it.
- */
-async function hasMessageInDoubt(organizationId: string, id: string): Promise<boolean> {
+/** The messages in doubt as a route answers them: whose, since when, never a text or an id. */
+async function inDoubtViews(
+  organizationId: string,
+  messages: readonly MessageInDoubt[],
+  reader: string | null,
+  timezone: string,
+): Promise<ConversationMessageInDoubt[]> {
   const db = getDb();
-  for (const name of unconfirmedMessages(await readSendTries(db, organizationId, id))) {
-    if ((await findPersonMessage(db, organizationId, id, name)) === null) return true;
-  }
-  return false;
+  const writers = await Promise.all(
+    messages.map(({ author }) => (author ? membershipOf(db, organizationId, author) : null)),
+  );
+  const names = await readPersonNames(db, organizationId, [
+    ...new Set(writers.filter((id): id is string => id !== null)),
+  ]);
+  return messages.map((message, i) => {
+    const writer = writers[i] ?? null;
+    return {
+      by_me: writer !== null && writer === reader,
+      person_name: writer === null ? null : (names.get(writer) ?? null),
+      at: message.at.toISOString(),
+      ...localDayTime(message.at, timezone),
+      running_until: message.runningUntil?.toISOString() ?? null,
+    };
+  });
 }
 
 /**
@@ -248,9 +265,10 @@ export async function readConversation(
   const clock = await clockAt(organizationId, now);
   // Before the messages: one that arrives between the two reads is shown and
   // still in doubt, never missing with nothing said of it.
-  const inDoubt = await hasMessageInDoubt(organizationId, id);
+  const inDoubt = (await messagesInDoubt(db, organizationId, [id])).get(id) ?? [];
   const thread = await readThread(db, { organizationId, conversationId: id });
   const reader = await membershipOf(db, organizationId, caller.author);
+  const unconfirmed = await inDoubtViews(organizationId, inDoubt, reader, clock.timezone);
   const events = await eventsBeside(organizationId, id, thread, undefined, clock.timezone);
   const pendingApprovalId = await findPendingApproval(db, {
     organizationId,
@@ -283,7 +301,8 @@ export async function readConversation(
         toConversationMessage(message, clock.timezone, thread.personNames, reader),
       ),
       has_more: thread.hasMore,
-      send_unconfirmed: inDoubt,
+      send_unconfirmed: unconfirmed.length > 0,
+      unconfirmed_messages: unconfirmed,
       events,
       pending_approval_id: pendingApprovalId,
       can: standing.can,

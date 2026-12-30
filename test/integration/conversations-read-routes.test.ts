@@ -237,6 +237,7 @@ const LINE_KEYS = [
   "reply_until",
   "reply_until_day",
   "reply_until_time",
+  "send_unconfirmed",
   "waiting_since",
   "why",
 ];
@@ -257,6 +258,7 @@ const DETAIL_KEYS = [
   "send_unconfirmed",
   "timezone",
   "today",
+  "unconfirmed_messages",
   "with",
 ];
 

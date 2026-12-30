@@ -27762,7 +27762,8 @@ export interface components {
          *       "reply_until": "2027-01-06T17:31:00.000Z",
          *       "reply_until_day": "2027-01-06",
          *       "reply_until_time": "14:31",
-         *       "last_reply": null
+         *       "last_reply": null,
+         *       "send_unconfirmed": false
          *     }
          */
         ConversationSummary: {
@@ -27803,6 +27804,11 @@ export interface components {
             reply_until_time: string | null;
             /** @description The conversation's last message when a person of the team wrote it; null otherwise. */
             last_reply: components["schemas"]["ConversationLastReply"] | null;
+            /**
+             * @description Whether the customer may have received a message a person wrote
+             *     that the conversation does not show, as in `ConversationDetail`.
+             */
+            send_unconfirmed: boolean;
         };
         /** @description Who of the team wrote a conversation's last message, and when. No text. */
         ConversationLastReply: {
@@ -27891,6 +27897,36 @@ export interface components {
             return_to_ai: components["schemas"]["ConversationPermission"];
         };
         /**
+         * @description A message a person of the team wrote that the customer may have
+         *     received and that the conversation does not show: the channel's
+         *     gateway did not confirm it, or it was confirmed and could not be
+         *     recorded. Its text is not here: until the gateway takes a message it
+         *     is kept nowhere on the server.
+         */
+        ConversationMessageInDoubt: {
+            /** @description Whether whoever reads is the member of the team who wrote it. */
+            by_me: boolean;
+            /** @description The first name of who wrote it; null as in `ConversationMessage`. */
+            person_name: string | null;
+            /**
+             * Format: date-time
+             * @description When it was first sent, in UTC.
+             */
+            at: string;
+            /** @description The day of `at`, in the business's time zone. */
+            day: string;
+            /** @description The time of `at`, in the business's time zone. */
+            time: string;
+            /**
+             * Format: date-time
+             * @description Until when its sending may still be running, so that what is not
+             *     known may yet be; read the conversation again then. A message on
+             *     its way at this moment has it too. Null when nothing more is
+             *     expected of it.
+             */
+            running_until: string | null;
+        };
+        /**
          * @description One conversation: the customer, who has it, its last 50 messages (the
          *     oldest first), what happened to it among them, and what the caller may
          *     do now. Any conversation of the business is read here, also one the
@@ -27930,14 +27966,18 @@ export interface components {
             has_more: boolean;
             /**
              * @description Whether the customer may have received a message a person of the
-             *     team wrote that is not among these: a try at sending it was not
-             *     confirmed, by whoever wrote it, and nothing has cleared it up
-             *     since. A person should know it before writing. False again once
-             *     that message is known to have arrived, which shows it, and a day
-             *     after the try, when nothing more can be learned of it. An answer
-             *     of the AI in the same doubt is told by the `why` of its event.
+             *     team wrote that is not among these, whoever wrote it: whether
+             *     `unconfirmed_messages` has any. A person should know it before
+             *     writing. An answer of the AI in the same doubt is told by the
+             *     `why` of its event.
              */
             send_unconfirmed: boolean;
+            /**
+             * @description Those messages, the oldest first. One leaves the list once it is
+             *     among the conversation's messages, and a day after it was last
+             *     tried, when nothing more can be learned of it.
+             */
+            unconfirmed_messages: components["schemas"]["ConversationMessageInDoubt"][];
             /**
              * @description What happened to the conversation from its oldest message here on
              *     (all of it when `has_more` is false), the oldest first. A screen
