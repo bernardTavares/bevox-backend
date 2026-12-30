@@ -96,6 +96,7 @@ import {
   type OrganizationRole,
   roleAtLeast,
 } from "@/shared/organization-roles.js";
+import { describeGuard } from "@/shared/route-guards.js";
 
 export { ORGANIZATION_ROLES, roleAtLeast, type OrganizationRole };
 export type { PartnerPersonAccess };
@@ -283,9 +284,16 @@ const plugin: FastifyPluginAsync<OrganizationRoleOptions> = async (
       ) {
         throw errors.internal("An organization role requirement needs a module");
       }
-      return async (req) => {
+      const guard: preHandlerHookHandler = async (req) => {
         req.orgRole = await checkRole(req, requirement, readers);
       };
+      // What the route asks, readable from the route: the walk of the server's
+      // table reads the minimum and the module here.
+      return describeGuard(guard, {
+        kind: "organization_role",
+        minimum: requirement.minimum,
+        module: requirement.module,
+      });
     },
   );
 };

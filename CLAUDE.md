@@ -349,15 +349,18 @@ plataforma. O escopo continua sendo a organização (regra
   guarda confere em toda rota que o vínculo dela está `active` (senão o
   mesmo 403 do guarda de papel), `req.auth` e `req.user` não são
   preenchidos, e `actor_id` é o `partner_people.id`.
-- **O guarda entra rota por rota.** Hoje nas rotas de dados, ajustes e
-  onboarding da organização (seção 14) e em `GET /api/v1/realtime`.
-  As demais rotas de organização continuam com `requireClerkAuth()`:
-  várias leem o id de login de quem chama (`req.auth.clerk_user_id`) para
-  registrar quem agiu. Os dois guardas conferem o vínculo `active` do
-  login no mesmo miolo (seção 16). Antes de trocar o guarda de uma rota,
-  o módulo deixa de ler `req.auth` no handler e no que ele chama, passa a
-  usar `req.orgActor` (`actor_id` é o que a auditoria grava) e acrescenta
-  a conferência de papel que a rota precisar.
+- **Toda rota de organização que um login alcança usa este guarda**, e
+  depois dele o de escopo e o de papel: nenhuma usa mais
+  `requireClerkAuth()` sozinho. Com os três tipos de autor: os dados,
+  ajustes e onboarding da organização (seção 14), `GET /api/v1/realtime`
+  e as tabelas da FAQ, do time e das cinco áreas. Só para o login
+  (`{ loginOnly: true }`, que passa pelo mesmo miolo e preenche
+  `req.auth`): as rotas antigas de calendário, a lista de espera, a
+  ligação com o Google, os pagamentos, os canais e as aprovações, várias
+  das quais leem o id de login de quem chama (`req.auth.clerk_user_id`)
+  para registrar quem agiu. Para abrir uma dessas aos outros autores, o
+  módulo deixa de ler `req.auth` no handler e no que ele chama e passa a
+  usar `req.orgActor` (`actor_id` é o que a auditoria grava).
 - **Papel e módulos:** o que a pessoa pode ter está guardado no vínculo
   dela (`partner_people.membership_id`, seção 16): o perfil de acesso e
   os ajustes. O parceiro **pede** um papel (guardado em
@@ -379,9 +382,15 @@ plataforma. O escopo continua sendo a organização (regra
   assinado antes de `hidden` existir continua lido, sem ele. O login da
   Bevox passa pelo mesmo guarda nessas rotas, julgado pelo acesso do
   vínculo dele, sem pedido nenhum a cruzar (seção 16), e na lista antiga
-  `GET …/users`, que só ele alcança. Nas demais rotas o
-  backend não confere papel nem módulo de ninguém: as da pessoa de um
-  parceiro, quem limita por módulo é o servidor de embutido. O backend não
+  `GET …/users`, que só ele alcança. **Nenhuma rota que um login alcança
+  numa organização fica sem papel**: as que não são de nenhum módulo do
+  catálogo declaram `module: null` e o menor papel (os dados da
+  organização e o tempo real, todo membro; ajustes, onboarding,
+  pagamentos e canais, `admin`; aprovações, `operator`), a lista de espera
+  pede `operator` e a ligação com o Google `admin`, as duas no módulo
+  `agenda`. `test/unit/server-route-table.test.ts` percorre a tabela
+  inteira do servidor e falha quando uma rota nova esquece o papel
+  (regra `backend-routes`, "Guarda de papel"). O backend não
   esconde parte nenhuma: só a entrega em `hidden`.
 - **Segredos:** a chave do parceiro, o código, o token de acesso e os dois
   segredos do embutido nunca vão para log, mensagem de erro, linha de

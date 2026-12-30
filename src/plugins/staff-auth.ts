@@ -29,6 +29,7 @@ import type { FastifyInstance, FastifyPluginAsync, preHandlerHookHandler } from 
 import { env } from "@/config/env.js";
 import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
+import { describeGuard } from "@/shared/route-guards.js";
 
 export const STAFF_ROLES = ["bevox_admin", "bevox_support", "bevox_observer"] as const;
 export type StaffRole = (typeof STAFF_ROLES)[number];
@@ -149,7 +150,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
 
   app.decorate("requireStaff", (opts: { roles?: StaffRole[] } = {}): preHandlerHookHandler => {
     const required = opts.roles ?? [];
-    return async (req) => {
+    const guard: preHandlerHookHandler = async (req) => {
       const header = req.headers.authorization;
       if (typeof header !== "string" || !header.startsWith("Bearer ")) {
         throw errors.unauthenticated("Missing Bearer token");
@@ -169,6 +170,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         });
       }
     };
+    return describeGuard(guard, { kind: "staff" });
   });
 };
 

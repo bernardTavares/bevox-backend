@@ -13,7 +13,12 @@
  * guard, but the inference/proposal/SSE work is deferred to Marco 2.
  */
 
-import type { FastifyBaseLogger, FastifyInstance, FastifyPluginAsync } from "fastify";
+import type {
+  FastifyBaseLogger,
+  FastifyInstance,
+  FastifyPluginAsync,
+  preHandlerHookHandler,
+} from "fastify";
 import { z } from "zod";
 
 import { completeErrorSummary } from "@/modules/executions/attempts.js";
@@ -29,6 +34,7 @@ import {
   resolveExecutionTokenForTraces,
 } from "@/plugins/execution-token.js";
 import { errors, isAppError } from "@/shared/errors.js";
+import { describeGuard } from "@/shared/route-guards.js";
 import { sqlStateOf } from "@/shared/sqlstate.js";
 
 import {
@@ -138,23 +144,26 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   // only `status='dead_letter'` resolves regardless of status, because the
   // authoritative dead_letter transition (ADR-019 Amendment 1) must act on
   // terminal executions (e.g. `error`).
+  // The token of the execution, as `requireExecutionToken()` asks it, but for a
+  // `dead_letter`, which is taken for an execution in any status.
+  const statusToken: preHandlerHookHandler = async (req) => {
+    const headerVal = req.headers["x-execution-token"];
+    const token = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+    if (typeof token !== "string" || token.length === 0) {
+      throw errors.unauthenticated("Missing X-Execution-Token header");
+    }
+    const status = (req.body as { status?: unknown } | undefined)?.status;
+    const ctx =
+      status === "dead_letter"
+        ? await resolveExecutionTokenAnyStatus(token)
+        : await resolveExecutionToken(token);
+    assertTokenBoundToRoute(req.params, ctx);
+    req.executionContext = ctx;
+  };
   app.route({
     method: ["POST", "PATCH"],
     url: "/api/v1/executions/:id/status",
-    preHandler: async (req) => {
-      const headerVal = req.headers["x-execution-token"];
-      const token = Array.isArray(headerVal) ? headerVal[0] : headerVal;
-      if (typeof token !== "string" || token.length === 0) {
-        throw errors.unauthenticated("Missing X-Execution-Token header");
-      }
-      const status = (req.body as { status?: unknown } | undefined)?.status;
-      const ctx =
-        status === "dead_letter"
-          ? await resolveExecutionTokenAnyStatus(token)
-          : await resolveExecutionToken(token);
-      assertTokenBoundToRoute(req.params, ctx);
-      req.executionContext = ctx;
-    },
+    preHandler: describeGuard(statusToken, { kind: "execution_token" }),
     handler: async (req, reply) => {
       const { id } = idParamSchema.parse(req.params);
       const body = StatusCallbackSchema.parse(req.body);

@@ -20,6 +20,7 @@ import fp from "fastify-plugin";
 import type { FastifyInstance, FastifyPluginAsync, preHandlerHookHandler } from "fastify";
 
 import { errors } from "@/shared/errors.js";
+import { describeGuard } from "@/shared/route-guards.js";
 
 const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 
@@ -125,7 +126,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.decorate(
     "requireExecutionToken",
     (resolve: ExecutionTokenResolver = resolveExecutionToken): preHandlerHookHandler => {
-      return async (req) => {
+      const guard: preHandlerHookHandler = async (req) => {
         const headerVal = req.headers["x-execution-token"];
         const token = Array.isArray(headerVal) ? headerVal[0] : headerVal;
         if (typeof token !== "string" || token.length === 0) {
@@ -135,6 +136,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         assertTokenBoundToRoute(req.params, ctx);
         req.executionContext = ctx;
       };
+      return describeGuard(guard, { kind: "execution_token" });
     },
   );
 };

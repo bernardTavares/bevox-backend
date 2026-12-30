@@ -5,6 +5,13 @@
  *   POST .../google/connections/:cid/disconnect → revoga (tenant-checked)
  *
  * Lexicon ADR-021: organization/organizationId (zero workspace/account/tenant).
+ *
+ * Who may call: a Bevox login only, with the organization role `admin` or
+ * above and the module `agenda` in its effective access. Linking a calendar
+ * to an account outside the business, and cutting that link, is the
+ * administration's; so is reading which accounts are linked, since no screen
+ * of the reception reads it. Guards: `requireOrganizationActor({ loginOnly:
+ * true })`, `requireOrganizationScope()`, `requireOrganizationRole()`.
  */
 import type { FastifyInstance, FastifyPluginAsync } from "fastify";
 import { z } from "zod";
@@ -22,18 +29,24 @@ const disconnectParam = z.object({
   connection_id: uuid,
 });
 
+/** What every route of the link to Google asks of a login. */
+export const GOOGLE_ACCESS = { minimum: "admin", module: "agenda" } as const;
+
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   const scoped = {
-    preHandler: [app.requireClerkAuth(), app.requireOrganizationScope()],
+    preHandler: [
+      app.requireOrganizationActor({ loginOnly: true }),
+      app.requireOrganizationScope(),
+      app.requireOrganizationRole(GOOGLE_ACCESS),
+    ],
   };
   const B = "/api/v1/organizations/:organization_id";
 
   app.get(`${B}/calendars/:id/google/connect`, scoped, async (req, reply) => {
     const { organization_id, id } = calIdParam.parse(req.params);
     const q = connectQuery.parse(req.query ?? {});
-    // user_id real do principal autenticado (clerk-auth: req.auth.clerk_user_id).
-    // requireClerkAuth garante req.auth populado (verifyClerkJwt lança caso
-    // contrário) → clerk_user_id é sempre o id real em runtime, sem fallback.
+    // The login's own id: the actor guard of a route of the login alone goes
+    // through the login guard's core, which always sets `req.auth`.
     const authorizeUrl = await buildAuthorizeUrl({
       organizationId: organization_id,
       calendarId: id,

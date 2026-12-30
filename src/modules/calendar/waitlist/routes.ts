@@ -1,4 +1,16 @@
-/** Waitlist endpoints (C3, PRD §5.3) — org-scoped cliente. */
+/**
+ * The waiting list of a calendar (C3, PRD §5.3), under
+ * `/api/v1/organizations/:organization_id`.
+ *
+ * Who may call: a Bevox login only (a partner key and an embed access token
+ * get the login's 401), with the organization role `operator` or above and
+ * the module `agenda` in its effective access. An entry holds a customer's
+ * name, phone and e-mail: the professional's role, which sees only its own
+ * agenda and never a phone, reaches none of these routes. Guards, in the
+ * order of the calendar routes beside them: `requireOrganizationActor({
+ * loginOnly: true })`, `requireOrganizationScope()`,
+ * `requireOrganizationRole()` and, on writes, `requireIdempotency()`.
+ */
 import type { FastifyInstance, FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 
@@ -42,11 +54,15 @@ const patchBody = z
   })
   .strict();
 
+/** What every route of the waiting list asks of a login. */
+export const WAITLIST_ACCESS = { minimum: "operator", module: "agenda" } as const;
+
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
-  const read = { preHandler: [app.requireClerkAuth(), app.requireOrganizationScope()] };
-  const write = {
-    preHandler: [app.requireClerkAuth(), app.requireOrganizationScope(), app.requireIdempotency()],
-  };
+  const actor = app.requireOrganizationActor({ loginOnly: true });
+  const scope = app.requireOrganizationScope();
+  const role = app.requireOrganizationRole(WAITLIST_ACCESS);
+  const read = { preHandler: [actor, scope, role] };
+  const write = { preHandler: [actor, scope, role, app.requireIdempotency()] };
   const B = "/api/v1/organizations/:organization_id";
 
   app.post(`${B}/calendars/:calendarId/waitlist-entries`, write, async (req, reply) => {

@@ -37,6 +37,7 @@ import type {
 
 import { getRedis } from "@/lib/redis.js";
 import { errors } from "@/shared/errors.js";
+import { describeGuard } from "@/shared/route-guards.js";
 
 /** Redis surface this plugin touches. */
 interface IdempotencyRedis {
@@ -105,7 +106,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.decorateRequest("idempotencyState", undefined);
 
   app.decorate("requireIdempotency", (): preHandlerHookHandler => {
-    return async (req: FastifyRequest, reply: FastifyReply) => {
+    const guard: preHandlerHookHandler = async (req: FastifyRequest, reply: FastifyReply) => {
       if (!MUTATION_METHODS.has(req.method)) return;
 
       const headerVal = req.headers["idempotency-key"];
@@ -141,6 +142,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         redisKey,
       };
     };
+    return describeGuard(guard, { kind: "idempotency" });
   });
 
   app.addHook("onSend", async (req, reply, payload) => {

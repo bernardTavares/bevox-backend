@@ -17,6 +17,9 @@ import { realtimeChannel } from "./publish.js";
  */
 const active = new Set<() => void>();
 
+/** What the live events ask: every active member, of no module. */
+export const REALTIME_ACCESS = { minimum: "professional_viewer", module: null } as const;
+
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   // Rationale: no shutdown, tear-down de todos os subscribers SSE +
   // intervalos abertos para que `app.close()` não fique pendurado.
@@ -32,9 +35,17 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   // `organization_id` claim, with an active membership there (403 without
   // the claim); a partner's person's, its token's, with an active
   // membership. A later change moves this route under a path organization.
+  // Every active member connects, whatever it was given: the least role is
+  // said on purpose, with no module, so that no route is left without one.
   app.get(
     "/api/v1/realtime",
-    { preHandler: [app.requireOrganizationActor(), app.requireOrganizationScope()] },
+    {
+      preHandler: [
+        app.requireOrganizationActor(),
+        app.requireOrganizationScope(),
+        app.requireOrganizationRole(REALTIME_ACCESS),
+      ],
+    },
     async (req, reply) => {
       const orgId = req.organizationId;
       if (!orgId) {
