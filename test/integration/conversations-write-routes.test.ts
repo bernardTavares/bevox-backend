@@ -1483,6 +1483,22 @@ describe("giving a conversation back to the AI", () => {
     });
   });
 
+  it("the AI reads the messages in the order a person reads them, whatever second the channel stamped", async () => {
+    const c = await seedCase();
+    // The channel stamps the customer's in whole seconds: earlier than what it answers.
+    await say(c.talk, { membershipId: c.helena.membershipId }, ANSWER, 5_000, {
+      stampedMsAgo: 5_000,
+    });
+    await say(c.talk, "customer", CUSTOMER_SAID_AGAIN, 4_900, { stampedMsAgo: 5_800 });
+    // And one the channel gave no time to.
+    await say(c.talk, "customer", OTHER_ANSWER, 4_800, { stampedMsAgo: null });
+    const read = (await orchestration.buildDispatchMessages(c.talk.key, c.id))
+      .filter((m) => m.role !== "system")
+      .map((m) => m.content);
+    expect(read).toEqual([CUSTOMER_SAID, ANSWER, CUSTOMER_SAID_AGAIN, OTHER_ANSWER]);
+    expect(read).toEqual((await detailOf(c)).messages.map((m) => m.text));
+  });
+
   it("the AI then reads who really wrote each message", async () => {
     const c = await seedCase();
     const first = sentOf(await reply(c, messageOf(c)));

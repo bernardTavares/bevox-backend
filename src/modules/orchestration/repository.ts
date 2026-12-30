@@ -614,7 +614,10 @@ export async function buildDispatchMessages(
   conversationId: string,
 ): Promise<DispatchHistoryMessage[]> {
   // The most recent DISPATCH_HISTORY_LIMIT text messages, returned oldest
-  // first. The inner ORDER BY is the exact reverse of the outer one, so the
+  // first, in the order the backend recorded them (the time inside each row's
+  // UUIDv7): the order the screens show, and the one events are placed by.
+  // The channel stamps in whole seconds, which would swap two messages of one
+  // second. The inner ORDER BY is the exact reverse of the outer one, so the
   // LIMIT keeps the tail of the conversation.
   const res = await getDb().execute(
     sql`SELECT recent.id, recent.external_message_id, recent.direction, recent.content_text,
@@ -622,12 +625,12 @@ export async function buildDispatchMessages(
                (SELECT organization_id FROM conversations WHERE id = ${conversationId})
                  AS organization_id
           FROM (
-            SELECT id, external_message_id, direction, content_text, message_created_at,
+            SELECT id, external_message_id, direction, content_text,
                    sender_snapshot_json->>'actor' AS actor,
                    sender_snapshot_json->>'execution_id' AS execution_id
               FROM message_records
              WHERE conversation_key = ${conversationKey} AND content_text IS NOT NULL
-             ORDER BY message_created_at DESC NULLS FIRST, external_message_id DESC
+             ORDER BY id DESC
              LIMIT ${DISPATCH_HISTORY_LIMIT}
           ) recent
           LEFT JOIN LATERAL ${editOfAnswer({
@@ -635,12 +638,8 @@ export async function buildDispatchMessages(
             actor: sql`recent.actor`,
             executionId: sql`recent.execution_id`,
           })} edit ON recent.direction = 'outgoing'
-         ORDER BY message_created_at ASC NULLS LAST, external_message_id ASC`,
+         ORDER BY recent.id ASC`,
   );
-  // The channel stamps a customer message in whole seconds, so a message that
-  // arrives in the same second as an event would sort before it. Events are
-  // placed by when the backend recorded each message: the timestamp inside
-  // the row's UUIDv7.
   const messages: RecordedMessage[] = (
     res.rows as unknown as Array<{
       id: string;
