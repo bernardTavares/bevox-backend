@@ -7993,8 +7993,10 @@ export interface paths {
         put?: never;
         /**
          * Criar calendar
-         * @description Creates a calendar. Kept from before 1.33.0: an organization with no calendar gets one by
-         *     itself, with the organization's time zone, the first time the agenda needs it.
+         * @description Creates a calendar. Without `timezone`, the calendar takes the organization's time zone; a
+         *     `timezone` sent must be an IANA name. Kept from before 1.33.0: an organization with no
+         *     calendar gets one by itself, with the organization's time zone, the first time the agenda
+         *     needs it.
          *     Who may call: a Bevox login with the organization role `admin` or above and the `agenda`
          *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
          *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
@@ -8017,7 +8019,6 @@ export interface paths {
                 content: {
                     "application/json": {
                         name: string;
-                        /** @default America/Sao_Paulo */
                         timezone?: string;
                     };
                 };
@@ -8072,8 +8073,10 @@ export interface paths {
         /**
          * Criar professional schedule override (block/extra/holiday)
          * @description Adds a schedule override of a professional: a blocked period (`block`), an extra period
-         *     (`extra`) or a whole day off (`holiday`), in the business's time zone. Kept from before
-         *     1.33.0: the screens write days off and blocked periods at `…/professionals/{id}/time-off`.
+         *     (`extra`) or a whole day off (`holiday`), in the business's time zone. A `block` and an
+         *     `extra` need `start_time` and `end_time`, the end after the start (400 otherwise); a
+         *     `holiday` needs neither. Kept from before 1.33.0: the screens write days off and blocked
+         *     periods at `…/professionals/{id}/time-off`.
          *     Under the `agenda` module, though the path is the professionals'.
          *     Who may call: a Bevox login with the organization role `admin` or above and the `agenda`
          *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
@@ -8231,8 +8234,9 @@ export interface paths {
         put?: never;
         /**
          * Criar appointment (slot_conflict ⇒ 409)
-         * @description Books an appointment in one calendar, and answers its id. Kept from before 1.33.0: see `POST
-         *     …/agenda/appointments`.
+         * @description Books an appointment in one calendar, and answers its id. A `customer_id` that is not a
+         *     customer of the organization is 404, as one that does not exist. Kept from before 1.33.0:
+         *     see `POST …/agenda/appointments`.
          *     Who may call: a Bevox login with the organization role `operator` or above and the `agenda`
          *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
          *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
@@ -8265,6 +8269,8 @@ export interface paths {
                         customer_phone?: string;
                         /** Format: email */
                         customer_email?: string;
+                        /** Format: uuid */
+                        customer_package_id?: string;
                         date: string;
                         start_time: string;
                         metadata?: {

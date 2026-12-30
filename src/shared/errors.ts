@@ -38,6 +38,7 @@ export const ERROR_CODES = [
   "INTERNAL",
   "PROFESSIONAL_VERSION_CONFLICT",
   "SERVICE_VERSION_CONFLICT",
+  "APPOINTMENT_INVALID_STATE",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -74,6 +75,7 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   INTERNAL: 500,
   PROFESSIONAL_VERSION_CONFLICT: 409,
   SERVICE_VERSION_CONFLICT: 409,
+  APPOINTMENT_INVALID_STATE: 409,
 };
 
 export interface AppErrorOptions {
@@ -522,6 +524,18 @@ export const errors = {
 
   internal: (message: string, cause?: unknown) =>
     new AppError({ code: "INTERNAL", message, cause, forceLogError: true }),
+
+  /**
+   * The appointment's status does not allow this action: a confirm of one
+   * that is cancelled, a reschedule of one that is over. `status` is the
+   * current one, read under the lock that decided. Ids and codes only.
+   */
+  appointmentInvalidState: (appointmentId: string, action: string, status: string) =>
+    new AppError({
+      code: "APPOINTMENT_INVALID_STATE",
+      message: `The action ${action} is not allowed on an appointment that is ${status}`,
+      details: { appointment_id: appointmentId, action, status },
+    }),
 };
 
 export function isAppError(err: unknown): err is AppError {
