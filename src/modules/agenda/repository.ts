@@ -39,6 +39,12 @@
  * period is searched by the organization's calendars
  * (`appointments_calendar_start_idx`) and, with a professional, by it
  * (`appointments_prof_start_idx`); both end in `start_at`.
+ *
+ * What the form of a new appointment reads is here too, and reads only: the
+ * active services and the professionals that receive appointments (never a
+ * professional's e-mail or phone), whether a service or a customer's card is
+ * the organization's to book with, and which slots have not started yet. The
+ * writes of the agenda are the booking's (`src/modules/calendar/booking.ts`).
  */
 import { type SQL, sql } from "drizzle-orm";
 
@@ -377,4 +383,145 @@ export async function findAppointmentRow(
   );
   const row = res.rows[0] as Raw | undefined;
   return row ? rowOf(row, reader) : null;
+}
+
+// ---------------------------------------------------------------------------
+// What the form of a new appointment reads
+// ---------------------------------------------------------------------------
+
+/** A service the form offers, with its duration and price as they are now. */
+export interface ServiceOptionRow {
+  id: string;
+  name: string;
+  duration_minutes: number;
+  /** The decimal text of the numeric column; null for a service with no price. */
+  price_amount: string | null;
+  currency: string;
+}
+
+/** A professional the form offers: the id and the name, nothing else. */
+export interface ProfessionalOptionRow {
+  id: string;
+  name: string;
+}
+
+/** The organization's active services, by name (ignoring case). */
+export async function listActiveServiceRows(
+  db: AgendaDbOrTx,
+  organizationId: string,
+): Promise<ServiceOptionRow[]> {
+  const res = await db.execute(
+    sql`SELECT id, name, duration_minutes, price_amount::text AS price_amount, currency
+          FROM services
+         WHERE organization_id = ${organizationId} AND is_active = true
+         ORDER BY lower(name) ASC, name ASC, id ASC`,
+  );
+  return res.rows.map((row) => {
+    const raw = row as Raw;
+    return {
+      id: String(raw["id"]),
+      name: String(raw["name"]),
+      duration_minutes: Number(raw["duration_minutes"]),
+      price_amount: textOrNull(raw["price_amount"]),
+      currency: String(raw["currency"]),
+    };
+  });
+}
+
+/**
+ * The organization's professionals that are active and receive appointments,
+ * by name (ignoring case). The statement reads neither the e-mail nor the
+ * phone: no answer can carry them.
+ */
+export async function listBookableProfessionalRows(
+  db: AgendaDbOrTx,
+  organizationId: string,
+): Promise<ProfessionalOptionRow[]> {
+  const res = await db.execute(
+    sql`SELECT id, name
+          FROM professionals
+         WHERE organization_id = ${organizationId}
+           AND is_active = true AND is_bookable = true
+         ORDER BY lower(name) ASC, name ASC, id ASC`,
+  );
+  return res.rows.map((row) => {
+    const raw = row as Raw;
+    return { id: String(raw["id"]), name: String(raw["name"]) };
+  });
+}
+
+/** Whether the organization has the service, and it is active. */
+export async function hasActiveService(
+  db: AgendaDbOrTx,
+  organizationId: string,
+  serviceId: string,
+): Promise<boolean> {
+  const res = await db.execute(
+    sql`SELECT 1 AS found
+          FROM services
+         WHERE id = ${serviceId} AND organization_id = ${organizationId} AND is_active = true
+         LIMIT 1`,
+  );
+  return res.rows.length > 0;
+}
+
+/**
+ * Whether the organization has the customer's card, and it is not deleted.
+ * Another organization's, a deleted one and one that does not exist are one
+ * answer.
+ */
+export async function hasCustomerCard(
+  db: AgendaDbOrTx,
+  organizationId: string,
+  customerId: string,
+): Promise<boolean> {
+  const res = await db.execute(
+    sql`SELECT 1 AS found
+          FROM customers
+         WHERE id = ${customerId} AND organization_id = ${organizationId}
+           AND deleted_at IS NULL
+         LIMIT 1`,
+  );
+  return res.rows.length > 0;
+}
+
+/** A slot by the day and the time it starts, on the business's clock. */
+export interface SlotStart {
+  date: string;
+  start_time: string;
+}
+
+/** The text one slot is known by in the set `listSlotsNotStarted` answers. */
+export const slotKey = (slot: SlotStart): string => `${slot.date} ${slot.start_time}`;
+
+/**
+ * Of the slots given, those that have not started at the instant `now`, as a
+ * set of `slotKey`. A slot's instant is its day and time on the business's
+ * clock, turned into an instant by the database the way a booking stores it
+ * (`timestamp AT TIME ZONE`): the same slot is never past for one and bookable
+ * for the other by a difference of arithmetic. A slot that starts exactly at
+ * `now` has started.
+ */
+export async function listSlotsNotStarted(
+  db: AgendaDbOrTx,
+  timezone: string,
+  now: Date,
+  slots: readonly SlotStart[],
+): Promise<Set<string>> {
+  if (slots.length === 0) return new Set();
+  // Days and times are checked texts of digits, `-` and `:`: an array literal takes them as they are.
+  const days = `{${slots.map((slot) => slot.date).join(",")}}`;
+  const times = `{${slots.map((slot) => slot.start_time).join(",")}}`;
+  const res = await db.execute(
+    sql`SELECT s.day, s.start_time
+          FROM unnest(${days}::text[], ${times}::text[]) AS s(day, start_time)
+         WHERE ((s.day || ' ' || s.start_time)::timestamp AT TIME ZONE ${timezone}::text)
+               > ${now.toISOString()}::timestamptz`,
+  );
+  return new Set(
+    res.rows.map((row) => {
+      const raw = row as Raw;
+      return slotKey({ date: String(raw["day"]), start_time: String(raw["start_time"]) });
+    }),
+  );
 }

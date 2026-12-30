@@ -107,6 +107,7 @@ const ctx = (over: Partial<AgendaRouteContext> = {}): AgendaRouteContext => ({
   params: {},
   query: {},
   body: undefined,
+  idempotencyKey: undefined,
   caller: CALLER,
   ...over,
 });
@@ -336,6 +337,7 @@ describe("the mount", () => {
       organizationId: ORG,
       params: { organization_id: ORG, id: APPOINTMENT },
       query: {},
+      headers: {},
       body: undefined,
     } as unknown as FastifyRequest;
     await definition.handler(req, reply);
