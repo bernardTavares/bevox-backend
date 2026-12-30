@@ -10,6 +10,15 @@
  * when it is the organization's and not deleted; otherwise the appointment
  * answers what was typed when it was booked, and no card id.
  *
+ * The customer's phone. A card answers its own phone. A customer that came in
+ * by a channel may have its phone only there: when the card has none, the
+ * phone of its channel is answered, chosen by the customers module's own rule
+ * (`channelPhones`, `cardOrChannelPhone`), never by one written here. The
+ * appointments are chosen first, and only then are the channels of their
+ * customers read, once for the statement: there is no index of channels by
+ * customer. An appointment with no card to show answers what was typed, as it
+ * is, and never a channel's phone.
+ *
  * Who reads (`AgendaReader`):
  *
  *  - `organization`: every appointment of the organization, or one
@@ -19,8 +28,8 @@
  *    linked to the reader's membership when the statement runs (the join asks
  *    it again, so a link changed in between answers nothing rather than
  *    another professional's agenda). The statement of this reader does not
- *    read a customer's phone nor a cancellation's reason: no answer can carry
- *    what was never read.
+ *    read a customer's phone nor a cancellation's reason, and reads no
+ *    channel: no answer can carry what was never read.
  *
  * The business's time. Which day an appointment falls on, and its start and
  * end on the clock, are computed by the database in the business's time zone
@@ -49,6 +58,7 @@
 import { type SQL, sql } from "drizzle-orm";
 
 import type { getDb } from "@/db/client.js";
+import { cardOrChannelPhone, channelPhones } from "@/modules/customers/repository.js";
 import { errors } from "@/shared/errors.js";
 
 type Db = ReturnType<typeof getDb>;
@@ -187,7 +197,9 @@ function calendarsOf(frame: BusinessFrame): SQL {
 
 /**
  * What an answer shows of an appointment. The reader `own` gets no phone and
- * no reason: its statement names neither column.
+ * no reason: its statement names neither column. For the other reader the
+ * phone read here is the card's own, or what was typed when there is no card;
+ * the channel's, for a card without one, is added by `withChannelPhone`.
  */
 function columnsFor(timezone: string, reader: AgendaReader): SQL {
   const contact =
@@ -262,6 +274,54 @@ function withinPeriod(timezone: string, period: AgendaPeriod): SQL {
                  BETWEEN ${period.from}::date AND ${period.to}::date`;
 }
 
+/** The columns of an appointment's row, in the order they are read, but the customer's phone. */
+const SHOWN_COLUMNS = [
+  "id",
+  "date",
+  "start_time",
+  "end_time",
+  "start_at",
+  "end_at",
+  "status",
+  "source",
+  "service_id",
+  "service_name",
+  "service_duration_minutes",
+  "service_price_amount",
+  "service_currency",
+  "professional_id",
+  "professional_name",
+  "customer_id",
+  "customer_name",
+  "cancellation_reason",
+] as const;
+
+/**
+ * The appointments a statement chose (`rows`), each with the phone its
+ * customer is reached at: the card's own or, when the card has none, the one
+ * of the customer's channel, by the customers module's rule. An appointment
+ * with no card keeps the phone typed when it was booked, as it is.
+ *
+ * The appointments are chosen first and kept (`MATERIALIZED`), so the
+ * channels read are only those of the customers shown. Only for the reader
+ * that reads a phone: the reader `own` never comes here.
+ */
+function withChannelPhone(organizationId: string, rows: SQL): SQL {
+  const columns = sql.join(
+    SHOWN_COLUMNS.map((name) => sql`shown.${sql.identifier(name)}`),
+    sql`, `,
+  );
+  const ofThoseShown = sql` AND customer_id IN (SELECT customer_id FROM shown)`;
+  return sql`WITH shown AS MATERIALIZED (${rows})
+             SELECT ${columns},
+                    CASE WHEN shown.customer_id IS NULL THEN shown.customer_phone
+                         ELSE ${cardOrChannelPhone(sql`shown.customer_phone`, sql`channel.phone_number`)}
+                    END AS customer_phone
+               FROM shown
+               LEFT JOIN (${channelPhones(organizationId, ofThoseShown)}) channel
+                 ON channel.customer_id = shown.customer_id`;
+}
+
 /**
  * The statement of a period's list: by start, the earliest first. Exported so
  * that its plan can be read against a real database.
@@ -272,12 +332,20 @@ export function periodListStatement(
   period: AgendaPeriod,
   reader: AgendaReader,
 ): SQL {
-  return sql`SELECT ${columnsFor(frame.timezone, reader)}
-               ${appointmentsOf(organizationId, reader)}
+  const chosen = sql`${appointmentsOf(organizationId, reader)}
                ${customerOf(organizationId)}
               ${withinOrganization(organizationId, frame, reader)}
-               ${withinPeriod(frame.timezone, period)}
+               ${withinPeriod(frame.timezone, period)}`;
+  if (reader.kind !== "organization") {
+    return sql`SELECT ${columnsFor(frame.timezone, reader)}
+               ${chosen}
               ORDER BY a.start_at ASC, a.id ASC`;
+  }
+  // The instant goes along only to order the list once the channels are read.
+  const rows = sql`SELECT ${columnsFor(frame.timezone, reader)}, a.start_at AS instant
+               ${chosen}`;
+  return sql`${withChannelPhone(organizationId, rows)}
+              ORDER BY shown.instant ASC, shown.id ASC`;
 }
 
 /**
@@ -373,13 +441,14 @@ export async function findAppointmentRow(
   frame: BusinessFrame,
   reader: AgendaReader,
 ): Promise<AppointmentRow | null> {
-  const res = await db.execute(
-    sql`SELECT ${columnsFor(frame.timezone, reader)}
+  const rows = sql`SELECT ${columnsFor(frame.timezone, reader)}
           ${appointmentsOf(organizationId, reader)}
           ${customerOf(organizationId)}
          ${withinOrganization(organizationId, frame, reader)}
            AND a.id = ${appointmentId}
-         LIMIT 1`,
+         LIMIT 1`;
+  const res = await db.execute(
+    reader.kind === "organization" ? withChannelPhone(organizationId, rows) : rows,
   );
   const row = res.rows[0] as Raw | undefined;
   return row ? rowOf(row, reader) : null;

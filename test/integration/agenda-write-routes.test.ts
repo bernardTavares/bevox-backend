@@ -1905,6 +1905,102 @@ describe("a booking", () => {
   });
 });
 
+// ----- The phone of a customer that came in by a channel -----
+
+describe("the answer of a write, for a customer whose card has no phone", () => {
+  const CHANNEL_PHONE = "+5500000000011";
+  const OLDER_CHANNEL_PHONE = "+5500000000012";
+
+  async function seedChannel(
+    organizationId: string,
+    customerId: string,
+    phone: string,
+    over: { primary?: boolean; age?: number } = {},
+  ): Promise<void> {
+    await pool.query(
+      `INSERT INTO customer_channels
+         (id, organization_id, customer_id, provider, external_user_id, phone_number, is_primary,
+          created_at)
+       VALUES ($1,$2,$3,'whatsapp',$4,$5,$6, now() - ($7 || ' days')::interval)`,
+      [
+        newId(),
+        organizationId,
+        customerId,
+        `external-${newId()}`,
+        phone,
+        over.primary ?? false,
+        String(over.age ?? 0),
+      ],
+    );
+  }
+
+  it("carries the phone of its channel, in the booking, the confirmation, the reschedule and the cancellation", async () => {
+    const w = await seedWorld();
+    await seedLogin(w.org, "operator");
+    const headers = asRole(w.org, "operator");
+    const viaChannel = await seedCustomer(w.org, {
+      name: "Synthetic Channel Customer",
+      phone: null,
+    });
+    // The primary channel's, not the older one's: the customers module's own choice.
+    await seedChannel(w.org, viaChannel, OLDER_CHANNEL_PHONE, { age: 9 });
+    await seedChannel(w.org, viaChannel, CHANNEL_PHONE, { primary: true });
+    const customer = { id: viaChannel, name: "Synthetic Channel Customer", phone: CHANNEL_PHONE };
+    logLines.length = 0;
+
+    const booked = bodyOf<AppointmentBody>(
+      await book(w.org, headers, {
+        service_id: w.service,
+        professional_id: w.one,
+        date: TUE,
+        start_time: "09:00",
+        customer_id: viaChannel,
+      }),
+      201,
+    );
+    expect(booked.customer).toEqual(customer);
+    const confirmed = bodyOf<AppointmentBody>(await act(w.org, headers, booked.id, "confirm"));
+    expect(confirmed.customer).toEqual(customer);
+    const moved = bodyOf<AppointmentBody>(
+      await act(w.org, headers, booked.id, "reschedule", { date: WED, start_time: "10:00" }),
+    );
+    expect(moved.customer).toEqual(customer);
+    const cancelled = bodyOf<AppointmentBody>(await act(w.org, headers, moved.id, "cancel"));
+    expect(cancelled.customer).toEqual(customer);
+
+    // The phone is in the answers and nowhere else: not the appointment, the trail or the log.
+    for (const row of await storedOf(w.org)) expect(row.customer_phone).toBeNull();
+    expect(JSON.stringify(await auditOf(w.org))).not.toContain(CHANNEL_PHONE);
+    expect(logLines.join("\n")).not.toContain(CHANNEL_PHONE);
+  });
+
+  it("a card with a phone of its own answers that one, and a name typed answers what was typed", async () => {
+    const w = await seedWorld();
+    await seedLogin(w.org, "operator");
+    const headers = asRole(w.org, "operator");
+    await seedChannel(w.org, w.customer, CHANNEL_PHONE, { primary: true });
+    const base = { service_id: w.service, professional_id: w.one, date: TUE };
+
+    const card = await book(w.org, headers, {
+      ...base,
+      start_time: "09:00",
+      customer_id: w.customer,
+    });
+    expect(bodyOf<AppointmentBody>(card, 201).customer.phone).toBe(CUSTOMER_PHONE);
+    const typed = await book(w.org, headers, {
+      ...base,
+      start_time: "10:00",
+      customer_name: TYPED_NAME,
+    });
+    expect(bodyOf<AppointmentBody>(typed, 201).customer).toEqual({
+      id: null,
+      name: TYPED_NAME,
+      phone: null,
+    });
+    for (const res of [card, typed]) expect(res.body).not.toContain(CHANNEL_PHONE);
+  });
+});
+
 // ----- The calendar is the server's to choose -----
 
 describe("the calendar of a booking", () => {
