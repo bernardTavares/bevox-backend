@@ -295,12 +295,18 @@ describe("the mount", () => {
 
 describe("what each route does", () => {
   it("GET lists, with the filter read from the address", async () => {
-    svc.listServices.mockResolvedValue([row(), row({ id: PROFESSIONAL, is_active: false })]);
+    const services = [row(), row({ id: PROFESSIONAL, is_active: false })];
+    svc.listServices.mockResolvedValue({ currency: "EUR", services });
     const all = await route("GET ").handle(ctx());
     expect(svc.listServices).toHaveBeenLastCalledWith(ORG, {}, CALLER);
     expect(all).toEqual({
       status: 200,
-      body: toServiceList([row(), row({ id: PROFESSIONAL, is_active: false })]),
+      body: { currency: "EUR", items: services.map(toService) },
+    });
+    // A business with no service yet is told its currency all the same.
+    expect(toServiceList({ currency: "EUR", services: [] })).toEqual({
+      currency: "EUR",
+      items: [],
     });
     await route("GET ").handle(ctx({ query: { active: "true" } }));
     expect(svc.listServices).toHaveBeenLastCalledWith(ORG, { active: true }, CALLER);

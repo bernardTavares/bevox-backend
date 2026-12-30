@@ -165,7 +165,11 @@ export const ServiceSchema = z.strictObject({
 });
 export type Service = z.infer<typeof ServiceSchema>;
 
-export const ServiceListSchema = z.strictObject({ items: z.array(ServiceSchema) });
+export const ServiceListSchema = z.strictObject({
+  /** The organization's: the one a new service's price is in. */
+  currency: z.string(),
+  items: z.array(ServiceSchema),
+});
 export type ServiceList = z.infer<typeof ServiceListSchema>;
 
 export const ServiceDeactivatedSchema = z.strictObject({ ok: z.literal(true) });
@@ -183,6 +187,13 @@ export const ServiceProfessionalListSchema = z.strictObject({
 export type ServiceProfessionalList = z.infer<typeof ServiceProfessionalListSchema>;
 
 // ----- Builders -----
+
+/** What the list is built from (`service.ts`). */
+export interface ServiceListView {
+  /** The organization's currency. */
+  currency: string;
+  services: ServiceRow[];
+}
 
 function parseOrFault<S extends z.ZodType>(schema: S, value: unknown, what: string): z.output<S> {
   const result = schema.safeParse(value);
@@ -214,8 +225,12 @@ export function toService(row: ServiceRow): Service {
   return parseOrFault(ServiceSchema, serviceFields(row), "service");
 }
 
-export function toServiceList(rows: readonly ServiceRow[]): ServiceList {
-  return parseOrFault(ServiceListSchema, { items: rows.map(serviceFields) }, "service list");
+export function toServiceList(view: ServiceListView): ServiceList {
+  return parseOrFault(
+    ServiceListSchema,
+    { currency: view.currency, items: view.services.map(serviceFields) },
+    "service list",
+  );
 }
 
 export function toServiceDeactivated(): ServiceDeactivated {

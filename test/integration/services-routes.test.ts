@@ -1471,6 +1471,25 @@ describe("the reads", () => {
     }
   });
 
+  it("the list says the organization's currency, with no service and beside one in another", async () => {
+    const org = await seedOrganization("Example Organization", "EUR");
+    await seedLogin(org, "operator");
+    const operator = asRole(org, "operator");
+    const read = async (query = "") =>
+      bodyOf<{ currency: string; items: ServiceBody[] }>(
+        await call("GET", servicesUrl(org, query), operator),
+      );
+    expect(await read()).toEqual({ currency: "EUR", items: [] });
+    // A price stored before the currency changed keeps its own.
+    await seedService(org, { currency: "BRL" });
+    for (const query of ["", "?active=true"]) {
+      const list = await read(query);
+      expect(list.currency).toBe("EUR");
+      expect(list.items.map((item) => item.currency)).toEqual(["BRL"]);
+    }
+    expect(await read("?active=false")).toEqual({ currency: "EUR", items: [] });
+  });
+
   it("a path id that is no UUID is 400; an unknown one is 404", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "admin");

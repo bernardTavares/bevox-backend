@@ -4970,8 +4970,9 @@ export interface paths {
          * List the services
          * @description The organization's services, by name (ignoring case), each with its duration, its price in
          *     cents (`price_cents`, null for a service with no price), its currency, whether it is active
-         *     and its `revision`. `active` keeps only the active ones, or only the inactive ones. No page:
-         *     an organization has few services. Writes nothing.
+         *     and its `revision`. `active` keeps only the active ones, or only the inactive ones. Beside
+         *     them, `currency` is the organization's, also when the list is empty. No page: an
+         *     organization has few services. Writes nothing.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, each only with the `services` module in its effective
          *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
@@ -24250,6 +24251,11 @@ export interface components {
             revision: number;
         };
         ServiceList: {
+            /**
+             * @description The organization's currency (ISO 4217), the one a new service's
+             *     price is in. It is here for a business with no service yet.
+             */
+            currency: string;
             /** @description By name, ignoring case. */
             items: components["schemas"]["Service"][];
         };
