@@ -4,15 +4,14 @@
  *
  *  - every route of the table (`PROFESSIONALS_ROUTES`) is declared under the
  *    organization prefix, with its method, and the contract declares no
- *    operation under that prefix that neither the table serves nor a later
- *    change is known to add (`DECLARED_AHEAD`): a route that enters the table
- *    leaves that list;
+ *    operation under that prefix that the table does not serve, but another
+ *    module's;
  *  - every success answer points at its `Professional*` component, with only
  *    its success status, and no route answers a free object;
- *  - the creation, the change and the two PUTs declare their body; a read
- *    and a deactivation take none;
+ *  - the creations, the change and the two PUTs declare their body; a read, a
+ *    deactivation and a deletion take none;
  *  - the routes list the login, the embed access token and the partner key,
- *    name their minimum role and the module, and only the POST and the PATCH
+ *    name their minimum role and the module, and only the POSTs and the PATCH
  *    carry the `Idempotency-Key` parameter;
  *  - a write that carries the professional's revision (the change, the
  *    working week and the services attended), and no other route, names the
@@ -21,6 +20,8 @@
  *  - the working week and the services attended are written as the contract
  *    says: the same pattern of a time of day, at most seven days, at most
  *    200 services and none twice, and each names its audit event;
+ *  - the days off and blocked periods are written as the contract says: the
+ *    longest reason, what the count counts, their audit events;
  *  - no answer format has a professional's e-mail or phone, while the two
  *    bodies still take them;
  *  - compile time: the zod wire formats of
@@ -39,6 +40,8 @@ import type { z } from "zod";
 import {
   PROFESSIONAL_HOURS_CHANGED,
   PROFESSIONAL_SERVICES_CHANGED,
+  PROFESSIONAL_TIME_OFF_ADDED,
+  PROFESSIONAL_TIME_OFF_DELETED,
   PROFESSIONALS_MODULE,
   WORKING_TIME,
 } from "@/modules/professionals/policy.js";
@@ -62,6 +65,13 @@ import {
   type ProfessionalServiceRefSchema,
   type professionalServicesPutSchema,
   type ProfessionalSummarySchema,
+  type professionalTimeOffCreateSchema,
+  type ProfessionalTimeOffCreatedSchema,
+  type ProfessionalTimeOffDeletedSchema,
+  type professionalTimeOffListQuerySchema,
+  type ProfessionalTimeOffListSchema,
+  type ProfessionalTimeOffSchema,
+  TIME_OFF_REASON_MAX,
 } from "@/modules/professionals/schemas.js";
 import { ERROR_CODES } from "@/shared/errors.js";
 import type { components, paths } from "@/types/api.js";
@@ -71,17 +81,6 @@ const yaml = readFileSync(resolve(root, "openapi/bevox-backend-v1.yaml"), "utf8"
 const yamlLines = yaml.split("\n");
 
 const PREFIX = "/api/v1/organizations/{organization_id}/professionals";
-
-/**
- * What the contract already declares under the prefix and the table does not
- * serve yet: the time off, added by its own change. Whoever adds one of them
- * to the table takes its line out of here.
- */
-const DECLARED_AHEAD = [
-  "GET /:id/time-off",
-  "POST /:id/time-off",
-  "DELETE /:id/time-off/:time_off_id",
-];
 
 /** Under the prefix, and another module's: the calendar's schedule overrides. */
 const OF_ANOTHER_MODULE = ["POST /:professionalId/schedule-overrides"];
@@ -181,12 +180,19 @@ const FORMATS: Record<
     body: "ProfessionalServicesPut",
     revised: true,
   },
+  "GET /:id/time-off": { status: "200", answer: "ProfessionalTimeOffList" },
+  "POST /:id/time-off": {
+    status: "201",
+    answer: "ProfessionalTimeOffCreated",
+    body: "ProfessionalTimeOffCreate",
+  },
+  "DELETE /:id/time-off/:time_off_id": { status: "200", answer: "ProfessionalTimeOffDeleted" },
 };
 
 describe("openapi contract — professionals routes", () => {
-  it("has the seven routes to check, under the contract's prefix, and is contract 1.33.0", () => {
-    expect(PROFESSIONALS_ROUTES).toHaveLength(7);
-    expect(new Set(PROFESSIONALS_ROUTES.map(label)).size).toBe(7);
+  it("has the ten routes to check, under the contract's prefix, and is contract 1.33.0", () => {
+    expect(PROFESSIONALS_ROUTES).toHaveLength(10);
+    expect(new Set(PROFESSIONALS_ROUTES.map(label)).size).toBe(10);
     expect(PROFESSIONALS_ROUTES.map(label).sort()).toEqual(Object.keys(FORMATS).sort());
     expect(contractPath(PROFESSIONALS_ORGANIZATION_PREFIX)).toBe(PREFIX);
     expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.33\.0$/m);
@@ -199,7 +205,7 @@ describe("openapi contract — professionals routes", () => {
     expect(missing).toEqual([]);
   });
 
-  it("declares nothing under the prefix that neither the table serves nor a later change adds", () => {
+  it("declares nothing under the prefix that the table does not serve, but another module's", () => {
     const declared: string[] = [];
     yamlLines.forEach((line, index) => {
       if (line !== `  ${PREFIX}:` && !line.startsWith(`  ${PREFIX}/`)) return;
@@ -210,11 +216,8 @@ describe("openapi contract — professionals routes", () => {
       }
     });
     const served = PROFESSIONALS_ROUTES.map((r) => `${r.method} ${contractPath(r.path)}`);
-    const ahead = DECLARED_AHEAD.map(contractPath);
     const others = OF_ANOTHER_MODULE.map(contractPath);
-    expect(declared.sort()).toEqual([...served, ...ahead, ...others].sort());
-    // A route that entered the table is no longer one a later change adds.
-    expect(ahead.filter((route) => served.includes(route))).toEqual([]);
+    expect(declared.sort()).toEqual([...served, ...others].sort());
   });
 
   it("answers every route with its component, and only its success status", () => {
@@ -232,7 +235,7 @@ describe("openapi contract — professionals routes", () => {
     }
   });
 
-  it("declares the body of the creation, of the change and of the two PUTs, and none elsewhere", () => {
+  it("declares the body of the creations, of the change and of the two PUTs, and none elsewhere", () => {
     for (const r of PROFESSIONALS_ROUTES) {
       const { body } = FORMATS[label(r)]!;
       const operation = operationOf(r);
@@ -360,6 +363,31 @@ describe("openapi contract — professionals routes", () => {
     ).toContain("an id that is no service of the organization");
   });
 
+  it("writes the time off as the contract says: the reason, the count, the events", () => {
+    const body = componentBlock("ProfessionalTimeOffCreate");
+    expect(body).toMatch(/^ {6}required: \[date\]$/m);
+    expect(body).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(body).toContain(
+      `reason: { type: string, minLength: 1, maxLength: ${TIME_OFF_REASON_MAX} }`,
+    );
+    expect(text(componentBlock("ProfessionalTimeOffCreated"))).toContain("scheduled or confirmed");
+    const added = text(operationOf({ method: "POST", path: "/:id/time-off" }));
+    const deleted = text(operationOf({ method: "DELETE", path: "/:id/time-off/:time_off_id" }));
+    for (const [operation, action] of [
+      [added, PROFESSIONAL_TIME_OFF_ADDED],
+      [deleted, PROFESSIONAL_TIME_OFF_DELETED],
+    ]) {
+      expect(operation).toContain(
+        `Recorded in the audit trail as \`${action}\`, with its id and its date, never its reason`,
+      );
+      expect(operation).toContain("The professional's `revision` does not move");
+    }
+    const list = operationOf({ method: "GET", path: "/:id/time-off" });
+    expect(
+      [...list.matchAll(/^ {8}- name: ([a-z_]+)\n {10}in: query$/gm)].map((m) => m[1]),
+    ).toEqual(["from"]);
+  });
+
   it("the list takes only `active`, and has no page", () => {
     const list = operationOf({ method: "GET", path: "" });
     const query = [...list.matchAll(/^ {8}- name: ([a-z_]+)\n {10}in: query$/gm)].map((m) => m[1]);
@@ -376,6 +404,10 @@ describe("openapi contract — professionals routes", () => {
       "ProfessionalServiceRef",
       "ProfessionalList",
       "ProfessionalDeactivated",
+      "ProfessionalTimeOff",
+      "ProfessionalTimeOffList",
+      "ProfessionalTimeOffCreated",
+      "ProfessionalTimeOffDeleted",
     ]) {
       expect(componentBlock(name), name).toMatch(/^ {6}additionalProperties: false$/m);
       expect(componentBlock(name), name).not.toMatch(/^ {8,}(e?mail|phone)\w*:/m);
@@ -422,7 +454,15 @@ type Collection = paths["/api/v1/organizations/{organization_id}/professionals"]
 type One = paths["/api/v1/organizations/{organization_id}/professionals/{id}"];
 type Hours = paths["/api/v1/organizations/{organization_id}/professionals/{id}/hours"];
 type Links = paths["/api/v1/organizations/{organization_id}/professionals/{id}/services"];
+type TimeOff = paths["/api/v1/organizations/{organization_id}/professionals/{id}/time-off"];
+type OneTimeOff =
+  paths["/api/v1/organizations/{organization_id}/professionals/{id}/time-off/{time_off_id}"];
 
+type TimeOffListAnswer = Json<TimeOff["get"]["responses"]["200"]>;
+type TimeOffAddAnswer = Json<TimeOff["post"]["responses"]["201"]>;
+type TimeOffDeleteAnswer = Json<OneTimeOff["delete"]["responses"]["200"]>;
+type TimeOffBody = Json<NonNullable<TimeOff["post"]["requestBody"]>>;
+type TimeOffQuery = NonNullable<TimeOff["get"]["parameters"]["query"]>;
 type ListAnswer = Json<Collection["get"]["responses"]["200"]>;
 type CreateAnswer = Json<Collection["post"]["responses"]["201"]>;
 type CardAnswer = Json<One["get"]["responses"]["200"]>;
@@ -469,6 +509,17 @@ export type ProfessionalsContractAssertions = [
   Expect<Same<Api["ProfessionalServicesPut"], z.input<typeof professionalServicesPutSchema>>>,
   Expect<Same<HoursBody, Api["ProfessionalHoursPut"]>>,
   Expect<Same<LinksBody, Api["ProfessionalServicesPut"]>>,
+  // The days off and blocked periods.
+  Expect<Same<Api["ProfessionalTimeOff"], z.infer<typeof ProfessionalTimeOffSchema>>>,
+  Expect<Same<Api["ProfessionalTimeOffList"], z.infer<typeof ProfessionalTimeOffListSchema>>>,
+  Expect<Same<Api["ProfessionalTimeOffCreated"], z.infer<typeof ProfessionalTimeOffCreatedSchema>>>,
+  Expect<Same<Api["ProfessionalTimeOffDeleted"], z.infer<typeof ProfessionalTimeOffDeletedSchema>>>,
+  Expect<Same<Api["ProfessionalTimeOffCreate"], z.input<typeof professionalTimeOffCreateSchema>>>,
+  Expect<Same<TimeOffListAnswer, Api["ProfessionalTimeOffList"]>>,
+  Expect<Same<TimeOffAddAnswer, Api["ProfessionalTimeOffCreated"]>>,
+  Expect<Same<TimeOffDeleteAnswer, Api["ProfessionalTimeOffDeleted"]>>,
+  Expect<Same<TimeOffBody, Api["ProfessionalTimeOffCreate"]>>,
+  Expect<Same<TimeOffQuery, z.input<typeof professionalTimeOffListQuerySchema>>>,
   // The list's filter.
   Expect<Same<keyof ListQuery, keyof ZodListQuery>>,
   Expect<Same<ListQuery["active"], ZodListQuery["active"]>>,

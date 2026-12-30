@@ -3,7 +3,7 @@
  * (src/modules/professionals/route-table.ts), its mount (routes.ts) and its
  * answers (schemas.ts):
  *
- *  - the seven routes, each once, with the minimum the policy gives it:
+ *  - the ten routes, each once, with the minimum the policy gives it:
  *    reads ask `operator`, writes `admin`; a write is a POST, a PATCH, a PUT
  *    or a DELETE, a read a GET;
  *  - what each `handle` does with its params, query and body: parsed with
@@ -21,7 +21,9 @@
  *
  *  - the two PUTs: the working week and the services attended, each with
  *    the revision the caller read; a week or a list out of its format, or
- *    against the rules of a week, is a 400 before the service runs.
+ *    against the rules of a week, is a 400 before the service runs;
+ *  - the days off and blocked periods: a whole day or a period with both its
+ *    times, and nothing between the two.
  *
  * The service is replaced here; the real one runs in
  * professionals-service.test.ts, professionals-hours.test.ts,
@@ -39,6 +41,9 @@ const svc = vi.hoisted(() => ({
   deactivateProfessional: vi.fn(),
   setProfessionalHours: vi.fn(),
   setProfessionalServices: vi.fn(),
+  listTimeOff: vi.fn(),
+  addTimeOff: vi.fn(),
+  deleteTimeOff: vi.fn(),
 }));
 vi.mock("@/modules/professionals/service.js", () => svc);
 vi.mock("@/modules/professionals/hours.js", () => ({
@@ -46,6 +51,11 @@ vi.mock("@/modules/professionals/hours.js", () => ({
 }));
 vi.mock("@/modules/professionals/links.js", () => ({
   setProfessionalServices: svc.setProfessionalServices,
+}));
+vi.mock("@/modules/professionals/time-off.js", () => ({
+  listTimeOff: svc.listTimeOff,
+  addTimeOff: svc.addTimeOff,
+  deleteTimeOff: svc.deleteTimeOff,
 }));
 
 import {
@@ -177,7 +187,7 @@ beforeEach(() => {
 });
 
 describe("the table", () => {
-  it("has the seven routes, each once, with the minimum the policy gives it", () => {
+  it("has the ten routes, each once, with the minimum the policy gives it", () => {
     expect(
       PROFESSIONALS_ROUTES.map((r) => `${r.method} ${r.path} ${r.minimum} ${r.write}`),
     ).toEqual([
@@ -188,6 +198,9 @@ describe("the table", () => {
       "DELETE /:id admin true",
       "PUT /:id/hours admin true",
       "PUT /:id/services admin true",
+      "GET /:id/time-off operator false",
+      "POST /:id/time-off admin true",
+      "DELETE /:id/time-off/:time_off_id admin true",
     ]);
     expect(route("GET", "").minimum).toBe(PROFESSIONALS_MINIMUM.read);
     expect(route("GET", "/:id").minimum).toBe(PROFESSIONALS_MINIMUM.read);
@@ -694,6 +707,109 @@ describe("PUT /:id/services (what a professional attends)", () => {
     expect(err.issues.map((issue) => issue.path.join("."))).toEqual(["service_ids.2"]);
     // The id itself is not repeated in the refusal.
     expect(JSON.stringify(err.issues.map((i) => i.message))).not.toContain(SERVICE);
+  });
+});
+
+describe("the days off and blocked periods", () => {
+  const TIME_OFF = "00000000-0000-7000-8000-0000000000f1";
+  const day = { date: "2027-01-15", all_day: true };
+  const period = { date: "2027-01-18", start_time: "14:00", end_time: "18:00" };
+  const stored = {
+    id: TIME_OFF,
+    date: "2027-01-18",
+    all_day: false,
+    start_time: "14:00:00",
+    end_time: "18:00:00",
+    reason: "A test reason",
+  };
+  const answered = { ...stored, start_time: "14:00", end_time: "18:00" };
+
+  it("GET lists from the day asked, or from none, and answers field by field", async () => {
+    svc.listTimeOff.mockResolvedValue([{ ...stored, professional_id: ID, organization_id: ORG }]);
+    const list = route("GET", "/:id/time-off");
+    const res = await list.handle(ctx({ params: { id: ID }, query: { from: "2027-01-01" } }));
+    expect(svc.listTimeOff).toHaveBeenLastCalledWith(ORG, ID, { from: "2027-01-01" }, CALLER);
+    expect(res).toEqual({ status: 200, body: { items: [answered] } });
+    await list.handle(ctx({ params: { id: ID }, query: undefined }));
+    expect(svc.listTimeOff).toHaveBeenLastCalledWith(ORG, ID, {}, CALLER);
+    svc.listTimeOff.mockClear();
+    for (const from of ["", "2027-02-30", "2027-1-1", "today", "2027-01-01T00:00:00Z"]) {
+      await zodRefusal(list.handle(ctx({ params: { id: ID }, query: { from } })));
+    }
+    expectServiceNotCalled();
+  });
+
+  it("POST hands over a whole day or a period, and answers 201 with the count", async () => {
+    svc.addTimeOff.mockResolvedValue({ timeOff: stored, appointmentsInPeriod: 2 });
+    const post = route("POST", "/:id/time-off");
+    for (const [body, input] of [
+      [day, day],
+      [
+        { ...day, reason: "  A test reason " },
+        { ...day, reason: "A test reason" },
+      ],
+      [period, period],
+      [
+        { ...period, all_day: false },
+        { ...period, all_day: false },
+      ],
+      [
+        { ...period, start_time: "00:00", end_time: "23:59" },
+        { ...period, start_time: "00:00", end_time: "23:59" },
+      ],
+    ]) {
+      const res = await post.handle(ctx({ params: { id: ID }, body }));
+      expect(svc.addTimeOff).toHaveBeenLastCalledWith(ORG, ID, input, CALLER);
+      expect(res).toEqual({ status: 201, body: { ...answered, appointments_in_period: 2 } });
+    }
+  });
+
+  it("POST refuses what is neither, naming the field and never repeating what was sent", async () => {
+    const cases: Array<[unknown, string[]]> = [
+      [{ date: day.date }, ["all_day"]],
+      [{ date: day.date, all_day: false }, ["all_day"]],
+      [{ ...period, end_time: undefined }, ["end_time"]],
+      [{ ...period, start_time: undefined }, ["start_time"]],
+      [{ ...period, all_day: true }, ["start_time", "end_time"]],
+      [{ ...period, start_time: "18:00" }, ["end_time"]],
+      [{ ...period, start_time: "18:30" }, ["end_time"]],
+      [{ ...period, end_time: "24:00" }, ["end_time"]],
+      [{ ...period, end_time: "18:00:00" }, ["end_time"]],
+      [{ ...day, date: "2027-02-29" }, ["date"]],
+      [{ all_day: true }, ["date"]],
+      [{ ...day, reason: "  " }, ["reason"]],
+      [{ ...day, reason: null }, ["reason"]],
+      [{ ...day, reason: EMAIL.repeat(30) }, ["reason"]],
+      [{ ...day, type: "extra" }, [""]],
+      [{ ...day, professional_id: ID }, [""]],
+    ];
+    for (const [body, paths] of cases) {
+      const err = await zodRefusal(
+        route("POST", "/:id/time-off").handle(ctx({ params: { id: ID }, body })),
+      );
+      expect(
+        err.issues.map((issue) => issue.path.join(".")),
+        JSON.stringify(body),
+      ).toEqual(paths);
+    }
+    expectServiceNotCalled();
+  });
+
+  it("DELETE takes the two ids and no body, and answers { deleted: true }", async () => {
+    const del = route("DELETE", "/:id/time-off/:time_off_id");
+    const res = await del.handle(
+      ctx({ params: { id: ID, time_off_id: TIME_OFF }, body: { anything: 1 } }),
+    );
+    expect(svc.deleteTimeOff).toHaveBeenCalledWith(ORG, ID, TIME_OFF, CALLER);
+    expect(res).toEqual({ status: 200, body: { deleted: true } });
+    svc.deleteTimeOff.mockClear();
+    for (const params of [
+      { id: ID, time_off_id: "x" },
+      { id: "x", time_off_id: TIME_OFF },
+    ]) {
+      await zodRefusal(del.handle(ctx({ params })));
+    }
+    expectServiceNotCalled();
   });
 });
 

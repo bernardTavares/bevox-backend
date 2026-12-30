@@ -20,6 +20,11 @@
  *  - `professionalServicesPutSchema`: the whole set of services attended,
  *    `base_revision` and at most 200 ids, none twice. An id is read in lower
  *    case, as the database answers it.
+ *  - `professionalTimeOffListQuerySchema`: the first day listed, `from`.
+ *  - `professionalTimeOffCreateSchema`: a whole day off (`all_day: true` and
+ *    no time) or a blocked period (both times, the first before the second),
+ *    with an optional reason (1 to 500 characters, trimmed). Anything between
+ *    the two is refused, so no period without its times is ever stored.
  *
  * Answers, built by the `to*` functions field by field, which end in a
  * parse: only the declared keys leave, and a value of the wrong shape is a
@@ -34,6 +39,7 @@
  */
 import { z } from "zod";
 
+import { isCalendarDate, isClockTime } from "@/modules/calendar/schemas.js";
 import { errors } from "@/shared/errors.js";
 
 import {
@@ -48,6 +54,7 @@ import type {
   ProfessionalRow,
   ProfessionalServiceRow,
 } from "./repository.js";
+import type { TimeOffCreatedView, TimeOffRow } from "./time-off.js";
 
 /** The longest name of a professional. */
 export const PROFESSIONAL_NAME_MAX = 200;
@@ -146,6 +153,53 @@ export const professionalServicesPutSchema = z
   });
 export type ProfessionalServicesPutBody = z.output<typeof professionalServicesPutSchema>;
 
+/** The longest reason of a day off or of a blocked period. */
+export const TIME_OFF_REASON_MAX = 500;
+
+const dateField = z.string().refine(isCalendarDate, {
+  message: "must be a day of the calendar, as YYYY-MM-DD",
+});
+const timeField = z.string().refine(isClockTime, {
+  message: "must be a time of day, as HH:MM, from 00:00 to 23:59",
+});
+
+export const professionalTimeOffIdParamsSchema = professionalIdParamsSchema.extend({
+  time_off_id: z.string().uuid(),
+});
+
+export const professionalTimeOffListQuerySchema = z.object({ from: dateField.optional() });
+export type ProfessionalTimeOffListQuery = z.output<typeof professionalTimeOffListQuerySchema>;
+
+export const professionalTimeOffCreateSchema = z
+  .strictObject({
+    date: dateField,
+    all_day: z.boolean().optional(),
+    start_time: timeField.optional(),
+    end_time: timeField.optional(),
+    reason: z.string().trim().min(1).max(TIME_OFF_REASON_MAX).optional(),
+  })
+  .superRefine((body, ctx) => {
+    const refuse = (path: "all_day" | "start_time" | "end_time", message: string) =>
+      ctx.addIssue({ code: "custom", path: [path], message });
+    const { all_day: allDay, start_time: start, end_time: end } = body;
+    if (allDay === true) {
+      if (start !== undefined) refuse("start_time", "A whole day off has no time");
+      if (end !== undefined) refuse("end_time", "A whole day off has no time");
+      return;
+    }
+    if (start === undefined && end === undefined) {
+      refuse("all_day", "Send all_day: true, or start_time and end_time");
+      return;
+    }
+    if (start === undefined) refuse("start_time", "A period has both its times");
+    if (end === undefined) refuse("end_time", "A period has both its times");
+    // `HH:MM` of a fixed width: the order of the text is the order of the clock.
+    if (start !== undefined && end !== undefined && !(start < end)) {
+      refuse("end_time", "The end comes after the start");
+    }
+  });
+export type ProfessionalTimeOffCreateBody = z.output<typeof professionalTimeOffCreateSchema>;
+
 // ----- Answers -----
 
 export const ProfessionalHoursDaySchema = z.strictObject({
@@ -202,6 +256,30 @@ export type ProfessionalCard = z.infer<typeof ProfessionalCardSchema>;
 
 export const ProfessionalDeactivatedSchema = z.strictObject({ ok: z.literal(true) });
 export type ProfessionalDeactivated = z.infer<typeof ProfessionalDeactivatedSchema>;
+
+export const ProfessionalTimeOffSchema = z.strictObject({
+  id: z.string(),
+  date: z.string(),
+  all_day: z.boolean(),
+  /** Both null on a whole day, both set on a period. */
+  start_time: z.string().nullable(),
+  end_time: z.string().nullable(),
+  reason: z.string().nullable(),
+});
+export type ProfessionalTimeOff = z.infer<typeof ProfessionalTimeOffSchema>;
+
+export const ProfessionalTimeOffListSchema = z.strictObject({
+  items: z.array(ProfessionalTimeOffSchema),
+});
+export type ProfessionalTimeOffList = z.infer<typeof ProfessionalTimeOffListSchema>;
+
+export const ProfessionalTimeOffCreatedSchema = ProfessionalTimeOffSchema.extend({
+  appointments_in_period: z.number().int().min(0),
+});
+export type ProfessionalTimeOffCreated = z.infer<typeof ProfessionalTimeOffCreatedSchema>;
+
+export const ProfessionalTimeOffDeletedSchema = z.strictObject({ deleted: z.literal(true) });
+export type ProfessionalTimeOffDeleted = z.infer<typeof ProfessionalTimeOffDeletedSchema>;
 
 // ----- Builders -----
 
@@ -281,4 +359,35 @@ export function toProfessionalCard(view: ProfessionalCardView): ProfessionalCard
 
 export function toProfessionalDeactivated(): ProfessionalDeactivated {
   return parseOrFault(ProfessionalDeactivatedSchema, { ok: true }, "professional deactivation");
+}
+
+function timeOffFields(row: TimeOffRow): ProfessionalTimeOff {
+  return {
+    id: row.id,
+    date: row.date,
+    all_day: row.all_day,
+    start_time: row.start_time === null ? null : clockTime(row.start_time),
+    end_time: row.end_time === null ? null : clockTime(row.end_time),
+    reason: row.reason,
+  };
+}
+
+export function toProfessionalTimeOffList(rows: readonly TimeOffRow[]): ProfessionalTimeOffList {
+  return parseOrFault(
+    ProfessionalTimeOffListSchema,
+    { items: rows.map(timeOffFields) },
+    "time off list",
+  );
+}
+
+export function toProfessionalTimeOffCreated(view: TimeOffCreatedView): ProfessionalTimeOffCreated {
+  return parseOrFault(
+    ProfessionalTimeOffCreatedSchema,
+    { ...timeOffFields(view.timeOff), appointments_in_period: view.appointmentsInPeriod },
+    "time off",
+  );
+}
+
+export function toProfessionalTimeOffDeleted(): ProfessionalTimeOffDeleted {
+  return parseOrFault(ProfessionalTimeOffDeletedSchema, { deleted: true }, "time off deletion");
 }

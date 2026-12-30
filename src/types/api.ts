@@ -4776,10 +4776,13 @@ export interface paths {
          * @description Adds a whole day off (`all_day: true`, no time) or a blocked period of a day (`start_time`
          *     and `end_time`, the first before the second), in the business's time zone, with an optional
          *     reason. From then on the agenda offers no slot of the professional in it. The appointments
-         *     already made in the period stay as they are: `appointments_in_period` says how many, not
-         *     cancelled, there are, for the screen to tell the person. The professional's `revision` does
-         *     not move. Repeating the request with the same `Idempotency-Key` answers what the first one
-         *     answered and adds nothing. Recorded in the audit trail with ids only.
+         *     already made in the period stay as they are: `appointments_in_period` says how many of them,
+         *     scheduled or confirmed, there are, for the screen to tell the person. The professional's
+         *     `revision` does not move. Repeating the request with the same `Idempotency-Key` answers what
+         *     the first one answered and adds nothing; and with another key, the same day, times and
+         *     reason answer the one already there and add nothing. One that overlaps another is added
+         *     beside it, and a date in the past is taken. Recorded in the audit trail as
+         *     `professional.time_off_added`, with its id and its date, never its reason.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `admin` or above, each only with the `professionals` module in its
          *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
@@ -4880,8 +4883,10 @@ export interface paths {
         /**
          * Delete a day off or a blocked period of a professional
          * @description Deletes one day off or blocked period of the professional: the agenda offers its slots
-         *     again. It takes no body. The professional's `revision` does not move. Deleting it again is a
-         *     404. Recorded in the audit trail with ids only. Answers `{ deleted: true }`.
+         *     again, unless another one still covers them. It takes no body. The professional's `revision`
+         *     does not move. Deleting it again is a 404. Recorded in the audit trail as
+         *     `professional.time_off_deleted`, with its id and its date, never its reason. Answers
+         *     `{ deleted: true }`.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `admin` or above, each only with the `professionals` module in its
          *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
@@ -24614,7 +24619,7 @@ export interface components {
         };
         /**
          * @description The day off or blocked period created, with how many appointments of
-         *     the professional, not cancelled, are already in its period: they stay
+         *     the professional, scheduled or confirmed, touch its period: they stay
          *     as they are, and the screen tells the person.
          */
         ProfessionalTimeOffCreated: {
