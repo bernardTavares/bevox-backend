@@ -921,6 +921,8 @@ describe("the list", () => {
     await say(talk, "customer", null, 11 * MINUTE, {
       media: [{ media_key: "key", mime_type: "image/jpeg", filename: null, caption: CAPTION }],
     });
+    // The newest message of all is a text of the customer's.
+    await say(talk, "customer", MSG_AFTER, 10 * MINUTE);
 
     const res = await get(listUrl(org), operatorOf(org));
     const page = bodyOf<Page>(res);
@@ -936,9 +938,51 @@ describe("the list", () => {
       last_reply: null,
     });
     expect(sorted(line!.customer)).toEqual(["id", "name", "phone_tail"]);
+    // It waits since the first message nobody answered; the channel counts from the last.
     near(line!.waiting_since, Date.now() - 11 * MINUTE);
-    near(line!.reply_until, Date.now() - 11 * MINUTE + 24 * HOUR);
+    near(line!.reply_until, Date.now() - 10 * MINUTE + 24 * HOUR);
     for (const word of NEVER_IN_A_LIST) expect(res.body, word).not.toContain(word);
+  });
+
+  it("counts a wait from the earlier of the channel's stamp and the time the server recorded", async () => {
+    const org = await seedOrganization();
+    await seedLogin(org, "operator");
+    const writer = await seedLogin(org, "admin", "test_login_writer", MEMBER_NAME);
+    const one = async (recordedMsAgo: number, stampedMsAgo: number | null) => {
+      const talk = await seedTalk(org, { owner: "queue" });
+      await say(talk, "customer", MSG_FIRST, recordedMsAgo, { stampedMsAgo });
+      return talk.conversationId;
+    };
+    // The channel gave no time: the one the server recorded it at.
+    const unstamped = await one(30 * MINUTE, null);
+    // A stamp ahead of the server's clock: nobody waits since an instant that has not come.
+    const ahead = await one(20 * MINUTE, -5 * MINUTE);
+    // Delivered late: the customer waits since it wrote.
+    const late = await one(10 * MINUTE, 3 * HOUR);
+    // A person's answer the channel gave no time for.
+    const answered = await seedTalk(org, { owner: "user", ownerId: writer });
+    await say(answered, "customer", MSG_FIRST, 50 * MINUTE);
+    await say(answered, { membershipId: writer }, PERSON_TEXT, 40 * MINUTE, { stampedMsAgo: null });
+
+    const page = await pageOf(org);
+    expect(page.data.map((line) => line.id)).toEqual([
+      late,
+      unstamped,
+      ahead,
+      answered.conversationId,
+    ]);
+    const [first, second, third, fourth] = page.data;
+    near(first!.waiting_since, Date.now() - 3 * HOUR);
+    near(second!.waiting_since, Date.now() - 30 * MINUTE);
+    near(third!.waiting_since, Date.now() - 20 * MINUTE);
+    near(fourth!.last_reply!.at, Date.now() - 40 * MINUTE);
+    // The channel's limit is counted from the same instant.
+    near(first!.reply_until, Date.now() - 3 * HOUR + 24 * HOUR);
+    near(third!.reply_until, Date.now() - 20 * MINUTE + 24 * HOUR);
+    // What a line says of a wait is what the conversation's own read says of that message.
+    const detail = await detailOf(org, unstamped);
+    expect(detail.messages[0]!.at).toBe(second!.waiting_since);
+    expect(detail.reply_until).toBe(second!.reply_until);
   });
 
   it("says why each conversation waits in a fixed word, for the last time it left the AI", async () => {
