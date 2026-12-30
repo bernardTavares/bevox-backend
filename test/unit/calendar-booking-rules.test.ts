@@ -22,6 +22,7 @@ import {
   type AppointmentDecision,
   type AppointmentStatus,
   appointmentStatusAfter,
+  appointmentStatusesAllowing,
   decideAppointmentAction,
   rescheduleRefusal,
 } from "@/modules/calendar/booking.js";
@@ -129,6 +130,19 @@ describe("the rule of an appointment's statuses", () => {
       expect(decideAppointmentAction("archived", action), action).toBe("refuse");
       expect(decideAppointmentAction("", action), action).toBe("refuse");
     }
+  });
+
+  it("names the statuses an action applies from, exactly the ones the rule applies it on", () => {
+    for (const action of APPOINTMENT_ACTIONS) {
+      expect([...appointmentStatusesAllowing(action)].sort(), action).toEqual(
+        APPOINTMENT_STATUSES.filter(
+          (status) => decideAppointmentAction(status, action) === "apply",
+        ).sort(),
+      );
+    }
+    // What a change from a synchronized calendar may still cancel or move.
+    expect(appointmentStatusesAllowing("cancel")).toEqual(["scheduled", "confirmed"]);
+    expect(appointmentStatusesAllowing("reschedule")).toEqual(["scheduled", "confirmed"]);
   });
 });
 

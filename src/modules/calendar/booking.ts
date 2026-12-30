@@ -122,6 +122,18 @@ export function decideAppointmentAction(
   return "refuse";
 }
 
+/**
+ * The statuses from which an action applies. For a change that is one
+ * statement and cannot read the status first (what a synchronized calendar
+ * does to an appointment): the statement names these in its condition, and so
+ * holds this rule and no other.
+ */
+export function appointmentStatusesAllowing(
+  action: AppointmentAction,
+): readonly AppointmentStatus[] {
+  return STATUS_RULE[action].from;
+}
+
 type TransitionTarget = "cancelled" | "confirmed" | "completed" | "no_show";
 
 const ACTION_TO: Record<TransitionTarget, Exclude<AppointmentAction, "reschedule">> = {
