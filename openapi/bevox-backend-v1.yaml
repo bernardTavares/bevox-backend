@@ -6738,11 +6738,11 @@ components:
     AgendaAppointmentList:
       type: object
       description: |
-        The appointments of a period, with the business's time zone and its
-        today. `linked` is false only for a caller with the role
-        `professional_viewer` whose membership is linked to no professional:
-        `items` is then empty.
-      required: [timezone, today, linked, items]
+        The appointments of a period, with the business's time zone, its
+        today and the period itself. `linked` is false only for a caller with
+        the role `professional_viewer` whose membership is linked to no
+        professional: `items` is then empty.
+      required: [timezone, today, from, to, linked, items]
       additionalProperties: false
       properties:
         timezone:
@@ -6752,6 +6752,18 @@ components:
           type: string
           pattern: '^\d{4}-\d{2}-\d{2}$'
           description: Today's date in the business's time zone.
+        from:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}$'
+          description: |
+            The first day of the period answered, in the business's time
+            zone: the one asked, or the Monday of the week of `today`.
+        to:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}$'
+          description: |
+            The last day of the period answered, in the business's time zone:
+            the one asked, or the Sunday of the week of `today`.
         linked: { type: boolean }
         items:
           type: array
@@ -11577,9 +11589,12 @@ paths:
       description: |
         The organization's appointments that start in the period, by start: from the beginning of
         `from` to the end of `to`, both days counted in the business's time zone, at most seven
-        days. Cancelled appointments are left out. `date`, `start_time`, `end_time` and `today` are
-        in the business's time zone, which `timezone` names. No page: the period is short. Writes
-        nothing.
+        days. `from` and `to` come together or not at all: without them the period is the week of
+        the business's today, from its Monday to its Sunday, so that a screen that has just opened
+        can ask before it knows what day it is there. The answer always says the period it
+        covers (`from`, `to`). Cancelled appointments are left out. `date`, `start_time`,
+        `end_time`, `today`, `from` and `to` are in the business's time zone, which `timezone`
+        names. No page: the period is short. Writes nothing.
         A caller with the role `professional_viewer` gets only the appointments of the professional
         its membership is linked to, whatever `professional_id` says, each with `customer.phone` and
         `cancellation_reason` null; while its membership is linked to no professional, `linked` is
@@ -11599,15 +11614,18 @@ paths:
         - $ref: "#/components/parameters/OrganizationId"
         - name: from
           in: query
-          required: true
-          description: The first day of the period, in the business's time zone.
+          required: false
+          description: |
+            The first day of the period, in the business's time zone. Only together with `to`;
+            without the two, the Monday of the week of the business's today.
           schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
         - name: to
           in: query
-          required: true
+          required: false
           description: |
             The last day of the period, in the business's time zone: not before `from`, and at
-            most seven days counting both.
+            most seven days counting both. Only together with `from`; without the two, the Sunday
+            of the week of the business's today.
           schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
         - name: professional_id
           in: query
@@ -11626,8 +11644,8 @@ paths:
                 $ref: "#/components/schemas/AgendaAppointmentList"
         "400":
           description: |
-            `INVALID_INPUT`: a path id that is no UUID, `from` or `to` missing or no date, `to` before
-            `from`, or more than seven days
+            `INVALID_INPUT`: a path id that is no UUID, only one of `from` and `to`, one of them that
+            is no date, `to` before `from`, or more than seven days
           content:
             application/json:
               schema:
