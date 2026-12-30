@@ -19,6 +19,15 @@
  * services attended, or a professional turned off, committed in between, is
  * seen by the second. Only the second one decides.
  *
+ * Anyone available. A booking that names no professional is planned for the
+ * first one free in the slot, and remembers the others free in it. When the
+ * judgement under the locks finds the one chosen taken, or no longer
+ * offering the slot, the next one is tried, each in a transaction of its
+ * own, and the slot is refused only when nobody is left. So of several
+ * requests for anyone sent at the same instant, as many are booked as there
+ * are people free. A booking that names its professional is never given
+ * another.
+ *
  * The same booking twice. A caller's `idempotencyKey` answers the first
  * appointment again: from Redis for a day, and from the appointment that
  * holds the key when Redis has lost it, or has not been told yet because the
@@ -343,6 +352,11 @@ interface BookingPlan {
   input: CreateAppointmentInput;
   /** The professional asked for, or the first one free in the slot. */
   professionalId: string;
+  /**
+   * When no professional was asked for: the others free in the slot, in the
+   * order they are tried if the first one cannot be booked. Empty otherwise.
+   */
+  others: string[];
   startTime: string;
   endTime: string;
   timezone: string;
@@ -453,6 +467,7 @@ async function planBooking(
   const slot = avail.slots.find((s) => s.start_time === startTime);
   if (!slot) return null;
   let professionalId = input.professionalId ?? null;
+  let others: string[] = [];
   if (professionalId) {
     // The free members are the organization's professionals: one of another
     // organization, like one that does not exist, is not among them.
@@ -460,15 +475,17 @@ async function planBooking(
     const m = slot.available_members.find((x) => x.professional_id === pid);
     if (!m || m.remaining_capacity <= 0) return null;
   } else {
-    const first = slot.available_members[0];
+    const [first, ...rest] = slot.available_members;
     if (!first) return null;
     professionalId = first.professional_id;
+    others = rest.map((member) => member.professional_id);
   }
 
   return {
     id: uuidv7(),
     input,
     professionalId,
+    others,
     startTime,
     endTime,
     timezone: cal.timezone,
@@ -653,11 +670,38 @@ async function repeatOrConflict(input: CreateAppointmentInput): Promise<BookResu
 }
 
 /**
+ * Writes one planned appointment, and its event when the author is named, in
+ * a transaction of its own: every lock it took is given back when it ends,
+ * whatever it answers. `repeatOf` is the appointment that already holds the
+ * booking's key, when the insert met it: the same booking sent again.
+ */
+async function writePlanned(plan: BookingPlan): Promise<Planted | { repeatOf: string }> {
+  const { input } = plan;
+  try {
+    return await getDb().transaction(async (tx) => {
+      const planted = await insertPlanned(tx, plan);
+      if (planted === "booked" && input.author) await writeCreatedEvent(tx, plan, input.author);
+      return planted;
+    });
+  } catch (err) {
+    // The database's net under Redis: a second insert with the same key hits
+    // the unique index. That is the same booking sent again: the appointment
+    // it made the first time is answered, and nothing is written.
+    if (input.idempotencyKey && isIdempotencyUniqueViolation(err)) {
+      const existing = await findByIdempotencyKey(input.organizationId, input.idempotencyKey);
+      if (existing) return { repeatOf: existing };
+    }
+    throw err;
+  }
+}
+
+/**
  * Books an appointment as `scheduled`. Answers `slot_conflict` when the slot
  * cannot be booked (taken, not a slot of the service on that day, sooner
  * than the booking notice, or the professional asked for is not free in it).
- * Throws 404 for a service, a calendar, a customer or a package that is not
- * the organization's.
+ * With no professional asked for, each one free in the slot is tried in
+ * turn before that answer. Throws 404 for a service, a calendar, a customer
+ * or a package that is not the organization's.
  */
 export async function createAppointment(input: CreateAppointmentInput): Promise<BookResult> {
   const cached = await idemHit(input.organizationId, input.idempotencyKey);
@@ -666,30 +710,29 @@ export async function createAppointment(input: CreateAppointmentInput): Promise<
   const plan = await planBooking(input, true);
   if (!plan) return repeatOrConflict(input);
 
-  let booked: boolean;
-  try {
-    booked = await getDb().transaction(async (tx) => {
-      if ((await insertPlanned(tx, plan)) !== "booked") return false;
-      if (input.author) await writeCreatedEvent(tx, plan, input.author);
-      return true;
-    });
-  } catch (err) {
-    // The database's net under Redis: a second insert with the same key hits
-    // the unique index. That is the same booking sent again: the appointment
-    // it made the first time is answered, and nothing is written.
-    if (input.idempotencyKey && isIdempotencyUniqueViolation(err)) {
+  // The professional asked for, or the ones free in the slot, one at a time:
+  // each in its own transaction, so that no two professionals are ever held
+  // together and two requests that try them cannot wait for each other.
+  const candidates = [plan.professionalId, ...plan.others];
+  for (const [tried, professionalId] of candidates.entries()) {
+    if (tried > 0 && input.idempotencyKey) {
+      // The one before was not free. If that was this same booking, sent at
+      // the same instant, taking it, no second professional is booked.
       const existing = await findByIdempotencyKey(input.organizationId, input.idempotencyKey);
-      if (existing) {
-        await idemStore(input.organizationId, input.idempotencyKey, existing);
-        return { status: "booked", appointment_id: existing };
-      }
+      if (existing) break;
     }
-    throw err;
+    const attempt: BookingPlan = { ...plan, professionalId };
+    const outcome = await writePlanned(attempt);
+    if (typeof outcome === "object") {
+      await idemStore(input.organizationId, input.idempotencyKey, outcome.repeatOf);
+      return { status: "booked", appointment_id: outcome.repeatOf };
+    }
+    if (outcome === "booked") {
+      await afterBooked(attempt);
+      return { status: "booked", appointment_id: attempt.id };
+    }
   }
-  if (!booked) return repeatOrConflict(input);
-
-  await afterBooked(plan);
-  return { status: "booked", appointment_id: plan.id };
+  return repeatOrConflict(input);
 }
 
 // ---------------------------------------------------------------------------

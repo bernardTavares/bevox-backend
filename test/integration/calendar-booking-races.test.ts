@@ -14,7 +14,11 @@
  *    day off answers tells the truth, in both orders and in a real race;
  *  - many bookings, days off and changes of hours of one professional at
  *    once: every one ends, none is a deadlock, and nobody is booked on a day
- *    off that did not count them.
+ *    off that did not count them;
+ *  - a booking for anyone available: when the professional chosen was taken
+ *    or stopped offering the slot meanwhile, the next free one is booked,
+ *    one professional held at a time, and the slot is refused only when
+ *    nobody is left.
  *
  * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
  * ephemeral ports. Every value is synthetic.
@@ -27,6 +31,7 @@ import pg from "pg";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import type * as Availability from "@/modules/calendar/availability.js";
 import type * as Booking from "@/modules/calendar/booking.js";
 import type * as CalendarRepository from "@/modules/calendar/repository.js";
 import type * as Hours from "@/modules/professionals/hours.js";
@@ -48,6 +53,7 @@ const ADMIN = { author: AUTHOR, atLeast: () => true };
 let pgContainer: StartedTestContainer;
 let redisContainer: StartedTestContainer;
 let pool: pg.Pool;
+let availability: typeof Availability;
 let booking: typeof Booking;
 let calendarRepository: typeof CalendarRepository;
 let hours: typeof Hours;
@@ -83,6 +89,7 @@ beforeAll(async () => {
   __resetEnvCacheForTests();
   const { initDb } = await import("@/db/client.js");
   await initDb();
+  availability = await import("@/modules/calendar/availability.js");
   booking = await import("@/modules/calendar/booking.js");
   calendarRepository = await import("@/modules/calendar/repository.js");
   hours = await import("@/modules/professionals/hours.js");
@@ -694,5 +701,226 @@ describe("bookings and the professional's writers, all at once", () => {
       const most = Math.max(...offs.map((result) => result.value.appointmentsInPeriod));
       expect(most, date).toBe(booked.rows[0]!.n);
     }
+  });
+});
+
+// ----- Anyone available -----
+
+describe("a booking for anyone available", () => {
+  /** A world whose service is attended by `n` professionals. */
+  async function crowd(n: number): Promise<World> {
+    const w = await newWorld();
+    for (let i = 1; i < n; i++) {
+      await seedProfessional(w.orgId, w.serviceId, `Test Professional ${i + 1}`);
+    }
+    return w;
+  }
+
+  /** The professionals free in the slot, in the order a booking for anyone tries them. */
+  async function freeIn(w: World, date: string, startTime: string): Promise<string[]> {
+    const day = await availability.getAvailableSlots({
+      organizationId: w.orgId,
+      calendarId: w.calendarId,
+      serviceId: w.serviceId,
+      date,
+    });
+    const slot = day.slots.find((candidate) => candidate.start_time === startTime);
+    return (slot?.available_members ?? []).map((member) => member.professional_id);
+  }
+
+  const bookedWith = async (orgId: string, date: string) =>
+    (
+      await pool.query<{ professional_id: string }>(
+        `SELECT professional_id FROM appointments
+          WHERE organization_id = $1 AND status = 'scheduled'
+            AND (start_at AT TIME ZONE 'America/Sao_Paulo')::date = $2::date
+          ORDER BY professional_id`,
+        [orgId, date],
+      )
+    ).rows.map((row) => row.professional_id);
+
+  /** An appointment of the professional in the slot, written beside the booking: it was taken. */
+  async function take(w: World, professionalId: string, date: string): Promise<void> {
+    await pool.query(
+      `INSERT INTO appointments
+         (id, organization_id, calendar_id, service_id, professional_id, customer_name,
+          start_at, end_at, status, source)
+       VALUES ($1,$2,$3,$4,$5,'Test Customer',
+               (($6 || ' 10:00')::timestamp AT TIME ZONE 'America/Sao_Paulo'),
+               (($6 || ' 11:00')::timestamp AT TIME ZONE 'America/Sao_Paulo'),
+               'scheduled','manual')`,
+      [newId(), w.orgId, w.calendarId, w.serviceId, professionalId, date],
+    );
+  }
+
+  it("three requests at the same instant, three people free: each is booked, each with another", async () => {
+    const w = await crowd(3);
+    for (let round = 0; round < 5; round++) {
+      const date = day(3 + round);
+      const answers = await Promise.all(
+        [1, 2, 3].map(() => booking.createAppointment(request(w, date, "10:00", null))),
+      );
+      expect(
+        answers.map((answer) => answer.status),
+        date,
+      ).toEqual(["booked", "booked", "booked"]);
+      expect(new Set(await bookedWith(w.orgId, date)).size, date).toBe(3);
+    }
+  });
+
+  it("five requests for three people: three are booked, two are told the slot was taken, nobody twice", async () => {
+    const w = await crowd(3);
+    for (let round = 0; round < 5; round++) {
+      const date = day(3 + round);
+      const answers = await Promise.all(
+        [1, 2, 3, 4, 5].map(() => booking.createAppointment(request(w, date, "10:00", null))),
+      );
+      expect(answers.map((answer) => answer.status).sort(), date).toEqual([
+        "booked",
+        "booked",
+        "booked",
+        "slot_conflict",
+        "slot_conflict",
+      ]);
+      const with_ = await bookedWith(w.orgId, date);
+      expect(with_).toHaveLength(3);
+      expect(new Set(with_).size, date).toBe(3);
+    }
+  });
+
+  it("the one chosen was taken meanwhile: the next free one is booked", async () => {
+    const w = await crowd(2);
+    const date = day(3);
+    const [first, second] = await freeIn(w, date, "10:00");
+    const pending: { book?: Promise<Booking.BookResult> } = {};
+    try {
+      await inTransaction(async (holder) => {
+        await holder.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [dayKey(first!, date)]);
+        pending.book = booking.createAppointment(request(w, date, "10:00", null));
+        pending.book.catch(() => undefined);
+        await untilSomebodyWaitsFor("advisory");
+        await take(w, first!, date);
+        await holder.query("COMMIT");
+      });
+      expect((await pending.book)?.status).toBe("booked");
+    } finally {
+      await pending.book?.catch(() => undefined);
+    }
+    // One appointment each: the one written beside it, and the booking's with the other.
+    expect(await bookedWith(w.orgId, date)).toEqual([first, second].sort());
+  });
+
+  it("the one chosen went on a day off meanwhile: the next free one is booked", async () => {
+    const w = await crowd(2);
+    const date = day(3);
+    const [first, second] = await freeIn(w, date, "10:00");
+    const pending: { book?: Promise<Booking.BookResult> } = {};
+    try {
+      await inTransaction(async (holder) => {
+        await holder.query(`SELECT 1 FROM professionals WHERE id = $1 FOR UPDATE`, [first]);
+        await holder.query(
+          `INSERT INTO professional_schedule_overrides (id, organization_id, professional_id, date, type)
+           VALUES ($1,$2,$3,$4,'holiday')`,
+          [newId(), w.orgId, first, date],
+        );
+        pending.book = booking.createAppointment(request(w, date, "10:00", null));
+        pending.book.catch(() => undefined);
+        await untilSomebodyWaitsFor("row");
+        await holder.query("COMMIT");
+      });
+      expect((await pending.book)?.status).toBe("booked");
+    } finally {
+      await pending.book?.catch(() => undefined);
+    }
+    expect(await bookedWith(w.orgId, date)).toEqual([second]);
+  });
+
+  it("while it waits for the second professional, it holds nothing of the first", async () => {
+    const w = await crowd(2);
+    const date = day(3);
+    const [first, second] = await freeIn(w, date, "10:00");
+    const pending: { book?: Promise<Booking.BookResult> } = {};
+    try {
+      await inTransaction(async (second_) => {
+        await second_.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [dayKey(second!, date)]);
+        await inTransaction(async (first_) => {
+          await first_.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [dayKey(first!, date)]);
+          pending.book = booking.createAppointment(request(w, date, "10:00", null));
+          pending.book.catch(() => undefined);
+          await untilSomebodyWaitsFor("advisory");
+          await take(w, first!, date);
+          await first_.query("COMMIT");
+        });
+        // The booking found the first one taken and now waits for the second one's day.
+        await untilSomebodyWaitsFor("advisory");
+        await inTransaction(async (probe) => {
+          await probe.query(`SELECT 1 FROM professionals WHERE id = $1 FOR UPDATE NOWAIT`, [first]);
+          const free = await probe.query<{ free: boolean }>(
+            `SELECT pg_try_advisory_xact_lock(hashtext($1)) AS free`,
+            [dayKey(first!, date)],
+          );
+          expect(free.rows[0]!.free).toBe(true);
+        });
+        await second_.query("COMMIT");
+      });
+      expect((await pending.book)?.status).toBe("booked");
+    } finally {
+      await pending.book?.catch(() => undefined);
+    }
+    expect(await bookedWith(w.orgId, date)).toEqual([first, second].sort());
+  });
+
+  it("nobody is left: the slot was taken, and nothing is written", async () => {
+    const w = await crowd(2);
+    const date = day(3);
+    const [first, second] = await freeIn(w, date, "10:00");
+    const pending: { book?: Promise<Booking.BookResult> } = {};
+    try {
+      await inTransaction(async (holder) => {
+        await holder.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [dayKey(first!, date)]);
+        pending.book = booking.createAppointment(request(w, date, "10:00", null));
+        pending.book.catch(() => undefined);
+        await untilSomebodyWaitsFor("advisory");
+        await take(w, first!, date);
+        await take(w, second!, date);
+        await holder.query("COMMIT");
+      });
+      expect((await pending.book)?.status).toBe("slot_conflict");
+    } finally {
+      await pending.book?.catch(() => undefined);
+    }
+    // The two written beside it, and nothing of the booking's: no event, no intent.
+    expect(await written(w.orgId)).toEqual({ appointments: 2, outbox: 0, events: 0 });
+  });
+
+  it("a booking that asks for one professional is never given another", async () => {
+    const w = await crowd(2);
+    const date = day(3);
+    const [first] = await freeIn(w, date, "10:00");
+    await take(w, first!, date);
+    const answer = await booking.createAppointment(request(w, date, "10:00", first!));
+    expect(answer.status).toBe("slot_conflict");
+    expect(await bookedWith(w.orgId, date)).toEqual([first]);
+  });
+
+  it("twelve requests for four people, all at once: four are booked and nothing waits for ever", async () => {
+    const w = await crowd(4);
+    const date = day(3);
+    const answers = await Promise.all(
+      Array.from({ length: 12 }, () => booking.createAppointment(request(w, date, "10:00", null))),
+    );
+    expect(answers.filter((answer) => answer.status === "booked")).toHaveLength(4);
+    expect(answers.filter((answer) => answer.status === "slot_conflict")).toHaveLength(8);
+    expect(new Set(await bookedWith(w.orgId, date)).size).toBe(4);
+  });
+
+  it("the same request for anyone, sent again with its key, is its first appointment", async () => {
+    const w = await crowd(3);
+    const date = day(3);
+    const keyed = { ...request(w, date, "10:00", null), idempotencyKey: `races-${newId()}` };
+    const answers = await Promise.all([1, 2, 3].map(() => booking.createAppointment(keyed)));
+    expect(new Set(answers.map((answer) => answer.appointment_id)).size).toBe(1);
+    expect(answers.map((answer) => answer.status)).toEqual(["booked", "booked", "booked"]);
+    expect(await bookedWith(w.orgId, date)).toHaveLength(1);
   });
 });
