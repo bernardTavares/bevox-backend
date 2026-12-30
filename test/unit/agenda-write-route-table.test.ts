@@ -23,7 +23,7 @@ import { ZodError } from "zod";
 const svc = vi.hoisted(() => ({
   listAppointments: vi.fn(),
   summarizeAppointments: vi.fn(),
-  getAppointment: vi.fn(),
+  readAppointment: vi.fn(),
 }));
 vi.mock("@/modules/agenda/service.js", () => svc);
 const write = vi.hoisted(() => ({

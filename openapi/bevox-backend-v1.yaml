@@ -6749,6 +6749,19 @@ components:
           description: |
             In the answer of a reschedule, the id of the appointment this one
             took the place of. Null in every other answer.
+        replaced_by:
+          type: [string, "null"]
+          format: uuid
+          description: |
+            Only in the answer of the read of one appointment
+            (`GET …/agenda/appointments/{id}`); no list and no write's answer
+            has this key. The id of the appointment that took this one's place
+            in a reschedule, when the reschedule was recorded and the caller
+            may read that appointment; null otherwise. A reschedule made
+            through the routes is recorded, with its author; one made by the AI
+            is not, and answers null, as does one a caller with the role
+            `professional_viewer` may not follow because the new appointment
+            is another professional's.
       examples:
         - id: 0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e10
           date: "2027-01-12"
@@ -12002,7 +12015,8 @@ paths:
       description: |
         One appointment of the organization, cancelled or not, with its service, its professional
         and its customer. `date`, `start_time` and `end_time` are in the business's time zone.
-        Writes nothing.
+        `replaced_by` says where a reschedule took it: the id of the appointment that took its
+        place, or null. Writes nothing.
         A caller with the role `professional_viewer` reads only an appointment of the professional
         its membership is linked to, with `customer.phone` and `cancellation_reason` null. Another
         professional's appointment, and any appointment while its membership is linked to no

@@ -38,6 +38,7 @@ import {
   countAppointmentDays,
   findAppointmentRow,
   findLinkedProfessional,
+  findRecordedReplacement,
   listAppointmentRows,
   readBusinessFrame,
 } from "./repository.js";
@@ -109,16 +110,34 @@ export async function summarizeAppointments(
   return { ...head, linked: true, days };
 }
 
+/** One appointment as its own read answers it. */
+export interface AppointmentRead {
+  appointment: AppointmentRow;
+  /**
+   * The appointment that took this one's place in a reschedule, when that
+   * was recorded and the caller may read it; null otherwise.
+   */
+  replacedBy: string | null;
+}
+
 /**
  * One appointment, cancelled or not. The same 404 for one that does not
  * exist, another organization's and, for a restricted caller, another
  * professional's or any at all while it is linked to none.
+ *
+ * With it, where a reschedule took it (`replacedBy`). Only a cancelled
+ * appointment can have been replaced, so only then is the record looked for;
+ * and the appointment the record names is read as any other is, through the
+ * caller's own reader: one that is not there, is another organization's or,
+ * for a restricted caller, another professional's, is not named. A
+ * reschedule that left no record (one made with no author named, as the
+ * AI's) answers null: unknown, never a guess.
  */
-export async function getAppointment(
+export async function readAppointment(
   organizationId: string,
   appointmentId: string,
   caller: AgendaCaller,
-): Promise<AppointmentRow> {
+): Promise<AppointmentRead> {
   requireAgendaMinimum(caller, "read");
   const db = getDb();
   const reader = await readerOf(db, organizationId, caller, null);
@@ -126,5 +145,12 @@ export async function getAppointment(
   const frame = await readBusinessFrame(db, organizationId, new Date());
   const row = await findAppointmentRow(db, organizationId, appointmentId, frame, reader);
   if (!row) throw errors.notFound("Appointment", appointmentId);
-  return row;
+  if (row.status !== "cancelled") return { appointment: row, replacedBy: null };
+
+  const recorded = await findRecordedReplacement(db, organizationId, appointmentId);
+  const replacement =
+    recorded === null
+      ? null
+      : await findAppointmentRow(db, organizationId, recorded, frame, reader);
+  return { appointment: row, replacedBy: replacement?.id ?? null };
 }

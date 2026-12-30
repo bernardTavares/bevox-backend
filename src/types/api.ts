@@ -7315,7 +7315,8 @@ export interface paths {
          * Read an appointment
          * @description One appointment of the organization, cancelled or not, with its service, its professional
          *     and its customer. `date`, `start_time` and `end_time` are in the business's time zone.
-         *     Writes nothing.
+         *     `replaced_by` says where a reschedule took it: the id of the appointment that took its
+         *     place, or null. Writes nothing.
          *     A caller with the role `professional_viewer` reads only an appointment of the professional
          *     its membership is linked to, with `customer.phone` and `cancellation_reason` null. Another
          *     professional's appointment, and any appointment while its membership is linked to no
@@ -25290,6 +25291,19 @@ export interface components {
              *     took the place of. Null in every other answer.
              */
             replaces: string | null;
+            /**
+             * Format: uuid
+             * @description Only in the answer of the read of one appointment
+             *     (`GET …/agenda/appointments/{id}`); no list and no write's answer
+             *     has this key. The id of the appointment that took this one's place
+             *     in a reschedule, when the reschedule was recorded and the caller
+             *     may read that appointment; null otherwise. A reschedule made
+             *     through the routes is recorded, with its author; one made by the AI
+             *     is not, and answers null, as does one a caller with the role
+             *     `professional_viewer` may not follow because the new appointment
+             *     is another professional's.
+             */
+            replaced_by?: string | null;
         };
         /**
          * @description The appointments of a period, with the business's time zone, its

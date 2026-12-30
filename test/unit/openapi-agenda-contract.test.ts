@@ -405,7 +405,11 @@ describe("openapi contract — agenda reads", () => {
       "customer",
       "cancellation_reason",
       "replaces",
+      "replaced_by",
     ]);
+    // Said only by the read of one appointment, so it is not among the required ones.
+    expect(appointment).not.toMatch(/required: \[[^\]]*replaced_by/);
+    expect(text(appointment)).toContain("Only in the answer of the read of one appointment");
     for (const name of ["start_time", "end_time"]) {
       expect(appointment, name).toMatch(
         new RegExp(

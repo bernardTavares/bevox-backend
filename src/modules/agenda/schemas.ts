@@ -247,6 +247,8 @@ export const AgendaAppointmentSchema = z.strictObject({
   customer: AgendaCustomerSchema,
   cancellation_reason: z.string().nullable(),
   replaces: z.string().nullable(),
+  // Only the read of one appointment says it; no other answer has the key.
+  replaced_by: z.string().nullable().optional(),
 });
 export type AgendaAppointment = z.infer<typeof AgendaAppointmentSchema>;
 
@@ -369,6 +371,23 @@ export function toAgendaAppointment(
   replaces: string | null = null,
 ): AgendaAppointment {
   return parseOrFault(AgendaAppointmentSchema, appointmentFields(row, replaces), "appointment");
+}
+
+/**
+ * The answer of the read of one appointment: the appointment and
+ * `replaced_by`, the appointment that took its place in a reschedule, or null
+ * when none did or none is known. No other answer has that key: a list or a
+ * write's answer did not look for it, and must not seem to say "none".
+ */
+export function toAgendaAppointmentRead(
+  row: AppointmentRow,
+  replacedBy: string | null,
+): AgendaAppointment {
+  return parseOrFault(
+    AgendaAppointmentSchema,
+    { ...appointmentFields(row), replaced_by: replacedBy },
+    "appointment",
+  );
 }
 
 export function toAgendaAppointmentList(view: AgendaListView): AgendaAppointmentList {

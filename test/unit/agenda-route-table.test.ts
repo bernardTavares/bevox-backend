@@ -27,7 +27,7 @@ import { ZodError } from "zod";
 const svc = vi.hoisted(() => ({
   listAppointments: vi.fn(),
   summarizeAppointments: vi.fn(),
-  getAppointment: vi.fn(),
+  readAppointment: vi.fn(),
 }));
 vi.mock("@/modules/agenda/service.js", () => svc);
 
@@ -49,6 +49,7 @@ import {
   agendaListQuerySchema,
   agendaSummaryQuerySchema,
   toAgendaAppointment,
+  toAgendaAppointmentRead,
   toAgendaAppointmentList,
   toAgendaSummary,
 } from "@/modules/agenda/schemas.js";
@@ -323,7 +324,7 @@ describe("the mount", () => {
 
   it("the handler hands the request's parts to the route and sends its answer", async () => {
     const { mounted } = await mount();
-    svc.getAppointment.mockResolvedValue(row());
+    svc.readAppointment.mockResolvedValue({ appointment: row(), replacedBy: null });
     const index = AGENDA_ROUTES.findIndex((r) => label(r) === "GET /appointments/:id");
     const definition = mounted[index] as unknown as {
       handler(req: FastifyRequest, reply: unknown): Promise<unknown>;
@@ -341,16 +342,16 @@ describe("the mount", () => {
       body: undefined,
     } as unknown as FastifyRequest;
     await definition.handler(req, reply);
-    expect(sent).toEqual([{ status: 200, body: toAgendaAppointment(row()) }]);
-    const [organizationId, appointmentId, caller] = svc.getAppointment.mock.calls[0]!;
+    expect(sent).toEqual([{ status: 200, body: toAgendaAppointmentRead(row(), null) }]);
+    const [organizationId, appointmentId, caller] = svc.readAppointment.mock.calls[0]!;
     expect([organizationId, appointmentId]).toEqual([ORG, APPOINTMENT]);
     expect((caller as AgendaCaller).reach).toEqual({ kind: "own", membershipId: MEMBERSHIP });
     // No organization on the request (the scope guard did not run): nothing is read.
-    svc.getAppointment.mockClear();
+    svc.readAppointment.mockClear();
     await expect(
       definition.handler({ ...req, organizationId: undefined } as unknown as FastifyRequest, reply),
     ).rejects.toBeInstanceOf(AppError);
-    expect(svc.getAppointment).not.toHaveBeenCalled();
+    expect(svc.readAppointment).not.toHaveBeenCalled();
   });
 });
 
@@ -393,10 +394,15 @@ describe("what each route does", () => {
   });
 
   it("GET /appointments/:id answers what the service read", async () => {
-    svc.getAppointment.mockResolvedValue(row());
+    const replacement = "00000000-0000-7000-8000-0000000000b9";
+    svc.readAppointment.mockResolvedValue({ appointment: row(), replacedBy: replacement });
     const res = await route("GET /appointments/:id").handle(ctx({ params: { id: APPOINTMENT } }));
-    expect(svc.getAppointment).toHaveBeenCalledWith(ORG, APPOINTMENT, CALLER);
-    expect(res).toEqual({ status: 200, body: toAgendaAppointment(row()) });
+    expect(svc.readAppointment).toHaveBeenCalledWith(ORG, APPOINTMENT, CALLER);
+    expect(res).toEqual({ status: 200, body: toAgendaAppointmentRead(row(), replacement) });
+    // The one answer that says where a reschedule took the appointment, or that it took it nowhere.
+    expect(res.body).toMatchObject({ replaced_by: replacement });
+    expect(toAgendaAppointmentRead(row(), null)).toMatchObject({ replaced_by: null });
+    expect(toAgendaAppointment(row())).not.toHaveProperty("replaced_by");
   });
 
   it("refuses a path id that is no UUID before the service runs", async () => {
@@ -406,7 +412,7 @@ describe("what each route does", () => {
         id,
       ).rejects.toBeInstanceOf(ZodError);
     }
-    expect(svc.getAppointment).not.toHaveBeenCalled();
+    expect(svc.readAppointment).not.toHaveBeenCalled();
   });
 
   it("refuses a period out of its format before the service runs", async () => {

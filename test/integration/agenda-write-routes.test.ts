@@ -1796,8 +1796,11 @@ describe("a booking", () => {
         local_start: `${TUE} 21:00`,
       },
     ]);
-    // What a read of it answers is what the booking answered.
-    expect(await oneOf(w.org, asRole(w.org, "operator"), booked.id)).toEqual(booked);
+    // What a read of it answers is what the booking answered, and that nothing replaced it.
+    expect(await oneOf(w.org, asRole(w.org, "operator"), booked.id)).toEqual({
+      ...booked,
+      replaced_by: null,
+    });
   });
 
   it("without a professional, the server picks one that is free; a name typed makes no card", async () => {
@@ -2677,7 +2680,11 @@ describe("a reschedule", () => {
     for (const value of NEVER_ANSWERED) expect(res.body, value).not.toContain(value);
 
     // A read of the new one does not name what it replaced; the old one is cancelled.
-    expect(await oneOf(w.org, headers, moved.id)).toEqual({ ...moved, replaces: null });
+    expect(await oneOf(w.org, headers, moved.id)).toEqual({
+      ...moved,
+      replaces: null,
+      replaced_by: null,
+    });
     expect(await oneOf(w.org, headers, id)).toMatchObject({
       id,
       status: "cancelled",
@@ -2923,6 +2930,170 @@ describe("the trail and the personal data", () => {
       // No answer of any status carries what the agenda never answers.
       for (const value of NEVER_ANSWERED) expect(res.body, value).not.toContain(value);
       expect(res.body).not.toContain(FOREIGN_CUSTOMER_NAME);
+    }
+  });
+});
+
+// ----- Where a rescheduled appointment went -----
+
+describe("the appointment a reschedule replaced tells where it went", () => {
+  /** The raw answer of one appointment: `replaced_by` is a key only this read has. */
+  const read = async (organizationId: string, headers: Headers, id: string) =>
+    bodyOf<Record<string, unknown>>(
+      await get(agendaUrl(organizationId, `/appointments/${id}`), headers),
+    );
+
+  it("read by its id, it names the appointment that took its place; the new one names none", async () => {
+    const w = await seedWorld();
+    await seedLogin(w.org, "operator");
+    const headers = asRole(w.org, "operator");
+    const id = await seedOne(w);
+
+    // Before the reschedule there is nothing to tell.
+    expect(await read(w.org, headers, id)).toMatchObject({
+      status: "scheduled",
+      replaced_by: null,
+    });
+
+    const moved = await act(w.org, headers, id, "reschedule", { date: WED, start_time: "10:00" });
+    const fresh = bodyOf<AppointmentBody>(moved);
+
+    expect(await read(w.org, headers, id)).toMatchObject({
+      id,
+      status: "cancelled",
+      cancellation_reason: "rescheduled",
+      replaced_by: fresh.id,
+    });
+    expect(await read(w.org, headers, fresh.id)).toMatchObject({
+      id: fresh.id,
+      status: "scheduled",
+      replaced_by: null,
+    });
+  });
+
+  it("follows a second reschedule one step at a time", async () => {
+    const w = await seedWorld();
+    await seedLogin(w.org, "operator");
+    const headers = asRole(w.org, "operator");
+    const first = await seedOne(w);
+    const second = bodyOf<AppointmentBody>(
+      await act(w.org, headers, first, "reschedule", { date: WED, start_time: "10:00" }),
+    ).id;
+    const third = bodyOf<AppointmentBody>(
+      await act(w.org, headers, second, "reschedule", { date: WED, start_time: "11:00" }),
+    ).id;
+    expect((await read(w.org, headers, first))["replaced_by"]).toBe(second);
+    expect((await read(w.org, headers, second))["replaced_by"]).toBe(third);
+    expect((await read(w.org, headers, third))["replaced_by"]).toBeNull();
+  });
+
+  it("an appointment that was only cancelled, whatever reason was typed, names none", async () => {
+    const w = await seedWorld();
+    await seedLogin(w.org, "operator");
+    const headers = asRole(w.org, "operator");
+    const id = await seedOne(w);
+    await act(w.org, headers, id, "cancel", { reason: "rescheduled" });
+    expect(await read(w.org, headers, id)).toMatchObject({
+      status: "cancelled",
+      cancellation_reason: "rescheduled",
+      replaced_by: null,
+    });
+  });
+
+  it("a reschedule that named no author left no record: null, never a guess", async () => {
+    const w = await seedWorld();
+    await seedLogin(w.org, "operator");
+    const headers = asRole(w.org, "operator");
+    const id = await seedOne(w);
+    const booking = await import("@/modules/calendar/booking.js");
+    const moved = await booking.rescheduleAppointment(w.org, id, {
+      date: WED,
+      start_time: "10:00",
+    });
+    expect(moved.status).toBe("booked");
+    expect(await read(w.org, headers, id)).toMatchObject({
+      status: "cancelled",
+      replaced_by: null,
+    });
+  });
+
+  it("a professional is told only when the new appointment is its own", async () => {
+    const w = await seedWorld();
+    await seedLogin(w.org, "operator");
+    const membershipId = await seedLogin(w.org, "professional_viewer");
+    await linkProfessional(w.one, membershipId);
+    const reception = asRole(w.org, "operator");
+    const professional = asRole(w.org, "professional_viewer");
+
+    // Moved within its own agenda: it is told.
+    const mine = await seedOne(w);
+    const stillMine = bodyOf<AppointmentBody>(
+      await act(w.org, reception, mine, "reschedule", { date: WED, start_time: "10:00" }),
+    ).id;
+    expect((await read(w.org, professional, mine))["replaced_by"]).toBe(stillMine);
+
+    // Moved to a colleague: the old one is still its own to read, the new one is not.
+    const given = await seedOne(w, { startAt: sp(TUE, "11:00") });
+    const theirs = bodyOf<AppointmentBody>(
+      await act(w.org, reception, given, "reschedule", {
+        date: WED,
+        start_time: "11:00",
+        professional_id: w.two,
+      }),
+    ).id;
+    expect((await read(w.org, reception, given))["replaced_by"]).toBe(theirs);
+    expect(await read(w.org, professional, given)).toMatchObject({
+      status: "cancelled",
+      replaced_by: null,
+    });
+    expect((await get(agendaUrl(w.org, `/appointments/${theirs}`), professional)).statusCode).toBe(
+      404,
+    );
+  });
+
+  it("only the read of one appointment has it: no list and no write's answer carries the key", async () => {
+    const w = await seedWorld();
+    await seedLogin(w.org, "operator");
+    const headers = asRole(w.org, "operator");
+    const id = await seedOne(w);
+    const moved = await act(w.org, headers, id, "reschedule", { date: WED, start_time: "10:00" });
+    expect(moved.json()).not.toHaveProperty("replaced_by");
+    const list = bodyOf<{ items: Array<Record<string, unknown>> }>(
+      await get(agendaUrl(w.org, `/appointments?from=${TUE}&to=${WED}`), headers),
+    );
+    expect(list.items.length).toBeGreaterThan(0);
+    for (const item of list.items) expect(item).not.toHaveProperty("replaced_by");
+    const repeat = await act(w.org, headers, bodyOf<AppointmentBody>(moved).id, "confirm");
+    expect(repeat.json()).not.toHaveProperty("replaced_by");
+  });
+
+  it("a record of another organization, or one that names no appointment, is never followed", async () => {
+    const w = await seedWorld();
+    const other = await seedWorld({ name: "Another Organization" });
+    await seedLogin(w.org, "operator");
+    const headers = asRole(w.org, "operator");
+    const id = await seedOne(w, { status: "cancelled", reason: "rescheduled" });
+    const foreign = await seedOne(other);
+    const record = (organizationId: string, replacedBy: unknown) =>
+      pool.query(
+        `INSERT INTO audit_events
+           (id, organization_id, entity_type, entity_id, action, actor_type, after_json)
+         VALUES ($1,$2,'appointment',$3,'appointment.rescheduled','user',$4::jsonb)`,
+        [
+          newId(),
+          organizationId,
+          id,
+          JSON.stringify({ status: "cancelled", replaced_by: replacedBy }),
+        ],
+      );
+
+    // Written in another organization's trail about this id: not read.
+    await record(other.org, foreign);
+    expect((await read(w.org, headers, id))["replaced_by"]).toBeNull();
+    // Naming another organization's appointment, an id nobody has, and no id at all.
+    for (const replacedBy of [foreign, newId(), "not-an-id", null, { id: foreign }]) {
+      await record(w.org, replacedBy);
+      expect((await read(w.org, headers, id))["replaced_by"], String(replacedBy)).toBeNull();
     }
   });
 });
