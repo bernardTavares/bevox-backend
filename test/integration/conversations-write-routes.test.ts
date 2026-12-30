@@ -181,7 +181,7 @@ const seeds = talkSeeds(
     profileName: PROFILE_NAME,
   },
 );
-const { seedOrganization, seedTalk, say, recordChange, seedExecution } = seeds;
+const { idAt, seedOrganization, seedTalk, say, recordChange, seedExecution } = seeds;
 
 beforeAll(async () => {
   pgContainer = await new GenericContainer(PG_IMAGE)
@@ -1431,6 +1431,43 @@ describe("giving a conversation back to the AI", () => {
     expect(await auditOf(c.org, "conversation.returned_to_ai")).toMatchObject([
       { after_json: { last_seen_message_id: c.seen, send_unconfirmed: true } },
     ]);
+  });
+
+  it("the AI is told of a message nobody knows to have arrived, where it was sent and without its words", async () => {
+    const c = await seedCase();
+    script(silent);
+    const body = messageOf(c);
+    await reply(c, body);
+    expect((await giveBack(c)).statusCode).toBe(200);
+    await say(c.talk, "customer", CUSTOMER_SAID_AGAIN, 0);
+    const told = {
+      role: "system",
+      content:
+        "A person of the human team sent a message that does not appear here; " +
+        "it is not known whether the customer received it.",
+    };
+    const history = async () => orchestration.buildDispatchMessages(c.talk.key, c.id);
+    const first = await history();
+    expect(first.map((m) => m.content)).toEqual([
+      CUSTOMER_SAID,
+      "The AI assistant handed the conversation to the human team.",
+      told.content,
+      "The human team returned the conversation to the AI assistant.",
+      CUSTOMER_SAID_AGAIN,
+    ]);
+    expect(first[2]).toEqual(told);
+    expect(JSON.stringify(first)).not.toContain(ANSWER);
+
+    // Days later the AI still reads it, as long as it reads the messages around it.
+    await pool.query(`UPDATE message_records SET id = $2 WHERE id = $1`, [
+      c.seen,
+      idAt(Date.now() - 50 * HOUR),
+    ]);
+    await pool.query(
+      `UPDATE audit_events SET created_at = created_at - interval '49 hours' WHERE entity_id = $1`,
+      [c.id],
+    );
+    expect(await history()).toContainEqual(told);
   });
 
   it("a message whose doubt was cleared up is not said to be unconfirmed", async () => {

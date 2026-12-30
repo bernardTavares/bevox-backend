@@ -1979,7 +1979,9 @@ conversa muda só em `owner.ts`, e nas ações de staff.
   motivo, e a auditoria não registra uma passagem que não houve.
 - **O que a IA lê depois** (`dispatch-history.ts`): cada mensagem escrita por
   uma pessoa vem depois de um evento `system` que diz isso, porque o contrato
-  tem um papel só para toda resposta enviada. O despacho nunca passa de
+  tem um papel só para toda resposta enviada. Uma mensagem de pessoa, ou uma
+  resposta da IA, que ninguém sabe se chegou não está entre as mensagens: um
+  evento diz isso no lugar em que foi enviada. O despacho nunca passa de
   `DISPATCH_MESSAGES_MAX` entradas.
 - **Auditoria** (`entity_type` `conversation`): `conversation.person_replied`,
   `conversation.taken_by_person`, `conversation.returned_to_ai` e

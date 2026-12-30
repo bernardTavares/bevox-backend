@@ -12,6 +12,11 @@
  * customer, `assistant`, and the model takes those as its own. A message a
  * person of the team wrote is therefore announced by an event right before
  * it: it is an answer already given, and not by the AI.
+ *
+ * What the history cannot show. A message a person sent, or an answer of the
+ * AI, that nobody knows to have arrived is not among the messages. An event
+ * says so where it was sent, so that the model neither denies it nor takes
+ * the customer's words about it for a mistake.
  */
 
 import { DISPATCH_MESSAGES_MAX } from "./constants.js";
@@ -30,7 +35,12 @@ export interface RecordedMessage {
 export interface OwnerEvent {
   action: string;
   atMs: number;
+  /** Of a handoff: the AI's answer may have reached the customer all the same. */
+  unconfirmed?: boolean;
 }
+
+/** Not an action of the trail: a person's message that the customer may have and the history lacks. */
+export const MESSAGE_IN_DOUBT = "conversation.message_in_doubt";
 
 export type DispatchHistoryMessage =
   | { role: "user" | "assistant"; content: string; message_id: string }
@@ -48,6 +58,13 @@ const TAKEN_BY_PERSON = "A person of the human team took the conversation.";
 export const WRITTEN_BY_PERSON =
   "The next message was written by a person of the human team, not by the AI assistant.";
 
+const PERSON_IN_DOUBT =
+  "A person of the human team sent a message that does not appear here; " +
+  "it is not known whether the customer received it.";
+const ANSWER_IN_DOUBT =
+  "The AI assistant sent an answer that does not appear here; it is not known whether " +
+  "the customer received it. The conversation was handed to the human team.";
+
 const OWNER_EVENT_TEXT: Record<string, string> = {
   "conversation.handoff_request_human": HANDED_TO_TEAM,
   "conversation.handoff_execution_failed": COULD_NOT_ANSWER,
@@ -63,6 +80,15 @@ export const OWNER_EVENT_ACTIONS: readonly string[] = Object.keys(OWNER_EVENT_TE
 
 export function ownerEventText(action: string): string | null {
   return OWNER_EVENT_TEXT[action] ?? null;
+}
+
+/** The sentence of one event; null for one the model is not told of. */
+function eventText(event: OwnerEvent): string | null {
+  if (event.action === MESSAGE_IN_DOUBT) return PERSON_IN_DOUBT;
+  if (event.unconfirmed && event.action === "conversation.handoff_execution_failed") {
+    return ANSWER_IN_DOUBT;
+  }
+  return ownerEventText(event.action);
 }
 
 /**
@@ -84,7 +110,7 @@ export function withOwnerEvents(
   // eventsAfter[i]: the sentences that follow messages[i].
   const eventsAfter = new Map<number, string[]>();
   for (const event of [...events].sort((a, b) => a.atMs - b.atMs)) {
-    const text = ownerEventText(event.action);
+    const text = eventText(event);
     if (text === null) continue;
     let last = -1;
     messages.forEach((message, index) => {
