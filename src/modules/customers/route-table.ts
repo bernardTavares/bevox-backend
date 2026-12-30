@@ -3,13 +3,24 @@
  * `routes.ts` under `/api/v1/organizations/:organization_id/customers`, which
  * adds the guards and builds the caller.
  *
- * | Method and path | Minimum  | Answer                              |
- * |-----------------|----------|-------------------------------------|
- * | GET    (none)   | operator | 200 a page of lines, by name        |
- * | POST   /search  | operator | 200 a page of the lines a term finds|
- * | POST   (none)   | operator | 201 the card                        |
- * | GET    /:id     | operator | 200 the card                        |
- * | PATCH  /:id     | operator | 200 the card                        |
+ * A second, small table (`CUSTOMER_LOGIN_READS`) holds the three older reads
+ * without an organization in the path, mounted under `/api/v1/customers` for a
+ * Bevox login only. They ask the same module, and the export asks `admin`.
+ *
+ * | Method and path          | Minimum  | Answer                               |
+ * |--------------------------|----------|--------------------------------------|
+ * | GET    (none)            | operator | 200 a page of lines, by name         |
+ * | POST   /search           | operator | 200 a page of the lines a term finds |
+ * | POST   (none)            | operator | 201 the card                         |
+ * | GET    /:id              | operator | 200 the card                         |
+ * | PATCH  /:id              | operator | 200 the card                         |
+ * | GET    /:id/appointments | operator | 200 a page, the newest first         |
+ *
+ * | Login only, under `/api/v1/customers` | Minimum  | Answer             |
+ * |---------------------------------------|----------|--------------------|
+ * | GET    /:id/profile                   | operator | 200 card and facts |
+ * | GET    /:id/facts                     | operator | 200 the facts      |
+ * | GET    /:id/export                    | admin    | 200 everything     |
  *
  * Every route belongs to the module `customers`: a Bevox login and a
  * partner's person reach it only with that module in their effective access
@@ -28,20 +39,29 @@
  * answer with the `to*` builder. A line of a list never has more than the
  * builder gives it: the id, the name and the end of the phone.
  */
+import { listCustomerAppointments } from "./appointments.js";
 import { CUSTOMERS_MINIMUM, type CustomersCaller } from "./policy.js";
 import {
+  customerAppointmentsQuerySchema,
   customerCreateSchema,
   customerIdParamSchema,
   customerListQuerySchema,
   customerPatchSchema,
   customerSearchSchema,
+  toCustomerAppointmentPage,
   toCustomerCard,
+  toCustomerExport,
+  toCustomerFactList,
   toCustomerPage,
+  toCustomerProfile,
 } from "./schemas.js";
 import {
   createCustomer,
+  exportData,
+  facts,
   getCustomer,
   listCustomers,
+  profile,
   searchCustomers,
   updateCustomer,
 } from "./service.js";
@@ -56,7 +76,7 @@ export interface CustomerRouteContext {
 
 export interface CustomerRoute {
   method: "GET" | "POST" | "PATCH";
-  /** After `/customers`, with Fastify params: `/:id`. Empty for the collection. */
+  /** After the table's prefix, with Fastify params: `/:id`. Empty for the collection. */
   path: string;
   minimum: "operator" | "admin";
   /** Whether the route writes; a write takes the idempotency guard. */
@@ -124,6 +144,66 @@ export const CUSTOMER_ROUTES: readonly CustomerRoute[] = Object.freeze([
       const customerId = customerIdOf(params);
       const patch = customerPatchSchema.parse(body);
       return ok(toCustomerCard(await updateCustomer(organizationId, customerId, patch, caller)));
+    },
+  },
+  {
+    method: "GET",
+    path: "/:id/appointments",
+    minimum: CUSTOMERS_MINIMUM.appointments,
+    write: false,
+    async handle({ organizationId, params, query, caller }) {
+      const customerId = customerIdOf(params);
+      const { page, perPage } = customerAppointmentsQuerySchema.parse(query ?? {});
+      const { rows, total } = await listCustomerAppointments(
+        organizationId,
+        customerId,
+        page,
+        perPage,
+        caller,
+      );
+      return ok(toCustomerAppointmentPage(rows, page, perPage, total));
+    },
+  },
+]);
+
+/**
+ * The three older reads, without an organization in the path: the login's
+ * own organization is the one read. Their answers are as they were, with the
+ * card's fields.
+ */
+export const CUSTOMER_LOGIN_READS: readonly CustomerRoute[] = Object.freeze([
+  {
+    method: "GET",
+    path: "/:id/profile",
+    minimum: CUSTOMERS_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, params, caller }) {
+      const read = await profile(organizationId, customerIdOf(params), caller);
+      return ok(toCustomerProfile(read.customer, read.facts));
+    },
+  },
+  {
+    method: "GET",
+    path: "/:id/facts",
+    minimum: CUSTOMERS_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, params, caller }) {
+      return ok(toCustomerFactList(await facts(organizationId, customerIdOf(params), caller)));
+    },
+  },
+  {
+    /**
+     * DSR export (PRD §12.9, LGPD), a first form (`no-dsr-export-endpoint`):
+     * `messages` and `audit_events` are always empty, nothing is signed and no
+     * file is attached. To come: the messages, the audit events of the
+     * customer, a signature with `Content-Disposition`, and CSV.
+     */
+    method: "GET",
+    path: "/:id/export",
+    minimum: CUSTOMERS_MINIMUM.export,
+    write: false,
+    async handle({ organizationId, params, caller }) {
+      return ok(toCustomerExport(await exportData(organizationId, customerIdOf(params), caller)));
     },
   },
 ]);

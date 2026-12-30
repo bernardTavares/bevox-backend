@@ -2,10 +2,11 @@
  * Contract test of the customers' routes against openapi/bevox-backend-v1.yaml.
  *
  *  - every route of the table (`CUSTOMER_ROUTES`) is declared under the
- *    organization prefix, with its method; the one customers path the
- *    contract declares under that prefix and no route serves yet is named
- *    here (`NOT_YET_SERVED`), and there is no other; the staff has no
- *    customers route;
+ *    organization prefix, with its method, and the contract declares no other
+ *    there; the staff has no customers route;
+ *  - the three older reads without an organization in the path
+ *    (`CUSTOMER_LOGIN_READS`) are declared too: a login only, the same module,
+ *    the minimum of their rule;
  *  - every success answer points at a `Customer*` component, with the status
  *    the route answers, and no customers path answers a free object;
  *  - every POST and PATCH declares its body, a `Customer*` component; a GET
@@ -32,14 +33,30 @@ import { describe, expect, it } from "vitest";
 import type { z } from "zod";
 
 import { CUSTOMERS_MINIMUM, CUSTOMERS_MODULE } from "@/modules/customers/policy.js";
-import { CUSTOMER_ROUTES, type CustomerRoute } from "@/modules/customers/route-table.js";
-import { CUSTOMERS_ORGANIZATION_PREFIX } from "@/modules/customers/routes.js";
 import {
+  CUSTOMER_LOGIN_READS,
+  CUSTOMER_ROUTES,
+  type CustomerRoute,
+} from "@/modules/customers/route-table.js";
+import {
+  CUSTOMERS_LOGIN_PREFIX,
+  CUSTOMERS_ORGANIZATION_PREFIX,
+} from "@/modules/customers/routes.js";
+import {
+  CUSTOMER_APPOINTMENTS_PER_PAGE,
+  CUSTOMER_APPOINTMENTS_PER_PAGE_MAX,
+  type CustomerAppointmentPageSchema,
+  type CustomerAppointmentSchema,
+  type customerAppointmentsQuerySchema,
   type CustomerCardSchema,
   type customerCreateSchema,
+  type CustomerExportSchema,
+  type CustomerFactListSchema,
+  type CustomerFactSchema,
   type customerListQuerySchema,
   type CustomerPageSchema,
   type customerPatchSchema,
+  type CustomerProfileSchema,
   type customerSearchSchema,
   type CustomerSummarySchema,
   CUSTOMERS_PER_PAGE,
@@ -54,12 +71,6 @@ const yamlLines = yaml.split("\n");
 
 const PREFIX = "/api/v1/organizations/{organization_id}/customers";
 const STAFF_PREFIX = "/api/v1/staff/organizations/{organization_id}/customers";
-
-/**
- * Declared by the contract under the customers prefix and served by no route
- * of the table yet. A route that enters the table leaves this list.
- */
-const NOT_YET_SERVED = [`GET ${PREFIX}/{id}/appointments`];
 
 /** A table path as the contract writes it: `{id}`, not `:id`. */
 const contractPath = (path: string) => path.replace(/:([a-z_]+)/g, "{$1}");
@@ -139,6 +150,7 @@ const FORMATS: Record<string, { answer: string; body?: string }> = {
   "POST (none)": { answer: "CustomerCard", body: "CustomerCreate" },
   "GET /:id": { answer: "CustomerCard" },
   "PATCH /:id": { answer: "CustomerCard", body: "CustomerPatch" },
+  "GET /:id/appointments": { answer: "CustomerAppointmentPage" },
 };
 
 /** The line of `CUSTOMERS_MINIMUM` each route takes its minimum from. */
@@ -148,11 +160,12 @@ const ACTION: Record<string, keyof typeof CUSTOMERS_MINIMUM> = {
   "POST (none)": "create",
   "GET /:id": "read",
   "PATCH /:id": "update",
+  "GET /:id/appointments": "appointments",
 };
 
 describe("openapi contract — customers routes", () => {
-  it("has the five routes to check, under the prefix the server mounts", () => {
-    expect(CUSTOMER_ROUTES).toHaveLength(5);
+  it("has the six routes to check, under the prefix the server mounts", () => {
+    expect(CUSTOMER_ROUTES).toHaveLength(6);
     expect(CUSTOMER_ROUTES.map(label).sort()).toEqual(Object.keys(FORMATS).sort());
     expect(contractPath(CUSTOMERS_ORGANIZATION_PREFIX)).toBe(PREFIX);
   });
@@ -168,7 +181,7 @@ describe("openapi contract — customers routes", () => {
     expect(missing).toEqual([]);
   });
 
-  it("declares no customers operation that no route serves but the one named, and none for the staff", () => {
+  it("declares no customers operation that no route serves, and none for the staff", () => {
     const served = CUSTOMER_ROUTES.map((r) => `${r.method} ${pathOf(r)}`);
     const declared: string[] = [];
     yamlLines.forEach((line, index) => {
@@ -181,9 +194,7 @@ describe("openapi contract — customers routes", () => {
         if (method) declared.push(`${method.toUpperCase()} ${path}`);
       }
     });
-    expect(declared.sort()).toEqual([...served, ...NOT_YET_SERVED].sort());
-    // What is named as not served is really not in the table.
-    for (const waiting of NOT_YET_SERVED) expect(served).not.toContain(waiting);
+    expect(declared.sort()).toEqual(served.sort());
     expect(yamlLines.filter((line) => line.startsWith(`  ${STAFF_PREFIX}`))).toEqual([]);
   });
 
@@ -345,12 +356,84 @@ describe("openapi contract — customers routes", () => {
       "full_name",
       "preferred_name",
       "primary_phone",
+      "channel_phone",
       "primary_email",
       "notes_internal",
       "ai_opt_out",
       "status",
       "revision",
     ]);
+  });
+
+  it("the channel's phone is on the card, read only, and stands in for the card's in a line", () => {
+    expect(text(componentBlock("CustomerCard"))).toContain(
+      "`channel_phone` is read only: no request takes it",
+    );
+    for (const name of ["CustomerCreate", "CustomerPatch", "CustomerSummary", "CustomerSearch"]) {
+      expect(propertiesOf(name), name).not.toContain("channel_phone");
+    }
+    expect(text(componentBlock("CustomerSummary"))).toContain(
+      "when the card has none, of its channel's (`channel_phone`)",
+    );
+    expect(text(operationBlock(`${PREFIX}/search`, "POST"))).toContain(
+      "the phone of the card or the one of its channel",
+    );
+  });
+
+  it("the appointments: the newest first, the cancelled ones too, at the business's time", () => {
+    const operation = operationBlock(`${PREFIX}/{id}/appointments`, "GET") ?? "";
+    expect(queryOf(operation)).toEqual(["page", "per_page"]);
+    expect(operation).toContain(
+      `schema: { type: integer, minimum: 1, maximum: ${CUSTOMER_APPOINTMENTS_PER_PAGE_MAX}, default: ${CUSTOMER_APPOINTMENTS_PER_PAGE} }`,
+    );
+    for (const said of [
+      "the newest first (by start)",
+      "the cancelled ones included",
+      "in the business's time zone",
+      "answer the same 404",
+    ]) {
+      expect(text(operation), said).toContain(said);
+    }
+    // Names, and no contact, no note and no reason.
+    expect(propertiesOf("CustomerAppointment")).toEqual([
+      "id",
+      "date",
+      "start_time",
+      "service_name",
+      "professional_name",
+      "status",
+    ]);
+  });
+
+  it("the three older reads: a login only, the module, and an admin for the export", () => {
+    const answers = {
+      profile: "CustomerProfile",
+      facts: "CustomerFactList",
+      export: "CustomerExport",
+    };
+    const minimums = { profile: "operator", facts: "operator", export: "admin" };
+    expect(CUSTOMER_LOGIN_READS.map((r) => `${r.method} ${r.path} ${r.write}`)).toEqual(
+      Object.keys(answers).map((name) => `GET /:id/${name} false`),
+    );
+    for (const r of CUSTOMER_LOGIN_READS) {
+      const name = r.path.replace("/:id/", "") as keyof typeof answers;
+      const operation = operationBlock(
+        contractPath(`${CUSTOMERS_LOGIN_PREFIX}${r.path}`),
+        r.method,
+      );
+      expect(r.minimum, name).toBe(minimums[name]);
+      expect(answerBlock(operation ?? "", "200"), name).toContain(
+        `$ref: "#/components/schemas/${answers[name]}"`,
+      );
+      expect(operation, name).toContain("- clerkBearer: []");
+      expect(operation, name).not.toMatch(/- (embedAccess|partnerKey|staffBearer): \[\]/);
+      expect(text(operation), name).toContain(
+        `a Bevox login with the organization role \`${minimums[name]}\` or above and the \`customers\` module`,
+      );
+      expect(text(answerBlock(operation ?? "", "403")), name).toContain(
+        `below \`${minimums[name]}\` (\`details.required_role\`)`,
+      );
+    }
   });
 
   it("the list takes a page from the address, and the search everything from its body", () => {
@@ -360,7 +443,8 @@ describe("openapi contract — customers routes", () => {
       `schema: { type: integer, minimum: 1, maximum: ${CUSTOMERS_PER_PAGE_MAX}, default: ${CUSTOMERS_PER_PAGE} }`,
     );
     expect(text(list)).toContain("It takes no search term");
-    for (const r of CUSTOMER_ROUTES.filter((route) => route.path !== "")) {
+    const paged = ["", "/:id/appointments"];
+    for (const r of CUSTOMER_ROUTES.filter((route) => !paged.includes(route.path))) {
       expect(queryOf(operationOf(r)), label(r)).toEqual([]);
     }
     expect(propertiesOf("CustomerSearch")).toEqual(["q", "page", "per_page"]);
@@ -425,6 +509,12 @@ describe("openapi contract — customers routes", () => {
       "CustomerCard",
       "CustomerCreate",
       "CustomerPatch",
+      "CustomerAppointment",
+      "CustomerAppointmentPage",
+      "CustomerFact",
+      "CustomerFactList",
+      "CustomerProfile",
+      "CustomerExport",
     ]) {
       expect(componentBlock(name), name).toMatch(/^ {6}additionalProperties: false$/m);
     }
@@ -452,6 +542,13 @@ type Collection = paths["/api/v1/organizations/{organization_id}/customers"];
 type Search = paths["/api/v1/organizations/{organization_id}/customers/search"];
 type One = paths["/api/v1/organizations/{organization_id}/customers/{id}"];
 
+type History = paths["/api/v1/organizations/{organization_id}/customers/{id}/appointments"];
+type HistoryAnswer = Json<History["get"]["responses"]["200"]>;
+type HistoryQuery = NonNullable<History["get"]["parameters"]["query"]>;
+type ProfileAnswer = Json<paths["/api/v1/customers/{id}/profile"]["get"]["responses"]["200"]>;
+type FactsAnswer = Json<paths["/api/v1/customers/{id}/facts"]["get"]["responses"]["200"]>;
+type ExportAnswer = Json<paths["/api/v1/customers/{id}/export"]["get"]["responses"]["200"]>;
+
 type ListAnswer = Json<Collection["get"]["responses"]["200"]>;
 type SearchAnswer = Json<Search["post"]["responses"]["200"]>;
 type SearchBody = Json<NonNullable<Search["post"]["requestBody"]>>;
@@ -474,6 +571,13 @@ export type CustomersContractAssertions = [
   Expect<Same<CreateAnswer, Api["CustomerCard"]>>,
   Expect<Same<ReadAnswer, Api["CustomerCard"]>>,
   Expect<Same<PatchAnswer, Api["CustomerCard"]>>,
+  Expect<Same<Api["CustomerAppointment"], z.infer<typeof CustomerAppointmentSchema>>>,
+  Expect<Same<HistoryAnswer, z.infer<typeof CustomerAppointmentPageSchema>>>,
+  Expect<Same<keyof HistoryQuery, keyof z.input<typeof customerAppointmentsQuerySchema>>>,
+  Expect<Same<Api["CustomerFact"], z.infer<typeof CustomerFactSchema>>>,
+  Expect<Same<FactsAnswer, z.infer<typeof CustomerFactListSchema>>>,
+  Expect<Same<ProfileAnswer, z.infer<typeof CustomerProfileSchema>>>,
+  Expect<Same<ExportAnswer, z.infer<typeof CustomerExportSchema>>>,
   // Bodies.
   Expect<Same<Api["CustomerCreate"], z.input<typeof customerCreateSchema>>>,
   Expect<Same<Api["CustomerPatch"], z.input<typeof customerPatchSchema>>>,
@@ -493,6 +597,9 @@ export type CustomersContractAssertions = [
   Expect<Equal<SearchAnswer["data"][number], Api["CustomerSummary"]>>,
   // The card has the contact, the notes and the revision a change sends back.
   Expect<Equal<Api["CustomerCard"]["primary_phone"], string | null>>,
+  Expect<Equal<Api["CustomerCard"]["channel_phone"], string | null>>,
+  Expect<Without<Api["CustomerCreate"], "channel_phone">>,
+  Expect<Without<Api["CustomerPatch"], "channel_phone">>,
   Expect<Equal<Api["CustomerCard"]["revision"], number>>,
   Expect<Equal<Api["CustomerPatch"]["base_revision"], number>>,
   // A search has a term and a page: nothing else travels with it.

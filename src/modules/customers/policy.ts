@@ -4,9 +4,10 @@
  * changes.
  *
  * Who may do what (`CUSTOMERS_MINIMUM`): everything here asks the
- * organization role `operator`. Whoever works at the front desk registers,
+ * organization role `operator`, but the export of everything kept about a
+ * customer, which asks `admin`. Whoever works at the front desk registers,
  * finds and corrects customers; a professional reaches none of it. The route
- * table takes each route's minimum from here, the role guard refuses below it
+ * tables take each route's minimum from here, the role guard refuses below it
  * before the route runs, and the service asks again
  * (`requireCustomersMinimum`).
  *
@@ -14,8 +15,8 @@
  * ignoring case, with every character of the term taken as a letter: `%`,
  * `_` and `\` are escaped, so a person who types them finds the names that
  * have them. A term with three digits or more is also read as a phone: its
- * digits are looked for among the digits of the stored phone, whatever else
- * either was written with. A term is never kept, logged or put in an error
+ * digits are looked for among the digits of the card's phone and of the
+ * channel's, whatever else either was written with. A term is never kept, logged or put in an error
  * here: it leaves as two patterns that travel as parameters of one
  * statement.
  *
@@ -43,6 +44,8 @@ export const CUSTOMERS_MINIMUM = Object.freeze({
   search: "operator",
   create: "operator",
   update: "operator",
+  appointments: "operator",
+  export: "admin",
 } as const satisfies Record<string, "operator" | "admin">);
 
 export type CustomersAction = keyof typeof CUSTOMERS_MINIMUM;
@@ -86,7 +89,7 @@ export interface CustomerSearch {
   /** For `ILIKE … ESCAPE '\'` over the name: the term anywhere, its `%`, `_` and `\` as letters. */
   namePattern: string;
   /**
-   * For `LIKE` over the digits of the phone: the term's digits anywhere. Null
+   * For `LIKE` over the digits of a phone: the term's digits anywhere. Null
    * when the term has fewer than three digits: it is looked for in the name
    * only.
    */

@@ -17,7 +17,8 @@
  * stored trimmed, otherwise as it was typed.
  *
  * Both writes still take what callers from before the revision send:
- * `preferred_name`, and on a change `ai_opt_out`.
+ * `preferred_name`, and on a change `ai_opt_out`. Neither takes
+ * `channel_phone`, which only the channel writes.
  *
  * **A refusal never repeats what the caller wrote.** The message of every
  * refusal names the field and the bound, never a value; the one message that
@@ -25,14 +26,16 @@
  * here by a fixed one (`closed`). So a name, a phone, an e-mail, a note or a
  * search term put in a body never comes back in the 400.
  *
- * The page of a list comes from the address (`customerListQuerySchema`),
- * brought into range like every other list: 25 a page unless said, 100 at
- * most.
+ * The page of a list comes from the address (`customerListQuerySchema`, and
+ * `customerAppointmentsQuerySchema` for a customer's appointments), brought
+ * into range like every other list: 25 customers or 10 appointments a page
+ * unless said, 100 at most.
  *
  * Answers, built field by field by the `to*` functions, which end in a parse:
  * only the declared keys leave, and a value of the wrong shape is a server
  * fault. A line of a list has the id, the name and the last four digits of
- * the phone; only the card has the whole phone, the e-mail and the notes.
+ * the phone; only the card, and the two older answers that hold the card,
+ * have the whole phones, the e-mail and the notes.
  *
  * The same shapes are declared in openapi/bevox-backend-v1.yaml (components
  * `Customer*`); test/unit/openapi-customers-contract.test.ts keeps the two in
@@ -44,7 +47,9 @@ import { z } from "zod";
 import { paginated } from "@/modules/staff-ops/schemas.js";
 import { errors } from "@/shared/errors.js";
 
-import type { CustomerRow, CustomerSummaryRow } from "./repository.js";
+import type { CustomerAppointmentRow } from "./appointments.js";
+import type { CustomerRow, CustomerSummaryRow, FactRow } from "./repository.js";
+import type { CustomerExportData } from "./service.js";
 
 // ----- Params -----
 
@@ -111,6 +116,9 @@ export type CustomerPatchBody = z.output<typeof customerPatchSchema>;
 /** How many customers a page has unless the caller says, and at most. */
 export const CUSTOMERS_PER_PAGE = 25;
 export const CUSTOMERS_PER_PAGE_MAX = 100;
+/** The same, of a customer's appointments. */
+export const CUSTOMER_APPOINTMENTS_PER_PAGE = 10;
+export const CUSTOMER_APPOINTMENTS_PER_PAGE_MAX = 100;
 
 export const customerSearchSchema = closed({
   q: z.string().trim().min(2).max(80),
@@ -126,18 +134,27 @@ function inRange(value: unknown, fallback: number, max: number): number {
 }
 
 /**
- * The page of the list, from the address. Never a refusal: what is missing
- * or out of range is brought into range, as the other lists do. Not strict:
- * the address may carry what this route does not read, and it reads no
- * search term.
+ * A page, from the address. Never a refusal: what is missing or out of range
+ * is brought into range, as the other lists do. Not strict: the address may
+ * carry what these routes do not read, and they read no search term.
  */
-export const customerListQuerySchema = z
-  .object({ page: z.unknown().optional(), per_page: z.unknown().optional() })
-  .transform(({ page, per_page }) => ({
-    // Bounded, so that the offset is always a number the database takes.
-    page: inRange(page, 1, Number.MAX_SAFE_INTEGER),
-    perPage: inRange(per_page, CUSTOMERS_PER_PAGE, CUSTOMERS_PER_PAGE_MAX),
-  }));
+function pageQuery(perPageDefault: number, perPageMax: number) {
+  return z
+    .object({ page: z.unknown().optional(), per_page: z.unknown().optional() })
+    .transform(({ page, per_page }) => ({
+      // Bounded, so that the offset is always a number the database takes.
+      page: inRange(page, 1, Number.MAX_SAFE_INTEGER),
+      perPage: inRange(per_page, perPageDefault, perPageMax),
+    }));
+}
+
+/** The page of the list of customers. */
+export const customerListQuerySchema = pageQuery(CUSTOMERS_PER_PAGE, CUSTOMERS_PER_PAGE_MAX);
+/** The page of a customer's appointments. */
+export const customerAppointmentsQuerySchema = pageQuery(
+  CUSTOMER_APPOINTMENTS_PER_PAGE,
+  CUSTOMER_APPOINTMENTS_PER_PAGE_MAX,
+);
 export type CustomerListPage = z.output<typeof customerListQuerySchema>;
 
 export const factCreateSchema = z
@@ -158,7 +175,7 @@ export type FactCreate = z.infer<typeof factCreateSchema>;
 export const CustomerSummarySchema = z.strictObject({
   id: z.string(),
   full_name: z.string(),
-  /** The last four digits of the phone, or null. */
+  /** The last four digits of the card's phone or, without one, of the channel's; or null. */
   phone_tail: z
     .string()
     .regex(/^\d{4}$/)
@@ -166,14 +183,16 @@ export const CustomerSummarySchema = z.strictObject({
 });
 export type CustomerSummary = z.infer<typeof CustomerSummarySchema>;
 
+const PaginationSchema = z.strictObject({
+  page: z.number().int(),
+  per_page: z.number().int(),
+  total: z.number().int(),
+  total_pages: z.number().int(),
+});
+
 export const CustomerPageSchema = z.strictObject({
   data: z.array(CustomerSummarySchema),
-  pagination: z.strictObject({
-    page: z.number().int(),
-    per_page: z.number().int(),
-    total: z.number().int(),
-    total_pages: z.number().int(),
-  }),
+  pagination: PaginationSchema,
 });
 export type CustomerPage = z.infer<typeof CustomerPageSchema>;
 
@@ -184,6 +203,8 @@ export const CustomerCardSchema = z.strictObject({
   full_name: z.string(),
   preferred_name: z.string().nullable(),
   primary_phone: z.string().nullable(),
+  /** The phone of the customer's channel, beside the card's. No write takes it. */
+  channel_phone: z.string().nullable(),
   primary_email: z.string().nullable(),
   notes_internal: z.string().nullable(),
   ai_opt_out: z.boolean(),
@@ -191,6 +212,58 @@ export const CustomerCardSchema = z.strictObject({
   revision: z.number().int(),
 });
 export type CustomerCard = z.infer<typeof CustomerCardSchema>;
+
+/** An appointment in a customer's history, in the business's time. */
+export const CustomerAppointmentSchema = z.strictObject({
+  id: z.string(),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  start_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  service_name: z.string(),
+  professional_name: z.string(),
+  status: z.enum(["scheduled", "confirmed", "cancelled", "completed", "no_show"]),
+});
+export type CustomerAppointment = z.infer<typeof CustomerAppointmentSchema>;
+
+export const CustomerAppointmentPageSchema = z.strictObject({
+  data: z.array(CustomerAppointmentSchema),
+  pagination: PaginationSchema,
+});
+export type CustomerAppointmentPage = z.infer<typeof CustomerAppointmentPageSchema>;
+
+/** A fact in force about a customer, the private ones included. */
+export const CustomerFactSchema = z.strictObject({
+  id: z.string(),
+  organization_id: z.string(),
+  customer_id: z.string(),
+  fact_key: z.string(),
+  fact_value: z.string(),
+  category: z.string().nullable(),
+  /** A decimal text, as the database keeps it. */
+  confidence: z.string().nullable(),
+  source_type: z.enum(["ai_extracted", "manual", "imported"]),
+  is_private: z.boolean(),
+});
+export type CustomerFact = z.infer<typeof CustomerFactSchema>;
+
+export const CustomerFactListSchema = z.strictObject({ items: z.array(CustomerFactSchema) });
+export type CustomerFactList = z.infer<typeof CustomerFactListSchema>;
+
+export const CustomerProfileSchema = z.strictObject({
+  customer: CustomerCardSchema,
+  facts: z.array(CustomerFactSchema),
+});
+export type CustomerProfile = z.infer<typeof CustomerProfileSchema>;
+
+export const CustomerExportSchema = z.strictObject({
+  schema_version: z.literal("1.0.0-poc"),
+  generated_at: z.string(),
+  organization_id: z.string(),
+  customer: CustomerCardSchema,
+  facts: z.array(CustomerFactSchema),
+  messages: z.array(z.unknown()).max(0),
+  audit_events: z.array(z.unknown()).max(0),
+});
+export type CustomerExport = z.infer<typeof CustomerExportSchema>;
 
 // ----- Builders -----
 
@@ -224,6 +297,7 @@ export function toCustomerCard(row: CustomerRow): CustomerCard {
       full_name: row.full_name,
       preferred_name: row.preferred_name,
       primary_phone: row.primary_phone,
+      channel_phone: row.channel_phone,
       primary_email: row.primary_email,
       notes_internal: row.notes_internal,
       ai_opt_out: row.ai_opt_out,
@@ -231,5 +305,63 @@ export function toCustomerCard(row: CustomerRow): CustomerCard {
       revision: row.revision,
     },
     "customer card",
+  );
+}
+
+export function toCustomerAppointmentPage(
+  rows: readonly CustomerAppointmentRow[],
+  page: number,
+  perPage: number,
+  total: number,
+): CustomerAppointmentPage {
+  const lines = rows.map((row) => ({
+    id: row.id,
+    date: row.date,
+    start_time: row.start_time,
+    service_name: row.service_name,
+    professional_name: row.professional_name,
+    status: row.status,
+  }));
+  return parseOrFault(
+    CustomerAppointmentPageSchema,
+    paginated(lines, page, perPage, total),
+    "appointment page",
+  );
+}
+
+export function toCustomerFactList(rows: readonly FactRow[]): CustomerFactList {
+  const items = rows.map((row) => ({
+    id: row.id,
+    organization_id: row.organization_id,
+    customer_id: row.customer_id,
+    fact_key: row.fact_key,
+    fact_value: row.fact_value,
+    category: row.category,
+    confidence: row.confidence,
+    source_type: row.source_type,
+    is_private: row.is_private,
+  }));
+  return parseOrFault(CustomerFactListSchema, { items }, "fact list");
+}
+
+export function toCustomerProfile(
+  customer: CustomerRow,
+  facts: readonly FactRow[],
+): CustomerProfile {
+  return { customer: toCustomerCard(customer), facts: toCustomerFactList(facts).items };
+}
+
+export function toCustomerExport(data: CustomerExportData): CustomerExport {
+  return parseOrFault(
+    CustomerExportSchema,
+    {
+      schema_version: data.schema_version,
+      generated_at: data.generated_at,
+      organization_id: data.organization_id,
+      ...toCustomerProfile(data.customer, data.facts),
+      messages: data.messages,
+      audit_events: data.audit_events,
+    },
+    "customer export",
   );
 }

@@ -2,13 +2,15 @@
  * Unit — the customers' route table (src/modules/customers/route-table.ts),
  * its formats (schemas.ts) and its mount (routes.ts):
  *
- *  - the five routes, each once, all asking `operator`; the search is a POST
- *    that is a read;
+ *  - the six routes, each once, all asking `operator`; the search is a POST
+ *    that is a read; and the three older reads, a login's, the export for an
+ *    admin;
  *  - the mount: every route behind the actor guard, the scope guard and the
  *    role guard with its minimum and the module `customers`, in that order,
  *    every write behind the idempotency guard after them, and every route
  *    logged without its query string; the caller of each kind of actor; the
- *    four older routes still mounted;
+ *    three older reads behind the same guards for a login only, and the older
+ *    write as it was;
  *  - what each `handle` does with its params, query and body: parsed with the
  *    module's schemas (a bad one throws the Zod error the error handler turns
  *    into a 400, before the service runs), the service called with the
@@ -37,19 +39,23 @@ const svc = vi.hoisted(() => ({
   exportData: vi.fn(),
 }));
 vi.mock("@/modules/customers/service.js", () => svc);
+const history = vi.hoisted(() => ({ listCustomerAppointments: vi.fn() }));
+vi.mock("@/modules/customers/appointments.js", () => history);
 
 import {
   CUSTOMERS_MINIMUM,
   CUSTOMERS_MODULE,
   type CustomersCaller,
 } from "@/modules/customers/policy.js";
-import type { CustomerRow, CustomerSummaryRow } from "@/modules/customers/repository.js";
+import type { CustomerRow, CustomerSummaryRow, FactRow } from "@/modules/customers/repository.js";
 import {
+  CUSTOMER_LOGIN_READS,
   CUSTOMER_ROUTES,
   type CustomerRoute,
   type CustomerRouteContext,
 } from "@/modules/customers/route-table.js";
 import {
+  CUSTOMERS_LOGIN_PREFIX,
   CUSTOMERS_ORGANIZATION_PREFIX,
   customersRoutes,
   organizationCustomersCaller,
@@ -62,8 +68,12 @@ import {
   customerSearchSchema,
   CUSTOMERS_PER_PAGE,
   CUSTOMERS_PER_PAGE_MAX,
+  toCustomerAppointmentPage,
   toCustomerCard,
+  toCustomerExport,
+  toCustomerFactList,
   toCustomerPage,
+  toCustomerProfile,
 } from "@/modules/customers/schemas.js";
 import { AppError } from "@/shared/errors.js";
 
@@ -89,6 +99,7 @@ function row(over: Partial<CustomerRow> = {}): CustomerRow {
     full_name: NAME,
     preferred_name: null,
     primary_phone: PHONE,
+    channel_phone: null,
     primary_email: EMAIL,
     notes_internal: NOTES,
     ai_opt_out: false,
@@ -102,7 +113,7 @@ const LINE: CustomerSummaryRow = { id: CUSTOMER, full_name: NAME, phone_tail: "7
 
 const label = (r: CustomerRoute) => `${r.method} ${r.path}`;
 const route = (name: string) => {
-  const found = CUSTOMER_ROUTES.find((r) => label(r) === name);
+  const found = [...CUSTOMER_ROUTES, ...CUSTOMER_LOGIN_READS].find((r) => label(r) === name);
   if (!found) throw new Error(`no route ${name}`);
   return found;
 };
@@ -117,18 +128,28 @@ const ctx = (over: Partial<CustomerRouteContext> = {}): CustomerRouteContext => 
 
 beforeEach(() => {
   for (const fn of Object.values(svc)) fn.mockReset();
+  history.listCustomerAppointments.mockReset();
 });
 
 describe("the table", () => {
-  it("has the five routes, each once, with the minimum the rules give", () => {
+  it("has the six routes, each once, with the minimum the rules give", () => {
     expect(CUSTOMER_ROUTES.map((r) => [r.method, r.path, r.minimum, r.write])).toEqual([
       ["GET", "", "operator", false],
       ["POST", "/search", "operator", false],
       ["POST", "", "operator", true],
       ["GET", "/:id", "operator", false],
       ["PATCH", "/:id", "operator", true],
+      ["GET", "/:id/appointments", "operator", false],
     ]);
-    expect(new Set(CUSTOMER_ROUTES.map(label)).size).toBe(5);
+    expect(new Set(CUSTOMER_ROUTES.map(label)).size).toBe(6);
+    expect(CUSTOMER_LOGIN_READS.map((r) => [r.method, r.path, r.minimum, r.write])).toEqual([
+      ["GET", "/:id/profile", "operator", false],
+      ["GET", "/:id/facts", "operator", false],
+      ["GET", "/:id/export", "admin", false],
+    ]);
+    expect(Object.isFrozen(CUSTOMER_LOGIN_READS)).toBe(true);
+    expect(CUSTOMERS_MINIMUM.export).toBe("admin");
+    expect(route("GET /:id/appointments").minimum).toBe(CUSTOMERS_MINIMUM.appointments);
     expect(Object.isFrozen(CUSTOMER_ROUTES)).toBe(true);
     expect(CUSTOMERS_MODULE).toBe("customers");
     expect(route("GET ").minimum).toBe(CUSTOMERS_MINIMUM.read);
@@ -155,23 +176,40 @@ describe("the mount", () => {
 
   async function mount() {
     const actorGuard = () => undefined;
+    const loginGuard = () => undefined;
+    const olderGuard = () => undefined;
     const scopeGuard = () => undefined;
     const idempotencyGuard = () => undefined;
     const mounted: Mounted[] = [];
-    const older: Array<{ method: string; url: string }> = [];
+    const older: Array<{ url: string; preHandler: unknown[] }> = [];
     const app = {
-      requireOrganizationActor: vi.fn(() => actorGuard),
+      requireOrganizationActor: vi.fn((requirement?: { loginOnly?: boolean }) =>
+        requirement?.loginOnly === true ? loginGuard : actorGuard,
+      ),
       requireOrganizationScope: vi.fn(() => scopeGuard),
       requireIdempotency: vi.fn(() => idempotencyGuard),
-      requireClerkAuth: vi.fn(() => () => undefined),
+      requireClerkAuth: vi.fn(() => olderGuard),
       // The role guard of a route, standing for what it was asked.
       requireOrganizationRole: vi.fn((requirement: unknown) => ({ role: requirement })),
       route: vi.fn((definition: Mounted) => void mounted.push(definition)),
-      get: vi.fn((url: string) => void older.push({ method: "GET", url })),
-      post: vi.fn((url: string) => void older.push({ method: "POST", url })),
+      post: vi.fn(
+        (url: string, { preHandler }: { preHandler: unknown[] }) =>
+          void older.push({ url, preHandler }),
+      ),
     };
     await customersRoutes(app as unknown as FastifyInstance, {});
-    return { app, mounted, older, actorGuard, scopeGuard, idempotencyGuard };
+    return {
+      app,
+      // The routes of the table, then the older reads.
+      mounted: mounted.slice(0, CUSTOMER_ROUTES.length),
+      reads: mounted.slice(CUSTOMER_ROUTES.length),
+      older,
+      actorGuard,
+      loginGuard,
+      olderGuard,
+      scopeGuard,
+      idempotencyGuard,
+    };
   }
 
   it("puts every route behind the actor, the scope and the role guard, in that order", async () => {
@@ -200,8 +238,9 @@ describe("the mount", () => {
   });
 
   it("logs no route of the table with its query string", async () => {
-    const { mounted } = await mount();
-    for (const m of mounted) expect(m.logSerializers?.req, m.url).toBe(requestWithoutQuery);
+    const { mounted, reads } = await mount();
+    for (const m of [...mounted, ...reads])
+      expect(m.logSerializers?.req, m.url).toBe(requestWithoutQuery);
     const logged = requestWithoutQuery({
       method: "GET",
       url: `/api/v1/organizations/${ORG}/customers?q=Zircon&page=2&phone=34567890`,
@@ -217,13 +256,25 @@ describe("the mount", () => {
     expect(JSON.stringify(logged)).not.toMatch(/Zircon|3456/);
   });
 
-  it("still mounts the four older routes without an organization in the path", async () => {
-    const { older } = await mount();
+  it("puts the three older reads behind a login, the scope and the role with the module", async () => {
+    const { reads, loginGuard, scopeGuard } = await mount();
+    expect(CUSTOMERS_LOGIN_PREFIX).toBe("/api/v1/customers");
+    const guarded = (path: string, minimum: string) => ({
+      route: `GET /api/v1/customers/:id/${path}`,
+      preHandler: [loginGuard, scopeGuard, { role: { minimum, module: "customers" } }],
+    });
+    expect(reads.map((m) => ({ route: `${m.method} ${m.url}`, preHandler: m.preHandler }))).toEqual(
+      [guarded("profile", "operator"), guarded("facts", "operator"), guarded("export", "admin")],
+    );
+  });
+
+  it("leaves the older write of a fact as it was: a login, the scope and the idempotency", async () => {
+    const { older, olderGuard, scopeGuard, idempotencyGuard } = await mount();
     expect(older).toEqual([
-      { method: "GET", url: "/api/v1/customers/:id/profile" },
-      { method: "GET", url: "/api/v1/customers/:id/facts" },
-      { method: "POST", url: "/api/v1/customers/:id/facts" },
-      { method: "GET", url: "/api/v1/customers/:id/export" },
+      {
+        url: "/api/v1/customers/:id/facts",
+        preHandler: [olderGuard, scopeGuard, idempotencyGuard],
+      },
     ]);
   });
 
@@ -407,8 +458,103 @@ describe("what each route does", () => {
     });
   });
 
+  it("GET the appointments answers a page of ten unless said, brought into range", async () => {
+    const line = {
+      id: ORG,
+      date: "2027-01-05",
+      start_time: "09:00",
+      service_name: "Test Service",
+      professional_name: "Test Professional",
+      status: "cancelled",
+    };
+    // Whatever a row holds, a line never carries more.
+    const wide = {
+      ...line,
+      customer_name: NAME,
+      customer_phone: PHONE,
+      cancellation_reason: NOTES,
+    };
+    history.listCustomerAppointments.mockResolvedValue({ rows: [wide], total: 11 });
+    const params = { id: CUSTOMER };
+    const res = await route("GET /:id/appointments").handle(ctx({ params }));
+    expect(history.listCustomerAppointments).toHaveBeenLastCalledWith(ORG, CUSTOMER, 1, 10, CALLER);
+    expect(res).toEqual({
+      status: 200,
+      body: {
+        data: [line],
+        pagination: { page: 1, per_page: 10, total: 11, total_pages: 2 },
+      },
+    });
+    for (const [query, page, perPage] of [
+      [{ page: "2", per_page: "5" }, 2, 5],
+      [{ page: "0", per_page: "101" }, 1, 100],
+      [{ page: "abc", per_page: "abc" }, 1, 10],
+    ] as const) {
+      await route("GET /:id/appointments").handle(ctx({ params, query }));
+      expect(history.listCustomerAppointments).toHaveBeenLastCalledWith(
+        ORG,
+        CUSTOMER,
+        page,
+        perPage,
+        CALLER,
+      );
+    }
+  });
+
+  it("the older reads answer the card and the facts, field by field", async () => {
+    const fact: FactRow = {
+      id: ORG,
+      organization_id: ORG,
+      customer_id: CUSTOMER,
+      fact_key: "synthetic_key",
+      fact_value: "synthetic value",
+      category: null,
+      confidence: "0.900",
+      source_type: "manual",
+      is_private: true,
+    };
+    const wideFact = { ...fact, source_execution_id: ORG } as FactRow;
+    const wideRow = { ...row(), risk_flags_json: { flag: true } } as CustomerRow;
+    const params = { id: CUSTOMER };
+    svc.profile.mockResolvedValue({ customer: wideRow, facts: [wideFact] });
+    svc.facts.mockResolvedValue([wideFact]);
+    const exported = {
+      schema_version: "1.0.0-poc",
+      generated_at: "2027-01-05T12:00:00.000Z",
+      organization_id: ORG,
+      customer: wideRow,
+      facts: [wideFact],
+      messages: [],
+      audit_events: [],
+    };
+    svc.exportData.mockResolvedValue(exported);
+
+    expect(await route("GET /:id/profile").handle(ctx({ params }))).toEqual({
+      status: 200,
+      body: { customer: row(), facts: [fact] },
+    });
+    expect(await route("GET /:id/facts").handle(ctx({ params }))).toEqual({
+      status: 200,
+      body: { items: [fact] },
+    });
+    expect(await route("GET /:id/export").handle(ctx({ params }))).toEqual({
+      status: 200,
+      body: { ...exported, customer: row(), facts: [fact] },
+    });
+    for (const read of [svc.profile, svc.facts, svc.exportData]) {
+      expect(read).toHaveBeenCalledWith(ORG, CUSTOMER, CALLER);
+    }
+  });
+
   it("refuses a path id that is no UUID before the service runs", async () => {
-    for (const name of ["GET /:id", "PATCH /:id"]) {
+    for (const name of [
+      "GET /:id",
+      "PATCH /:id",
+      "GET /:id/appointments",
+      "GET /:id/profile",
+      "GET /:id/facts",
+      "GET /:id/export",
+    ]) {
       await expect(
         route(name).handle(
           ctx({ params: { id: "not-a-uuid" }, body: { base_revision: 1, full_name: NAME } }),
@@ -417,6 +563,7 @@ describe("what each route does", () => {
       ).rejects.toBeInstanceOf(ZodError);
     }
     for (const fn of Object.values(svc)) expect(fn).not.toHaveBeenCalled();
+    expect(history.listCustomerAppointments).not.toHaveBeenCalled();
   });
 
   it("refuses a body out of its format before the service runs", async () => {
@@ -483,6 +630,7 @@ describe("the body of a new customer", () => {
       { full_name: NAME, notes_internal: null },
       { full_name: NAME, preferred_name: "p".repeat(121) },
       { full_name: NAME, ai_opt_out: true },
+      { full_name: NAME, channel_phone: PHONE },
       { full_name: NAME, status: "blocked" },
       { full_name: NAME, revision: 9 },
       { full_name: NAME, organization_id: ORG },
@@ -578,6 +726,8 @@ describe("the body of a change", () => {
       { preferred_name: "p".repeat(121) },
       { ai_opt_out: "true" },
       { ai_opt_out: null },
+      { channel_phone: PHONE },
+      { channel_phone: null },
       { status: "blocked" },
       { revision: 9 },
       { organization_id: ORG },
@@ -767,12 +917,13 @@ describe("the answers", () => {
   });
 
   it("the card: the contact, the notes and the revision", () => {
-    expect(toCustomerCard(row())).toEqual({
+    expect(toCustomerCard(row({ channel_phone: "+00987" }))).toEqual({
       id: CUSTOMER,
       organization_id: ORG,
       full_name: NAME,
       preferred_name: null,
       primary_phone: PHONE,
+      channel_phone: "+00987",
       primary_email: EMAIL,
       notes_internal: NOTES,
       ai_opt_out: false,
@@ -792,6 +943,7 @@ describe("the answers", () => {
     expect(Object.keys(toCustomerCard(wide)).sort()).toEqual(
       [
         "ai_opt_out",
+        "channel_phone",
         "full_name",
         "id",
         "notes_internal",
@@ -803,6 +955,44 @@ describe("the answers", () => {
         "status",
       ].sort(),
     );
+  });
+
+  it("an appointment, a fact or an export out of its format is a server fault that says nothing of it", () => {
+    const appointment = {
+      id: ORG,
+      date: "2027-01-05",
+      start_time: "09:00",
+      service_name: "Test Service Quartz",
+      professional_name: "Test Professional",
+      status: "scheduled",
+    };
+    const faults = [
+      () => toCustomerAppointmentPage([{ ...appointment, date: "05/01/2027" }], 1, 10, 1),
+      () => toCustomerAppointmentPage([{ ...appointment, start_time: "24:00" }], 1, 10, 1),
+      () => toCustomerAppointmentPage([{ ...appointment, status: "Quartz" }], 1, 10, 1),
+      () => toCustomerFactList([{ source_type: "Quartz" } as FactRow]),
+      () => toCustomerProfile(row({ status: "Quartz" }), []),
+      () =>
+        toCustomerExport({
+          schema_version: "1.0.0-poc",
+          generated_at: "2027-01-05T12:00:00.000Z",
+          organization_id: ORG,
+          customer: row(),
+          facts: [],
+          messages: ["Quartz"] as never[],
+          audit_events: [],
+        }),
+    ];
+    for (const fault of faults) {
+      let thrown: unknown;
+      try {
+        fault();
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown).toMatchObject({ code: "INTERNAL" });
+      expect((thrown as Error).message).not.toMatch(/Quartz|Zircon/);
+    }
   });
 
   it("a stored status the contract does not know is a server fault", () => {

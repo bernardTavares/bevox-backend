@@ -5678,9 +5678,10 @@ export interface paths {
          * @description The same page as the list, of the customers that match `q`. It is a POST so that what the
          *     person typed travels in the body: a name or a phone never goes in an address. `q` (2 to 80
          *     characters, trimmed) matches a customer whose name contains it, ignoring case (accents
-         *     count), or, when it has three digits or more, whose phone's digits contain its digits. A
-         *     customer of another organization is never found. It is a read: it writes nothing, takes no
-         *     `Idempotency-Key`, and its term is written to no log line, audit event or error.
+         *     count), or, when it has three digits or more, whose phone's digits contain its digits: the
+         *     phone of the card or the one of its channel. A customer of another organization is never
+         *     found. It is a read: it writes nothing, takes no `Idempotency-Key`, and its term is written
+         *     to no log line, audit event or error.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, each only with the `customers` module in its
          *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
@@ -5769,9 +5770,9 @@ export interface paths {
         };
         /**
          * Read a customer's card
-         * @description A customer's card: the name, the whole phone, the e-mail and the team's notes, with
-         *     `revision`. A customer of another organization, a deleted one and one that does not exist
-         *     answer the same 404. Writes nothing.
+         * @description A customer's card: the name, the whole phone, the phone of its channel (`channel_phone`),
+         *     the e-mail and the team's notes, with `revision`. A customer of another organization, a
+         *     deleted one and one that does not exist answer the same 404. Writes nothing.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, each only with the `customers` module in its
          *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
@@ -5960,8 +5961,9 @@ export interface paths {
          * List a customer's appointments (paginated)
          * @description A page of the appointments of the customer's card, the newest first (by start), 10 a page
          *     unless `per_page` says otherwise, the cancelled ones included. Each with its date and start
-         *     time in the business's time zone, the names of the service and of the professional, and its
-         *     status. Writes nothing.
+         *     time in the business's time zone (the one of the professionals' hours), the names of the
+         *     service and of the professional, and its status. A customer of another organization, a
+         *     deleted one and one that does not exist answer the same 404. Writes nothing.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `operator` or above, each only with the `customers` module in its
          *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
@@ -24586,8 +24588,9 @@ export interface components {
             id: string;
             full_name: string;
             /**
-             * @description The last four digits of the customer's phone; null when it has
-             *     no phone, or one with fewer than four digits.
+             * @description The last four digits of the card's phone (`primary_phone`) or,
+             *     when the card has none, of its channel's (`channel_phone`); null
+             *     when it has neither, or one with fewer than four digits.
              */
             phone_tail: string | null;
         };
@@ -24605,9 +24608,9 @@ export interface components {
          * @description A search of the organization's customers. `q` is what the person
          *     typed, trimmed: it matches a customer whose name contains it,
          *     ignoring case (accents count), or, when it has three digits or more,
-         *     whose phone's digits contain its digits. It travels in the body so
-         *     that it is in no address, and it is written to no log line, audit
-         *     event or error.
+         *     whose phone's digits contain its digits, the card's phone or its
+         *     channel's. It travels in the body so that it is in no address, and it
+         *     is written to no log line, audit event or error.
          * @example {
          *       "q": "marina"
          *     }
@@ -24622,13 +24625,15 @@ export interface components {
         /**
          * @description A customer's card: the contact and the team's notes, which no list
          *     carries. `revision` goes up by one on every change; a change sends
-         *     it back as `base_revision`.
+         *     it back as `base_revision`. `channel_phone` is read only: no request
+         *     takes it, and it does not move `revision`.
          * @example {
          *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e03",
          *       "organization_id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e00",
          *       "full_name": "Marina Duarte",
          *       "preferred_name": null,
          *       "primary_phone": "+5511900000042",
+         *       "channel_phone": null,
          *       "primary_email": "marina.duarte@example.com",
          *       "notes_internal": null,
          *       "ai_opt_out": false,
@@ -24643,7 +24648,14 @@ export interface components {
             organization_id: string;
             full_name: string;
             preferred_name: string | null;
+            /** @description The phone the team keeps on the card. */
             primary_phone: string | null;
+            /**
+             * @description The phone of the channel the customer writes from (WhatsApp), as
+             *     it arrived: of the primary channel that has one, then of the
+             *     oldest. Null when no channel of the customer has a phone.
+             */
+            channel_phone: string | null;
             primary_email: string | null;
             /** @description The team's notes about the customer. */
             notes_internal: string | null;
