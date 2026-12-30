@@ -13,12 +13,16 @@
  *  - the answers: built field by field, so a professional's e-mail and phone
  *    never leave, whatever the service hands over; times as `HH:MM`; the
  *    seven days of a list's line;
+ *  - the mount: every route gets the guards in their order (the actor of
+ *    every kind, the scope, the role with the module `professionals`), and
+ *    every write the idempotency guard after them;
  *  - the caller of each kind of actor: a partner key reaches every minimum,
  *    a partner's person and a login are judged by the role the guard set.
  *
  * The service is replaced here; the real one runs in
  * professionals-service.test.ts and in the integration tests.
  */
+import type { FastifyInstance } from "fastify";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ZodError } from "zod";
 
@@ -45,6 +49,7 @@ import {
 import {
   organizationProfessionalsCaller,
   PROFESSIONALS_ORGANIZATION_PREFIX,
+  professionalsRoutes,
 } from "@/modules/professionals/routes.js";
 import {
   type ProfessionalCardView,
@@ -188,6 +193,46 @@ describe("the table", () => {
       "/api/v1/organizations/:organization_id/professionals",
     );
     expect(PROFESSIONALS_MODULE).toBe("professionals");
+  });
+});
+
+describe("the mount", () => {
+  it("gives every route the guards in their order, with the module, and the writes the idempotency guard", async () => {
+    const registered: Array<{ method: string; url: string; preHandler: unknown[] }> = [];
+    const actorGuard = vi.fn(() => "actor");
+    const scopeGuard = vi.fn(() => "scope");
+    const idempotencyGuard = vi.fn(() => "idempotency");
+    const app = {
+      requireOrganizationActor: actorGuard,
+      requireOrganizationScope: scopeGuard,
+      requireIdempotency: idempotencyGuard,
+      // The guard a route gets says what it was asked.
+      requireOrganizationRole: (requirement: unknown) => ({ role: requirement }),
+      route: (options: { method: string; url: string; preHandler: unknown[] }) => {
+        registered.push(options);
+      },
+    };
+    await professionalsRoutes(app as unknown as FastifyInstance, {});
+
+    expect(registered.map((r) => [r.method, r.url, r.preHandler])).toEqual(
+      PROFESSIONALS_ROUTES.map((r) => [
+        r.method,
+        `/api/v1/organizations/:organization_id/professionals${r.path}`,
+        [
+          "actor",
+          "scope",
+          { role: { minimum: r.minimum, module: "professionals" } },
+          ...(r.write ? ["idempotency"] : []),
+        ],
+      ]),
+    );
+    // Every kind of actor: the guard is not narrowed to a login.
+    expect(actorGuard).toHaveBeenCalledWith();
+    // No route is mounted without the role guard, and none skips the module.
+    for (const r of registered) {
+      expect(r.preHandler.slice(0, 2), r.url).toEqual(["actor", "scope"]);
+      expect(r.preHandler[2], r.url).toMatchObject({ role: { module: PROFESSIONALS_MODULE } });
+    }
   });
 });
 
