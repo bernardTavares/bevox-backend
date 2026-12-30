@@ -5,7 +5,12 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { hasUnconfirmed, inDoubtForMs, secondsOf } from "@/modules/conversations/send-tries.js";
+import {
+  hasUnconfirmed,
+  inDoubtForMs,
+  secondsOf,
+  unconfirmedMessages,
+} from "@/modules/conversations/send-tries.js";
 import type { SendTry, TryEnd } from "@/modules/conversations/writes.repository.js";
 
 const TIMEOUT = 12_000;
@@ -70,5 +75,17 @@ describe("whether nobody knows the end of a message", () => {
     expect(hasUnconfirmed([tryOf(sent), tryOf(failed("UNKNOWN"))])).toBe(false);
     expect(hasUnconfirmed([tryOf(failed("META_REJECTED")), tryOf(failed("UNKNOWN"))])).toBe(true);
     expect(hasUnconfirmed([tryOf(sent, { clientMessageId: "name-2" }), tryOf(null)])).toBe(true);
+  });
+
+  it("names each such message once, and no other", () => {
+    expect(
+      unconfirmedMessages([
+        tryOf(null),
+        tryOf(failed("UNKNOWN")),
+        tryOf(sent, { clientMessageId: "name-2" }),
+        tryOf(failed("INTERNAL"), { clientMessageId: "name-2" }),
+        tryOf(failed("INTERNAL"), { clientMessageId: "name-3" }),
+      ]),
+    ).toEqual(["name-1", "name-3"]);
   });
 });

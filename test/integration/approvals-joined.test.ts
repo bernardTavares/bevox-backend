@@ -490,7 +490,16 @@ interface Detail {
   decided_time: string | null;
   decided_by_me: boolean;
   actions: Array<Record<string, unknown>>;
-  conversation: { owner: string; messages: Array<{ id: string; from: string; text: string }> };
+  conversation: {
+    owner: string;
+    messages: Array<{
+      id: string;
+      from: string;
+      text: string;
+      person_name: string | null;
+      by_me: boolean;
+    }>;
+  };
   can: Record<"approve" | "edit" | "run_actions" | "reject" | "take", Permission>;
   timezone: string;
 }
@@ -580,9 +589,14 @@ interface Person {
   caller: Caller;
 }
 
-async function seedPerson(w: World, role = "operator"): Promise<Person> {
+async function seedPerson(w: World, role = "operator", name?: string): Promise<Person> {
   const login = `login_${newId()}`;
-  const member = await seedMember(pool, { organizationId: w.orgId, role, clerkUserId: login });
+  const member = await seedMember(pool, {
+    organizationId: w.orgId,
+    role,
+    clerkUserId: login,
+    ...(name === undefined ? {} : { name }),
+  });
   return { membershipId: member.membershipId, login, role, caller: asLogin(w.orgId, login) };
 }
 
@@ -1043,6 +1057,89 @@ describe("one answer, from the queue to the customer", () => {
     expect(edited).toHaveLength(1);
     expect(edited[0]!.after_json).toMatchObject({ edited: true, outcome: "sent" });
     expect(JSON.stringify(await auditOf(w.orgId))).not.toContain("Ametista");
+  });
+
+  it("edited, the message is its writer's in both areas and to the AI; approved as it was, the AI's", async () => {
+    const w = await newWorld();
+    const helena = await seedPerson(w, "operator", "Helena Synthetic Prado");
+    const rui = await seedPerson(w, "operator", "Rui Synthetic Lemos");
+    const one = await seedCase({ world: w });
+    const partner = await partnerOwning(w.orgId);
+    const theirs = await personOf(partner, w.orgId, "operator", ["approvals", "conversations"]);
+
+    /** The last message of the conversation, as each area shows it to a reader. */
+    const shownTo = async (id: string, conversationId: string, caller: Caller) => {
+      const beside = (await detailOf(w.orgId, id, caller)).conversation.messages.at(-1)!;
+      const res = await ask(
+        "GET",
+        `/api/v1/organizations/${w.orgId}/conversations/${conversationId}`,
+        caller,
+      );
+      expect(res.status, res.text).toBe(200);
+      expect((res.body["messages"] as unknown[]).at(-1)).toEqual(beside);
+      return [beside.from, beside.person_name, beside.by_me, beside.text];
+    };
+    const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");
+    const toTheAi = async (talk: Talk) =>
+      (await buildDispatchMessages(talk.conversationKey, talk.conversationId))
+        .slice(-2)
+        .map((m) => [m.role, m.content]);
+
+    const edited = await decide(w.orgId, one.id, "edit", helena.caller, {
+      last_seen_message_id: one.seen,
+      text: EDITED,
+    });
+    expect(edited.status, edited.text).toBe(200);
+    const conversation = one.talk.conversationId;
+    expect(await shownTo(one.id, conversation, helena.caller)).toEqual([
+      "person",
+      "Helena",
+      true,
+      EDITED,
+    ]);
+    expect(await shownTo(one.id, conversation, rui.caller)).toEqual([
+      "person",
+      "Helena",
+      false,
+      EDITED,
+    ]);
+    expect(await toTheAi(one.talk)).toEqual([
+      [
+        "system",
+        "The next message was written by a person of the human team, not by the AI assistant.",
+      ],
+      ["assistant", EDITED],
+    ]);
+
+    const two = await seedCase({ world: w });
+    const approved = await decide(w.orgId, two.id, "approve", helena.caller, {
+      last_seen_message_id: two.seen,
+    });
+    expect(approved.status, approved.text).toBe(200);
+    expect(await shownTo(two.id, two.talk.conversationId, helena.caller)).toEqual([
+      "ai",
+      null,
+      false,
+      AI_TEXT,
+    ]);
+    expect(await toTheAi(two.talk)).toEqual([
+      ["user", CUSTOMER_SAID],
+      ["assistant", AI_TEXT],
+    ]);
+
+    // A partner's person is a member like any other.
+    const three = await seedCase({ world: w });
+    const byTheirs = await decide(w.orgId, three.id, "edit", theirs.caller, {
+      last_seen_message_id: three.seen,
+      text: EDITED,
+    });
+    expect(byTheirs.status, byTheirs.text).toBe(200);
+    expect(await shownTo(three.id, three.talk.conversationId, theirs.caller)).toEqual([
+      "person",
+      "Test",
+      true,
+      EDITED,
+    ]);
   });
 
   it("rejected: nothing reaches the customer, and the detail goes to the record only", async () => {
@@ -1653,6 +1750,7 @@ describe("a gateway that does not behave", () => {
     expect(later.can.approve).toEqual({ allowed: true, because: null });
     const sent = await decide(w.orgId, id, "approve", reception.caller, {
       last_seen_message_id: seen,
+      send_unconfirmed_seen: true,
     });
     expect(sent.status, sent.text).toBe(200);
     expect(gateway.calls.map((call) => call.key)).toEqual([`delivery:${id}`, `delivery:${id}`]);
@@ -1693,6 +1791,7 @@ describe("a gateway that does not behave", () => {
     await ageTheTries(id);
     const again = await decide(w.orgId, id, "approve", reception.caller, {
       last_seen_message_id: seen,
+      send_unconfirmed_seen: true,
     });
     expect(again.status, again.text).toBe(200);
     expect(again.body).toMatchObject({ state: "sent" });
@@ -1717,10 +1816,98 @@ describe("a gateway that does not behave", () => {
     await ageTheTries(id);
     const again = await decide(w.orgId, id, "approve", reception.caller, {
       last_seen_message_id: seen,
+      send_unconfirmed_seen: true,
     });
     expect(again.status, again.text).toBe(200);
     expect(receivedAt(WROTE_FROM)).toEqual([AI_TEXT]);
     expect(await auditOf(w.orgId, "execution.approved")).toHaveLength(1);
+  });
+
+  it("a second sending by who was not told is refused before anything is done, and goes once told", async () => {
+    const w = await newWorld();
+    const { id, seen, talk } = await seedCase({
+      world: w,
+      proposals: [createFor(w, day(3), "10:00")],
+    });
+    const helena = await seedPerson(w);
+    const rui = await seedPerson(w);
+    // Rui opens the answer before Helena sends it: his window knows of no doubt.
+    expect((await detailOf(w.orgId, id, rui.caller)).send_unconfirmed).toBe(false);
+    script(refuses("META_UNAVAILABLE", 503));
+    const first = await decide(w.orgId, id, "edit", helena.caller, {
+      last_seen_message_id: seen,
+      text: EDITED,
+      actions: "skip",
+    });
+    expect(first.status, first.text).toBe(502);
+    expect(gateway.calls).toHaveLength(1);
+
+    const before = JSON.stringify([await answerRow(id), await auditOf(w.orgId)]);
+    for (const [what, body] of [
+      ["approve", {}],
+      ["edit", { text: EDITED }],
+      ["edit", { text: EDITED, actions: "skip" }],
+      ["approve", { send_unconfirmed_seen: false }],
+    ] as const) {
+      const blind = await decide(w.orgId, id, what, rui.caller, {
+        last_seen_message_id: seen,
+        ...body,
+      });
+      expect(blind.status, blind.text).toBe(409);
+      expect(refusalOf(blind)).toEqual({
+        code: "APPROVAL_SEND_UNCONFIRMED",
+        details: { approval_id: id },
+      });
+    }
+    // Nothing was booked, sent, tried or written.
+    expect(gateway.calls).toHaveLength(1);
+    expect(await appointmentsOf(w.orgId)).toEqual([]);
+    expect(JSON.stringify([await answerRow(id), await auditOf(w.orgId)])).toBe(before);
+
+    // Reading it again tells him, and then he may.
+    expect((await detailOf(w.orgId, id, rui.caller)).send_unconfirmed).toBe(true);
+    const told = await decide(w.orgId, id, "edit", rui.caller, {
+      last_seen_message_id: seen,
+      text: EDITED,
+      actions: "skip",
+      send_unconfirmed_seen: true,
+    });
+    expect(told.status, told.text).toBe(200);
+    expect(told.body).toMatchObject({ state: "sent", send_unconfirmed: false });
+    expect(await ownerOf(talk)).toBe("ai");
+  });
+
+  it("refused by the channel after a try nobody can tell: over, and still nobody says that nothing arrived", async () => {
+    const { w, id, seen, talk } = await seedCase();
+    const reception = await seedPerson(w, "operator");
+    // The channel took it, and the gateway could not tell.
+    script(refuses("META_UNAVAILABLE", 503));
+    await decide(w.orgId, id, "approve", reception.caller, { last_seen_message_id: seen });
+    // The queue marks it, for who has not opened it.
+    const queued = (await readQueue(w.orgId, reception.caller)).body["data"];
+    expect(queued).toMatchObject([{ id, send_unconfirmed: true }]);
+
+    script(refuses());
+    const res = await decide(w.orgId, id, "approve", reception.caller, {
+      last_seen_message_id: seen,
+      send_unconfirmed_seen: true,
+    });
+    expect(res.status, res.text).toBe(200);
+    expect(res.body).toMatchObject({ state: "not_delivered", send_unconfirmed: true });
+    expect(await detailOf(w.orgId, id, reception.caller)).toMatchObject({
+      state: "not_delivered",
+      send_unconfirmed: true,
+    });
+    // The team has the conversation because nobody knows, which is what the list says.
+    expect(await ownerOf(talk)).toBe("queue");
+    const waiting = await ask(
+      "GET",
+      `/api/v1/organizations/${w.orgId}/conversations/waiting`,
+      reception.caller,
+    );
+    expect(waiting.body["data"]).toMatchObject([
+      { id: talk.conversationId, why: "send_unconfirmed" },
+    ]);
   });
 
   it("answers 422, the key was used with another text: it was delivered before, and is recorded as sent", async () => {
@@ -1737,6 +1924,7 @@ describe("a gateway that does not behave", () => {
     const res = await decide(w.orgId, id, "edit", second.caller, {
       last_seen_message_id: seen,
       text: EDITED,
+      send_unconfirmed_seen: true,
     });
     expect(res.status, res.text).toBe(409);
     expect(refusalOf(res)).toEqual({
@@ -1770,8 +1958,11 @@ describe("a gateway that does not behave", () => {
       waiting: 0,
       conversations_waiting_person: 1,
     });
+    // One try, refused: the customer has nothing, and that is known.
+    expect(res.body).toMatchObject({ send_unconfirmed: false });
     expect(await detailOf(w.orgId, id, reception.caller)).toMatchObject({
       state: "not_delivered",
+      send_unconfirmed: false,
       decided_by_me: true,
     });
     // Over: another press sends nothing.
@@ -1799,6 +1990,7 @@ describe("a gateway that does not behave", () => {
 
     const again = await decide(w.orgId, id, "approve", reception.caller, {
       last_seen_message_id: seen,
+      send_unconfirmed_seen: true,
     });
     expect(again.status, again.text).toBe(200);
     expect(receivedAt(WROTE_FROM)).toEqual([AI_TEXT]);
@@ -2347,6 +2539,10 @@ describe("a screen is never offered what the server then refuses for a reason it
             ...(what === "reject" ? { reason_code: "other" } : { actions: runs ? "run" : "skip" }),
             ...(decision === "take" ? { then: "take" } : {}),
             ...(what === "edit" ? { text: EDITED } : {}),
+            // A screen that read the doubt tells the person, and says so.
+            ...(what !== "reject" && read.body["send_unconfirmed"] === true
+              ? { send_unconfirmed_seen: true }
+              : {}),
           };
           const pressed = await decide(w.orgId, id, what, person.caller, body);
           tally.decisions++;

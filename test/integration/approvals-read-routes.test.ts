@@ -161,6 +161,7 @@ interface Line {
   reply_until_day: string | null;
   reply_until_time: string | null;
   customer_wrote_after: boolean;
+  send_unconfirmed: boolean;
 }
 interface Page {
   data: Line[];
@@ -173,6 +174,7 @@ interface Counts {
   waiting: number;
   oldest_waiting_since: string | null;
   conversations_waiting_person: number;
+  conversations_needs_reply: number;
   now: string;
   today: string;
   timezone: string;
@@ -225,6 +227,7 @@ const LINE_KEYS = [
   "reply_until",
   "reply_until_day",
   "reply_until_time",
+  "send_unconfirmed",
   "waiting_since",
 ];
 const DETAIL_KEYS = [
@@ -238,7 +241,6 @@ const DETAIL_KEYS = [
   "decided_day",
   "decided_time",
   "now",
-  "send_unconfirmed",
   "state",
   "text",
   "timezone",
@@ -1203,6 +1205,63 @@ describe("the queue", () => {
     expect(page.data.map((line) => line.kind)).toEqual(kinds.map(([kind]) => kind));
   });
 
+  it("marks the answer whose sending nobody confirmed, by what its last try left", async () => {
+    const org = await seedOrganization();
+    const elsewhere = await seedOrganization();
+    const me = await seedLogin(org, "operator");
+    /** A try at sending it, as a decision records it; with what was noted of its end, if anything was. */
+    const tried = async (id: string, msAgo: number, note?: Record<string, unknown>, by = org) => {
+      const attempt = newId();
+      await pool.query(
+        `INSERT INTO audit_events
+           (id, organization_id, entity_type, entity_id, action, actor_type, actor_id, after_json,
+            created_at)
+         VALUES ($1,$2,'execution',$3,'execution.send_attempted','user',$4,'{}'::jsonb,$5)`,
+        [attempt, by, id, me, ago(msAgo)],
+      );
+      if (note) {
+        await pool.query(
+          `UPDATE executions
+              SET result_payload = result_payload || jsonb_build_object('sending', $2::jsonb)
+            WHERE id = $1`,
+          [id, JSON.stringify({ attempt_id: attempt, in_doubt: false, ...note })],
+        );
+      }
+    };
+    const answer = async () => (await seedWaiting(org)).id;
+    const expected = new Map<string, boolean>();
+
+    expected.set(await answer(), false); // never tried
+    const notSent = await answer();
+    await tried(notSent, 5 * MINUTE, { unconfirmed: false });
+    expected.set(notSent, false);
+    const unknown = await answer();
+    await tried(unknown, 5 * MINUTE, { unconfirmed: true });
+    expected.set(unknown, true);
+    const died = await answer();
+    await tried(died, 5 * MINUTE);
+    expected.set(died, true);
+    // Its last try has no note: the one of the try before says nothing of it.
+    const diedLater = await answer();
+    await tried(diedLater, 9 * MINUTE, { unconfirmed: false });
+    await tried(diedLater, 5 * MINUTE);
+    expected.set(diedLater, true);
+    // What another organization's trail holds under the same id says nothing here.
+    const foreign = await answer();
+    await tried(foreign, 5 * MINUTE, undefined, elsewhere);
+    expected.set(foreign, false);
+
+    const res = await get(queueUrl(org), asRole(org, "operator"));
+    const page = bodyOf<Page>(res);
+    expect(page.data).toHaveLength(expected.size);
+    for (const line of page.data) {
+      expect(line.send_unconfirmed, line.id).toBe(expected.get(line.id));
+      // The answer itself says the same.
+      expect((await detailOf(org, line.id)).send_unconfirmed, line.id).toBe(line.send_unconfirmed);
+    }
+    for (const word of NEVER_IN_A_LIST) expect(res.body, word).not.toContain(word);
+  });
+
   it("says when the customer wrote again after the answer was prepared", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "operator");
@@ -1296,12 +1355,18 @@ describe("the count", () => {
     await seedWaiting(org, { answer: { waitingMsAgo: 5 * MINUTE } });
     await seedWaiting(org, { answer: { status: "rejected" } });
     await seedTalk(org, { owner: "queue" });
-    await seedTalk(org, { owner: "user" });
-    await seedTalk(org, { owner: "queue", status: "closed" });
+    const asks = await seedTalk(org, { owner: "user" });
+    await say(asks, "customer", MSG_FIRST, 9 * MINUTE);
+    const answered = await seedTalk(org, { owner: "user" });
+    await say(answered, "customer", MSG_FIRST, 9 * MINUTE);
+    await say(answered, "ai", AI_TEXT, 8 * MINUTE);
+    const closed = await seedTalk(org, { owner: "queue", status: "closed" });
+    await say(closed, "customer", MSG_FIRST, 9 * MINUTE);
 
     const res = await get(summaryUrl(org), asRole(org, "operator"));
     const counts = bodyOf<Counts>(res);
     expect(sorted(counts)).toEqual([
+      "conversations_needs_reply",
       "conversations_waiting_person",
       "now",
       "oldest_waiting_since",
@@ -1310,7 +1375,9 @@ describe("the count", () => {
       "waiting",
     ]);
     expect(counts.waiting).toBe(2);
-    expect(counts.conversations_waiting_person).toBe(2);
+    expect(counts.conversations_waiting_person).toBe(3);
+    // Of those, the ones whose last message is the customer's: not the ones the AI has.
+    expect(counts.conversations_needs_reply).toBe(1);
     near(counts.oldest_waiting_since, Date.now() - 2 * HOUR);
     expect(counts.timezone).toBe(SAO_PAULO);
     for (const word of [...NEVER_IN_A_LIST, CUSTOMER_NAME, "0042"]) {
@@ -1325,6 +1392,7 @@ describe("the count", () => {
       waiting: 0,
       oldest_waiting_since: null,
       conversations_waiting_person: 0,
+      conversations_needs_reply: 0,
     });
   });
 });
@@ -1770,6 +1838,28 @@ describe("one answer, with its conversation", () => {
     ]);
     expect(refused).toMatchObject({ state: "not_delivered", decided_by_me: true });
 
+    expect(refused.send_unconfirmed).toBe(false);
+
+    // Ended as an error, before the approvals had their rules, by a gateway that did not say.
+    for (const [error_code, unconfirmed] of [
+      ["UNKNOWN", true],
+      ["META_UNAVAILABLE", true],
+      ["RATE_LIMITED", false],
+    ] as const) {
+      const older = await decided(
+        {
+          status: "error",
+          decidedMsAgo: 2 * MINUTE,
+          delivery: { status: "failed_retryable_exhausted", error_code },
+        },
+        ["execution.approved", me],
+      );
+      expect(older, error_code).toMatchObject({
+        state: "not_delivered",
+        send_unconfirmed: unconfirmed,
+      });
+    }
+
     // Recorded as done though nothing left: the customer received nothing.
     const skipped = await decided(
       {
@@ -2088,8 +2178,25 @@ describe("measured", () => {
              FROM generate_series(1, 12) n`,
           [talk.key],
         );
-        await seedAnswer(talk, { waitingMsAgo: (600 - i) * 1000 });
+        const answer = await seedAnswer(talk, { waitingMsAgo: (600 - i) * 1000 });
+        // One in five was tried and not confirmed.
+        if (i % 5 === 0) {
+          await pool.query(
+            `INSERT INTO audit_events
+               (organization_id, entity_type, entity_id, action, actor_type, after_json)
+             VALUES ($1,'execution',$2,'execution.send_attempted','user','{}'::jsonb)`,
+            [org, answer],
+          );
+        }
       }
+      // The trail of a business that has worked for a while.
+      await pool.query(
+        `INSERT INTO audit_events
+           (organization_id, entity_type, entity_id, action, actor_type, after_json)
+         SELECT $1, 'execution', gen_uuid_v7(), 'execution.send_attempted', 'user', '{}'::jsonb
+           FROM generate_series(1, 50000)`,
+        [org],
+      );
       // One answer whose conversation has 5,000 messages.
       const long = await seedWaiting(org, { answer: { waitingMsAgo: 5 * MINUTE } });
       await pool.query(

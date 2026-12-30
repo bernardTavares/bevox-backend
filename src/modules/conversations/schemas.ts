@@ -223,6 +223,7 @@ export const ConversationDetailSchema = z.strictObject({
   reply_until_time: time.nullable(),
   messages: z.array(ConversationMessageSchema).max(MESSAGES_PER_PAGE),
   has_more: z.boolean(),
+  send_unconfirmed: z.boolean(),
   events: z.array(ConversationEventSchema),
   pending_approval_id: z.string().nullable(),
   can: ConversationCanSchema,

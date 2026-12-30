@@ -36,20 +36,25 @@ export function inDoubtForMs(
 }
 
 /**
- * Whether the conversation has a message nobody knows the end of: some try
- * at it ended with no certain word, or died, and none of its tries is known
- * to have delivered it.
+ * The messages nobody knows the end of, by the name each one's screen gave
+ * it: some try at it ended with no certain word, or died, and none of its
+ * tries is known to have delivered it.
  */
-export function hasUnconfirmed(tries: readonly SendTry[]): boolean {
+export function unconfirmedMessages(tries: readonly SendTry[]): string[] {
   const delivered = new Set(
     tries.filter((one) => one.end?.kind === "sent").map((one) => one.clientMessageId),
   );
-  return tries.some(
+  const unknown = tries.filter(
     (one) =>
       !delivered.has(one.clientMessageId) &&
       (one.end === null || (one.end.kind === "not_sent" && UNCONFIRMED.has(one.end.code))),
   );
+  return [...new Set(unknown.map((one) => one.clientMessageId))];
 }
+
+/** Whether the conversation has a message nobody knows the end of. */
+export const hasUnconfirmed = (tries: readonly SendTry[]): boolean =>
+  unconfirmedMessages(tries).length > 0;
 
 /** Whole seconds to wait, at least one. */
 export const secondsOf = (ms: number): number => Math.max(1, Math.ceil(ms / 1000));

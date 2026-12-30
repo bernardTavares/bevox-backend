@@ -190,6 +190,7 @@ interface Message {
   id: string;
   from: string;
   person_name: string | null;
+  by_me: boolean;
   text: string | null;
   media: string | null;
   at: string;
@@ -253,6 +254,7 @@ const DETAIL_KEYS = [
   "reply_until",
   "reply_until_day",
   "reply_until_time",
+  "send_unconfirmed",
   "timezone",
   "today",
   "with",
@@ -1000,6 +1002,10 @@ describe("the list", () => {
       ],
       ["send_failed", [["conversation.handoff_execution_failed", 9 * MINUTE, "delivery_failed"]]],
       [
+        "send_unconfirmed",
+        [["conversation.handoff_execution_failed", 9 * MINUTE, "delivery_unconfirmed"]],
+      ],
+      [
         "ai_could_not_answer",
         [["conversation.handoff_dispatch_failed", 9 * MINUTE, "invalid_agent_profiles"]],
       ],
@@ -1284,10 +1290,12 @@ describe("the count", () => {
 
     // The list's total, and the number the approvals' count shows of the conversations.
     expect((await pageOf(org)).pagination.total).toBe(counts.waiting_person);
-    const approvals = bodyOf<{ conversations_waiting_person: number }>(
-      await get(`/api/v1/organizations/${org}/approvals/summary`, operatorOf(org)),
-    );
+    const approvals = bodyOf<{
+      conversations_waiting_person: number;
+      conversations_needs_reply: number;
+    }>(await get(`/api/v1/organizations/${org}/approvals/summary`, operatorOf(org)));
     expect(approvals.conversations_waiting_person).toBe(counts.waiting_person);
+    expect(approvals.conversations_needs_reply).toBe(counts.needs_reply);
   });
 
   it("is zero when nothing waits", async () => {
@@ -1435,6 +1443,63 @@ describe("one conversation", () => {
     for (const word of ["Prado", "Stranger", "media_key", "voice.ogg", PROFILE_NAME]) {
       expect(body, word).not.toContain(word);
     }
+  });
+
+  it("says that a person wrote an answer the trail records as edited, though it is stored as the AI's", async () => {
+    const org = await seedOrganization();
+    const elsewhere = await seedOrganization();
+    const reader = await seedLogin(org, "operator");
+    const writer = await seedLogin(org, "admin", "test_login_writer", MEMBER_NAME);
+    const { talk, id } = await seedWaiting(org, { owner: "user", ownerId: writer });
+    let minute = 9;
+    /** An answer sent before a sender said who wrote it, and what the trail records of its decision. */
+    const sentAs = async (
+      text: string,
+      action: string | null,
+      actorId: string | null,
+      by = org,
+    ): Promise<void> => {
+      const message = await say(talk, "ai", text, minute-- * MINUTE);
+      if (action === null) return;
+      await pool.query(
+        `INSERT INTO audit_events
+           (organization_id, entity_type, entity_id, action, actor_type, actor_id, after_json)
+         SELECT $1, 'execution', (sender_snapshot_json->>'execution_id')::uuid, $2, 'user', $3,
+                '{}'::jsonb
+           FROM message_records WHERE id = $4`,
+        [by, action, actorId, message],
+      );
+    };
+    await sentAs("by itself", null, null);
+    await sentAs("approved", "execution.approved", writer);
+    await sentAs("edited by her", "execution.edited", writer);
+    // Recorded before the trail named who: a person, with no name to show.
+    await sentAs("edited by somebody", "execution.edited", null);
+    // Another organization's trail says nothing here.
+    await sentAs("not edited here", "execution.edited", writer, elsewhere);
+    await sentAs("edited by me", "execution.edited", reader);
+
+    const shown = (messages: Detail["messages"]) =>
+      messages.map((m) => [m.from, m.person_name, m.by_me, m.text]);
+    const last = (await detailOf(org, id)).messages;
+    expect(shown(last).slice(1)).toEqual([
+      ["ai", null, false, "by itself"],
+      ["ai", null, false, "approved"],
+      ["person", "Helena", false, "edited by her"],
+      ["person", null, false, "edited by somebody"],
+      ["ai", null, false, "not edited here"],
+      ["person", "Test", true, "edited by me"],
+    ]);
+    // The older messages, the line of the list and the AI's own history say the same.
+    expect(shown((await olderOf(org, id)).messages)).toEqual(shown(last));
+    expect((await lineOf(org, id)).last_reply).toMatchObject({ person_name: "Test" });
+    const history = await orchestration.buildDispatchMessages(talk.key, id);
+    const announced = history.flatMap((m, i) =>
+      m.role === "system" && m.content.includes("written by a person")
+        ? [history[i + 1]!.content]
+        : [],
+    );
+    expect(announced).toEqual(["edited by her", "edited by somebody", "edited by me"]);
   });
 
   it("shows the last fifty messages, the oldest first, and says that there are more", async () => {

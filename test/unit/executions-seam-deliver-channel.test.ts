@@ -269,6 +269,48 @@ describe("deliverToChannel — happy + retry paths", () => {
   });
 });
 
+describe("deliverToChannel — whether the customer may have a message that failed", () => {
+  /** Each code the gateway answers, one a request; the delivery's end and what its record says. */
+  async function endOf(...codes: client.MetaApiErrorCode[]) {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mockHappyContext();
+    const audit = vi.spyOn(repo, "insertMessageAudit");
+    const send = vi.spyOn(client, "sendMessage");
+    for (const code of codes) {
+      send.mockResolvedValueOnce({ status: "error", code, message: "x" });
+    }
+    const promise = deliverToChannel({
+      organizationId: ORG_ID,
+      conversationId: CONV_ID,
+      responseText: "hello",
+      executionId: EXEC_ID,
+    });
+    await vi.runAllTimersAsync();
+    const result = await promise;
+    vi.useRealTimers();
+    expect(send).toHaveBeenCalledTimes(codes.length);
+    const said = "send_unconfirmed" in result && result.send_unconfirmed === true;
+    // The delivery's own record says the same: it is what is read when the request dies here.
+    expect(audit.mock.calls.at(-1)![0].sendUnconfirmed === true).toBe(said);
+    return said;
+  }
+
+  it.each([
+    [["META_REJECTED"], false],
+    [["RATE_LIMITED", "RATE_LIMITED", "RATE_LIMITED", "RATE_LIMITED"], false],
+    [["RATE_LIMITED", "META_REJECTED"], false],
+    [["UNKNOWN", "UNKNOWN", "UNKNOWN", "UNKNOWN"], true],
+    [["META_UNAVAILABLE", "INTERNAL", "META_UNAVAILABLE", "INTERNAL"], true],
+    // A later end that says that nothing was sent says it of its own try only.
+    [["UNKNOWN", "RATE_LIMITED", "RATE_LIMITED", "RATE_LIMITED"], true],
+    [["INTERNAL", "META_REJECTED"], true],
+    // The gateway holds this message's name: it took it before, with other words.
+    [["IDEMPOTENCY_CONFLICT"], true],
+  ] as Array<[client.MetaApiErrorCode[], boolean]>)("%s: %s", async (codes, unconfirmed) => {
+    expect(await endOf(...codes)).toBe(unconfirmed);
+  });
+});
+
 describe("deliverToChannel — the organization's status", () => {
   it("a disabled organization sends nothing: skipped_organization_disabled, no gateway call", async () => {
     vi.spyOn(organizations, "getOrganizationStatus").mockResolvedValue("disabled");

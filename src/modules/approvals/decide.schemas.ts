@@ -17,12 +17,18 @@ export const decisionParamsSchema = z.object({ id: z.string().uuid() });
 
 const lastSeenMessageId = z.string().uuid();
 const actions = z.enum(["run", "skip"]).default("run");
+/** Said by a screen that told the person the customer may have the answer already. */
+const sendUnconfirmedSeen = z.boolean().default(false);
 
 /** The longest text of one message of the channel. */
 export const MESSAGE_TEXT_MAX = 4096;
 
 export const approveBodySchema = z
-  .object({ last_seen_message_id: lastSeenMessageId, actions })
+  .object({
+    last_seen_message_id: lastSeenMessageId,
+    actions,
+    send_unconfirmed_seen: sendUnconfirmedSeen,
+  })
   .strict();
 
 export const editBodySchema = z
@@ -35,6 +41,7 @@ export const editBodySchema = z
       .max(MESSAGE_TEXT_MAX)
       .refine((text) => text.trim().length > 0, "text must not be blank"),
     actions,
+    send_unconfirmed_seen: sendUnconfirmedSeen,
   })
   .strict();
 
@@ -80,6 +87,7 @@ export function toApprovalDecision(answer: SendDecisionAnswer): ApprovalDecision
       appointment_id: action.appointment_id,
     })),
     conversation_owner: answer.conversation_owner,
+    send_unconfirmed: answer.send_unconfirmed,
     decided_at: answer.decided_at,
     decided_day: answer.decided_day,
     decided_time: answer.decided_time,

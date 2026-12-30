@@ -2191,11 +2191,12 @@ describe("a delivery failure hands the conversation to the queue", () => {
       {
         action: "conversation.handoff_execution_failed",
         actor_type: "system",
-        reason: "delivery_failed",
+        // No word came from the gateway: nobody knows whether it arrived.
+        reason: "delivery_unconfirmed",
       },
     ]);
     expect(execution.rows[0]).toMatchObject({
-      failure_reason: "delivery_failed",
+      failure_reason: "delivery_unconfirmed",
       escalated: "execution_failed",
     });
 

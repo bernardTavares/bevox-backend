@@ -15,9 +15,10 @@
  *
  * **A line of the queue reads no text.** Its statement selects neither the
  * AI's text nor a proposal's parameters: of what the AI proposed, only the
- * names of the actions leave the database, and of a phone only its last four
- * digits (`phoneTail`, the customers' own rule). What is not selected cannot
- * leak from a line.
+ * names of the actions leave the database, of its last try at sending only
+ * whether it was confirmed, and of a phone only its last four digits
+ * (`phoneTail`, the customers' own rule). What is not selected cannot leak
+ * from a line.
  *
  * **The phone is the number the answer goes to** (`recipientPhone`,
  * `src/modules/conversations/recipient.ts`): the number the customer wrote
@@ -47,6 +48,7 @@ import {
 } from "@/modules/conversations/recipient.js";
 import { phoneTail } from "@/modules/customers/repository.js";
 
+import { readSendingNote, SENDING_KEY, sendUnconfirmed } from "./decide-policy.js";
 import { DECISION_KEY, readDecision, type DecisionMark } from "./decision-record.js";
 
 type Db = ReturnType<typeof getDb>;
@@ -106,6 +108,8 @@ export interface WaitingRow {
   dispatched_at: Date | null;
   /** The names of the actions the answer proposes. */
   actions: string[];
+  /** Whether a try at sending it was not confirmed, and nothing cleared it up since. */
+  send_unconfirmed: boolean;
 }
 
 function toWaitingRow(raw: Raw): WaitingRow {
@@ -119,6 +123,11 @@ function toWaitingRow(raw: Raw): WaitingRow {
     waiting_since: new Date(Number(raw["waiting_ms"])),
     dispatched_at: dateOrNull(raw["dispatched_ms"]),
     actions: namesOf(raw["actions"]),
+    // By the rule the read of one answer uses, over what it reads.
+    send_unconfirmed: sendUnconfirmed({
+      lastAttempt: typeof raw["last_try"] === "string" ? { id: raw["last_try"] } : null,
+      note: readSendingNote({ [SENDING_KEY]: raw["sending_note"] }),
+    }),
   };
 }
 
@@ -169,7 +178,8 @@ export async function listWaiting(
   const res = await db.execute(
     sql`WITH page AS MATERIALIZED (
           SELECT e.id, e.conversation_id, e.completed_at, e.dispatched_at,
-                 ${ACTION_NAMES} AS actions, co.customer_id, co.channel_connection_id,
+                 ${ACTION_NAMES} AS actions, e.result_payload->'sending' AS sending_note,
+                 co.customer_id, co.channel_connection_id,
                  co.customer_channel_id
             FROM executions e
             JOIN conversations co
@@ -178,7 +188,8 @@ export async function listWaiting(
            ORDER BY e.completed_at ASC, e.id ASC
            LIMIT ${perPage} OFFSET ${offset}
         )
-        SELECT page.id, page.conversation_id, page.actions,
+        SELECT page.id, page.conversation_id, page.actions, page.sending_note,
+               tried.id AS last_try,
                ${ms(sql`page.completed_at`)} AS waiting_ms,
                ${ms(sql`page.dispatched_at`)} AS dispatched_ms,
                cu.id AS customer_id, cu.full_name AS customer_name,
@@ -194,6 +205,15 @@ export async function listWaiting(
             organizationId,
             sql` AND customer_id IN (SELECT customer_id FROM page)`,
           )}) main ON main.customer_id = cu.id AND main.provider = cc.provider
+          LEFT JOIN LATERAL (
+                 SELECT a.id::text AS id
+                   FROM audit_events a
+                  WHERE a.organization_id = ${organizationId}
+                    AND a.entity_type = 'execution' AND a.entity_id = page.id
+                    AND a.action = 'execution.send_attempted'
+                  ORDER BY a.created_at DESC, a.id DESC
+                  LIMIT 1
+               ) tried ON TRUE
          ORDER BY page.completed_at ASC, page.id ASC`,
   );
   return (res.rows as Raw[]).map(toWaitingRow);
@@ -252,6 +272,8 @@ export interface ApprovalRow {
   /** The AI's text or, after an edit, the text sent. */
   text: string | null;
   delivery_status: string | null;
+  /** The gateway's code of a delivery that failed, as an ended answer keeps it. */
+  delivery_error_code: string | null;
   /** What a decision noted of its last try at sending, as stored; null without one. */
   sending_note: unknown;
   proposals: StoredProposal[];
@@ -311,6 +333,7 @@ export async function findApproval(
                e.result_payload->>'response_text' AS response_text,
                e.result_payload->'proposals' AS proposals,
                e.result_payload->'delivery'->>'status' AS delivery_status,
+               e.result_payload->'delivery'->>'error_code' AS delivery_error_code,
                e.result_payload->'decision' AS decision_mark,
                e.result_payload->'sending' AS sending_note,
                e.result_payload->'proposal_execution'->'results' AS action_results,
@@ -388,6 +411,7 @@ export async function findApproval(
     mark: readDecision({ [DECISION_KEY]: raw["decision_mark"] }),
     text: textOrNull(raw["response_text"]),
     delivery_status: textOrNull(raw["delivery_status"]),
+    delivery_error_code: textOrNull(raw["delivery_error_code"]),
     sending_note: raw["sending_note"] ?? null,
     proposals: proposalsOf(raw["proposals"]),
     action_results: resultsOf(raw["action_results"]),

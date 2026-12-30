@@ -360,7 +360,7 @@ function notSent(
           // Of the business's account at the gateway, not of the message.
           return errors.messageCannotBeSent("channel_not_connected", conversationId);
         default:
-          return errors.messageRefusedByChannel(conversationId);
+          return errors.messageRefusedByChannel(conversationId, tried.unsure);
       }
     case "skipped_organization_disabled":
       return errors.organizationDisabled(organizationId);

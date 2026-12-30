@@ -1845,7 +1845,8 @@ continuam com os corpos e as respostas de sempre.
   (`last_seen_message_id`; as rotas antigas não sabem disso e não são
   perguntadas); a mensagem pode sair (texto, número, canal conectado,
   dentro das 24 horas do WhatsApp, com um minuto de margem), perguntado
-  **antes** de marcar qualquer coisa; as ações da resposta são feitas, a
+  **antes** de marcar qualquer coisa; se uma tentativa anterior pode ter
+  chegado, a pessoa foi avisada (abaixo); as ações da resposta são feitas, a
   menos que a pessoa as deixe de fora (`actions: "skip"`), e qualquer uma
   que não foi feita segura o envio (`approvalHold`); a mensagem é enviada;
   o estado, a soltura da conversa e o registro de quem decidiu são
@@ -1865,9 +1866,21 @@ continuam com os corpos e as respostas de sempre.
   não poder mais estar rodando o pedido (`sendInDoubtUntil`). A tentativa
   é gravada antes de o gateway ser chamado (`execution.send_attempted`),
   então a dúvida vale também quando o pedido que a fez morreu no caminho.
+- **Nenhum segundo envio às cegas.** Com uma tentativa não confirmada, a
+  decisão só envia quando diz que a pessoa foi avisada de que o cliente pode
+  já ter a mensagem (`send_unconfirmed_seen`); senão, 409
+  `APPROVAL_SEND_UNCONFIRMED`, julgado sob a trava e antes de qualquer ação.
+  As rotas antigas não têm como dizer isso e nunca reenviam nesse caso.
 - **Canal que recusa:** a resposta termina (`error`, com a marca
   `not_delivered`) e a conversa passa para a fila de pessoas, na mesma
-  transação.
+  transação. A recusa fala só daquela tentativa: a dúvida de uma anterior
+  continua na nota (`result_payload.sending`), na leitura, na resposta da
+  decisão e no motivo da passagem (`send_unconfirmed`, `delivery_unconfirmed`).
+- **De quem é o texto.** Resposta aprovada como estava é da IA; editada, é de
+  quem editou: a mensagem é gravada com o vínculo dessa pessoa e com a
+  execução (`editedAnswerSender`), e assim aparece nas duas áreas e no
+  histórico da IA. A editada antes disso é reconhecida pelo evento
+  `execution.edited` (`editOfAnswer`).
 - **Enviada e não gravada.** Entre o envio e a gravação a mensagem já
   está com o cliente e a resposta ainda diz que espera. O que a própria
   entrega grava logo depois de o gateway aceitar (o evento
@@ -1939,6 +1952,9 @@ conversa muda só em `owner.ts`, e nas ações de staff.
   grava quem ficou com a conversa. O que segura uma segunda escrita é a
   tentativa sem fim gravado: ela espera até `PATIENCE_MS` e depois recebe
   429 (`conversation_writes`), ou 502 quando é a mesma mensagem.
+- **A dúvida aparece para os colegas:** a leitura de uma conversa diz
+  `send_unconfirmed` enquanto alguma mensagem de uma pessoa, tentada no último
+  dia, não tiver fim conhecido (`unconfirmedMessages`) nem estiver na conversa.
 - **Enviada e não gravada:** a próxima tentativa da mesma mensagem acha a
   mensagem, ou o fim da tentativa, e completa o registro em nome de quem a
   enviou. Nada é enviado de novo.
@@ -1994,6 +2010,11 @@ de 10 segundos e roda tudo de novo; um gateway lento demora mais do que isso.
   `error` (`delivery_failed`, `delivery_unconfirmed`) e a conversa vai para a
   equipe. A que falha três vezes também vai (`completion_interrupted`). A que
   a equipe trocou por outra execução termina calada (`completion_replaced`).
+- **Por que a equipe recebe a conversa:** `delivery_failed` só quando nenhuma
+  tentativa pode ter chegado; senão `delivery_unconfirmed`, que a lista de
+  conversas chama de `send_unconfirmed`. Vale a pior das tentativas de um
+  envio, não a última (`send_unconfirmed` no resultado de `deliverToChannel` e
+  no evento `metaapi.send.error`).
 - **Conversa que ficou presa** a uma execução terminada, e mensagem que chegou
   nesse meio tempo e ninguém despachou: `settleLeftConversations`
   (`src/modules/orchestration/leftovers.ts`), no mesmo job.

@@ -5,8 +5,8 @@
  *
  * What it holds:
  *
- *  - why a conversation waits is one of six fixed words, read from the
- *    recorded action and from two fixed codes: there is no way for a reason
+ *  - why a conversation waits is one of seven fixed words, read from the
+ *    recorded action and from three fixed codes: there is no way for a reason
  *    in anybody's own words to become the word;
  *  - the word is the one of the last time the conversation left the AI: a
  *    return to the AI wipes what came before it;
@@ -27,6 +27,7 @@ import {
   CONVERSATION_EVENT_KINDS,
   CONVERSATION_PERMISSION_REASONS,
   DELIVERY_FAILED_REASON,
+  DELIVERY_UNCONFIRMED_REASON,
   HANDOFF_ACTIONS,
   LEFT_OR_RETURNED_ACTIONS,
   OWNER_CHANGE_ACTIONS,
@@ -48,6 +49,7 @@ const change = (action: string, flags: Partial<OwnerChange> = {}): OwnerChange =
   action,
   sensitive: false,
   deliveryFailed: false,
+  deliveryUnconfirmed: false,
   ...flags,
 });
 
@@ -58,11 +60,12 @@ const TIMEOUT = "conversation.handoff_timeout";
 const SUSPENDED = "conversation.handoff_organization_suspended";
 
 describe("why a conversation waits", () => {
-  it("is one of six fixed words", () => {
+  it("is one of seven fixed words", () => {
     expect(WAITING_REASONS).toEqual([
       "asked_person",
       "ai_could_not_answer",
       "send_failed",
+      "send_unconfirmed",
       "sensitive_topic",
       "business_suspended",
       "team_took",
@@ -77,7 +80,7 @@ describe("why a conversation waits", () => {
     expect(waitingReason(change(SUSPENDED))).toBe("business_suspended");
   });
 
-  it("reads the two fixed codes, each only under its own action", () => {
+  it("reads the three fixed codes, each only under its own action", () => {
     expect(waitingReason(change(REQUEST_HUMAN, { sensitive: true }))).toBe("sensitive_topic");
     expect(waitingReason(change(EXECUTION_FAILED, { deliveryFailed: true }))).toBe("send_failed");
     // A code under another action changes nothing.
@@ -88,10 +91,23 @@ describe("why a conversation waits", () => {
     expect(waitingReason(change(SUSPENDED, { sensitive: true, deliveryFailed: true }))).toBe(
       "business_suspended",
     );
-    expect([SENSITIVE_TOPIC_REASON, DELIVERY_FAILED_REASON]).toEqual([
+    expect(waitingReason(change(REQUEST_HUMAN, { deliveryUnconfirmed: true }))).toBe(
+      "asked_person",
+    );
+    expect([SENSITIVE_TOPIC_REASON, DELIVERY_FAILED_REASON, DELIVERY_UNCONFIRMED_REASON]).toEqual([
       "sensitive_topic",
       "delivery_failed",
+      "delivery_unconfirmed",
     ]);
+  });
+
+  it("never says that a message failed when nobody knows whether it arrived", () => {
+    const unknown = change(EXECUTION_FAILED, { deliveryUnconfirmed: true });
+    expect(waitingReason(unknown)).toBe("send_unconfirmed");
+    expect(conversationEvent(unknown)).toEqual({
+      kind: "handed_to_team",
+      why: "send_unconfirmed",
+    });
   });
 
   it("is that the team took it when nothing records the AI handing it over", () => {

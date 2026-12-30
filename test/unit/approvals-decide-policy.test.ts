@@ -232,6 +232,22 @@ describe("the bodies of the three decisions", () => {
     );
   });
 
+  it("a sending says that the person was told the customer may have the message, or that nobody said", () => {
+    for (const [schema, rest] of [
+      [approveBodySchema, {}],
+      [editBodySchema, { text: "x" }],
+    ] as const) {
+      const parsed = (over: Record<string, unknown>) =>
+        schema.safeParse({ last_seen_message_id: SEEN, ...rest, ...over });
+      expect(parsed({}).data?.send_unconfirmed_seen).toBe(false);
+      expect(parsed({ send_unconfirmed_seen: true }).data?.send_unconfirmed_seen).toBe(true);
+      // Only the word itself: nothing that looks like a yes.
+      for (const other of ["true", 1, null]) {
+        expect(parsed({ send_unconfirmed_seen: other }).success).toBe(false);
+      }
+    }
+  });
+
   it("an edit's text is one message of the channel, kept as written, and never blank", () => {
     const body = (text: unknown) => editBodySchema.safeParse({ last_seen_message_id: SEEN, text });
     expect(body("  kept with its spaces  ").data?.text).toBe("  kept with its spaces  ");

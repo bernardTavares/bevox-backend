@@ -10,6 +10,7 @@ import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
 import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
+import { editOfAnswer } from "@/modules/conversations/thread.js";
 import { closeAttempts } from "@/modules/executions/attempts.js";
 import { parseRoutingConfig } from "@/modules/channels/routing-config.schema.js";
 import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
@@ -612,15 +613,22 @@ export async function buildDispatchMessages(
   // first. The inner ORDER BY is the exact reverse of the outer one, so the
   // LIMIT keeps the tail of the conversation.
   const res = await getDb().execute(
-    sql`SELECT id, external_message_id, direction, content_text, actor
+    sql`SELECT recent.id, recent.external_message_id, recent.direction, recent.content_text,
+               recent.actor, edit.edited
           FROM (
             SELECT id, external_message_id, direction, content_text, message_created_at,
-                   sender_snapshot_json->>'actor' AS actor
+                   sender_snapshot_json->>'actor' AS actor,
+                   sender_snapshot_json->>'execution_id' AS execution_id
               FROM message_records
              WHERE conversation_key = ${conversationKey} AND content_text IS NOT NULL
              ORDER BY message_created_at DESC NULLS FIRST, external_message_id DESC
              LIMIT ${DISPATCH_HISTORY_LIMIT}
           ) recent
+          LEFT JOIN LATERAL ${editOfAnswer({
+            organization: sql`(SELECT organization_id FROM conversations WHERE id = ${conversationId})`,
+            actor: sql`recent.actor`,
+            executionId: sql`recent.execution_id`,
+          })} edit ON recent.direction = 'outgoing'
          ORDER BY message_created_at ASC NULLS LAST, external_message_id ASC`,
   );
   // The channel stamps a customer message in whole seconds, so a message that
@@ -634,13 +642,15 @@ export async function buildDispatchMessages(
       direction: string;
       content_text: string;
       actor: string | null;
+      edited: boolean | null;
     }>
   ).map((m) => ({
     role: directionToRole(m.direction),
     content: m.content_text,
     message_id: m.external_message_id,
     recordedAtMs: uuidv7Timestamp(m.id),
-    byPerson: m.direction === "outgoing" && m.actor === "person",
+    // Also an answer of the AI a person edited: the words are the person's.
+    byPerson: m.direction === "outgoing" && (m.actor === "person" || m.edited === true),
   }));
   if (messages.length === 0) {
     throw new EmptyDispatchMessagesError(conversationKey);

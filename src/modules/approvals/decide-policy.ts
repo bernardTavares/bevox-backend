@@ -123,6 +123,24 @@ export function sendUnconfirmed(input: {
 }
 
 /**
+ * The same of an answer that ended as not delivered. The try that ended it
+ * was refused, which says nothing of one before it: the decision left in the
+ * note what was not known then. An answer from before the note is told by its
+ * own delivery: it ended also when the gateway did not say.
+ */
+export function endedUnconfirmed(input: {
+  note: SendingNote | null;
+  deliveryStatus: string | null;
+  deliveryErrorCode: string | null;
+}): boolean {
+  if (input.note !== null) return input.note.unconfirmed;
+  return (
+    input.deliveryStatus === "failed_retryable_exhausted" &&
+    unconfirmedEnd(input.deliveryErrorCode ?? "UNKNOWN").unconfirmed
+  );
+}
+
+/**
  * Until when the last try at sending this answer may still be running at the
  * gateway, or null when it is known to have ended there. While it may, every
  * decision of the answer is held: the gateway keeps the key of a message only

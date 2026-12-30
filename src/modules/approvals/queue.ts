@@ -40,7 +40,10 @@ import {
 } from "@/modules/channels/metaapi/provider-vocabulary.js";
 import { clockAt } from "@/modules/conversations/clock.js";
 import { replyWindow } from "@/modules/conversations/reply-window.js";
-import { membershipOf } from "@/modules/conversations/repository.js";
+import {
+  countWaiting as countWaitingConversations,
+  membershipOf,
+} from "@/modules/conversations/repository.js";
 import {
   lastCustomerMessages,
   readThread,
@@ -48,7 +51,6 @@ import {
   type LastCustomerMessage,
   type ThreadMessage,
 } from "@/modules/conversations/thread.js";
-import { countWaitingPerson } from "@/modules/conversations/waiting.js";
 import { localDayTime, localDayTimeOrNull } from "@/shared/business-clock.js";
 import { errors } from "@/shared/errors.js";
 
@@ -92,6 +94,8 @@ interface Waited {
   dispatched_at: Date | null;
   /** The names of the actions the answer proposes. */
   actions: readonly string[];
+  /** Whether a try at sending it was not confirmed: the customer may have it. */
+  send_unconfirmed: boolean;
 }
 
 /** The fields of a line, of the queue or of one answer. */
@@ -126,6 +130,7 @@ function summaryOf(
       answer.dispatched_at !== null &&
       lastOfCustomer !== undefined &&
       lastOfCustomer.recordedAt.getTime() > answer.dispatched_at.getTime(),
+    send_unconfirmed: answer.send_unconfirmed,
   };
 }
 
@@ -162,7 +167,7 @@ export async function listApprovals(
   return toApprovalPage(lines, page.page, page.perPage, total, clock);
 }
 
-/** How many answers wait and since when, and how many conversations wait for a person. */
+/** How many answers wait and since when, and how many conversations wait for a person or a reply. */
 export async function countApprovals(
   organizationId: string,
   caller: ApprovalsCaller,
@@ -172,9 +177,14 @@ export async function countApprovals(
   const db = getDb();
   const expiredBefore = new Date(now.getTime() - env().AI_SUGGESTION_TTL_HOURS * HOUR_MS);
   const counted = await countWaiting(db, organizationId, expiredBefore);
-  const conversationsWaitingPerson = await countWaitingPerson(db, organizationId);
+  // The conversations' own count, in one statement.
+  const conversations = await countWaitingConversations(db, organizationId);
   return toApprovalCounts(
-    { ...counted, conversationsWaitingPerson },
+    {
+      ...counted,
+      conversationsWaitingPerson: conversations.waitingPerson,
+      conversationsNeedsReply: conversations.needsReply,
+    },
     await clockAt(organizationId, now),
   );
 }
@@ -286,6 +296,7 @@ export async function readApproval(
       waiting_since: standing.waitingSince,
       dispatched_at: row.dispatched_at,
       actions: names,
+      send_unconfirmed: standing.sendUnconfirmed,
     },
     channel,
     standing.lastOfCustomer,
@@ -300,7 +311,6 @@ export async function readApproval(
       state,
       channel,
       text,
-      send_unconfirmed: standing.sendUnconfirmed,
       actions: actions.map((action) => actionView(action, row.action_results, state)),
       decided_at: decidedAt?.toISOString() ?? null,
       decided_day: decided.day,

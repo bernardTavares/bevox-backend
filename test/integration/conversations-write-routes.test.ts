@@ -507,6 +507,7 @@ interface Detail {
   events: Array<{ kind: string }>;
   can: Record<string, { allowed: boolean; because: string | null }>;
   pending_approval_id: string | null;
+  send_unconfirmed: boolean;
 }
 async function detailOf(c: Pick<Case, "org" | "id" | "helena">): Promise<Detail> {
   const res = await app.inject({
@@ -851,6 +852,53 @@ describe("the gateway does not confirm the message", () => {
     expect((await outgoingOf(c.talk)).map((m) => m.content_text)).toEqual([ANSWER]);
   });
 
+  it("a colleague who opens the conversation is told, until that very message is known to have arrived", async () => {
+    const c = await seedCase();
+    const rui = await seedPerson(c.org, "operator", RUI);
+    const told = async () => (await detailOf({ ...c, helena: rui })).send_unconfirmed;
+    expect(await told()).toBe(false);
+
+    const body = messageOf(c);
+    script(deliveredThenSilent);
+    expect((await reply(c, body)).statusCode).toBe(502);
+    expect(await told()).toBe(true);
+    await ageTheTries(c.id);
+    expect(await told()).toBe(true);
+    // The same for who wrote it, and in no other conversation of the business.
+    expect((await detailOf(c)).send_unconfirmed).toBe(true);
+    const other = await seedTalk(c.org, { owner: "queue" });
+    expect((await detailOf({ ...c, id: other.conversationId })).send_unconfirmed).toBe(false);
+
+    // Another message that arrives says nothing of the first one.
+    const another = sentOf(await reply(c, messageOf(c, { text: OTHER_ANSWER }), rui.headers));
+    expect(await told()).toBe(true);
+
+    // The message itself, sent again by its name: known.
+    sentOf(await reply(c, { ...body, last_seen_message_id: another.message.id }));
+    expect(await told()).toBe(false);
+  });
+
+  it("a message the gateway or the channel said it did not take is no doubt", async () => {
+    const c = await seedCase();
+    script(answers("META_REJECTED"));
+    expect(refusalOf(await reply(c, messageOf(c)))).toEqual({
+      status: 409,
+      code: "MESSAGE_REFUSED_BY_CHANNEL",
+      details: { conversation_id: c.id },
+    });
+    expect((await detailOf(c)).send_unconfirmed).toBe(false);
+    // Tried again after one that may have arrived, and refused: still nobody knows.
+    const body = messageOf(c);
+    script(answers("META_UNAVAILABLE"), answers("META_REJECTED"));
+    expect((await reply(c, body)).statusCode).toBe(502);
+    expect(refusalOf(await reply(c, body))).toEqual({
+      status: 409,
+      code: "MESSAGE_REFUSED_BY_CHANNEL",
+      details: { conversation_id: c.id, send_unconfirmed: true },
+    });
+    expect((await detailOf(c)).send_unconfirmed).toBe(true);
+  });
+
   it("the same name with other words, after one that arrived: refused, and nothing more is sent", async () => {
     const c = await seedCase();
     const body = messageOf(c);
@@ -1060,11 +1108,14 @@ describe("sent, and the request dies before its record", () => {
     const broken = await reply(c, body);
     await bringBack("audit_events");
     expect(broken.statusCode).toBe(500);
+    // The end of the try was not written, but the message is there for everybody to read.
+    expect((await detailOf(c)).send_unconfirmed).toBe(false);
     // As a process that died with the message on its way: not even the message is recorded.
     await pool.query(
       `DELETE FROM message_records WHERE conversation_key = $1 AND direction = 'outgoing'`,
       [c.talk.key],
     );
+    expect((await detailOf(c)).send_unconfirmed).toBe(true);
     expect(refusalOf(await reply(c, body))).toMatchObject({ status: 502 });
     expect(gateway.state.calls).toHaveLength(1);
     await ageTheTries(c.id);

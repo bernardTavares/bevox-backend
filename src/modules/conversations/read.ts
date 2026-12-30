@@ -62,6 +62,7 @@ import {
   type ConversationPage,
   type ConversationSummary,
 } from "./schemas.js";
+import { unconfirmedMessages } from "./send-tries.js";
 import { readConversationStanding } from "./standing.js";
 import {
   lastCustomerMessages,
@@ -73,6 +74,7 @@ import {
   type Thread,
 } from "./thread.js";
 import { countWaitingPerson } from "./waiting.js";
+import { findPersonMessage, readSendTries } from "./writes.repository.js";
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -93,7 +95,12 @@ function lineOf(
     row.last_direction === null || row.last_at === null
       ? null
       : {
-          ...messageFrom(row.last_direction, row.last_actor, row.last_membership_id),
+          ...messageFrom(
+            row.last_direction,
+            row.last_actor,
+            row.last_membership_id,
+            row.last_edited,
+          ),
           at: row.last_at,
         };
   return {
@@ -147,7 +154,12 @@ export async function listWaitingConversations(
     ...new Set(
       rows.flatMap((row) => {
         if (row.last_direction === null) return [];
-        const who = messageFrom(row.last_direction, row.last_actor, row.last_membership_id);
+        const who = messageFrom(
+          row.last_direction,
+          row.last_actor,
+          row.last_membership_id,
+          row.last_edited,
+        );
         return who.from === "person" && who.membershipId !== null ? [who.membershipId] : [];
       }),
     ),
@@ -201,6 +213,22 @@ async function eventsBeside(
 }
 
 /**
+ * Whether the customer may have a message a person wrote that the
+ * conversation does not show: a try at it, in the last day, ended with
+ * nobody knowing, and neither a later try nor the conversation says that it
+ * arrived. A day is how long the tries are read back, for the writes as for
+ * this: past it the gateway forgot the message's name, and nothing more can
+ * be learned of it.
+ */
+async function hasMessageInDoubt(organizationId: string, id: string): Promise<boolean> {
+  const db = getDb();
+  for (const name of unconfirmedMessages(await readSendTries(db, organizationId, id))) {
+    if ((await findPersonMessage(db, organizationId, id, name)) === null) return true;
+  }
+  return false;
+}
+
+/**
  * One conversation, with its last messages, what happened to it among them
  * and what the caller may do now. The same 404 for an id that does not exist
  * and one that is another organization's.
@@ -218,6 +246,9 @@ export async function readConversation(
   const { row, owner, channel, window } = standing;
 
   const clock = await clockAt(organizationId, now);
+  // Before the messages: one that arrives between the two reads is shown and
+  // still in doubt, never missing with nothing said of it.
+  const inDoubt = await hasMessageInDoubt(organizationId, id);
   const thread = await readThread(db, { organizationId, conversationId: id });
   const reader = await membershipOf(db, organizationId, caller.author);
   const events = await eventsBeside(organizationId, id, thread, undefined, clock.timezone);
@@ -252,6 +283,7 @@ export async function readConversation(
         toConversationMessage(message, clock.timezone, thread.personNames, reader),
       ),
       has_more: thread.hasMore,
+      send_unconfirmed: inDoubt,
       events,
       pending_approval_id: pendingApprovalId,
       can: standing.can,

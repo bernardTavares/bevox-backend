@@ -389,6 +389,16 @@ async function eventsOf(run: Run, action: string): Promise<Array<Record<string, 
 const SENT_BY_ITSELF = { status: "done", owner: "ai", held: false, reason: null };
 const WITH_A_PERSON = { status: "error", owner: "queue", held: false, reason: "delivery_failed" };
 
+/** The word the team's list says of why it has the conversation; null when it does not have it. */
+async function whyOf(run: Run): Promise<string | null> {
+  const { listWaiting } = await import("@/modules/conversations/repository.js");
+  const { waitingReason } = await import("@/modules/conversations/policy.js");
+  const { getDb } = await import("@/db/client.js");
+  const rows = await listWaiting(getDb(), run.talk.organizationId, 1, 100);
+  const row = rows.find((one) => one.id === run.talk.conversationId);
+  return row ? waitingReason(row.left) : null;
+}
+
 // ===========================================================================
 // The table of the slow gateway
 // ===========================================================================
@@ -454,6 +464,7 @@ describe("a gateway that fails or is slow, and the service that runs its job aga
             copies: copies(run.talk),
             askedTheModel: service.askedTheModel,
             ...(await shortState(run)),
+            why: await whyOf(run),
           };
         }),
       );
@@ -467,6 +478,8 @@ describe("a gateway that fails or is slow, and the service that runs its job aga
         expect(["done", "error", "dead_letter"], s.name).toContain(s.status);
         expect(s.status === "done", s.name).toBe(sent);
         expect([s.owner, s.held], s.name).toEqual([sent ? "ai" : "queue", false]);
+        // Every failure of the table may have delivered it: never "a message failed".
+        expect(s.why, s.name).toBe(sent ? null : "send_unconfirmed");
       }
     },
     REAL ? 900_000 : 90_000,
@@ -785,20 +798,35 @@ describe("a completion nobody finished", () => {
     await triedAndLeft(run);
     await sweep();
     expect(await shortState(run)).toEqual({ ...WITH_A_PERSON, reason: "delivery_unconfirmed" });
+    expect(await whyOf(run)).toBe("send_unconfirmed");
     expect(requests(run.talk)).toBe(0);
   });
 
   it.each([
-    ["metaapi.send.error", { error_code: "META_UNAVAILABLE" }, WITH_A_PERSON],
-    ["metaapi.send.skipped", { reason: "missing_recipient" }, SENT_BY_ITSELF],
+    ["metaapi.send.error", { error_code: "META_REJECTED" }, WITH_A_PERSON, "send_failed"],
+    [
+      "metaapi.send.error",
+      { error_code: "META_UNAVAILABLE" },
+      { ...WITH_A_PERSON, reason: "delivery_unconfirmed" },
+      "send_unconfirmed",
+    ],
+    // The last of its tries was refused; one before it may have arrived.
+    [
+      "metaapi.send.error",
+      { error_code: "META_REJECTED", send_unconfirmed: true },
+      { ...WITH_A_PERSON, reason: "delivery_unconfirmed" },
+      "send_unconfirmed",
+    ],
+    ["metaapi.send.skipped", { reason: "missing_recipient" }, SENT_BY_ITSELF, null],
   ])(
-    "dead after the delivery ended without sending (%s): as if it had lived",
-    async (action, after, state) => {
+    "dead after the delivery ended without sending (%s, %j): as if it had lived",
+    async (action, after, state, why) => {
       const run = await aRun();
       await triedAndLeft(run);
       await deliveryRecorded(run, action, after);
       await sweep();
       expect(await shortState(run)).toEqual(state);
+      expect(await whyOf(run)).toBe(why);
       expect(requests(run.talk)).toBe(0);
     },
   );

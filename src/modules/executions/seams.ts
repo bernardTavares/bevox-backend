@@ -17,7 +17,7 @@ import {
   insertMessageRecord,
 } from "@/modules/channels/metaapi/repository.js";
 import { validateAndBuild } from "@/modules/channels/metaapi/send-message-intent.js";
-import { personMessageSender } from "@/modules/conversations/thread.js";
+import { editedAnswerSender, personMessageSender } from "@/modules/conversations/thread.js";
 import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 import { logger } from "@/shared/logger.js";
 import {
@@ -33,6 +33,20 @@ import type { AuditAuthor } from "@/shared/audit-trail.js";
 
 const RETRY_DELAYS_MS = [1000, 2000, 4000];
 const RETRYABLE_CODES = new Set(["META_UNAVAILABLE", "RATE_LIMITED", "INTERNAL", "UNKNOWN"]);
+/**
+ * The codes after which the customer may have the message all the same: no
+ * word of how the request ended, or a gateway that already holds the
+ * message's key with another text, which it took before.
+ */
+const MAY_HAVE_ARRIVED = new Set([
+  "META_UNAVAILABLE",
+  "INTERNAL",
+  "UNKNOWN",
+  "IDEMPOTENCY_CONFLICT",
+]);
+
+/** Whether a try that ended with this code of the gateway may have reached the customer. */
+export const mayHaveArrived = (code: string): boolean => MAY_HAVE_ARRIVED.has(code);
 
 async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
@@ -134,8 +148,19 @@ export type DeliveryResult =
       error_code: string;
       last_error_message: string;
       attempt_count: number;
+      send_unconfirmed?: true;
     }
-  | { status: "failed_rejected"; channel: string; error_code: string; error_message: string }
+  | {
+      status: "failed_rejected";
+      channel: string;
+      error_code: string;
+      error_message: string;
+      /**
+       * There when one of the delivery's tries, the last or one before it,
+       * may have reached the customer: the last code speaks of its own try.
+       */
+      send_unconfirmed?: true;
+    }
   | { status: "skipped_empty_text" }
   | { status: "skipped_missing_recipient" }
   | { status: "skipped_missing_tenant"; organization_id: string }
@@ -432,7 +457,12 @@ export async function executeProposals(input: {
 
 /** What is being sent: an answer of the AI, by its execution, or a message a person wrote. */
 type Outgoing =
-  | { kind: "answer"; executionId: string }
+  | {
+      kind: "answer";
+      executionId: string;
+      /** The membership of who wrote the text, for an answer a person edited. */
+      writtenBy?: string;
+    }
   | {
       kind: "person";
       /** The id of the try's own record, which the server made. */
@@ -465,12 +495,20 @@ interface DeliveryInput {
   retryOn?: SendRetry;
 }
 
-/** Sends the answer of an execution to its customer. */
+/**
+ * Sends the answer of an execution to its customer. With `writtenBy` (a
+ * membership) the text is that person's, who edited the AI's: the
+ * conversation keeps it as a message that person wrote.
+ */
 export async function deliverToChannel(
-  input: DeliveryInput & { executionId: string },
+  input: DeliveryInput & { executionId: string; writtenBy?: string },
 ): Promise<DeliveryResult> {
-  const { executionId, ...delivery } = input;
-  return deliver(delivery, { kind: "answer", executionId });
+  const { executionId, writtenBy, ...delivery } = input;
+  return deliver(delivery, {
+    kind: "answer",
+    executionId,
+    ...(writtenBy === undefined ? {} : { writtenBy }),
+  });
 }
 
 /**
@@ -642,6 +680,7 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
 
   // Step 5: retry loop (1 initial + up to 3 retries on retryable codes)
   let attempt = 0;
+  let unconfirmed = false;
   let lastResult: Awaited<ReturnType<typeof sendMessage>> = {
     status: "error",
     code: "UNKNOWN",
@@ -663,6 +702,7 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
       latencyS,
     );
     if (lastResult.status === "sent") break;
+    unconfirmed ||= mayHaveArrived(lastResult.code);
     if (!RETRYABLE_CODES.has(lastResult.code)) break;
     if (input.retryOn === "not_sent_only" && lastResult.code !== "RATE_LIMITED") break;
     if (attempt > RETRY_DELAYS_MS.length) break;
@@ -710,9 +750,11 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
           contentText: input.responseText,
           messageCreatedAt: new Date().toISOString(),
           senderSnapshotJson:
-            outgoing.kind === "answer"
-              ? { actor: "ai", execution_id: outgoing.executionId }
-              : personMessageSender(outgoing.membershipId, outgoing.clientMessageId),
+            outgoing.kind === "person"
+              ? personMessageSender(outgoing.membershipId, outgoing.clientMessageId)
+              : outgoing.writtenBy === undefined
+                ? { actor: "ai", execution_id: outgoing.executionId }
+                : editedAnswerSender(outgoing.writtenBy, outgoing.executionId),
         });
       } catch (err) {
         logger().warn(
@@ -762,6 +804,7 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
       errorCode: lastResult.code,
       ...sentence(lastResult.message),
       attemptCount: attempt,
+      sendUnconfirmed: unconfirmed,
     });
     metaapiOutboundMessagesTotal.inc({
       channel: ctx.provider,
@@ -773,6 +816,7 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
       error_code: lastResult.code,
       last_error_message: lastResult.message,
       attempt_count: attempt,
+      ...(unconfirmed ? { send_unconfirmed: true as const } : {}),
     };
   }
 
@@ -787,6 +831,7 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
     errorCode: lastResult.code,
     ...sentence(lastResult.message),
     attemptCount: attempt,
+    sendUnconfirmed: unconfirmed,
   });
   metaapiOutboundMessagesTotal.inc({ channel: ctx.provider, status: "failed_rejected" });
   return {
@@ -794,5 +839,6 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
     channel: ctx.provider,
     error_code: lastResult.code,
     error_message: lastResult.message,
+    ...(unconfirmed ? { send_unconfirmed: true as const } : {}),
   };
 }

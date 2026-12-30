@@ -4,7 +4,8 @@
  * autonomous_supervised reply): when deliverToChannel answers `failed_*`,
  * finalStatus is 'error', never 'done', and the conversation goes to the
  * human queue (only while the AI still owns it) with reason
- * `delivery_failed`. Skips (empty text, no recipient, no tenant) are audited
+ * `delivery_failed`, or `delivery_unconfirmed` when the customer may have the
+ * message all the same. Skips (empty text, no recipient, no tenant) are audited
  * in the seam itself and keep `done` there.
  *
  * The same failure of an answer a person approves is decided by the
@@ -68,6 +69,15 @@ const EXHAUSTED: DeliveryResult = {
   channel: "whatsapp",
   error_code: "META_UNAVAILABLE",
   last_error_message: "503 upstream",
+  attempt_count: 4,
+  send_unconfirmed: true,
+};
+/** Every try was held back by the gateway itself: nothing left. */
+const HELD_BACK: DeliveryResult = {
+  status: "failed_retryable_exhausted",
+  channel: "whatsapp",
+  error_code: "RATE_LIMITED",
+  last_error_message: "429",
   attempt_count: 4,
 };
 const SENT: DeliveryResult = {
@@ -220,9 +230,18 @@ describe("a delivery failure in autonomous mode hands the conversation to the qu
     });
   }
 
-  it.each([REJECTED, EXHAUSTED])(
-    "delivery $status → 'error', handoff with reason delivery_failed, recorded in the result",
-    async (delivery) => {
+  it.each([
+    ["the channel refused it", REJECTED, "delivery_failed"],
+    ["the gateway held every try back", HELD_BACK, "delivery_failed"],
+    ["nobody knows whether it arrived", EXHAUSTED, "delivery_unconfirmed"],
+    [
+      "refused, after a try that may have arrived",
+      { ...REJECTED, send_unconfirmed: true } as DeliveryResult,
+      "delivery_unconfirmed",
+    ],
+  ])(
+    "%s → 'error', handed over with that reason, recorded in the result",
+    async (_name, delivery, reason) => {
       mocks.deliverToChannel.mockResolvedValueOnce(delivery);
 
       const outcome = await complete();
@@ -231,13 +250,16 @@ describe("a delivery failure in autonomous mode hands the conversation to the qu
       expect(outcome.suggestionType).toBe("reply");
       expect(outcome.releaseConversationGuard).toBe(true);
       expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledTimes(1);
-      expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledWith(DELIVERY_FAILED_HANDOFF);
+      expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledWith({
+        ...DELIVERY_FAILED_HANDOFF,
+        reason,
+      });
       expect(outcome.resultPayloadExtra).toEqual({
         suggestion_type: "reply",
         proposal_execution: { status: "executed", results: [] },
         delivery,
         escalated: "execution_failed",
-        failure_reason: "delivery_failed",
+        failure_reason: reason,
       });
     },
   );

@@ -81,6 +81,7 @@ const summaryFields = {
   reply_until_day: day.nullable(),
   reply_until_time: time.nullable(),
   customer_wrote_after: z.boolean(),
+  send_unconfirmed: z.boolean(),
 };
 
 export const ApprovalSummarySchema = z.strictObject(summaryFields);
@@ -102,6 +103,7 @@ export const ApprovalCountsSchema = z.strictObject({
   waiting: z.number().int(),
   oldest_waiting_since: instant.nullable(),
   conversations_waiting_person: z.number().int(),
+  conversations_needs_reply: z.number().int(),
   ...clockFields,
 });
 export type ApprovalCounts = z.infer<typeof ApprovalCountsSchema>;
@@ -154,7 +156,6 @@ export const ApprovalDetailSchema = z.strictObject({
   state: z.enum(APPROVAL_STATES),
   channel: z.enum(["whatsapp", "instagram"]).nullable(),
   text: z.string().nullable(),
-  send_unconfirmed: z.boolean(),
   actions: z.array(ApprovalActionSchema),
   decided_at: instant.nullable(),
   decided_day: day.nullable(),
@@ -194,6 +195,7 @@ export function toApprovalCounts(
     waiting: number;
     oldestWaitingSince: Date | null;
     conversationsWaitingPerson: number;
+    conversationsNeedsReply: number;
   },
   clock: AnswerClock,
 ): ApprovalCounts {
@@ -203,6 +205,7 @@ export function toApprovalCounts(
       waiting: counts.waiting,
       oldest_waiting_since: counts.oldestWaitingSince?.toISOString() ?? null,
       conversations_waiting_person: counts.conversationsWaitingPerson,
+      conversations_needs_reply: counts.conversationsNeedsReply,
       ...clockOf(clock),
     },
     "counts",
