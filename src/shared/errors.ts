@@ -38,6 +38,7 @@ export const ERROR_CODES = [
   "INTERNAL",
   "PROFESSIONAL_VERSION_CONFLICT",
   "SERVICE_VERSION_CONFLICT",
+  "CUSTOMER_VERSION_CONFLICT",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -74,6 +75,7 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   INTERNAL: 500,
   PROFESSIONAL_VERSION_CONFLICT: 409,
   SERVICE_VERSION_CONFLICT: 409,
+  CUSTOMER_VERSION_CONFLICT: 409,
 };
 
 export interface AppErrorOptions {

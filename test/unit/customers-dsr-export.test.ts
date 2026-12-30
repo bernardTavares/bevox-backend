@@ -51,6 +51,7 @@ const customerRow = {
   notes_internal: null,
   ai_opt_out: false,
   status: "active",
+  revision: 1,
 };
 
 const factRow = {

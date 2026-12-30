@@ -530,13 +530,13 @@ describe("a Bevox login on the routes of the modules", () => {
     const membershipId = await seedLogin(orgA, "admin");
     await setMemberAdjustments(pool, membershipId, { unknown_key: true });
 
-    for (const path of ["/faq/items", "/team/members"]) {
+    for (const path of ["/faq/items", "/team/members", "/customers"]) {
       const res = await getOf(orgA, path);
       expect(res.statusCode, `${path}: ${res.body}`).toBe(500);
       expect(errorOf(res).code).toBe("INTERNAL");
     }
     // The routes that do not look at the access answer as before.
-    for (const path of ["", "/settings", "/calendars", "/customers"]) {
+    for (const path of ["", "/settings", "/calendars"]) {
       const res = await getOf(orgA, path);
       expect(res.statusCode, `${path}: ${res.body}`).toBe(200);
     }
