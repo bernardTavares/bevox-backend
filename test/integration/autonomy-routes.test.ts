@@ -1545,6 +1545,34 @@ describe("the mode, its revision and its event", () => {
     expect(bodyOf(await change(org, owner, SAMPLE_CHANGE)).revision).toBe(2);
   });
 
+  it("and a change that cannot be committed leaves no event behind", async () => {
+    const org = await seedOrganization();
+    await seedLogin(org, "owner");
+    const owner = asRole(org, "owner");
+    bodyOf(await read(org, owner));
+    const before = await stored(org);
+
+    // The throw-away database refuses the change at the very end of its
+    // transaction, after the profile and the event were both written in it.
+    const res = await withBroken(
+      `CREATE FUNCTION test_refuse_at_commit() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'synthetic refusal at commit'; END $$;
+       CREATE CONSTRAINT TRIGGER test_refuse_at_commit
+         AFTER UPDATE ON autonomy_profiles
+         DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION test_refuse_at_commit()`,
+      `DROP TRIGGER test_refuse_at_commit ON autonomy_profiles;
+       DROP FUNCTION test_refuse_at_commit()`,
+      () => change(org, owner, SAMPLE_CHANGE),
+    );
+    expect(res.statusCode, res.body).toBe(500);
+    // The mode did not change, and no event says that it did.
+    expect(await stored(org)).toEqual(before);
+    expect(await auditOf(org)).toEqual([]);
+    expect(bodyOf(await change(org, owner, SAMPLE_CHANGE)).revision).toBe(2);
+    expect(await auditOf(org)).toHaveLength(1);
+  });
+
   it("a refused change leaves no event, and an event never tells a mode that was not stored", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "owner");

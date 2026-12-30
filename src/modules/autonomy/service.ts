@@ -148,10 +148,13 @@ export async function changeAutonomy(
     }
     if (modeChanged && reason === null) throw reasonRequired();
 
+    // The statement itself asks the revision the caller sent, whatever was
+    // checked above: nothing is ever written over a change the caller did
+    // not see.
     const written = await writeProfile(
       tx,
       organizationId,
-      current.revision,
+      body.base_revision,
       changedValues(next, fields),
     );
     // Locked above, at this revision: the row is still there.
