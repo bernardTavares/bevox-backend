@@ -53,6 +53,13 @@ export async function findChannelConnectionById(id: string): Promise<ChannelConn
   })) as ChannelConnectionRow | null;
 }
 
+/**
+ * Creates the connection of an account, or updates the one there is. A
+ * configuration that is not given leaves the stored one as it is: whoever
+ * only says that the account is connected, as the webhook does at every
+ * message, knows nothing of it. The channel's own AI mode is kept there, and
+ * erasing it would let the AI answer by itself where a person must approve.
+ */
 export async function upsertChannelConnection(input: {
   organizationId: string;
   provider: string;
@@ -62,6 +69,10 @@ export async function upsertChannelConnection(input: {
   routingConfigJson?: unknown;
 }): Promise<string> {
   const id = uuidv7();
+  const routingConfig =
+    input.routingConfigJson === undefined
+      ? sql`channel_connections.routing_config_json`
+      : sql`EXCLUDED.routing_config_json`;
   const res = await getDb().execute(
     sql`INSERT INTO channel_connections
           (id, organization_id, provider, external_account_id, display_name,
@@ -73,7 +84,7 @@ export async function upsertChannelConnection(input: {
         ON CONFLICT (organization_id, provider, external_account_id)
         DO UPDATE SET status = EXCLUDED.status,
                       display_name = COALESCE(EXCLUDED.display_name, channel_connections.display_name),
-                      routing_config_json = EXCLUDED.routing_config_json,
+                      routing_config_json = ${routingConfig},
                       updated_at = now()
         RETURNING id`,
   );

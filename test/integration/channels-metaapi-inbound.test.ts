@@ -410,6 +410,63 @@ describe("POST /api/v1/webhooks/metaapi/events — full inbound flow", () => {
     }
   });
 
+  it("(g2) the next message of a customer keeps the channel's own configuration", async () => {
+    const ownOrgId = uuidv7();
+    const ownTenantId = uuidv7();
+    const account = "wa_phone_own_mode";
+    await pool.query(
+      `INSERT INTO organizations
+         (id, name, business_name, niche, timezone, currency, locale)
+       VALUES ($1,'Own Mode Org','Own Mode Org LTDA','clinica','America/Sao_Paulo','BRL','pt-BR')`,
+      [ownOrgId],
+    );
+    const repoMod = await import("@/modules/channels/metaapi/repository.js");
+    await repoMod.insertTenantMapping({
+      organizationId: ownOrgId,
+      metaApiTenantId: ownTenantId,
+    });
+    // The channel waits for a person although the business does not.
+    const own = { ai_mode: "copilot", note: "kept" };
+    await pool.query(
+      `INSERT INTO channel_connections
+         (id, organization_id, provider, external_account_id, status, routing_config_json)
+       VALUES ($1, $2, 'wa', $3, 'pending', $4::jsonb)`,
+      [uuidv7(), ownOrgId, account, JSON.stringify(own)],
+    );
+
+    const envelope = makeEnvelope({
+      tenant_id: ownTenantId,
+      data: {
+        messaging_product: "whatsapp",
+        metadata: { phone_number_id: account },
+        messages: [
+          {
+            id: "wamid.ownmode",
+            from: "5511900000001",
+            timestamp: "1747746000",
+            type: "text",
+            text: { body: "olá" },
+          },
+        ],
+        contacts: [{ wa_id: "5511900000001", profile: { name: "Cliente" } }],
+      },
+    });
+    const raw = JSON.stringify(envelope);
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/webhooks/metaapi/events",
+      headers: { "content-type": "application/json", "x-bevox-signature": sign(raw) },
+      payload: raw,
+    });
+    expect(res.statusCode).toBe(200);
+
+    const kept = await pool.query<{ status: string; routing_config_json: unknown }>(
+      `SELECT status, routing_config_json FROM channel_connections WHERE organization_id = $1`,
+      [ownOrgId],
+    );
+    expect(kept.rows).toEqual([{ status: "connected", routing_config_json: own }]);
+  });
+
   it("(h) message.received WA image (no text) → message_records row with content_text NULL + media_json populated (M5-P3c media-only no longer dropped)", async () => {
     const p3cOrgId = uuidv7();
     const p3cTenantId = uuidv7();

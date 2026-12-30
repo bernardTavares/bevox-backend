@@ -262,12 +262,12 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         try {
           // (a) Seed channel_connections row if missing (Agent #3 HIGH-1 fix).
           // Idempotent UPSERT on (provider, external_account_id) — safe replay.
+          // Says nothing of the channel's configuration, so it stays as it is.
           await upsertChannelConnection({
             organizationId,
             provider,
             externalAccountId,
             status: "connected",
-            routingConfigJson: {},
           });
 
           // (b) Persist message_records row (ON CONFLICT idempotent).
