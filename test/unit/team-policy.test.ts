@@ -384,7 +384,7 @@ describe("checkOrganizationProfile", () => {
   });
 
   it("refuses an unknown module, an unknown part and a part of another module", () => {
-    expect(issuesOf({ ...valid, modules: [{ module: "agenda", hidden: [] }] })[0]!.path).toEqual([
+    expect(issuesOf({ ...valid, modules: [{ module: "billing", hidden: [] }] })[0]!.path).toEqual([
       "modules",
       0,
       "module",
@@ -418,6 +418,60 @@ describe("checkOrganizationProfile", () => {
         modules: [{ module: "team", hidden: ["team.agenda"] }],
       }).ok,
     ).toBe(true);
+  });
+
+  it("a business's own profile takes an area only with a role that reaches it", () => {
+    const areas = [
+      ["services", "operator"],
+      ["professionals", "operator"],
+      ["customers", "operator"],
+      ["agenda", "professional_viewer"],
+      ["autonomy", "admin"],
+    ] as const;
+    for (const [module, minimum] of areas) {
+      for (const role of ORGANIZATION_ROLES) {
+        const profile = { ...valid, role, modules: [{ module, hidden: [] }] };
+        const reaches = ORGANIZATION_ROLES.indexOf(role) >= ORGANIZATION_ROLES.indexOf(minimum);
+        if (reaches) {
+          expect(checkOrganizationProfile(profile).ok, `${role}: ${module}`).toBe(true);
+        } else {
+          expect(issuesOf(profile), `${role}: ${module}`).toEqual([
+            {
+              path: ["modules", 0, "module"],
+              message: `The module ${module} needs the role ${minimum} or above`,
+            },
+          ]);
+        }
+      }
+    }
+    // Said out loud, the refusals that matter most.
+    expect(
+      checkOrganizationProfile({
+        ...valid,
+        role: "operator",
+        modules: [{ module: "autonomy", hidden: [] }],
+      }).ok,
+    ).toBe(false);
+    expect(
+      checkOrganizationProfile({
+        ...valid,
+        role: "professional_viewer",
+        modules: [{ module: "customers", hidden: [] }],
+      }).ok,
+    ).toBe(false);
+    // An area has no part: none can be hidden under one.
+    expect(
+      issuesOf({
+        ...valid,
+        role: "admin",
+        modules: [{ module: "agenda", hidden: ["team.agenda"] }],
+      }),
+    ).toEqual([
+      {
+        path: ["modules", 0, "hidden", 0],
+        message: "The part team.agenda belongs to the module team, not agenda",
+      },
+    ]);
   });
 
   it("takes the minimum roles from the catalog it is given", () => {

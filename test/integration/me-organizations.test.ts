@@ -304,7 +304,20 @@ describe("POST /api/v1/me/organizations — what it creates", () => {
 
     const teamMe = await read(LOGIN, `${base}/team/me`);
     expect(teamMe.statusCode, teamMe.body).toBe(200);
-    const access = { role: "owner", modules: ["diagnostic", "faq", "team"], hidden: [] };
+    const access = {
+      role: "owner",
+      modules: [
+        "agenda",
+        "autonomy",
+        "customers",
+        "diagnostic",
+        "faq",
+        "professionals",
+        "services",
+        "team",
+      ],
+      hidden: [],
+    };
     expect(teamMe.json()).toMatchObject({
       member: { id: created.membership_id, role: "owner", status: "active" },
       access,

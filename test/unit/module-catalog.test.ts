@@ -1,11 +1,15 @@
 /**
  * Unit — the catalog of the console's modules (src/shared/module-catalog.ts):
- * the three modules with their hideable parts and minimum roles, which part
+ * the eight modules with their hideable parts and minimum roles, which part
  * belongs to which module, and the schema of an access profile's `modules`
- * value, with each of its refusals. No database here.
+ * value, with each of its refusals. Five of the eight are the areas of a
+ * business (services, professionals, customers, agenda, autonomy): they have
+ * no part to hide, and each has the lowest role that opens it. No database
+ * here.
  */
 import { describe, expect, it } from "vitest";
 
+import { ORGANIZATION_ROLES, roleAtLeast } from "@/shared/organization-roles.js";
 import {
   MODULE_CATALOG,
   MODULE_NAMES,
@@ -16,6 +20,15 @@ import {
   profileModulesSchema,
 } from "@/shared/module-catalog.js";
 
+/** The areas of a business, with the lowest role that opens each. */
+const AREAS = [
+  ["services", "operator"],
+  ["professionals", "operator"],
+  ["customers", "operator"],
+  ["agenda", "professional_viewer"],
+  ["autonomy", "admin"],
+] as const;
+
 function issuesOf(value: unknown) {
   const result = profileModulesSchema.safeParse(value);
   expect(result.success, JSON.stringify(value)).toBe(false);
@@ -24,7 +37,7 @@ function issuesOf(value: unknown) {
 }
 
 describe("the module catalog", () => {
-  it("has exactly the diagnostic, the FAQ and the team, with their parts and minimum roles", () => {
+  it("has exactly the diagnostic, the FAQ, the team and the five areas, with their parts and minimum roles", () => {
     expect(MODULE_CATALOG).toEqual([
       {
         name: "diagnostic",
@@ -50,15 +63,56 @@ describe("the module catalog", () => {
         hideable: ["team.profiles", "team.agenda"],
         minimumRole: "admin",
       },
+      { name: "services", hideable: [], minimumRole: "operator" },
+      { name: "professionals", hideable: [], minimumRole: "operator" },
+      { name: "customers", hideable: [], minimumRole: "operator" },
+      { name: "agenda", hideable: [], minimumRole: "professional_viewer" },
+      { name: "autonomy", hideable: [], minimumRole: "admin" },
     ]);
-    expect(MODULE_NAMES).toEqual(["diagnostic", "faq", "team"]);
+    expect(MODULE_NAMES).toEqual([
+      "diagnostic",
+      "faq",
+      "team",
+      "services",
+      "professionals",
+      "customers",
+      "agenda",
+      "autonomy",
+    ]);
+  });
+
+  it("each area has no part to hide and opens from its lowest role up, never below it", () => {
+    expect(AREAS.map(([name]) => name)).toEqual(MODULE_NAMES.slice(3));
+    for (const [name, minimum] of AREAS) {
+      const definition = moduleDefinition(name);
+      expect(definition, name).toEqual({ name, hideable: [], minimumRole: minimum });
+      const opens = ORGANIZATION_ROLES.filter((role) => roleAtLeast(role, definition.minimumRole));
+      expect(opens, name).toEqual(ORGANIZATION_ROLES.slice(ORGANIZATION_ROLES.indexOf(minimum)));
+    }
+    // Who opens each, said out loud: the roles from the least to the most.
+    const opening = (name: (typeof AREAS)[number][0]) =>
+      ORGANIZATION_ROLES.filter((role) => roleAtLeast(role, moduleDefinition(name).minimumRole));
+    expect(opening("services")).toEqual(["operator", "admin", "owner"]);
+    expect(opening("professionals")).toEqual(["operator", "admin", "owner"]);
+    expect(opening("customers")).toEqual(["operator", "admin", "owner"]);
+    expect(opening("agenda")).toEqual(["professional_viewer", "operator", "admin", "owner"]);
+    expect(opening("autonomy")).toEqual(["admin", "owner"]);
+  });
+
+  it("no name is listed twice, among the modules or among the parts", () => {
+    expect(new Set(MODULE_NAMES).size).toBe(MODULE_NAMES.length);
+    const parts = MODULE_CATALOG.flatMap((m) => [...m.hideable]);
+    expect(new Set(parts).size).toBe(parts.length);
   });
 
   it("knows its module names and nothing else", () => {
     expect(isModuleName("faq")).toBe(true);
     expect(isModuleName("diagnostic")).toBe(true);
     expect(isModuleName("team")).toBe(true);
-    expect(isModuleName("agenda")).toBe(false);
+    for (const [name] of AREAS) expect(isModuleName(name), name).toBe(true);
+    expect(isModuleName("billing")).toBe(false);
+    expect(isModuleName("Agenda")).toBe(false);
+    expect(isModuleName("service")).toBe(false);
     expect(isModuleName("FAQ")).toBe(false);
     expect(isModuleName("")).toBe(false);
   });
@@ -88,6 +142,9 @@ describe("the module catalog", () => {
     expect(partBelongsTo("team.agenda", "team")).toBe(true);
     expect(partBelongsTo("team.agenda", "faq")).toBe(false);
     expect(partBelongsTo("team", "team")).toBe(false);
+    // The team's part `team.agenda` is the team's: the area `agenda` has none.
+    expect(partBelongsTo("team.agenda", "agenda")).toBe(false);
+    expect(partBelongsTo("agenda", "agenda")).toBe(false);
   });
 
   it("finds the module of a part, or none", () => {
@@ -97,6 +154,10 @@ describe("the module catalog", () => {
     expect(moduleOfPart("team.agenda")).toBe("team");
     expect(moduleOfPart("faq.unknown")).toBeNull();
     expect(moduleOfPart("")).toBeNull();
+    for (const [name] of AREAS) {
+      expect(moduleOfPart(name), name).toBeNull();
+      expect(moduleOfPart(`${name}.edit`), name).toBeNull();
+    }
   });
 });
 
@@ -118,9 +179,23 @@ describe("the modules of an access profile", () => {
   });
 
   it("refuses an unknown module", () => {
-    const issues = issuesOf([{ module: "agenda", hidden: [] }]);
+    const issues = issuesOf([{ module: "billing", hidden: [] }]);
     expect(issues).toHaveLength(1);
     expect(issues[0]!.path).toEqual([0, "module"]);
+  });
+
+  it("accepts the five areas with nothing hidden, and refuses any part under one", () => {
+    const value = AREAS.map(([module]) => ({ module, hidden: [] }));
+    expect(profileModulesSchema.parse(value)).toEqual(value);
+    expect(issuesOf([{ module: "agenda", hidden: ["team.agenda"] }])).toEqual([
+      {
+        path: [0, "hidden", 0],
+        message: "The part team.agenda belongs to the module team, not agenda",
+      },
+    ]);
+    expect(issuesOf([{ module: "customers", hidden: ["customers.notes"] }])).toEqual([
+      { path: [0, "hidden", 0], message: "Unknown part: customers.notes" },
+    ]);
   });
 
   it("refuses an unknown part", () => {

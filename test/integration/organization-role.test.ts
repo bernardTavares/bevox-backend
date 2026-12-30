@@ -13,6 +13,16 @@
  *                 requireOrganizationRole({ minimum: "operator", module: "faq" })
  *     200 { role: req.orgRole }
  *
+ * And five more test-only routes, one for each area of a business (services,
+ * professionals, customers, agenda, autonomy), each asking only for the
+ * lowest role and for its area: what refuses a caller there is the access,
+ * as the migrations left it in the platform profiles, never the route.
+ *
+ *   GET /__test/organizations/{organization_id}/area-check/{area}
+ *     preHandler: requireOrganizationActor(), requireOrganizationScope(),
+ *                 requireOrganizationRole({ minimum: "professional_viewer", module: area })
+ *     200 { role: req.orgRole }
+ *
  * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
  * ephemeral ports and drives the server through `app.inject`. Partners and
  * keys are made through the partners service, with keys issued at run time:
@@ -62,6 +72,18 @@ const REDIS_IMAGE = "redis:7-alpine";
 
 const LOGIN_CLERK_USER = "test_clerk_user";
 const roleCheckUrl = (id: string) => `/__test/organizations/${id}/role-check`;
+
+/** The areas of a business, in the catalog's order. */
+const AREAS = ["services", "professionals", "customers", "agenda", "autonomy"] as const;
+type Area = (typeof AREAS)[number];
+const areaCheckUrl = (id: string, area: Area) => `/__test/organizations/${id}/area-check/${area}`;
+/** The areas each platform profile holds, by the role of the profile. */
+const AREAS_OF_ROLE: Record<string, readonly Area[]> = {
+  owner: AREAS,
+  admin: AREAS,
+  operator: ["services", "professionals", "customers", "agenda"],
+  professional_viewer: ["agenda"],
+};
 
 // Obviously fake secrets, 32 characters or more.
 const EMBED_JWT_SECRET = "test-embed-jwt-secret-not-a-real-one-000";
@@ -137,6 +159,20 @@ beforeAll(async () => {
     },
     async (req) => ({ role: req.orgRole }),
   );
+  // One test-only route per area, asking only for the lowest role.
+  for (const area of AREAS) {
+    app.get(
+      `/__test/organizations/:organization_id/area-check/${area}`,
+      {
+        preHandler: [
+          app.requireOrganizationActor(),
+          app.requireOrganizationScope(),
+          app.requireOrganizationRole({ minimum: "professional_viewer", module: area }),
+        ],
+      },
+      async (req) => ({ role: req.orgRole }),
+    );
+  }
   await app.ready();
 
   svc = await import("@/modules/partners/service.js");
@@ -451,7 +487,15 @@ describe("a Bevox login on the routes of the modules", () => {
 
     await setMemberAdjustments(pool, membershipId, { remove_modules: ["team"] });
     expectRefused(await getOf(orgA, "/team/members"), { module: "team" });
-    expect(await modulesOfMe(orgA)).toEqual(["diagnostic", "faq"]);
+    expect(await modulesOfMe(orgA)).toEqual([
+      "agenda",
+      "autonomy",
+      "customers",
+      "diagnostic",
+      "faq",
+      "professionals",
+      "services",
+    ]);
     expect((await getOf(orgA, "/faq/items")).statusCode).toBe(200);
 
     await setMemberAdjustments(pool, membershipId, {});
@@ -496,6 +540,130 @@ describe("a Bevox login on the routes of the modules", () => {
       const res = await getOf(orgA, path);
       expect(res.statusCode, `${path}: ${res.body}`).toBe(200);
     }
+  });
+});
+
+// ----- The areas of a business: who holds which, as the migrations left the profiles -----
+
+describe("the areas of a business", () => {
+  function checkArea(area: Area, headers: Record<string, string> = login(orgA)) {
+    return app.inject({ method: "GET", url: areaCheckUrl(orgA, area), headers });
+  }
+
+  /** Which of the five area routes let the caller in; the others must refuse naming their area. */
+  async function areasOpenTo(headers?: Record<string, string>): Promise<Area[]> {
+    const open: Area[] = [];
+    for (const area of AREAS) {
+      const res = await checkArea(area, headers);
+      if (res.statusCode === 200) open.push(area);
+      else expectRefused(res, { module: area }, area);
+    }
+    return open;
+  }
+
+  it("the stored platform profiles hold exactly the areas their role reaches", async () => {
+    const { rows } = await pool.query<{ key: string; role: string; modules: unknown }>(
+      `SELECT key, role, modules FROM access_profiles WHERE organization_id IS NULL ORDER BY key`,
+    );
+    expect(rows.map((r) => r.key)).toEqual(["admin", "owner", "professional", "reception"]);
+    for (const row of rows) {
+      const held = (row.modules as Array<{ module: string; hidden: string[] }>)
+        .filter((m) => (AREAS as readonly string[]).includes(m.module))
+        .map((m) => m.module);
+      expect(held, row.key).toEqual(AREAS_OF_ROLE[row.role]);
+    }
+  });
+
+  it.each(["owner", "admin", "operator", "professional_viewer"])(
+    "the access answer of the platform profile of %s lists its areas, and the guard opens only those",
+    async (role) => {
+      await seedLogin(orgA, role);
+      const expected = AREAS_OF_ROLE[role]!;
+      const answered = await modulesOfMe(orgA);
+      expect(
+        answered.filter((name) => (AREAS as readonly string[]).includes(name)),
+        role,
+      ).toEqual([...expected].sort());
+      expect(await areasOpenTo(), role).toEqual(expected);
+    },
+  );
+
+  it("the whole answer of each platform profile, by name", async () => {
+    await seedLogin(orgA, "owner");
+    expect(await modulesOfMe(orgA)).toEqual([
+      "agenda",
+      "autonomy",
+      "customers",
+      "diagnostic",
+      "faq",
+      "professionals",
+      "services",
+      "team",
+    ]);
+    await setMemberRole(pool, { organizationId: orgA }, "operator");
+    expect(await modulesOfMe(orgA)).toEqual([
+      "agenda",
+      "customers",
+      "diagnostic",
+      "faq",
+      "professionals",
+      "services",
+    ]);
+    await setMemberRole(pool, { organizationId: orgA }, "professional_viewer");
+    expect(await modulesOfMe(orgA)).toEqual(["agenda", "diagnostic"]);
+  });
+
+  it("a profile of the organization gains no area by itself", async () => {
+    await seedLoginWithProfile(orgA, "owner", ["diagnostic", "faq", "team"]);
+    expect(await modulesOfMe(orgA)).toEqual(["diagnostic", "faq", "team"]);
+    expect(await areasOpenTo()).toEqual([]);
+  });
+
+  it("a profile of the organization that lists an area its role does not reach does not get it", async () => {
+    // Written straight to the table, past the check a route would make.
+    await seedLoginWithProfile(orgA, "operator", [...AREAS]);
+    expect(await modulesOfMe(orgA)).toEqual(["agenda", "customers", "professionals", "services"]);
+    expect(await areasOpenTo()).toEqual(["services", "professionals", "customers", "agenda"]);
+
+    await clearTeam(pool);
+    await pool.query(`DELETE FROM access_profiles WHERE organization_id IS NOT NULL`);
+    await seedLoginWithProfile(orgA, "professional_viewer", [...AREAS]);
+    expect(await modulesOfMe(orgA)).toEqual(["agenda"]);
+    expect(await areasOpenTo()).toEqual(["agenda"]);
+  });
+
+  it("adjustments cannot give an area the role does not reach, and can take one out", async () => {
+    const reception = await seedLogin(orgA, "operator");
+    await setMemberAdjustments(pool, reception, { add_modules: ["autonomy"] });
+    expect(await areasOpenTo()).toEqual(["services", "professionals", "customers", "agenda"]);
+    await setMemberAdjustments(pool, reception, { remove_modules: ["customers"] });
+    expect(await areasOpenTo()).toEqual(["services", "professionals", "agenda"]);
+  });
+
+  it("a membership of another organization opens no area here", async () => {
+    await seedLogin(orgB, "owner");
+    for (const area of AREAS) expectRefused(await checkArea(area), undefined, area);
+  });
+
+  it("a partner's person gets an area only when the token asks for it and the stored access has it", async () => {
+    // A token that names only what partners knew before: no area.
+    const before = await personToken("owner", ["diagnostic", "faq", "team"]);
+    expect(await areasOpenTo(bearer(before))).toEqual([]);
+  });
+
+  it("a partner's person asking for the five gets the ones of the lower of the two roles", async () => {
+    const asOperator = await personToken("operator", [...AREAS], { stored: "owner" });
+    expect(await areasOpenTo(bearer(asOperator))).toEqual([
+      "services",
+      "professionals",
+      "customers",
+      "agenda",
+    ]);
+  });
+
+  it("a partner's person asking for the five over a professional's stored access gets the agenda only", async () => {
+    const asked = await personToken("owner", [...AREAS], { stored: "professional_viewer" });
+    expect(await areasOpenTo(bearer(asked))).toEqual(["agenda"]);
   });
 });
 

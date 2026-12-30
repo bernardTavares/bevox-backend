@@ -12,6 +12,7 @@ import {
   check,
   foreignKey,
   index,
+  integer,
   jsonb,
   numeric,
   pgTable,
@@ -32,28 +33,39 @@ import {
   uuidv7PrimaryKey,
 } from "./_shared.js";
 
-export const customers = pgTable("customers", {
-  id: uuidv7PrimaryKey(),
-  organizationId: organizationIdFk()
-    .notNull()
-    .references(() => organizations.id, { onDelete: "cascade" }),
-  fullName: text("full_name").notNull(),
-  preferredName: text("preferred_name"),
-  primaryPhone: text("primary_phone"),
-  primaryEmail: text("primary_email"),
-  notesInternal: text("notes_internal"),
-  riskFlagsJson: jsonb("risk_flags_json"),
-  // PRD §11.2: absorve preferred_language / preferred_contact_channel /
-  // preferred_time_from/to (ADR-005).
-  preferencesJson: jsonb("preferences_json"),
-  consentGrantedAt: timestamp("consent_granted_at", { withTimezone: true, mode: "date" }),
-  aiOptOut: boolean("ai_opt_out").notNull().default(false),
-  archivedAt: timestamp("archived_at", { withTimezone: true, mode: "date" }),
-  deletedAt: deletedAt(),
-  status: customerStatusEnum("status").notNull().default("active"),
-  createdAt: createdAt(),
-  updatedAt: updatedAt(),
-});
+export const customers = pgTable(
+  "customers",
+  {
+    id: uuidv7PrimaryKey(),
+    organizationId: organizationIdFk()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    fullName: text("full_name").notNull(),
+    preferredName: text("preferred_name"),
+    primaryPhone: text("primary_phone"),
+    primaryEmail: text("primary_email"),
+    notesInternal: text("notes_internal"),
+    riskFlagsJson: jsonb("risk_flags_json"),
+    // PRD §11.2: absorve preferred_language / preferred_contact_channel /
+    // preferred_time_from/to (ADR-005).
+    preferencesJson: jsonb("preferences_json"),
+    consentGrantedAt: timestamp("consent_granted_at", { withTimezone: true, mode: "date" }),
+    aiOptOut: boolean("ai_opt_out").notNull().default(false),
+    archivedAt: timestamp("archived_at", { withTimezone: true, mode: "date" }),
+    deletedAt: deletedAt(),
+    status: customerStatusEnum("status").notNull().default("active"),
+    // Goes up by one on every write to the customer: the concurrency token,
+    // as `access_profiles.revision` (migration 0045).
+    revision: integer("revision").notNull().default(1),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (table) => ({
+    // The customers of an organization by name: its list, a page at a time.
+    // Also serves as the index of the organization FK.
+    orgFullNameIdx: index("customers_org_full_name_idx").on(table.organizationId, table.fullName),
+  }),
+);
 
 export const customerChannels = pgTable(
   "customer_channels",

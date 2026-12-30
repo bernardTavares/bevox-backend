@@ -246,8 +246,14 @@ describe("getMember", () => {
     m.readMemberProfessional.mockResolvedValue({ id: ORG_PROFILE, name: "Dr Test" });
     const view = await getMember(ORG, TARGET);
     expect(view.access.role).toBe("operator");
-    expect(view.access.modules.map((x) => x.module)).toEqual(["faq"]);
-    expect(view.access.modules[0]!.hidden).toContain("faq.audit");
+    expect(view.access.modules.map((x) => x.module)).toEqual([
+      "agenda",
+      "customers",
+      "faq",
+      "professionals",
+      "services",
+    ]);
+    expect(view.access.modules.find((x) => x.module === "faq")!.hidden).toContain("faq.audit");
     expect(view.adjustments).toEqual({ hide: ["faq.audit"], remove_modules: ["diagnostic"] });
     expect(view.doors).toEqual([{ partner_public_id: "pub_x", external_id: "e1" }]);
     expect(view.professional).toEqual({ id: ORG_PROFILE, name: "Dr Test" });
@@ -827,7 +833,76 @@ describe("getMe", () => {
     const view = await getMe(ORG, { membershipId: ME, partnerRequest: null });
     expect(m.findMember).toHaveBeenCalledWith(ORG, ME);
     expect(view.access.role).toBe("admin");
-    expect(view.access.modules.map((x) => x.module)).toEqual(["diagnostic", "faq", "team"]);
+    expect(view.access.modules.map((x) => x.module)).toEqual([
+      "agenda",
+      "autonomy",
+      "customers",
+      "diagnostic",
+      "faq",
+      "professionals",
+      "services",
+      "team",
+    ]);
+  });
+
+  it("each platform profile: the areas of a business its role reaches, and no other", async () => {
+    const answered = async (key: Key) => {
+      const profile = platform(key);
+      m.findMember.mockResolvedValue(
+        row({ membership_id: ME, role: profile.role, profile, adjustments: {} }),
+      );
+      const view = await getMe(ORG, { membershipId: ME, partnerRequest: null });
+      expect(view.access.role, key).toBe(profile.role);
+      expect(
+        view.access.modules.every((x) => x.hidden.length === 0 || x.module === "faq"),
+        key,
+      ).toBe(true);
+      return view.access.modules.map((x) => x.module);
+    };
+    expect(await answered("owner")).toEqual([
+      "agenda",
+      "autonomy",
+      "customers",
+      "diagnostic",
+      "faq",
+      "professionals",
+      "services",
+      "team",
+    ]);
+    expect(await answered("admin")).toEqual(await answered("owner"));
+    expect(await answered("reception")).toEqual([
+      "agenda",
+      "customers",
+      "diagnostic",
+      "faq",
+      "professionals",
+      "services",
+    ]);
+    expect(await answered("professional")).toEqual(["agenda", "diagnostic"]);
+  });
+
+  it("a profile of the organization that lists no area answers none, whatever its role", async () => {
+    for (const role of ["owner", "admin", "operator", "professional_viewer"] as const) {
+      m.findMember.mockResolvedValue(
+        row({
+          membership_id: ME,
+          role,
+          adjustments: {},
+          profile: {
+            id: ORG_PROFILE,
+            key: null,
+            name: "Own profile",
+            role,
+            modules: [{ module: "diagnostic", hidden: [] }],
+          },
+        }),
+      );
+      const view = await getMe(ORG, { membershipId: ME, partnerRequest: null });
+      expect(
+        view.access.modules.map((x) => x.module),
+        role,
+      ).toEqual(["diagnostic"]);
+    }
   });
 
   it("a partner's person: the access crossed with what the partner asked", async () => {
@@ -1037,8 +1112,13 @@ describe("searchPerson", () => {
       "faq.audit",
     );
     expect(view.memberships[1]!.access.modules.map((x) => x.module)).toEqual([
+      "agenda",
+      "autonomy",
+      "customers",
       "diagnostic",
       "faq",
+      "professionals",
+      "services",
       "team",
     ]);
   });

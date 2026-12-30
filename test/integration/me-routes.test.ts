@@ -382,6 +382,17 @@ async function peopleWith(where: string, value: string): Promise<Array<Record<st
 }
 
 const ownerProfile = PLATFORM_PROFILES.find((p) => p.key === "owner")!;
+/** What the access of the platform profile of an owner lists, by name. */
+const OWNER_MODULES = [
+  "agenda",
+  "autonomy",
+  "customers",
+  "diagnostic",
+  "faq",
+  "professionals",
+  "services",
+  "team",
+];
 
 // ----- The person of a first login -----
 
@@ -555,7 +566,7 @@ describe("GET /api/v1/me — the person of a first login", () => {
     expect(entered.statusCode, entered.body).toBe(200);
     expect(entered.json().access).toEqual({
       role: "owner",
-      modules: ["diagnostic", "faq", "team"],
+      modules: OWNER_MODULES,
       hidden: [],
     });
     const { rows: membership } = await pool.query(
@@ -591,7 +602,7 @@ describe("GET /api/v1/me — the person of a first login", () => {
         {
           ...invitedMembership,
           status: "active",
-          access: { role: "owner", modules: ["diagnostic", "faq", "team"], hidden: [] },
+          access: { role: "owner", modules: OWNER_MODULES, hidden: [] },
         },
       ],
       can_create_organization: false,
@@ -1175,7 +1186,11 @@ describe("GET /api/v1/me — the memberships", () => {
       status: "active",
       role: "owner",
       organization: { id: alpha, name: "Org Alpha", status: "active" },
-      access: { role: "owner", modules: ["faq", "team"], hidden: ["faq.import"] },
+      access: {
+        role: "owner",
+        modules: OWNER_MODULES.filter((name) => name !== "diagnostic"),
+        hidden: ["faq.import"],
+      },
     });
     expect(body.memberships[1]).toMatchObject({
       status: "invited",

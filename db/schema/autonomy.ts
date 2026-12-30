@@ -12,9 +12,11 @@
  * armazenado nullable. Follow-on pós-B2/FAQ: auto-cálculo + bound/CHECK
  * do range (modelar como customer_facts.confidence quando o range for
  * decidido no canon).
+ * `revision` starts at 1 and goes up by one on every write to the profile,
+ * the concurrency token, as `access_profiles.revision` (migration 0045).
  */
 
-import { jsonb, numeric, pgTable, uniqueIndex } from "drizzle-orm/pg-core";
+import { integer, jsonb, numeric, pgTable, uniqueIndex } from "drizzle-orm/pg-core";
 
 import { organizations } from "./tenancy.js";
 import { aiModeEnum, createdAt, organizationIdFk, updatedAt, uuidv7PrimaryKey } from "./_shared.js";
@@ -31,6 +33,8 @@ export const autonomyProfiles = pgTable(
     requiredApprovalsJson: jsonb("required_approvals_json"),
     confidenceThresholdsJson: jsonb("confidence_thresholds_json"),
     readinessScore: numeric("readiness_score"),
+    // Goes up by one on every write to the profile: the concurrency token.
+    revision: integer("revision").notNull().default(1),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },

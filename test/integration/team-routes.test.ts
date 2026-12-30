@@ -812,7 +812,7 @@ describe("who reaches the team", () => {
       await call("GET", teamUrl(org, "/me"), asLogin(org, PROFESSIONAL_LOGIN)),
     );
     expect(me.member).toMatchObject({ id: professional, role: "professional_viewer" });
-    expect(me.access.modules).toEqual(["diagnostic"]);
+    expect(me.access.modules).toEqual(["agenda", "diagnostic"]);
   });
 
   it("an admin whose module the owner took out is refused, naming it, until it is given back", async () => {
@@ -843,7 +843,18 @@ describe("who reaches the team", () => {
     const me = bodyOf<{ access: CardBody["access"] }>(
       await call("GET", teamUrl(org, "/me"), adminH),
     );
-    expect(me.access).toMatchObject({ role: "admin", modules: ["diagnostic", "faq"] });
+    expect(me.access).toMatchObject({
+      role: "admin",
+      modules: [
+        "agenda",
+        "autonomy",
+        "customers",
+        "diagnostic",
+        "faq",
+        "professionals",
+        "services",
+      ],
+    });
 
     bodyOf<CardBody>(
       await write("PATCH", teamUrl(org, `/members/${admin}`), ownerH, {

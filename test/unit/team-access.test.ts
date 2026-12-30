@@ -57,7 +57,7 @@ describe("effectiveAccess: the profile", () => {
     const profile = {
       role: "admin",
       modules: [
-        { module: "agenda", hidden: [] },
+        { module: "billing", hidden: [] },
         { module: "faq", hidden: ["diagnostic.notify", "faq.unknown", "faq.import"] },
       ],
     } as unknown as AccessProfile;
@@ -235,18 +235,24 @@ describe("effectiveAccess: the team module, from admin up", () => {
     const profile = PLATFORM_PROFILES.find((p) => p.key === key)!;
     return { role: profile.role, modules: profile.modules };
   };
+  // This block is about the team: the areas of a business that the platform
+  // profiles also hold are left out of what it compares, and have their own
+  // block below.
+  const CONSOLE_MODULES = ["diagnostic", "faq", "team"];
+  const consoleModules = (result: { modules: Array<{ module: string; hidden: string[] }> }) =>
+    result.modules.filter((m) => CONSOLE_MODULES.includes(m.module));
 
   it("a reception membership given the team by its adjustments does not get it: operator does not reach admin", () => {
-    expect(access(profileOf("reception"), { add_modules: ["team"] })).toEqual({
-      role: "operator",
-      modules: [
-        { module: "diagnostic", hidden: [] },
-        {
-          module: "faq",
-          hidden: ["faq.import", "faq.evaluation", "faq.audit", "faq.audit.chat", "faq.starter"],
-        },
-      ],
-    });
+    const result = access(profileOf("reception"), { add_modules: ["team"] });
+    expect(result.role).toBe("operator");
+    expect(result.modules.map((m) => m.module)).not.toContain("team");
+    expect(consoleModules(result)).toEqual([
+      { module: "diagnostic", hidden: [] },
+      {
+        module: "faq",
+        hidden: ["faq.import", "faq.evaluation", "faq.audit", "faq.audit.chat", "faq.starter"],
+      },
+    ]);
   });
 
   it("a reception membership raised to admin by its adjustments keeps the team it adds", () => {
@@ -256,15 +262,15 @@ describe("effectiveAccess: the team module, from admin up", () => {
   });
 
   it("an admin membership keeps the team of its profile, with the parts it hides", () => {
-    expect(access(profileOf("admin"))).toEqual({
-      role: "admin",
-      modules: [
-        { module: "diagnostic", hidden: [] },
-        { module: "faq", hidden: [] },
-        { module: "team", hidden: [] },
-      ],
-    });
-    expect(access(profileOf("admin"), { hide: ["team.agenda", "team.profiles"] }).modules).toEqual([
+    expect(access(profileOf("admin")).role).toBe("admin");
+    expect(consoleModules(access(profileOf("admin")))).toEqual([
+      { module: "diagnostic", hidden: [] },
+      { module: "faq", hidden: [] },
+      { module: "team", hidden: [] },
+    ]);
+    expect(
+      consoleModules(access(profileOf("admin"), { hide: ["team.agenda", "team.profiles"] })),
+    ).toEqual([
       { module: "diagnostic", hidden: [] },
       { module: "faq", hidden: [] },
       { module: "team", hidden: ["team.profiles", "team.agenda"] },
@@ -272,15 +278,14 @@ describe("effectiveAccess: the team module, from admin up", () => {
   });
 
   it("an owner keeps it, and an admin lowered to operator loses it", () => {
-    expect(access(profileOf("owner")).modules.map((m) => m.module)).toEqual([
+    expect(consoleModules(access(profileOf("owner"))).map((m) => m.module)).toEqual([
       "diagnostic",
       "faq",
       "team",
     ]);
-    expect(access(profileOf("admin"), { role: "operator" }).modules.map((m) => m.module)).toEqual([
-      "diagnostic",
-      "faq",
-    ]);
+    expect(
+      consoleModules(access(profileOf("admin"), { role: "operator" })).map((m) => m.module),
+    ).toEqual(["diagnostic", "faq"]);
   });
 
   it("a partner asking for the team gets it only for an admin and up", () => {
@@ -298,6 +303,136 @@ describe("effectiveAccess: the team module, from admin up", () => {
         partnerRequest: { role: "operator", modules: ["team", "faq"] },
       }).modules,
     ).toEqual([{ module: "faq", hidden: [] }]);
+  });
+});
+
+describe("effectiveAccess: the five areas of a business, each from its lowest role up", () => {
+  const AREAS = ["services", "professionals", "customers", "agenda", "autonomy"] as const;
+  const everyArea = AREAS.map((module) => ({ module, hidden: [] as string[] }));
+  const profileOf = (key: string): AccessProfile => {
+    const profile = PLATFORM_PROFILES.find((p) => p.key === key)!;
+    return { role: profile.role, modules: profile.modules };
+  };
+  const names = (result: { modules: Array<{ module: string }> }) =>
+    result.modules.map((m) => m.module);
+
+  it("a profile that lists the five gets only the ones its role reaches", () => {
+    const reached = (role: AccessProfile["role"]) => names(access({ role, modules: everyArea }));
+    expect(reached("professional_viewer")).toEqual(["agenda"]);
+    expect(reached("operator")).toEqual(["agenda", "customers", "professionals", "services"]);
+    expect(reached("admin")).toEqual([
+      "agenda",
+      "autonomy",
+      "customers",
+      "professionals",
+      "services",
+    ]);
+    expect(reached("owner")).toEqual(reached("admin"));
+  });
+
+  it("each platform profile ends with its areas and no other", () => {
+    const areasOf = (key: string) =>
+      names(access(profileOf(key))).filter((name) => (AREAS as readonly string[]).includes(name));
+    expect(areasOf("owner")).toEqual([
+      "agenda",
+      "autonomy",
+      "customers",
+      "professionals",
+      "services",
+    ]);
+    expect(areasOf("admin")).toEqual(areasOf("owner"));
+    expect(areasOf("reception")).toEqual(["agenda", "customers", "professionals", "services"]);
+    expect(areasOf("professional")).toEqual(["agenda"]);
+  });
+
+  it("adjustments cannot add an area the role does not reach", () => {
+    expect(names(access(profileOf("reception"), { add_modules: ["autonomy"] }))).not.toContain(
+      "autonomy",
+    );
+    expect(
+      names(
+        access(profileOf("professional"), {
+          add_modules: ["services", "professionals", "customers", "autonomy"],
+        }),
+      ),
+    ).toEqual(["agenda", "diagnostic"]);
+    // With the role raised by the same adjustments, the area is reached.
+    expect(
+      names(access(profileOf("professional"), { role: "operator", add_modules: ["customers"] })),
+    ).toEqual(["agenda", "customers", "diagnostic"]);
+    expect(
+      names(access(profileOf("reception"), { role: "admin", add_modules: ["autonomy"] })),
+    ).toContain("autonomy");
+  });
+
+  it("a role lowered by the adjustments loses the areas it no longer reaches", () => {
+    expect(names(access(profileOf("admin"), { role: "operator" }))).toEqual([
+      "agenda",
+      "customers",
+      "diagnostic",
+      "faq",
+      "professionals",
+      "services",
+    ]);
+    expect(names(access(profileOf("owner"), { role: "professional_viewer" }))).toEqual([
+      "agenda",
+      "diagnostic",
+    ]);
+  });
+
+  it("an area taken out by the adjustments is gone, and nothing can be hidden in one", () => {
+    expect(
+      names(access(profileOf("reception"), { remove_modules: ["customers", "agenda"] })),
+    ).toEqual(["diagnostic", "faq", "professionals", "services"]);
+    // The team's part `team.agenda` is the team's: hiding it changes nothing in the agenda.
+    expect(
+      access(profileOf("owner"), { hide: ["team.agenda"] }).modules.find(
+        (m) => m.module === "agenda",
+      ),
+    ).toEqual({ module: "agenda", hidden: [] });
+  });
+
+  it("a partner gets an area only when it asks for it, the stored access has it and the lower role reaches it", () => {
+    const crossed = (key: string, role: AccessProfile["role"], modules: string[]) =>
+      names(
+        effectiveAccess({
+          profile: profileOf(key),
+          adjustments: {},
+          partnerRequest: { role, modules },
+        }),
+      );
+    // A partner that names only the modules it knew gets none of the areas.
+    expect(crossed("owner", "owner", ["diagnostic", "faq", "team"])).toEqual([
+      "diagnostic",
+      "faq",
+      "team",
+    ]);
+    // Asked and stored.
+    expect(crossed("owner", "owner", [...AREAS])).toEqual([
+      "agenda",
+      "autonomy",
+      "customers",
+      "professionals",
+      "services",
+    ]);
+    // Asked, stored, and the partner's lower role does not reach it.
+    expect(crossed("owner", "operator", [...AREAS])).toEqual([
+      "agenda",
+      "customers",
+      "professionals",
+      "services",
+    ]);
+    expect(crossed("owner", "professional_viewer", [...AREAS])).toEqual(["agenda"]);
+    // Asked and not stored.
+    expect(crossed("reception", "owner", ["autonomy"])).toEqual([]);
+    expect(crossed("professional", "owner", [...AREAS])).toEqual(["agenda"]);
+  });
+
+  it("a profile that lists none of the areas gets none of them", () => {
+    for (const role of ORGANIZATION_ROLES) {
+      const result = access({ role, modules: [{ module: "diagnostic", hidden: [] }] });
+      expect(names(result), role).toEqual(["diagnostic"]);
+    }
   });
 });
 
@@ -351,7 +486,7 @@ describe("effectiveAccess: a partner's request", () => {
     const result = effectiveAccess({
       profile: OPERATOR,
       adjustments: {},
-      partnerRequest: { role: "owner", modules: ["agenda", "faq", "FAQ"] },
+      partnerRequest: { role: "owner", modules: ["billing", "faq", "FAQ"] },
     });
     expect(result.modules).toEqual([{ module: "faq", hidden: ["faq.audit"] }]);
   });
@@ -534,8 +669,8 @@ describe("validateAdjustments", () => {
   });
 
   it("refuses a module the catalog does not know", () => {
-    expect(refusal({ add_modules: ["agenda"] })[0]!.path).toEqual(["add_modules", 0]);
-    expect(refusal({ remove_modules: ["faq", "agenda"] })[0]!.path).toEqual(["remove_modules", 1]);
+    expect(refusal({ add_modules: ["billing"] })[0]!.path).toEqual(["add_modules", 0]);
+    expect(refusal({ remove_modules: ["faq", "billing"] })[0]!.path).toEqual(["remove_modules", 1]);
   });
 
   it("refuses a part the catalog does not know", () => {

@@ -507,13 +507,27 @@ describe("a grant and the membership's status", () => {
     const p = await partnerOwning(orgA);
     await codeOf(
       await grant(p, { external_id: "ext-modules", role: "operator" }, [
-        "agenda",
+        "billing",
         "faq",
         "diagnostic",
       ]),
     );
     const { rows } = await pool.query(`SELECT modules FROM embed_grants`);
     expect(rows).toEqual([{ modules: ["faq", "diagnostic"] }]);
+  });
+
+  it("keeps the areas of a business the catalog knows, as the partner named them", async () => {
+    const p = await partnerOwning(orgA);
+    await codeOf(
+      await grant(p, { external_id: "ext-areas", role: "operator" }, [
+        "agenda",
+        "billing",
+        "customers",
+        "autonomy",
+      ]),
+    );
+    const { rows } = await pool.query(`SELECT modules FROM embed_grants`);
+    expect(rows).toEqual([{ modules: ["agenda", "customers", "autonomy"] }]);
   });
 });
 
@@ -546,7 +560,7 @@ describe("a redeem and the stored access", () => {
       await grant(p, { external_id: "ext-reception", role: "operator" }, [
         "diagnostic",
         "faq",
-        "agenda",
+        "billing",
       ]),
     );
     const res = await redeem(code);
@@ -580,6 +594,41 @@ describe("a redeem and the stored access", () => {
     );
     expect(chat.statusCode, chat.body).toBe(403);
     expect(errorOf(chat).details).toEqual({ required_role: "admin" });
+  });
+
+  it("a new person asked as operator with the five areas: the four of reception, never the autonomy", async () => {
+    const p = await partnerOwning(orgA);
+    const code = await codeOf(
+      await grant(p, { external_id: "ext-areas-reception", role: "operator" }, [
+        "services",
+        "professionals",
+        "customers",
+        "agenda",
+        "autonomy",
+      ]),
+    );
+    const body = (await redeem(code)).json() as AccessBody;
+    expect(body.person.role).toBe("operator");
+    expect(body.modules).toEqual(["agenda", "customers", "professionals", "services"]);
+    expect(body.hidden).toEqual([]);
+    const claims = await accessToken.verifyEmbedAccessToken(body.access_token);
+    expect(claims.modules).toEqual(["agenda", "customers", "professionals", "services"]);
+  });
+
+  it("a new person asked as a professional with the five areas: the agenda only", async () => {
+    const p = await partnerOwning(orgA);
+    const code = await codeOf(
+      await grant(p, { external_id: "ext-areas-professional", role: "professional_viewer" }, [
+        "services",
+        "professionals",
+        "customers",
+        "agenda",
+        "autonomy",
+      ]),
+    );
+    const body = (await redeem(code)).json() as AccessBody;
+    expect(body.person.role).toBe("professional_viewer");
+    expect(body.modules).toEqual(["agenda"]);
   });
 
   it("asked a higher role than stored: the stored one, in the answer and the token", async () => {

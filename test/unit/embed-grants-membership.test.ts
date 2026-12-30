@@ -342,15 +342,27 @@ describe("createGrant — the membership's status", () => {
 
 describe("createGrant — modules", () => {
   it("drops the modules the catalog does not know, keeping the order of the others", async () => {
-    await createGrant(CALLER, body({ modules: ["agenda", "faq", "billing", "diagnostic"] }), NOW);
+    await createGrant(CALLER, body({ modules: ["reports", "faq", "billing", "diagnostic"] }), NOW);
     expect(mocks.insertEmbedGrant).toHaveBeenCalledWith(
       tx,
       expect.objectContaining({ modules: ["faq", "diagnostic"] }),
     );
   });
 
+  it("keeps an area of a business the catalog knows, next to the others", async () => {
+    await createGrant(
+      CALLER,
+      body({ modules: ["agenda", "billing", "customers", "faq", "autonomy"] }),
+      NOW,
+    );
+    expect(mocks.insertEmbedGrant).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({ modules: ["agenda", "customers", "faq", "autonomy"] }),
+    );
+  });
+
   it("grants with no module when none is known: not refused", async () => {
-    const answer = await createGrant(CALLER, body({ modules: ["agenda"] }), NOW);
+    const answer = await createGrant(CALLER, body({ modules: ["billing"] }), NOW);
     expect(answer.code).toEqual(expect.any(String));
     expect(mocks.insertEmbedGrant).toHaveBeenCalledWith(
       tx,
