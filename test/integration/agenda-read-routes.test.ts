@@ -1369,6 +1369,8 @@ describe("an appointment of another organization", () => {
   });
 
   it("is in no list and no count, and its professional's id matches nothing", async () => {
+    // Two answers are compared whole, and each says today: the clock stands still.
+    clockAt("2027-01-13T00:30:00.000Z");
     const a = await seedWorld("Example Organization A");
     const b = await seedWorld("Example Organization B");
     await seedLogin(a.org, "owner");
