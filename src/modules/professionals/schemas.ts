@@ -1,44 +1,224 @@
 /**
- * Zod schemas — professionals module (PRD §10.1). organization_id-scoped.
+ * Wire formats of an organization's professionals routes (`route-table.ts`).
+ *
+ * Inputs (strict: an unknown key is refused; a route parses with `.parse`,
+ * and the error handler turns the Zod failure into `INVALID_INPUT`, before
+ * the service runs):
+ *
+ *  - `professionalIdParamsSchema`: the professional of the path, a UUID.
+ *  - `professionalListQuerySchema`: the filter of the list, `active` (`true`
+ *    or `false`).
+ *  - `professionalCreateSchema`: a new professional. Only `name` is asked (1
+ *    to 200 characters, trimmed); `is_bookable`, `role_type`, `email`,
+ *    `phone`, `bio` and `can_take_handoffs` are taken as before.
+ *  - `professionalPatchSchema`: a change, `base_revision` and at least one
+ *    field; `null` clears `email`, `phone` and `bio`.
+ *
+ * Answers, built by the `to*` functions field by field, which end in a
+ * parse: only the declared keys leave, and a value of the wrong shape is a
+ * server fault. **No answer has a professional's e-mail or phone**: the
+ * builders never read them, and the closed formats would not let them out.
+ * Times of day leave as `HH:MM`, in the business's time zone, which the card
+ * names.
+ *
+ * The same shapes are declared in openapi/bevox-backend-v1.yaml (components
+ * `Professional*`); test/unit/openapi-professionals-contract.test.ts keeps
+ * the two in step.
  */
-
 import { z } from "zod";
 
-export const orgParamSchema = z.object({
-  organization_id: z.string().uuid(),
+import { errors } from "@/shared/errors.js";
+
+import { clockTime, hoursSummary, PROFESSIONAL_FIELDS, PROFESSIONAL_ROLE_TYPES } from "./policy.js";
+import type {
+  ProfessionalHoursRow,
+  ProfessionalRow,
+  ProfessionalServiceRow,
+} from "./repository.js";
+
+/** The longest name of a professional. */
+export const PROFESSIONAL_NAME_MAX = 200;
+
+const nameField = z.string().trim().min(1).max(PROFESSIONAL_NAME_MAX);
+const emailField = z.string().email().max(320);
+const phoneField = z.string().max(40);
+const bioField = z.string().max(4000);
+const roleTypeField = z.enum(PROFESSIONAL_ROLE_TYPES);
+const baseRevisionField = z.number().int().min(1);
+
+// ----- Inputs -----
+
+export const professionalIdParamsSchema = z.object({ id: z.string().uuid() });
+
+export const professionalListQuerySchema = z.object({
+  active: z
+    .enum(["true", "false"])
+    .transform((value) => value === "true")
+    .optional(),
 });
+export type ProfessionalListFilters = z.output<typeof professionalListQuerySchema>;
 
-export const orgIdParamSchema = z.object({
-  organization_id: z.string().uuid(),
-  id: z.string().uuid(),
+export const professionalCreateSchema = z.strictObject({
+  name: nameField,
+  is_bookable: z.boolean().optional(),
+  role_type: roleTypeField.optional(),
+  email: emailField.optional(),
+  phone: phoneField.optional(),
+  bio: bioField.optional(),
+  can_take_handoffs: z.boolean().optional(),
 });
-
-const roleType = z.enum(["provider", "operator", "provider_operator"]);
-
-export const professionalCreateSchema = z
-  .object({
-    name: z.string().min(1).max(200),
-    email: z.string().email().max(320).optional(),
-    phone: z.string().max(40).optional(),
-    role_type: roleType,
-    bio: z.string().max(4000).optional(),
-    is_bookable: z.boolean().optional(),
-    can_take_handoffs: z.boolean().optional(),
-  })
-  .strict();
+export type ProfessionalCreateBody = z.output<typeof professionalCreateSchema>;
 
 export const professionalPatchSchema = z
-  .object({
-    name: z.string().min(1).max(200).optional(),
-    email: z.string().email().max(320).nullable().optional(),
-    phone: z.string().max(40).nullable().optional(),
-    role_type: roleType.optional(),
-    bio: z.string().max(4000).nullable().optional(),
+  .strictObject({
+    base_revision: baseRevisionField,
+    name: nameField.optional(),
     is_bookable: z.boolean().optional(),
-    can_take_handoffs: z.boolean().optional(),
     is_active: z.boolean().optional(),
+    role_type: roleTypeField.optional(),
+    email: emailField.nullable().optional(),
+    phone: phoneField.nullable().optional(),
+    bio: bioField.nullable().optional(),
+    can_take_handoffs: z.boolean().optional(),
   })
-  .strict();
+  .refine((v) => PROFESSIONAL_FIELDS.some((field) => v[field] !== undefined), {
+    message: "Nothing to change: send at least one field besides base_revision",
+  });
+export type ProfessionalPatchBody = z.output<typeof professionalPatchSchema>;
 
-export type ProfessionalCreate = z.infer<typeof professionalCreateSchema>;
-export type ProfessionalPatch = z.infer<typeof professionalPatchSchema>;
+// ----- Answers -----
+
+export const ProfessionalHoursDaySchema = z.strictObject({
+  day_of_week: z.number().int().min(0).max(6),
+  start_time: z.string(),
+  end_time: z.string(),
+  break_start: z.string().nullable(),
+  break_end: z.string().nullable(),
+});
+
+export const ProfessionalHoursSummaryDaySchema = z.strictObject({
+  day_of_week: z.number().int().min(0).max(6),
+  start_time: z.string().nullable(),
+  end_time: z.string().nullable(),
+});
+
+export const ProfessionalServiceRefSchema = z.strictObject({
+  id: z.string(),
+  name: z.string(),
+  is_active: z.boolean(),
+});
+
+/** What the list and the card both show of a professional: never its e-mail or phone. */
+const professionalFields = {
+  id: z.string(),
+  organization_id: z.string(),
+  name: z.string(),
+  role_type: roleTypeField,
+  bio: z.string().nullable(),
+  is_bookable: z.boolean(),
+  can_take_handoffs: z.boolean(),
+  is_active: z.boolean(),
+  revision: z.number().int().min(1),
+};
+
+export const ProfessionalSummarySchema = z.strictObject({
+  ...professionalFields,
+  /** The seven days of the week, from Sunday (0) to Saturday (6). */
+  hours_summary: z.array(ProfessionalHoursSummaryDaySchema).length(7),
+});
+
+export const ProfessionalListSchema = z.strictObject({
+  items: z.array(ProfessionalSummarySchema),
+});
+export type ProfessionalList = z.infer<typeof ProfessionalListSchema>;
+
+export const ProfessionalCardSchema = z.strictObject({
+  ...professionalFields,
+  timezone: z.string(),
+  hours: z.array(ProfessionalHoursDaySchema).max(7),
+  services: z.array(ProfessionalServiceRefSchema),
+});
+export type ProfessionalCard = z.infer<typeof ProfessionalCardSchema>;
+
+export const ProfessionalDeactivatedSchema = z.strictObject({ ok: z.literal(true) });
+export type ProfessionalDeactivated = z.infer<typeof ProfessionalDeactivatedSchema>;
+
+// ----- Builders -----
+
+/** What a line of the list is built from (`service.ts`). */
+export interface ProfessionalSummaryView {
+  professional: ProfessionalRow;
+  hours: ProfessionalHoursRow[];
+}
+
+/** What a card is built from. */
+export interface ProfessionalCardView {
+  professional: ProfessionalRow;
+  /** The business's time zone, in which the hours are read. */
+  timezone: string;
+  hours: ProfessionalHoursRow[];
+  services: ProfessionalServiceRow[];
+}
+
+function parseOrFault<S extends z.ZodType>(schema: S, value: unknown, what: string): z.output<S> {
+  const result = schema.safeParse(value);
+  if (!result.success) throw errors.internal(`professionals: unexpected ${what} shape`);
+  return result.data;
+}
+
+/** The fields of a professional that leave, one by one: the row is never passed on. */
+function fieldsOf(row: ProfessionalRow) {
+  return {
+    id: row.id,
+    organization_id: row.organization_id,
+    name: row.name,
+    role_type: row.role_type,
+    bio: row.bio,
+    is_bookable: row.is_bookable,
+    can_take_handoffs: row.can_take_handoffs,
+    is_active: row.is_active,
+    revision: row.revision,
+  };
+}
+
+export function toProfessionalList(views: readonly ProfessionalSummaryView[]): ProfessionalList {
+  return parseOrFault(
+    ProfessionalListSchema,
+    {
+      items: views.map((view) => ({
+        ...fieldsOf(view.professional),
+        hours_summary: hoursSummary(view.hours),
+      })),
+    },
+    "professional list",
+  );
+}
+
+export function toProfessionalCard(view: ProfessionalCardView): ProfessionalCard {
+  return parseOrFault(
+    ProfessionalCardSchema,
+    {
+      ...fieldsOf(view.professional),
+      timezone: view.timezone,
+      hours: [...view.hours]
+        .sort((a, b) => a.day_of_week - b.day_of_week)
+        .map((day) => ({
+          day_of_week: day.day_of_week,
+          start_time: clockTime(day.start_time),
+          end_time: clockTime(day.end_time),
+          break_start: day.break_start === null ? null : clockTime(day.break_start),
+          break_end: day.break_end === null ? null : clockTime(day.break_end),
+        })),
+      services: view.services.map((service) => ({
+        id: service.id,
+        name: service.name,
+        is_active: service.is_active,
+      })),
+    },
+    "professional card",
+  );
+}
+
+export function toProfessionalDeactivated(): ProfessionalDeactivated {
+  return parseOrFault(ProfessionalDeactivatedSchema, { ok: true }, "professional deactivation");
+}
