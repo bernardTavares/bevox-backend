@@ -308,6 +308,23 @@ async function untilSomebodyWaitsFor(kind: "advisory" | "row"): Promise<void> {
   throw new Error(`no backend ever waited for a lock of the kind ${kind}`);
 }
 
+/**
+ * Runs `work` inside a transaction on a connection of its own. Whatever
+ * happens, the transaction is ended and the connection given back: a case
+ * that fails must not leave a lock behind for the cases after it.
+ */
+async function inTransaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    return await work(client);
+  } finally {
+    // A no-op when `work` already committed.
+    await client.query("ROLLBACK").catch(() => undefined);
+    client.release();
+  }
+}
+
 /** The key of the lock of a professional's day, as the booking takes it. */
 const slotKey = (professionalId: string, date: string) => `${professionalId}|${date}`;
 
@@ -446,24 +463,26 @@ describe("the status is decided under a lock on the appointment", () => {
     const w = await newWorld();
     const id = await book(w, day(3), "10:00");
 
-    const other = await pool.connect();
+    // Set inside the callback below: kept on an object, so the compiler does not take it for unset.
+    const pending: { confirm?: Promise<unknown> } = {};
     try {
-      await other.query("BEGIN");
-      await other.query(`UPDATE appointments SET status = 'cancelled' WHERE id = $1`, [id]);
+      await inTransaction(async (other) => {
+        await other.query(`UPDATE appointments SET status = 'cancelled' WHERE id = $1`, [id]);
 
-      // What a reader sees now is still `scheduled`: a decision made on a read would confirm.
-      let settled = false;
-      const confirm = booking
-        .transitionAppointment(w.orgId, id, "confirmed")
-        .finally(() => (settled = true));
-      confirm.catch(() => undefined);
-      await untilSomebodyWaitsFor("row");
-      expect(settled).toBe(false);
+        // What a reader sees now is still `scheduled`: a decision made on a read would confirm.
+        let settled = false;
+        pending.confirm = booking
+          .transitionAppointment(w.orgId, id, "confirmed")
+          .finally(() => (settled = true));
+        pending.confirm.catch(() => undefined);
+        await untilSomebodyWaitsFor("row");
+        expect(settled).toBe(false);
 
-      await other.query("COMMIT");
-      await expect(confirm).rejects.toMatchObject(invalidState(id, "confirm", "cancelled"));
+        await other.query("COMMIT");
+      });
+      await expect(pending.confirm).rejects.toMatchObject(invalidState(id, "confirm", "cancelled"));
     } finally {
-      other.release();
+      await pending.confirm?.catch(() => undefined);
     }
     expect((await rowOf(id)).status).toBe("cancelled");
   });
@@ -473,19 +492,22 @@ describe("the status is decided under a lock on the appointment", () => {
     const id = await book(w, day(3), "10:00");
     const before = await written(w.orgId);
 
-    const other = await pool.connect();
-    let move: Promise<Booking.RescheduleResult>;
+    const pending: { move?: Promise<Booking.RescheduleResult> } = {};
     try {
-      await other.query("BEGIN");
-      await other.query(`UPDATE appointments SET status = 'cancelled' WHERE id = $1`, [id]);
-      move = booking.rescheduleAppointment(w.orgId, id, { date: day(4), start_time: "11:00" });
-      move.catch(() => undefined);
-      await untilSomebodyWaitsFor("row");
-      await other.query("COMMIT");
+      await inTransaction(async (other) => {
+        await other.query(`UPDATE appointments SET status = 'cancelled' WHERE id = $1`, [id]);
+        pending.move = booking.rescheduleAppointment(w.orgId, id, {
+          date: day(4),
+          start_time: "11:00",
+        });
+        pending.move.catch(() => undefined);
+        await untilSomebodyWaitsFor("row");
+        await other.query("COMMIT");
+      });
+      expect(await pending.move).toEqual({ status: "invalid_state", current_status: "cancelled" });
     } finally {
-      other.release();
+      await pending.move?.catch(() => undefined);
     }
-    expect(await move).toEqual({ status: "invalid_state", current_status: "cancelled" });
     const after = await written(w.orgId);
     expect(after.appointments.map((a) => a.id)).toEqual(before.appointments.map((a) => a.id));
     expect(after.outbox).toEqual(before.outbox);
@@ -813,32 +835,33 @@ describe("the locks of a reschedule: the appointment first, then the slot", () =
     const w = await newWorld();
     const id = await book(w, day(3), "10:00");
 
-    const holder = await pool.connect();
-    const probe = await pool.connect();
-    let move: Promise<Booking.RescheduleResult>;
+    const pending: { move?: Promise<Booking.RescheduleResult> } = {};
     try {
-      await holder.query("BEGIN");
-      await holder.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
-        slotKey(w.professionalId, day(4)),
-      ]);
+      await inTransaction(async (holder) => {
+        await holder.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
+          slotKey(w.professionalId, day(4)),
+        ]);
 
-      move = booking.rescheduleAppointment(w.orgId, id, { date: day(4), start_time: "15:00" });
-      move.catch(() => undefined);
-      await untilSomebodyWaitsFor("advisory");
+        pending.move = booking.rescheduleAppointment(w.orgId, id, {
+          date: day(4),
+          start_time: "15:00",
+        });
+        pending.move.catch(() => undefined);
+        await untilSomebodyWaitsFor("advisory");
 
-      // The appointment is locked by the reschedule that waits: nobody else gets it now.
-      await probe.query("BEGIN");
-      await expect(
-        probe.query(`SELECT 1 FROM appointments WHERE id = $1 FOR NO KEY UPDATE NOWAIT`, [id]),
-      ).rejects.toMatchObject({ code: "55P03" });
-      await probe.query("ROLLBACK");
+        // The appointment is locked by the reschedule that waits: nobody else gets it now.
+        await inTransaction(async (probe) => {
+          await expect(
+            probe.query(`SELECT 1 FROM appointments WHERE id = $1 FOR NO KEY UPDATE NOWAIT`, [id]),
+          ).rejects.toMatchObject({ code: "55P03" });
+        });
 
-      await holder.query("COMMIT");
+        await holder.query("COMMIT");
+      });
+      expect((await pending.move)?.status).toBe("booked");
     } finally {
-      holder.release();
-      probe.release();
+      await pending.move?.catch(() => undefined);
     }
-    expect((await move).status).toBe("booked");
     expect((await rowOf(id)).status).toBe("cancelled");
   });
 
@@ -846,32 +869,33 @@ describe("the locks of a reschedule: the appointment first, then the slot", () =
     const w = await newWorld();
     const id = await book(w, day(3), "10:00");
 
-    const holder = await pool.connect();
-    const probe = await pool.connect();
-    let move: Promise<Booking.RescheduleResult>;
+    const pending: { move?: Promise<Booking.RescheduleResult> } = {};
     try {
-      await holder.query("BEGIN");
-      await holder.query(`SELECT 1 FROM appointments WHERE id = $1 FOR UPDATE`, [id]);
+      await inTransaction(async (holder) => {
+        await holder.query(`SELECT 1 FROM appointments WHERE id = $1 FOR UPDATE`, [id]);
 
-      move = booking.rescheduleAppointment(w.orgId, id, { date: day(4), start_time: "15:00" });
-      move.catch(() => undefined);
-      await untilSomebodyWaitsFor("row");
+        pending.move = booking.rescheduleAppointment(w.orgId, id, {
+          date: day(4),
+          start_time: "15:00",
+        });
+        pending.move.catch(() => undefined);
+        await untilSomebodyWaitsFor("row");
 
-      // The slot's lock is free: the reschedule has not asked for it yet.
-      await probe.query("BEGIN");
-      const free = await probe.query<{ free: boolean }>(
-        `SELECT pg_try_advisory_xact_lock(hashtext($1)) AS free`,
-        [slotKey(w.professionalId, day(4))],
-      );
-      expect(free.rows[0]!.free).toBe(true);
-      await probe.query("ROLLBACK");
+        // The slot's lock is free: the reschedule has not asked for it yet.
+        await inTransaction(async (probe) => {
+          const free = await probe.query<{ free: boolean }>(
+            `SELECT pg_try_advisory_xact_lock(hashtext($1)) AS free`,
+            [slotKey(w.professionalId, day(4))],
+          );
+          expect(free.rows[0]!.free).toBe(true);
+        });
 
-      await holder.query("COMMIT");
+        await holder.query("COMMIT");
+      });
+      expect((await pending.move)?.status).toBe("booked");
     } finally {
-      holder.release();
-      probe.release();
+      await pending.move?.catch(() => undefined);
     }
-    expect((await move).status).toBe("booked");
   });
 
   it("two crossed reschedules, each into the other's day, both end and neither is a deadlock", async () => {
