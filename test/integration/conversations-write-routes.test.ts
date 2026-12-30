@@ -1373,6 +1373,29 @@ describe("the AI never speaks in a conversation a person has", () => {
     expect(await ownerOf(c.id)).toMatchObject({ owner: "user", owner_id: c.helena.membershipId });
   });
 
+  it("a run that asks for a person after one took it leaves it with that person", async () => {
+    const c = await seedCase();
+    sentOf(await reply(c, messageOf(c)));
+    const before = await ownerOf(c.id);
+    const running = await seedExecution(c.talk, { status: "completing" });
+    const outcome = await complete.resolveComplete({
+      organizationId: c.org,
+      executionId: running,
+      executionMode: "autonomous_supervised",
+      strategy: "request-human",
+      responseText: "",
+      proposals: [],
+      handoffReason: "asked again",
+    });
+    expect(outcome).toMatchObject({
+      finalStatus: "done",
+      releaseConversationGuard: true,
+      resultPayloadExtra: { escalated: "skipped_owner" },
+    });
+    expect(before).toMatchObject({ owner: "user", owner_id: c.helena.membershipId });
+    expect(await ownerOf(c.id)).toEqual(before);
+  });
+
   it("in one it has, it is sent as always", async () => {
     const c = await seedCase({ owner: "ai" });
     const running = await seedExecution(c.talk, { status: "completing" });

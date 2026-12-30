@@ -32,7 +32,6 @@ const mocks = vi.hoisted(() => ({
       conversation_id: "conv-1",
     }),
   ),
-  handoffConversationToQueue: vi.fn(async () => undefined),
   handoffAiConversationToQueue: vi.fn(async () => true),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(async () => "active"),
 }));
@@ -49,7 +48,6 @@ vi.mock("@/modules/executions/seams.js", async () => {
 });
 vi.mock("@/integration/harness-callbacks.repository.js", () => ({
   findExecutionContext: mocks.findExecutionContext,
-  handoffConversationToQueue: mocks.handoffConversationToQueue,
   handoffAiConversationToQueue: mocks.handoffAiConversationToQueue,
 }));
 vi.mock("@/modules/organizations/repository.js", () => ({
@@ -193,7 +191,7 @@ describe("PRD §8.1 — resolveComplete (autonomous_supervised reply) honra deli
     expect(outcome.finalStatus).toBe("error");
     expect(outcome.releaseConversationGuard).toBe(true);
     expect(mocks.deliverToChannel).not.toHaveBeenCalled();
-    expect(mocks.handoffConversationToQueue).toHaveBeenCalledWith({
+    expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledWith({
       organizationId: "org-1",
       conversationId: "conv-1",
       executionId: "ex-1",
@@ -227,8 +225,6 @@ describe("a delivery failure in autonomous mode hands the conversation to the qu
       expect(outcome.releaseConversationGuard).toBe(true);
       expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledTimes(1);
       expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledWith(DELIVERY_FAILED_HANDOFF);
-      // Only the handoff that respects the current owner is used here.
-      expect(mocks.handoffConversationToQueue).not.toHaveBeenCalled();
       expect(outcome.resultPayloadExtra).toEqual({
         suggestion_type: "reply",
         proposal_execution: { status: "executed", results: [] },
@@ -278,7 +274,6 @@ describe("a delivery failure in autonomous mode hands the conversation to the qu
       expect(outcome.finalStatus).toBe("done");
       expect(outcome.releaseConversationGuard).toBe(true);
       expect(mocks.handoffAiConversationToQueue).not.toHaveBeenCalled();
-      expect(mocks.handoffConversationToQueue).not.toHaveBeenCalled();
       expect(outcome.resultPayloadExtra).toEqual({
         suggestion_type: "reply",
         proposal_execution: { status: "executed", results: [] },
@@ -317,7 +312,6 @@ describe("an answer of an organization that is not active is not sent", () => {
         action: "conversation.handoff_organization_suspended",
         reason: `organization_${status}`,
       });
-      expect(mocks.handoffConversationToQueue).not.toHaveBeenCalled();
       expect(outcome).toEqual({
         finalStatus: "error",
         suggestionType: "reply",

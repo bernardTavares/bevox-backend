@@ -1396,6 +1396,63 @@ describe("/complete outcomes hand the conversation to the right owner", () => {
     },
   );
 
+  // The run started when the AI had the conversation and ended after it left:
+  // it stays with whoever has it, and what the run found out is kept with it.
+  it.each([
+    [
+      "asks for a person",
+      { strategy: "request-human", handoff_reason: "Customer asked about a refund." },
+      { status: "done", handoff_reason: "Customer asked about a refund.", failure_reason: null },
+    ],
+    [
+      "fails",
+      { strategy: "aborted_timeout" },
+      { status: "error", handoff_reason: null, failure_reason: "aborted_timeout" },
+    ],
+    [
+      "has nothing to say",
+      { strategy: "react", response_text: " " },
+      { status: "error", handoff_reason: null, failure_reason: "empty_response" },
+    ],
+  ])("a run that %s takes the conversation from nobody of the team", async (_how, body, kept) => {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    for (const owner of ["user", "queue"] as const) {
+      const c = await seedConversation({ owner });
+      const holder = owner === "user" ? uuidv7() : null;
+      await pool.query(`UPDATE conversations SET current_owner_id = $1 WHERE id = $2`, [
+        holder,
+        c.conversationId,
+      ]);
+      const e = await seedGuardedExecution(c.conversationId, {
+        mode: "autonomous_supervised",
+        status: "processing",
+      });
+
+      const res = await post(e.executionId, e.token, body);
+
+      expect(res.statusCode, res.body).toBe(200);
+      const { rows } = await pool.query(
+        `SELECT c.current_owner_type, c.current_owner_id, c.status AS conversation, e.status,
+                e.result_payload->>'handoff_reason' AS handoff_reason,
+                e.result_payload->>'failure_reason' AS failure_reason,
+                e.result_payload->>'escalated' AS escalated
+           FROM executions e JOIN conversations c ON c.id = e.conversation_id
+          WHERE e.id = $1`,
+        [e.executionId],
+      );
+      expect(rows[0], owner).toEqual({
+        current_owner_type: owner,
+        current_owner_id: holder,
+        conversation: "waiting_human",
+        escalated: "skipped_owner",
+        ...kept,
+      });
+      // The trail does not tell a handoff that did not happen.
+      expect(await handoffAudit(c.conversationId), owner).toEqual([]);
+      expect(await activeExecutionOf(c.conversationId), owner).toBeNull();
+    }
+  });
+
   it("an answer in manual_assisted waits for approval and stays with the AI", async () => {
     const c = await seedConversation({ owner: "ai" });
     const e = await seedGuardedExecution(c.conversationId, {

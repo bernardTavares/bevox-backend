@@ -1956,6 +1956,9 @@ conversa muda só em `owner.ts`, e nas ações de staff.
 - **A IA nunca fala numa conversa que está com uma pessoa.** O corte não
   despacha, e a resposta autônoma que termina depois de a equipe assumir não
   é enviada nem executa nada (`resolveComplete`, `conversation_with_people`).
+  Uma execução que pede uma pessoa ou falha depois disso também não tira a
+  conversa de quem a tem: o resultado dela diz `skipped_owner` e guarda o
+  motivo, e a auditoria não registra uma passagem que não houve.
 - **O que a IA lê depois** (`dispatch-history.ts`): cada mensagem escrita por
   uma pessoa vem depois de um evento `system` que diz isso, porque o contrato
   tem um papel só para toda resposta enviada. O despacho nunca passa de

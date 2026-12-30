@@ -1187,7 +1187,7 @@ describe("the list", () => {
       [
         "asked_person",
         (talk) =>
-          handoffs.handoffConversationToQueue({
+          handoffs.handoffAiConversationToQueue({
             organizationId: org,
             conversationId: talk.conversationId,
             executionId: null,
