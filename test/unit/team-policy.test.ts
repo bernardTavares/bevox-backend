@@ -427,6 +427,8 @@ describe("checkOrganizationProfile", () => {
       ["customers", "operator"],
       ["agenda", "professional_viewer"],
       ["autonomy", "admin"],
+      ["approvals", "operator"],
+      ["conversations", "operator"],
     ] as const;
     for (const [module, minimum] of areas) {
       for (const role of ORGANIZATION_ROLES) {
@@ -472,6 +474,55 @@ describe("checkOrganizationProfile", () => {
         message: "The part team.agenda belongs to the module team, not agenda",
       },
     ]);
+  });
+
+  it("a business's own profile for a professional cannot take the approvals or the conversations", () => {
+    for (const module of ["approvals", "conversations"] as const) {
+      expect(
+        issuesOf({ ...valid, role: "professional_viewer", modules: [{ module, hidden: [] }] }),
+        module,
+      ).toEqual([
+        {
+          path: ["modules", 0, "module"],
+          message: `The module ${module} needs the role operator or above`,
+        },
+      ]);
+      for (const role of ["operator", "admin", "owner"] as const) {
+        expect(
+          checkOrganizationProfile({ ...valid, role, modules: [{ module, hidden: [] }] }).ok,
+          `${role}: ${module}`,
+        ).toBe(true);
+      }
+    }
+    // Both refused at once, each at its place, beside a module the role does reach.
+    expect(
+      issuesOf({
+        ...valid,
+        role: "professional_viewer",
+        modules: [
+          { module: "agenda", hidden: [] },
+          { module: "approvals", hidden: [] },
+          { module: "conversations", hidden: [] },
+        ],
+      }),
+    ).toEqual([
+      {
+        path: ["modules", 1, "module"],
+        message: "The module approvals needs the role operator or above",
+      },
+      {
+        path: ["modules", 2, "module"],
+        message: "The module conversations needs the role operator or above",
+      },
+    ]);
+    // A profile may hold one without the other.
+    expect(
+      checkOrganizationProfile({
+        ...valid,
+        role: "operator",
+        modules: [{ module: "approvals", hidden: [] }],
+      }).ok,
+    ).toBe(true);
   });
 
   it("takes the minimum roles from the catalog it is given", () => {
@@ -662,6 +713,30 @@ describe("ownerWithoutTeam", () => {
   it("the platform's owner profile has the module", () => {
     const owner = PLATFORM_PROFILES.find((p) => p.key === "owner")!;
     expect(ownerWithoutTeam({ profile: owner, adjustments: {} })).toBe(false);
+  });
+
+  it("asks only for the team: an owner may be without the approvals and the conversations", () => {
+    const owner = PLATFORM_PROFILES.find((p) => p.key === "owner")!;
+    // Taking the two out of an owner is no refusal.
+    expect(
+      ownerWithoutTeam({
+        profile: owner,
+        adjustments: { remove_modules: ["approvals", "conversations"] },
+      }),
+    ).toBe(false);
+    // And holding the two does not stand in for the team.
+    expect(
+      ownerWithoutTeam({
+        profile: {
+          role: "owner",
+          modules: [
+            { module: "approvals", hidden: [] },
+            { module: "conversations", hidden: [] },
+          ],
+        },
+        adjustments: {},
+      }),
+    ).toBe(true);
   });
 
   it("its refusal is a 409 TEAM_INVALID_STATE with the reason owner_needs_team", () => {

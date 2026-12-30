@@ -10,7 +10,16 @@
  */
 
 import { sql } from "drizzle-orm";
-import { check, integer, jsonb, pgTable, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
+import {
+  check,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
 
 import { bufferWindows } from "./buffer_windows.js";
 import { conversations } from "./conversations.js";
@@ -70,6 +79,13 @@ export const executions = pgTable(
     tokenHashUniq: uniqueIndex("idx_executions_token_hash")
       .on(table.executionTokenHash)
       .where(sql`status NOT IN ('done','error','cancelled','dead_letter')`),
+    // The answers that wait for a person's approval, per organization, by
+    // the time each started waiting (`completed_at`, written when the AI
+    // finished): the read of the approvals queue, the oldest first. Partial,
+    // so it holds only the few rows that wait.
+    orgWaitingApprovalIdx: index("executions_org_waiting_approval_idx")
+      .on(table.organizationId, table.completedAt)
+      .where(sql`status = 'waiting_approval'`),
   }),
 );
 

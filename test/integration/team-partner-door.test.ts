@@ -631,6 +631,78 @@ describe("a redeem and the stored access", () => {
     expect(body.modules).toEqual(["agenda"]);
   });
 
+  it("a new person asked as a professional with the approvals and the conversations: neither, in the answer and the token", async () => {
+    const p = await partnerOwning(orgA);
+    const code = await codeOf(
+      await grant(p, { external_id: "ext-waiting-professional", role: "professional_viewer" }, [
+        "agenda",
+        "approvals",
+        "conversations",
+      ]),
+    );
+    const body = (await redeem(code)).json() as AccessBody;
+    expect(body.person.role).toBe("professional_viewer");
+    expect(body.modules).toEqual(["agenda"]);
+    const claims = await accessToken.verifyEmbedAccessToken(body.access_token);
+    expect(claims.modules).toEqual(["agenda"]);
+    // The membership the request made follows the platform's professional profile.
+    const { rows } = await pool.query<{ key: string | null }>(
+      `SELECT profile.key
+         FROM partner_people person
+         JOIN memberships membership ON membership.id = person.membership_id
+         JOIN access_profiles profile ON profile.id = membership.profile_id
+        WHERE person.external_id = $1`,
+      ["ext-waiting-professional"],
+    );
+    expect(rows).toEqual([{ key: "professional" }]);
+  });
+
+  it("a professional that is already there asked as an owner with the two: neither", async () => {
+    await seedMember(pool, {
+      organizationId: orgA,
+      role: "professional_viewer",
+      clerkUserId: null,
+      email: "chair@example.com",
+    });
+    const p = await partnerOwning(orgA);
+    const code = await codeOf(
+      await grant(p, { external_id: "ext-chair", email: "chair@example.com", role: "owner" }, [
+        "agenda",
+        "approvals",
+        "conversations",
+      ]),
+    );
+    const body = (await redeem(code)).json() as AccessBody;
+    expect(body.person.role).toBe("professional_viewer");
+    expect(body.modules).toEqual(["agenda"]);
+  });
+
+  it("a new person asked as operator with the two: both, and without asking, neither", async () => {
+    const p = await partnerOwning(orgA);
+    const asked = await codeOf(
+      await grant(p, { external_id: "ext-waiting-desk", role: "operator" }, [
+        "approvals",
+        "conversations",
+      ]),
+    );
+    const body = (await redeem(asked)).json() as AccessBody;
+    expect(body.person.role).toBe("operator");
+    expect(body.modules).toEqual(["approvals", "conversations"]);
+    expect(body.hidden).toEqual([]);
+
+    // The same person presented with what a partner named before the two existed.
+    const older = await codeOf(
+      await grant(p, { external_id: "ext-waiting-desk", role: "operator" }, [
+        "diagnostic",
+        "faq",
+        "customers",
+        "agenda",
+      ]),
+    );
+    const before = (await redeem(older)).json() as AccessBody;
+    expect(before.modules).toEqual(["agenda", "customers", "diagnostic", "faq"]);
+  });
+
   it("asked a higher role than stored: the stored one, in the answer and the token", async () => {
     await seedMember(pool, {
       organizationId: orgA,

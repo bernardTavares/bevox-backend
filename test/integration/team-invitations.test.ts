@@ -588,7 +588,16 @@ describe("the owner named at creation, and linking at first login", () => {
       },
       access: {
         role: "operator",
-        modules: ["agenda", "customers", "diagnostic", "faq", "professionals", "services"],
+        modules: [
+          "agenda",
+          "approvals",
+          "conversations",
+          "customers",
+          "diagnostic",
+          "faq",
+          "professionals",
+          "services",
+        ],
       },
     });
     expect((entered.json() as { access: { hidden: string[] } }).access.hidden).toContain(

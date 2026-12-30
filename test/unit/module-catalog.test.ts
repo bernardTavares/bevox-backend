@@ -1,11 +1,12 @@
 /**
  * Unit — the catalog of the console's modules (src/shared/module-catalog.ts):
- * the eight modules with their hideable parts and minimum roles, which part
+ * the ten modules with their hideable parts and minimum roles, which part
  * belongs to which module, and the schema of an access profile's `modules`
- * value, with each of its refusals. Five of the eight are the areas of a
- * business (services, professionals, customers, agenda, autonomy): they have
- * no part to hide, and each has the lowest role that opens it. No database
- * here.
+ * value, with each of its refusals. Seven of the ten are the areas of a
+ * business (services, professionals, customers, agenda, autonomy, and the
+ * two where a customer waits for a person: approvals and conversations):
+ * they have no part to hide, and each has the lowest role that opens it. No
+ * database here.
  */
 import { describe, expect, it } from "vitest";
 
@@ -27,7 +28,12 @@ const AREAS = [
   ["customers", "operator"],
   ["agenda", "professional_viewer"],
   ["autonomy", "admin"],
+  ["approvals", "operator"],
+  ["conversations", "operator"],
 ] as const;
+
+/** The two areas that show what a customer wrote and what the AI answers. */
+const WAITING = ["approvals", "conversations"] as const;
 
 function issuesOf(value: unknown) {
   const result = profileModulesSchema.safeParse(value);
@@ -37,7 +43,7 @@ function issuesOf(value: unknown) {
 }
 
 describe("the module catalog", () => {
-  it("has exactly the diagnostic, the FAQ, the team and the five areas, with their parts and minimum roles", () => {
+  it("has exactly the diagnostic, the FAQ, the team and the seven areas, with their parts and minimum roles", () => {
     expect(MODULE_CATALOG).toEqual([
       {
         name: "diagnostic",
@@ -68,6 +74,8 @@ describe("the module catalog", () => {
       { name: "customers", hideable: [], minimumRole: "operator" },
       { name: "agenda", hideable: [], minimumRole: "professional_viewer" },
       { name: "autonomy", hideable: [], minimumRole: "admin" },
+      { name: "approvals", hideable: [], minimumRole: "operator" },
+      { name: "conversations", hideable: [], minimumRole: "operator" },
     ]);
     expect(MODULE_NAMES).toEqual([
       "diagnostic",
@@ -78,6 +86,8 @@ describe("the module catalog", () => {
       "customers",
       "agenda",
       "autonomy",
+      "approvals",
+      "conversations",
     ]);
   });
 
@@ -97,6 +107,27 @@ describe("the module catalog", () => {
     expect(opening("customers")).toEqual(["operator", "admin", "owner"]);
     expect(opening("agenda")).toEqual(["professional_viewer", "operator", "admin", "owner"]);
     expect(opening("autonomy")).toEqual(["admin", "owner"]);
+    expect(opening("approvals")).toEqual(["operator", "admin", "owner"]);
+    expect(opening("conversations")).toEqual(["operator", "admin", "owner"]);
+  });
+
+  it("the approvals and the conversations never open to the professional's role", () => {
+    for (const name of WAITING) {
+      const definition = moduleDefinition(name);
+      expect(definition, name).toEqual({ name, hideable: [], minimumRole: "operator" });
+      expect(roleAtLeast("professional_viewer", definition.minimumRole), name).toBe(false);
+      for (const role of ["operator", "admin", "owner"] as const) {
+        expect(roleAtLeast(role, definition.minimumRole), `${name}: ${role}`).toBe(true);
+      }
+    }
+    // Two modules, so that a profile can hold one without the other.
+    expect(new Set(WAITING).size).toBe(2);
+    // The only module the lowest role opens besides the diagnostic is the agenda.
+    expect(
+      MODULE_CATALOG.filter((m) => roleAtLeast("professional_viewer", m.minimumRole)).map(
+        (m) => m.name,
+      ),
+    ).toEqual(["diagnostic", "agenda"]);
   });
 
   it("no name is listed twice, among the modules or among the parts", () => {
@@ -111,6 +142,10 @@ describe("the module catalog", () => {
     expect(isModuleName("team")).toBe(true);
     for (const [name] of AREAS) expect(isModuleName(name), name).toBe(true);
     expect(isModuleName("billing")).toBe(false);
+    // The exact names: neither the singular nor the older route's word.
+    expect(isModuleName("approval")).toBe(false);
+    expect(isModuleName("conversation")).toBe(false);
+    expect(isModuleName("executions")).toBe(false);
     expect(isModuleName("Agenda")).toBe(false);
     expect(isModuleName("service")).toBe(false);
     expect(isModuleName("FAQ")).toBe(false);
@@ -184,7 +219,7 @@ describe("the modules of an access profile", () => {
     expect(issues[0]!.path).toEqual([0, "module"]);
   });
 
-  it("accepts the five areas with nothing hidden, and refuses any part under one", () => {
+  it("accepts the seven areas with nothing hidden, and refuses any part under one", () => {
     const value = AREAS.map(([module]) => ({ module, hidden: [] }));
     expect(profileModulesSchema.parse(value)).toEqual(value);
     expect(issuesOf([{ module: "agenda", hidden: ["team.agenda"] }])).toEqual([
@@ -196,6 +231,22 @@ describe("the modules of an access profile", () => {
     expect(issuesOf([{ module: "customers", hidden: ["customers.notes"] }])).toEqual([
       { path: [0, "hidden", 0], message: "Unknown part: customers.notes" },
     ]);
+    expect(issuesOf([{ module: "conversations", hidden: ["conversations.messages"] }])).toEqual([
+      { path: [0, "hidden", 0], message: "Unknown part: conversations.messages" },
+    ]);
+    expect(issuesOf([{ module: "approvals", hidden: ["faq.audit"] }])).toEqual([
+      {
+        path: [0, "hidden", 0],
+        message: "The part faq.audit belongs to the module faq, not approvals",
+      },
+    ]);
+  });
+
+  it("accepts the approvals without the conversations, and the other way round", () => {
+    for (const name of WAITING) {
+      const value = [{ module: name, hidden: [] }];
+      expect(profileModulesSchema.parse(value), name).toEqual(value);
+    }
   });
 
   it("refuses an unknown part", () => {

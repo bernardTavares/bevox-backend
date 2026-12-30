@@ -1,0 +1,1 @@
+CREATE INDEX "executions_org_waiting_approval_idx" ON "executions" USING btree ("organization_id","completed_at") WHERE status = 'waiting_approval';

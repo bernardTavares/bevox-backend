@@ -8,10 +8,18 @@
  * other; until then, a module or a part added on one side is added here by
  * hand. The `team` module is here first: the console gains it later.
  *
- * The last five are the areas of a business: its services, its
- * professionals, its customers, its agenda and how its AI works. An area is
+ * The last seven are the areas of a business: its services, its
+ * professionals, its customers, its agenda and how its AI works, and the two
+ * where a customer waits for a person: the answers the AI prepared and
+ * somebody approves, and the conversations the AI handed over. An area is
  * given whole or not at all (no part of it can be hidden), and what a person
  * may do inside one is decided by the role each route asks for.
+ *
+ * `approvals` and `conversations` show what a customer wrote. They open from
+ * the reception's role (`operator`) up and never to the professional's: the
+ * minimum role here is what keeps a profile or an adjustment from giving
+ * either to that role (`effectiveAccess`). Each is a module of its own, given
+ * or taken out alone.
  *
  *  - `MODULE_CATALOG`: the modules, in a fixed order, each with its hideable
  *    parts (in the order the output of an access lists them) and its minimum
@@ -72,6 +80,10 @@ export const MODULE_CATALOG = [
   { name: "agenda", hideable: [], minimumRole: "professional_viewer" },
   // How the AI works is changed only by whoever manages the business.
   { name: "autonomy", hideable: [], minimumRole: "admin" },
+  // What a customer wrote and what the AI answers: whoever attends the
+  // business reads it, never the professional's role.
+  { name: "approvals", hideable: [], minimumRole: "operator" },
+  { name: "conversations", hideable: [], minimumRole: "operator" },
 ] as const satisfies readonly ModuleDefinition[];
 
 /** The name of a module of the catalog. */

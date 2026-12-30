@@ -248,6 +248,8 @@ describe("getMember", () => {
     expect(view.access.role).toBe("operator");
     expect(view.access.modules.map((x) => x.module)).toEqual([
       "agenda",
+      "approvals",
+      "conversations",
       "customers",
       "faq",
       "professionals",
@@ -835,7 +837,9 @@ describe("getMe", () => {
     expect(view.access.role).toBe("admin");
     expect(view.access.modules.map((x) => x.module)).toEqual([
       "agenda",
+      "approvals",
       "autonomy",
+      "conversations",
       "customers",
       "diagnostic",
       "faq",
@@ -861,7 +865,9 @@ describe("getMe", () => {
     };
     expect(await answered("owner")).toEqual([
       "agenda",
+      "approvals",
       "autonomy",
+      "conversations",
       "customers",
       "diagnostic",
       "faq",
@@ -872,6 +878,8 @@ describe("getMe", () => {
     expect(await answered("admin")).toEqual(await answered("owner"));
     expect(await answered("reception")).toEqual([
       "agenda",
+      "approvals",
+      "conversations",
       "customers",
       "diagnostic",
       "faq",
@@ -1113,7 +1121,9 @@ describe("searchPerson", () => {
     );
     expect(view.memberships[1]!.access.modules.map((x) => x.module)).toEqual([
       "agenda",
+      "approvals",
       "autonomy",
+      "conversations",
       "customers",
       "diagnostic",
       "faq",

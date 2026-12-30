@@ -23,6 +23,16 @@
  *                 requireOrganizationRole({ minimum: "professional_viewer", module: area })
  *     200 { role: req.orgRole }
  *
+ * The same route for the approvals and for the conversations, and for each of
+ * the two one more that asks what the catalog says of them, the role
+ * `operator`, as a route of theirs will: a professional is refused there by
+ * the role, and where only the access is asked, by the access.
+ *
+ *   GET /__test/organizations/{organization_id}/operator-check/{area}
+ *     preHandler: requireOrganizationActor(), requireOrganizationScope(),
+ *                 requireOrganizationRole({ minimum: "operator", module: area })
+ *     200 { role: req.orgRole }
+ *
  * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
  * ephemeral ports and drives the server through `app.inject`. Partners and
  * keys are made through the partners service, with keys issued at run time:
@@ -84,6 +94,16 @@ const AREAS_OF_ROLE: Record<string, readonly Area[]> = {
   operator: ["services", "professionals", "customers", "agenda"],
   professional_viewer: ["agenda"],
 };
+
+/** The two areas where a customer waits for a person: what the customer wrote and what the AI answers. */
+const WAITING = ["approvals", "conversations"] as const;
+type Waiting = (typeof WAITING)[number];
+const waitingCheckUrl = (id: string, area: Waiting) =>
+  `/__test/organizations/${id}/area-check/${area}`;
+const operatorCheckUrl = (id: string, area: Waiting) =>
+  `/__test/organizations/${id}/operator-check/${area}`;
+/** The eight modules a partner or a profile could name before the two existed. */
+const OLDER_MODULES = ["diagnostic", "faq", "team", ...AREAS];
 
 // Obviously fake secrets, 32 characters or more.
 const EMBED_JWT_SECRET = "test-embed-jwt-secret-not-a-real-one-000";
@@ -168,6 +188,32 @@ beforeAll(async () => {
           app.requireOrganizationActor(),
           app.requireOrganizationScope(),
           app.requireOrganizationRole({ minimum: "professional_viewer", module: area }),
+        ],
+      },
+      async (req) => ({ role: req.orgRole }),
+    );
+  }
+  // The same for the approvals and the conversations, and one more each that
+  // asks the role the catalog gives them.
+  for (const area of WAITING) {
+    app.get(
+      `/__test/organizations/:organization_id/area-check/${area}`,
+      {
+        preHandler: [
+          app.requireOrganizationActor(),
+          app.requireOrganizationScope(),
+          app.requireOrganizationRole({ minimum: "professional_viewer", module: area }),
+        ],
+      },
+      async (req) => ({ role: req.orgRole }),
+    );
+    app.get(
+      `/__test/organizations/:organization_id/operator-check/${area}`,
+      {
+        preHandler: [
+          app.requireOrganizationActor(),
+          app.requireOrganizationScope(),
+          app.requireOrganizationRole({ minimum: "operator", module: area }),
         ],
       },
       async (req) => ({ role: req.orgRole }),
@@ -489,7 +535,9 @@ describe("a Bevox login on the routes of the modules", () => {
     expectRefused(await getOf(orgA, "/team/members"), { module: "team" });
     expect(await modulesOfMe(orgA)).toEqual([
       "agenda",
+      "approvals",
       "autonomy",
+      "conversations",
       "customers",
       "diagnostic",
       "faq",
@@ -593,7 +641,9 @@ describe("the areas of a business", () => {
     await seedLogin(orgA, "owner");
     expect(await modulesOfMe(orgA)).toEqual([
       "agenda",
+      "approvals",
       "autonomy",
+      "conversations",
       "customers",
       "diagnostic",
       "faq",
@@ -604,6 +654,8 @@ describe("the areas of a business", () => {
     await setMemberRole(pool, { organizationId: orgA }, "operator");
     expect(await modulesOfMe(orgA)).toEqual([
       "agenda",
+      "approvals",
+      "conversations",
       "customers",
       "diagnostic",
       "faq",
@@ -665,6 +717,261 @@ describe("the areas of a business", () => {
   it("a partner's person asking for the five over a professional's stored access gets the agenda only", async () => {
     const asked = await personToken("owner", [...AREAS], { stored: "professional_viewer" });
     expect(await areasOpenTo(bearer(asked))).toEqual(["agenda"]);
+  });
+});
+
+// ----- The approvals and the conversations: the reception and above, never the professional -----
+
+describe("the approvals and the conversations", () => {
+  function checkWaiting(area: Waiting, headers: Record<string, string> = login(orgA)) {
+    return app.inject({ method: "GET", url: waitingCheckUrl(orgA, area), headers });
+  }
+
+  function checkAsOperator(area: Waiting, headers: Record<string, string> = login(orgA)) {
+    return app.inject({ method: "GET", url: operatorCheckUrl(orgA, area), headers });
+  }
+
+  /**
+   * Which of the two let the caller in where only the access is asked; the
+   * other must refuse naming its module.
+   */
+  async function waitingOpenTo(headers?: Record<string, string>): Promise<Waiting[]> {
+    const open: Waiting[] = [];
+    for (const area of WAITING) {
+      const res = await checkWaiting(area, headers);
+      if (res.statusCode === 200) open.push(area);
+      else expectRefused(res, { module: area }, area);
+    }
+    return open;
+  }
+
+  /** The caller reaches neither, on the route that asks the access and on the one that asks the role. */
+  async function expectNeither(
+    byRole: Record<string, unknown> | "module",
+    headers?: Record<string, string>,
+  ): Promise<void> {
+    expect(await waitingOpenTo(headers)).toEqual([]);
+    for (const area of WAITING) {
+      expectRefused(
+        await checkAsOperator(area, headers),
+        byRole === "module" ? { module: area } : byRole,
+        area,
+      );
+    }
+  }
+
+  const waitingOf = (modules: string[]) =>
+    modules.filter((name) => (WAITING as readonly string[]).includes(name));
+
+  it("the stored platform profiles: owner, admin and reception hold both, the professional neither", async () => {
+    const { rows } = await pool.query<{ key: string; role: string; modules: unknown }>(
+      `SELECT key, role, modules FROM access_profiles WHERE organization_id IS NULL ORDER BY key`,
+    );
+    const held = Object.fromEntries(
+      rows.map((row) => [
+        row.key,
+        waitingOf((row.modules as Array<{ module: string }>).map((m) => m.module)),
+      ]),
+    );
+    expect(held).toEqual({
+      admin: ["approvals", "conversations"],
+      owner: ["approvals", "conversations"],
+      professional: [],
+      reception: ["approvals", "conversations"],
+    });
+    expect(rows.find((row) => row.key === "professional")!.role).toBe("professional_viewer");
+  });
+
+  it.each(["owner", "admin", "operator"] as const)(
+    "the platform profile of %s lists both in its access answer and passes on both",
+    async (role) => {
+      await seedLogin(orgA, role);
+      expect(waitingOf(await modulesOfMe(orgA)), role).toEqual(["approvals", "conversations"]);
+      expect(await waitingOpenTo(), role).toEqual(["approvals", "conversations"]);
+      for (const area of WAITING) {
+        const res = await checkAsOperator(area);
+        expect(res.statusCode, `${role} ${area}: ${res.body}`).toBe(200);
+        expect(res.json()).toEqual({ role });
+      }
+    },
+  );
+
+  it("the platform's professional has neither: not in its answer, refused by the access, and by its role where the area's own role is asked", async () => {
+    await seedLogin(orgA, "professional_viewer");
+    expect(await modulesOfMe(orgA)).toEqual(["agenda", "diagnostic"]);
+    await expectNeither({ required_role: "operator" });
+  });
+
+  it("a profile of the organization for a professional that lists both gives neither", async () => {
+    // Written straight to the table, past the check a route would make.
+    await seedLoginWithProfile(orgA, "professional_viewer", ["agenda", ...WAITING]);
+    expect(await modulesOfMe(orgA)).toEqual(["agenda"]);
+    await expectNeither({ required_role: "operator" });
+  });
+
+  it("no adjustment gives either to a professional", async () => {
+    const professional = await seedLogin(orgA, "professional_viewer");
+    await setMemberAdjustments(pool, professional, { add_modules: [...WAITING] });
+    expect(await modulesOfMe(orgA)).toEqual(["agenda", "diagnostic"]);
+    await expectNeither({ required_role: "operator" });
+  });
+
+  it("a member of the platform's reception or owner profile whose role was lowered to the professional's has neither", async () => {
+    for (const profileRole of ["operator", "owner"] as const) {
+      const membershipId = await seedLogin(orgA, profileRole);
+      // The membership follows the higher profile; its own adjustments lower
+      // the role, and the stored effective role is the lowered one.
+      await setMemberAdjustments(pool, membershipId, { role: "professional_viewer" });
+      await pool.query(`UPDATE memberships SET role = 'professional_viewer' WHERE id = $1`, [
+        membershipId,
+      ]);
+      expect(await modulesOfMe(orgA), profileRole).toEqual(["agenda", "diagnostic"]);
+      await expectNeither({ required_role: "operator" });
+      await clearTeam(pool);
+    }
+  });
+
+  it("a stored role above what the access gives opens neither: the access is computed again from the profile", async () => {
+    // A membership whose stored role says operator while it follows the
+    // professional's profile: the role passes, the access does not have them.
+    const membershipId = await seedLogin(orgA, "professional_viewer");
+    await pool.query(`UPDATE memberships SET role = 'operator' WHERE id = $1`, [membershipId]);
+    await expectNeither("module");
+    // And the other way: the reception's profile under a stored role of professional.
+    await clearTeam(pool);
+    const reception = await seedLogin(orgA, "operator");
+    await pool.query(`UPDATE memberships SET role = 'professional_viewer' WHERE id = $1`, [
+      reception,
+    ]);
+    for (const area of WAITING) {
+      expectRefused(await checkAsOperator(area), { required_role: "operator" }, area);
+    }
+  });
+
+  it("a profile of the organization gains neither by itself, whatever its role", async () => {
+    await seedLoginWithProfile(orgA, "owner", OLDER_MODULES);
+    expect(waitingOf(await modulesOfMe(orgA))).toEqual([]);
+    await expectNeither("module");
+
+    await clearTeam(pool);
+    await pool.query(`DELETE FROM access_profiles WHERE organization_id IS NOT NULL`);
+    await seedLoginWithProfile(orgA, "operator", ["diagnostic", "faq", "customers", "agenda"]);
+    expect(waitingOf(await modulesOfMe(orgA))).toEqual([]);
+    await expectNeither("module");
+  });
+
+  it("a profile of the organization holds one without the other, from the role operator up", async () => {
+    await seedLoginWithProfile(orgA, "operator", ["approvals"]);
+    expect(await modulesOfMe(orgA)).toEqual(["approvals"]);
+    expect(await waitingOpenTo()).toEqual(["approvals"]);
+    expect((await checkAsOperator("approvals")).statusCode).toBe(200);
+    expectRefused(await checkAsOperator("conversations"), { module: "conversations" });
+  });
+
+  it("adjustments take one out without the other, and giving it back counts on the next request", async () => {
+    const reception = await seedLogin(orgA, "operator");
+    await setMemberAdjustments(pool, reception, { remove_modules: ["conversations"] });
+    expect(await waitingOpenTo()).toEqual(["approvals"]);
+    expectRefused(await checkAsOperator("conversations"), { module: "conversations" });
+    await setMemberAdjustments(pool, reception, { remove_modules: ["approvals", "conversations"] });
+    await expectNeither("module");
+    await setMemberAdjustments(pool, reception, {});
+    expect(await waitingOpenTo()).toEqual(["approvals", "conversations"]);
+  });
+
+  it("what a membership took out of the reception's profile stays out, and the two come beside it", async () => {
+    const reception = await seedLogin(orgA, "operator");
+    await setMemberAdjustments(pool, reception, { remove_modules: ["faq", "customers"] });
+    expect(await modulesOfMe(orgA)).toEqual([
+      "agenda",
+      "approvals",
+      "conversations",
+      "diagnostic",
+      "professionals",
+      "services",
+    ]);
+  });
+
+  it("a membership of another organization opens neither here, and says nothing of the route", async () => {
+    await seedLogin(orgB, "owner");
+    for (const area of WAITING) {
+      expectRefused(await checkWaiting(area), undefined, area);
+      expectRefused(await checkAsOperator(area), undefined, area);
+    }
+  });
+
+  for (const status of ["invited", "disabled"] as const) {
+    it(`an owner whose membership is ${status} opens neither`, async () => {
+      await seedLogin(orgA, "owner", status);
+      for (const area of WAITING) {
+        expectRefused(await checkWaiting(area), undefined, area);
+        expectRefused(await checkAsOperator(area), undefined, area);
+      }
+    });
+  }
+
+  it("nobody without credentials reaches either", async () => {
+    for (const area of WAITING) {
+      const res = await checkAsOperator(area, {});
+      expect(res.statusCode, res.body).toBe(401);
+      expect(errorOf(res).code).toBe("UNAUTHENTICATED");
+    }
+  });
+
+  it("a partner's person that asks only for what partners knew before gets neither", async () => {
+    const before = await personToken("owner", OLDER_MODULES);
+    await expectNeither("module", bearer(before));
+  });
+
+  it("a partner's person gets both when the token asks for them and the stored access has them", async () => {
+    const asked = await personToken("operator", [...WAITING]);
+    expect(await waitingOpenTo(bearer(asked))).toEqual(["approvals", "conversations"]);
+    for (const area of WAITING) {
+      const res = await checkAsOperator(area, bearer(asked));
+      expect(res.statusCode, res.body).toBe(200);
+      expect(res.json()).toEqual({ role: "operator" });
+    }
+  });
+
+  it("a partner's person asking for one gets that one only", async () => {
+    const asked = await personToken("admin", ["approvals", "faq"]);
+    expect(await waitingOpenTo(bearer(asked))).toEqual(["approvals"]);
+  });
+
+  it("a partner's person presented as a professional gets neither, though the stored access is an owner's", async () => {
+    const asked = await personToken("professional_viewer", [...WAITING], { stored: "owner" });
+    await expectNeither("module", bearer(asked));
+  });
+
+  it("a partner's person asking for both, as an owner, over a professional's stored access gets neither", async () => {
+    const asked = await personToken("owner", [...WAITING], { stored: "professional_viewer" });
+    await expectNeither("module", bearer(asked));
+  });
+
+  it("a partner's person whose stored access lost one does not get it back from the token", async () => {
+    const asked = await personToken("operator", [...WAITING], {
+      adjustments: { remove_modules: ["conversations"] },
+    });
+    expect(await waitingOpenTo(bearer(asked))).toEqual(["approvals"]);
+  });
+
+  it("a partner key passes this guard on both, as on every module: a route of these areas has to refuse the key itself", async () => {
+    const p = await partnerOwning(orgA);
+    for (const area of WAITING) {
+      const res = await checkAsOperator(area, bearer(p.key));
+      expect(res.statusCode, res.body).toBe(200);
+      expect(res.json()).toEqual({ role: "partner" });
+    }
+    // Another partner's organization answers as one that does not exist.
+    await partnerOwning(orgB);
+    for (const area of WAITING) {
+      const res = await app.inject({
+        method: "GET",
+        url: operatorCheckUrl(orgB, area),
+        headers: bearer(p.key),
+      });
+      expect(res.statusCode, res.body).toBe(404);
+    }
   });
 });
 
