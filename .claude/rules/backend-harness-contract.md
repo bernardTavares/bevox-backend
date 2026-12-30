@@ -72,3 +72,21 @@ Mudança em campo obrigatório do payload ou shape de callback = breaking → bu
 - Tarefas longas (1.5.0): os pedidos `ai.generate_questions` e `ai.evaluate` (modos `full` e `review`; o de revisão leva `changes`, até 50 alterações que o harness põe por cima do publicado em memória) e os dois resultados, espelhados em Zod no mesmo arquivo e conferidos pelo teste de tipos. Viajam numa terceira fila, `bevox.knowledge.batch`; os resultados voltam pela fila de resultados. O resultado de uma rodada traz, por pergunta, `evaluated`, `outcome`, `handoff_cause`, `passed`, `judged`, `reason`, `answer`, `retrieved_item_ids`, `reference_retrieved` e `best_score`; numa rodada de revisão, `evaluated: false` quer dizer que nada mudou para a pergunta. Um harness 1.4.0 não lê a fila longa: o prazo do backend encerra o pedido.
 - Auditor da base (1.6.0): os pedidos `ai.audit` (o relatório; viaja na fila longa, com os publicados só por id e versão e os itens em revisão com o texto) e `ai.audit_chat` (uma mensagem; fila de pedidos, com o histórico e os itens indicados), os dois resultados e o achado (`type`, `severity`, `items` com a versão lida, `explanation`, `fix` nulo, `rewrite` ou `merge`), espelhados em Zod no mesmo arquivo e conferidos pelo teste de tipos. O contrato deixa abertos os dois resultados, o achado e a correção: quem lê ignora a chave que não conhece em cada um desses níveis (`readAuditResult`, `readAuditChatResult`). Um harness 1.5.0 não conhece os dois tipos: o prazo do backend encerra o pedido.
 - A versão esperada do harness (`HARNESS_CONTRACT_VERSION`) é 1.6.0: uma instância em versão anterior aparece com `contract_matches: false` na saúde do harness.
+
+## Propostas da agenda (o que o backend lê de `proposals[].params`)
+
+O harness não confere os parâmetros de uma proposta: nos modos de aprovação a ferramenta devolve o que o modelo escreveu. O backend lê só os nomes abaixo (`src/modules/calendar/seam-context.ts`, `readAgendaAction`) e nunca completa o que falta.
+
+| Ação | Nomes do harness | Nomes anteriores, ainda lidos |
+|---|---|---|
+| `create-appointment` | `service_id`, `member_id` (opcional), `date`, `start_time` | `professional_id`, `start_at` |
+| `reschedule-appointment` | `appointment_id`, `new_date`, `new_start_time` | `professional_id`, `start_at` |
+| `cancel-appointment` | `appointment_id` | |
+
+- Formatos: dia `YYYY-MM-DD` e hora `HH:MM`, no relógio do negócio; `start_at` é um instante ISO 8601 com o deslocamento, em minuto cheio. Serviço, profissional, dia ou hora em outro formato, ou que não é do negócio, é um problema com nome fixo (`AGENDA_PROBLEMS`) e a ação não é feita. Com as duas formas de dizer o horário, as duas têm de dizer o mesmo.
+- Nunca lidos: `calendar_id` (o calendário é o do negócio), `customer_name` e `customer_phone` (o cliente é o da conversa, e o telefone é o número de onde a conversa foi escrita, o do canal dela) e `reason`.
+- O agendamento de um reagendamento ou de um cancelamento tem de ser do cliente da conversa. Qualquer outro id responde igual a um que não existe.
+- A chave da proposta (`idempotency_key`) fica no agendamento que ela cria, também no de um reagendamento: a mesma proposta feita de novo responde o mesmo agendamento e não grava nada.
+- As ações de agenda de uma resposta são lidas todas antes de qualquer uma rodar: uma que não pode ser feita impede as outras. Depois da primeira que não foi feita, as seguintes não são tentadas.
+- Cada resultado de `executeProposals` leva `status` e, quando não é sucesso, `reason` em palavras fixas (`ProposalFailureReason`). Quem envia a resposta pergunta antes a `approvalHold` (`src/modules/approvals/actions.ts`): qualquer ação que não foi feita segura o envio.
+- Mudar um nome de parâmetro numa ferramenta do harness muda este leitor e a cópia de teste `test/fixtures/harness-agenda-proposals.ts` na mesma entrega.

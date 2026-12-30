@@ -45,6 +45,15 @@ const paramsSchema = z
   })
   .strict();
 
+/**
+ * Whether the parameters of a `waitlist-add` are in the form this seam takes,
+ * with no database asked: what `handleWaitlistAdd` checks first. For whoever
+ * has to say, before the action is made, that it cannot be.
+ */
+export function waitlistParamsUnderstood(rawParams: unknown): boolean {
+  return paramsSchema.safeParse(rawParams).success;
+}
+
 export type WaitlistAddOutcome =
   | { status: "success"; waitlist_entry_id: string }
   | { status: "error" };

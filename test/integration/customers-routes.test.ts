@@ -2451,7 +2451,7 @@ describe("who else writes and reads a customer keeps getting what it got", () =>
     expect(await stored(org)).toHaveLength(1);
   });
 
-  it("the AI's booking tool reads the name and the phone these routes wrote", async () => {
+  it("the AI's booking reads the name these routes wrote, and the number written from, never the card's phone", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "operator");
     const operator = asRole(org, "operator");
@@ -2460,36 +2460,62 @@ describe("who else writes and reads a customer keeps getting what it got", () =>
        VALUES ($1,$2,'Example Calendar','America/Sao_Paulo')`,
       [newId(), org],
     );
+    const serviceId = newId();
+    await pool.query(
+      `INSERT INTO services (id, organization_id, name, duration_minutes, currency, is_active)
+       VALUES ($1,$2,'Example Service',60,'BRL',true)`,
+      [serviceId, org],
+    );
     const created = await createCustomer(org, operator);
+    // The number the customer's messages came from, which no route writes.
+    const wroteFrom = "+00 (98) 7654-3210";
+    const channelId = newId();
+    await pool.query(
+      `INSERT INTO customer_channels
+         (id, organization_id, customer_id, provider, external_user_id, phone_number, is_primary)
+       VALUES ($1,$2,$3,'whatsapp','synthetic-external-user-9',$4,true)`,
+      [channelId, org, created.id, wroteFrom],
+    );
     const conversationId = newId();
     await pool.query(
-      `INSERT INTO conversations (id, organization_id, customer_id, status, current_owner_type)
-       VALUES ($1,$2,$3,'open','ai')`,
-      [conversationId, org, created.id],
+      `INSERT INTO conversations
+         (id, organization_id, customer_id, customer_channel_id, status, current_owner_type)
+       VALUES ($1,$2,$3,$4,'open','ai')`,
+      [conversationId, org, created.id, channelId],
     );
-    const params = { service_id: newId(), start_at: "2027-01-04T15:00:00Z" };
+    const read = () =>
+      seamContext.readAgendaAction({
+        organizationId: org,
+        conversationId,
+        proposal: {
+          action: "create-appointment",
+          // 15:00 UTC is 12:00 in Sao Paulo, far enough ahead to stay in the future.
+          params: { service_id: serviceId, start_at: "2099-01-05T15:00:00Z" },
+          idempotency_key: "synthetic-proposal-key",
+        },
+      });
 
-    expect(
-      await seamContext.resolveConversationCalendarContext(org, conversationId, params),
-    ).toMatchObject({
-      customerId: created.id,
-      customerName: CUSTOMER_NAME,
-      customerPhone: PHONE,
-      date: "2027-01-04",
-      startTime: "12:00",
+    expect(await read()).toMatchObject({
+      runnable: true,
+      customer: { id: created.id, name: CUSTOMER_NAME, phone: wroteFrom },
+      slot: { date: "2099-01-05", startTime: "12:00" },
     });
 
-    // After a change by these routes, the tool reads the customer as it is now.
+    // After a change by these routes, the booking reads the name as it is
+    // now. The card's phone, there or gone, is never the booking's.
     await write("PATCH", customersUrl(org, `/${created.id}`), operator, {
       base_revision: 1,
       full_name: OTHER_CUSTOMER_NAME,
       primary_phone: null,
     });
-    const after = await seamContext.resolveConversationCalendarContext(org, conversationId, params);
-    expect(after).toMatchObject({ customerId: created.id, customerName: OTHER_CUSTOMER_NAME });
-    expect(after?.customerPhone).toBeUndefined();
-    // Reading for the tool moved nothing.
+    expect((await read()).customer).toEqual({
+      id: created.id,
+      name: OTHER_CUSTOMER_NAME,
+      phone: wroteFrom,
+    });
+    // Reading for the booking moved nothing.
     expect((await storedOne(created.id)).revision).toBe(2);
+    await pool.query(`DELETE FROM services WHERE id = $1`, [serviceId]);
   });
 
   it("a fact added to a customer does not move its revision", async () => {
