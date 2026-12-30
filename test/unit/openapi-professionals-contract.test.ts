@@ -190,12 +190,12 @@ const FORMATS: Record<
 };
 
 describe("openapi contract — professionals routes", () => {
-  it("has the ten routes to check, under the contract's prefix, and is contract 1.33.0", () => {
+  it("has the ten routes to check, under the contract's prefix, and is contract 1.34.0", () => {
     expect(PROFESSIONALS_ROUTES).toHaveLength(10);
     expect(new Set(PROFESSIONALS_ROUTES.map(label)).size).toBe(10);
     expect(PROFESSIONALS_ROUTES.map(label).sort()).toEqual(Object.keys(FORMATS).sort());
     expect(contractPath(PROFESSIONALS_ORGANIZATION_PREFIX)).toBe(PREFIX);
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.33\.0$/m);
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.34\.0$/m);
   });
 
   it("declares every route under the organization prefix, with its method", () => {
