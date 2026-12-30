@@ -261,6 +261,8 @@ export interface MessageAuditInput {
   errorCode?: string;
   reason?: string;
   attemptCount: number;
+  /** Of an error: whether the customer may have the message all the same. Kept only when true. */
+  sendUnconfirmed?: boolean;
 }
 
 /**
@@ -285,6 +287,7 @@ export async function insertMessageAudit(input: MessageAuditInput): Promise<void
     reason: input.reason ?? null,
     attempt_count: input.attemptCount,
     conversation_id: input.conversationId,
+    ...(input.sendUnconfirmed ? { send_unconfirmed: true } : {}),
   };
   await getDb().execute(
     sql`INSERT INTO audit_events

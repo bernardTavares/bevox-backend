@@ -6581,7 +6581,9 @@ export interface paths {
          *     rejeitada, ou aprovada depois que a conversa voltar para a IA.
          *     Kept for callers from before 1.34.0, with its answer. It goes through the rules of
          *     `POST …/approvals/{id}/approve` but one: it carries no `last_seen_message_id`, so it is
-         *     never refused because the customer wrote again. Its refusals keep their status and name
+         *     never refused because the customer wrote again. It cannot say that the person was told of a
+         *     sending nobody confirmed, so it never sends again over one: 409
+         *     `APPROVAL_SEND_UNCONFIRMED`, always. Its refusals keep their status and name
          *     their reason in the code. When the channel refuses the message it answers 200 with
          *     `status` `error`: nothing reached the customer and the conversation passes to the team.
          */
@@ -6619,6 +6621,8 @@ export interface paths {
                  *     instant. APPROVAL_NOT_WAITING: it is not waiting for approval.
                  *     APPROVAL_CONVERSATION_NOT_WITH_AI: its conversation is in the team's hands.
                  *     MESSAGE_CANNOT_BE_SENT: the message cannot go (`details.reason`).
+                 *     APPROVAL_SEND_UNCONFIRMED: the customer may have the message already, by a try nobody
+                 *     confirmed; send it by `/approvals`, once the person was told, or reject it.
                  *     APPROVAL_ACTION_FAILED: an action of the agenda was not done (`details.action`,
                  *     `details.reason`). The `details` are the ones of the `approvals` tag, with the
                  *     execution's id as `details.approval_id`
@@ -6674,7 +6678,9 @@ export interface paths {
          *     semânticas de conflito do approve.
          *     Kept for callers from before 1.34.0, with its body and its answer. It goes through the
          *     rules of `POST …/approvals/{id}/edit` but one: it carries no `last_seen_message_id`, so
-         *     it is never refused because the customer wrote again. Its refusals keep their status and
+         *     it is never refused because the customer wrote again. It cannot say that the person was
+         *     told of a sending nobody confirmed, so it never sends again over one: 409
+         *     `APPROVAL_SEND_UNCONFIRMED`, always. Its refusals keep their status and
          *     name their reason in the code. When the channel refuses the message it answers 200 with
          *     `status` `error`: nothing reached the customer and the conversation passes to the team.
          */
@@ -6716,6 +6722,8 @@ export interface paths {
                  *     instant. APPROVAL_NOT_WAITING: it is not waiting for approval.
                  *     APPROVAL_CONVERSATION_NOT_WITH_AI: its conversation is in the team's hands.
                  *     MESSAGE_CANNOT_BE_SENT: the message cannot go (`details.reason`).
+                 *     APPROVAL_SEND_UNCONFIRMED: the customer may have the message already, by a try nobody
+                 *     confirmed; send it by `/approvals`, once the person was told, or reject it.
                  *     APPROVAL_ACTION_FAILED: an action of the agenda was not done (`details.action`,
                  *     `details.reason`). The `details` are the ones of the `approvals` tag, with the
                  *     execution's id as `details.approval_id`
@@ -7128,13 +7136,16 @@ export interface paths {
          *     (`APPROVAL_CONVERSATION_NOT_WITH_AI`); the customer must not have written after
          *     `last_seen_message_id` (`APPROVAL_CONVERSATION_MOVED`); the message must be able to go, with
          *     a text, a number of the customer, the business's channel connected and the channel's window
-         *     open (`MESSAGE_CANNOT_BE_SENT`); each action of the agenda is done, unless `actions` is
+         *     open (`MESSAGE_CANNOT_BE_SENT`); when an earlier try may have reached the customer, the
+         *     request must say that the person was told (`send_unconfirmed_seen`,
+         *     `APPROVAL_SEND_UNCONFIRMED`); each action of the agenda is done, unless `actions` is
          *     `skip` (`APPROVAL_ACTION_FAILED`); the message is sent. So nothing is booked when it is
          *     already known that the message cannot go, and the customer is told nothing when what the
          *     text says was not done.
          *     The answer says what happened. `sent`: the message was delivered to the channel.
-         *     `not_delivered`: the channel refused it; the answer is over, the customer received nothing
-         *     and the conversation passes to the team. When the channel's gateway does not confirm the
+         *     `not_delivered`: the channel refused it; the answer is over and the conversation passes to
+         *     the team. The customer has nothing, unless `send_unconfirmed` is true: a try before this one
+         *     may have arrived. When the channel's gateway does not confirm the
          *     message it is 502 `UPSTREAM_UNAVAILABLE`: no message is recorded as sent and the answer
          *     keeps waiting. An action that was done stays done in all three cases, shows
          *     as `done` when the answer is read, and is not done again by another try.
@@ -7233,8 +7244,9 @@ export interface paths {
                  *     wrote after `last_seen_message_id` (`details.newer_messages`); read it again, show the
                  *     new messages and ask the person again. MESSAGE_CANNOT_BE_SENT: the message cannot go
                  *     (`details.reason`: `window_closed`, `no_recipient`, `channel_not_connected` or
-                 *     `empty_text`), and nothing was booked. APPROVAL_ACTION_FAILED: an action of the agenda
-                 *     was not done (`details.action`, and `details.reason`: `slot_taken` or `not_possible`;
+                 *     `empty_text`), and nothing was booked. APPROVAL_SEND_UNCONFIRMED: the
+                 *     customer may have the answer already, and the request does not say that the person was
+                 *     told; nothing was booked. APPROVAL_ACTION_FAILED: an action of the agenda was not done (`details.action`, and `details.reason`: `slot_taken` or `not_possible`;
                  *     `details.partial` when another one of the answer had been done);
                  *     the answer keeps waiting and can be sent without the action, or rejected
                  */
@@ -7381,6 +7393,8 @@ export interface paths {
                  *     (`details.newer_messages`); read it again, show the new messages, keep what the person
                  *     typed and ask again. MESSAGE_CANNOT_BE_SENT: the message cannot go (`details.reason`:
                  *     `window_closed`, `no_recipient` or `channel_not_connected`), and nothing was booked.
+                 *     APPROVAL_SEND_UNCONFIRMED: the customer may have the answer already, and the request does
+                 *     not say that the person was told; nothing was booked.
                  *     APPROVAL_ACTION_FAILED: an action of the agenda was not done (`details.action`, and
                  *     `details.reason`: `slot_taken` or `not_possible`); the answer keeps waiting and can be
                  *     sent without the action, or rejected
@@ -8025,7 +8039,8 @@ export interface paths {
                  *     typed and send again with the new id and the same `client_message_id`.
                  *     MESSAGE_CANNOT_BE_SENT: the message cannot go (`details.reason`: `window_closed`,
                  *     `no_recipient` or `channel_not_connected`). MESSAGE_REFUSED_BY_CHANNEL: the channel
-                 *     refused the message; nothing reached the customer and nothing was recorded
+                 *     refused the message; nothing was recorded, and nothing reached the customer unless
+                 *     `details.send_unconfirmed` is true (a try before this one may have arrived)
                  */
                 409: {
                     headers: {
@@ -22520,6 +22535,7 @@ export interface components {
                  * @example APPROVAL_CONVERSATION_NOT_WITH_AI
                  * @example APPROVAL_CONVERSATION_MOVED
                  * @example APPROVAL_ACTION_FAILED
+                 * @example APPROVAL_SEND_UNCONFIRMED
                  * @example MESSAGE_CANNOT_BE_SENT
                  * @example MESSAGE_REFUSED_BY_CHANNEL
                  * @example CONVERSATION_NOT_WITH_PEOPLE
@@ -27035,9 +27051,10 @@ export interface components {
         /**
          * @description One message of a conversation. `from` says who spoke: the customer,
          *     the AI (an answer the AI wrote, sent by itself or after a person
-         *     approved or edited it) or a person of the team (a message written in
-         *     `POST …/conversations/{id}/messages`). A message has a text, a kind of
-         *     media, or both. The media itself is not served: a screen says that a
+         *     approved it as it was) or a person of the team (a message written in
+         *     `POST …/conversations/{id}/messages`, or an answer of the AI that a
+         *     person edited before it was sent: the words are that person's). A
+         *     message has a text, a kind of media, or both. The media itself is not served: a screen says that a
          *     picture, an audio or a document exists and opens nothing. `at` is the
          *     instant in UTC; `day` and `time` are that instant in the business's
          *     time zone.
@@ -27064,12 +27081,13 @@ export interface components {
             from: "customer" | "ai" | "person";
             /**
              * @description For `person`, the first name of the member of the team who wrote
-             *     it; null when that person's account was deleted. Always null for
+             *     or edited it; null when that person's account was deleted, or for
+             *     an old edit recorded with nobody's name. Always null for
              *     `customer` and `ai`.
              */
             person_name: string | null;
             /**
-             * @description Whether whoever reads is the member of the team who wrote it.
+             * @description Whether whoever reads is the member of the team who wrote or edited it.
              *     False for every other message: a colleague's, the customer's and
              *     the AI's.
              */
@@ -27103,7 +27121,7 @@ export interface components {
              * @description Why it passed to the team, as in `ConversationSummary`; null for the other two kinds.
              * @enum {string|null}
              */
-            why: "asked_person" | "ai_could_not_answer" | "send_failed" | "sensitive_topic" | "business_suspended" | "team_took" | null;
+            why: "asked_person" | "ai_could_not_answer" | "send_failed" | "send_unconfirmed" | "sensitive_topic" | "business_suspended" | "team_took" | null;
             /** Format: date-time */
             at: string;
             /** @description The day of `at`, in the business's time zone. */
@@ -27133,7 +27151,8 @@ export interface components {
          *       "reply_until": "2027-01-06T17:31:00.000Z",
          *       "reply_until_day": "2027-01-06",
          *       "reply_until_time": "14:31",
-         *       "customer_wrote_after": false
+         *       "customer_wrote_after": false,
+         *       "send_unconfirmed": false
          *     }
          */
         ApprovalSummary: {
@@ -27190,6 +27209,12 @@ export interface components {
              *     answer: the answer does not take those messages into account.
              */
             customer_wrote_after: boolean;
+            /**
+             * @description Whether a try at sending this answer was not confirmed and nothing
+             *     has cleared it up since: the customer may have it already. As in
+             *     `ApprovalDetail`.
+             */
+            send_unconfirmed: boolean;
         };
         /**
          * @description A page of the answers that wait for approval, the one that waits
@@ -27217,8 +27242,9 @@ export interface components {
         };
         /**
          * @description The counts a menu and a first page show: how many answers wait for
-         *     approval and since when the oldest waits, and how many conversations
-         *     wait for a person. Numbers and one instant: no name, no text.
+         *     approval and since when the oldest waits, how many conversations wait
+         *     for a person, and in how many of those the customer waits for a reply.
+         *     Numbers and one instant: no name, no text.
          */
         ApprovalCounts: {
             /** @description The answers that wait for approval, the `total` of the queue. */
@@ -27234,6 +27260,12 @@ export interface components {
              *     for a caller that has this module and not that one.
              */
             conversations_waiting_person: number;
+            /**
+             * @description Those of them whose last message is the customer's, who waits for
+             *     a reply: the number `GET …/conversations/summary` answers as
+             *     `needs_reply`.
+             */
+            conversations_needs_reply: number;
             /**
              * Format: date-time
              * @description The server's clock when it answered, in UTC. Waiting times are counted from it.
@@ -27439,11 +27471,13 @@ export interface components {
             /**
              * @description `waiting`: a person may still decide it. `sent`: approved, with
              *     or without an edit, and delivered to the channel. `rejected`: a
-             *     person discarded it. `expired`: nobody decided it by `expires_at`;
-             *     the customer received nothing. `not_delivered`: approved, and the
-             *     channel refused the message; the customer received nothing and
-             *     the conversation passed to the team. `cancelled`: the Bevox staff
-             *     cancelled it; nothing was sent.
+             *     person discarded it. `expired`: nobody decided it by `expires_at`,
+             *     and nothing more is sent. `not_delivered`: approved, and the
+             *     channel refused the message; the conversation passed to the team.
+             *     The customer has nothing, unless `send_unconfirmed` says that a
+             *     try before that one may have arrived. `cancelled`: the Bevox staff
+             *     cancelled it; nothing more is sent. In every state but `sent`,
+             *     `send_unconfirmed` says whether the customer may have the message.
              * @enum {string}
              */
             state: "waiting" | "sent" | "rejected" | "expired" | "not_delivered" | "cancelled";
@@ -27489,8 +27523,8 @@ export interface components {
              * @description True when a try at sending this answer was not confirmed by the
              *     channel's gateway and nothing has cleared it up since: the
              *     customer may have received the message, although the answer is not
-             *     `sent`. It stays true on an answer that is then rejected or
-             *     expires. A person should know it before sending again, rejecting
+             *     `sent`. It stays true on an answer that is then rejected, expires
+             *     or ends as `not_delivered`. A person should know it before sending again, rejecting
              *     or writing to the customer.
              */
             send_unconfirmed: boolean;
@@ -27552,6 +27586,13 @@ export interface components {
              * @enum {string}
              */
             actions: "run" | "skip";
+            /**
+             * @description True when the person was told that the customer may have this
+             *     answer already (`send_unconfirmed`) and chose to send it all the
+             *     same. Without it, or false, an answer in that doubt is refused
+             *     (`APPROVAL_SEND_UNCONFIRMED`). It changes nothing for any other.
+             */
+            send_unconfirmed_seen?: boolean;
         };
         /**
          * @description The body of an edit: what the person had seen, the text the customer
@@ -27575,6 +27616,8 @@ export interface components {
              * @enum {string}
              */
             actions: "run" | "skip";
+            /** @description As in `ApprovalApproveRequest`. */
+            send_unconfirmed_seen?: boolean;
         };
         /**
          * @description The body of a rejection: what the person had seen, why (a fixed code,
@@ -27638,14 +27681,15 @@ export interface components {
          * @description What an approval or an edit did. It has no text and no name: it is
          *     kept for a day to answer a repeat of the same `Idempotency-Key`.
          *     `sent`: the message was delivered to the channel. `not_delivered`: the
-         *     channel refused it; the answer is over, the customer received nothing,
-         *     the conversation passed to the team (`conversation_owner`), and an
-         *     action that was `done` stays done.
+         *     channel refused it; the answer is over, the conversation passed to the
+         *     team (`conversation_owner`), and an action that was `done` stays done.
+         *     The customer then has nothing, unless `send_unconfirmed` is true.
          * @example {
          *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f30",
          *       "state": "sent",
          *       "actions": [],
          *       "conversation_owner": "ai",
+         *       "send_unconfirmed": false,
          *       "decided_at": "2027-01-05T17:44:02.000Z",
          *       "decided_day": "2027-01-05",
          *       "decided_time": "14:44"
@@ -27663,6 +27707,12 @@ export interface components {
              * @enum {string}
              */
             conversation_owner: "ai" | "queue" | "person";
+            /**
+             * @description True only with `not_delivered`, when a try before the refused one
+             *     was not confirmed: the customer may have the message all the same.
+             *     The read of the answer goes on saying it.
+             */
+            send_unconfirmed: boolean;
             /** Format: date-time */
             decided_at: string;
             /** @description The day of `decided_at`, in the business's time zone. */
@@ -27712,7 +27762,8 @@ export interface components {
          *       "reply_until": "2027-01-06T17:31:00.000Z",
          *       "reply_until_day": "2027-01-06",
          *       "reply_until_time": "14:31",
-         *       "last_reply": null
+         *       "last_reply": null,
+         *       "send_unconfirmed": false
          *     }
          */
         ConversationSummary: {
@@ -27724,13 +27775,16 @@ export interface components {
              *     left the AI; never the AI's own reason. `asked_person`: the
              *     customer asked for one.
              *     `ai_could_not_answer`: the AI failed, took too long, or could not
-             *     be called. `send_failed`: a message could not be delivered.
+             *     be called. `send_failed`: the AI's answer could not be delivered,
+             *     and the customer does not have it. `send_unconfirmed`: nobody
+             *     knows whether the AI's answer reached the customer, who may have
+             *     it although the conversation does not show it.
              *     `sensitive_topic`: the subject is marked as sensitive.
              *     `business_suspended`: the business was suspended. `team_took`:
              *     somebody took it from the AI.
              * @enum {string}
              */
-            why: "asked_person" | "ai_could_not_answer" | "send_failed" | "sensitive_topic" | "business_suspended" | "team_took";
+            why: "asked_person" | "ai_could_not_answer" | "send_failed" | "send_unconfirmed" | "sensitive_topic" | "business_suspended" | "team_took";
             /** @description Whether the conversation's last message is the customer's. */
             needs_reply: boolean;
             /**
@@ -27750,6 +27804,11 @@ export interface components {
             reply_until_time: string | null;
             /** @description The conversation's last message when a person of the team wrote it; null otherwise. */
             last_reply: components["schemas"]["ConversationLastReply"] | null;
+            /**
+             * @description Whether the customer may have received a message a person wrote
+             *     that the conversation does not show, as in `ConversationDetail`.
+             */
+            send_unconfirmed: boolean;
         };
         /** @description Who of the team wrote a conversation's last message, and when. No text. */
         ConversationLastReply: {
@@ -27838,6 +27897,36 @@ export interface components {
             return_to_ai: components["schemas"]["ConversationPermission"];
         };
         /**
+         * @description A message a person of the team wrote that the customer may have
+         *     received and that the conversation does not show: the channel's
+         *     gateway did not confirm it, or it was confirmed and could not be
+         *     recorded. Its text is not here: until the gateway takes a message it
+         *     is kept nowhere on the server.
+         */
+        ConversationMessageInDoubt: {
+            /** @description Whether whoever reads is the member of the team who wrote it. */
+            by_me: boolean;
+            /** @description The first name of who wrote it; null as in `ConversationMessage`. */
+            person_name: string | null;
+            /**
+             * Format: date-time
+             * @description When it was first sent, in UTC.
+             */
+            at: string;
+            /** @description The day of `at`, in the business's time zone. */
+            day: string;
+            /** @description The time of `at`, in the business's time zone. */
+            time: string;
+            /**
+             * Format: date-time
+             * @description Until when its sending may still be running, so that what is not
+             *     known may yet be; read the conversation again then. A message on
+             *     its way at this moment has it too. Null when nothing more is
+             *     expected of it.
+             */
+            running_until: string | null;
+        };
+        /**
          * @description One conversation: the customer, who has it, its last 50 messages (the
          *     oldest first), what happened to it among them, and what the caller may
          *     do now. Any conversation of the business is read here, also one the
@@ -27875,6 +27964,20 @@ export interface components {
             messages: components["schemas"]["ConversationMessage"][];
             /** @description Whether the conversation has messages older than these. */
             has_more: boolean;
+            /**
+             * @description Whether the customer may have received a message a person of the
+             *     team wrote that is not among these, whoever wrote it: whether
+             *     `unconfirmed_messages` has any. A person should know it before
+             *     writing. An answer of the AI in the same doubt is told by the
+             *     `why` of its event.
+             */
+            send_unconfirmed: boolean;
+            /**
+             * @description Those messages, the oldest first. One leaves the list once it is
+             *     among the conversation's messages, and a day after it was last
+             *     tried, when nothing more can be learned of it.
+             */
+            unconfirmed_messages: components["schemas"]["ConversationMessageInDoubt"][];
             /**
              * @description What happened to the conversation from its oldest message here on
              *     (all of it when `has_more` is false), the oldest first. A screen

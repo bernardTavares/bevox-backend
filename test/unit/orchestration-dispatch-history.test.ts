@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  MESSAGE_IN_DOUBT,
   OWNER_EVENT_ACTIONS,
   ownerEventText,
   withOwnerEvents,
@@ -66,6 +67,34 @@ describe("ownerEventText", () => {
   it("says nothing of a try at sending, nor that a person replied: the reply itself says it", () => {
     expect(ownerEventText("conversation.send_attempted")).toBeNull();
     expect(ownerEventText("conversation.person_replied")).toBeNull();
+  });
+});
+
+describe("what nobody knows to have arrived", () => {
+  const messages = [message("oi", 1_000), message("e domingo?", 9_000)];
+
+  it("a person's message is told where it was sent, with no word of what it said", () => {
+    expect(withOwnerEvents(messages, [event(MESSAGE_IN_DOUBT, 4_000)])).toEqual([
+      sent("oi"),
+      {
+        role: "system",
+        content:
+          "A person of the human team sent a message that does not appear here; " +
+          "it is not known whether the customer received it.",
+      },
+      sent("e domingo?"),
+    ]);
+  });
+
+  it("an answer of the AI is not told as one it could not give", () => {
+    const failed = event("conversation.handoff_execution_failed", 4_000);
+    expect(withOwnerEvents(messages, [{ ...failed, unconfirmed: true }])[1]).toEqual({
+      role: "system",
+      content:
+        "The AI assistant sent an answer that does not appear here; it is not known whether " +
+        "the customer received it. The conversation was handed to the human team.",
+    });
+    expect(withOwnerEvents(messages, [failed])[1]).toEqual({ role: "system", content: FAILED });
   });
 });
 

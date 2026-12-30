@@ -10,7 +10,10 @@
  *
  *  - who spoke (`messageFrom`): the customer wrote every incoming message; an
  *    outgoing one is the AI's, unless its sender says a person of the team
- *    wrote it (`personSender`), and then it carries that person's membership;
+ *    wrote it (`personSender`), and then it carries that person's membership.
+ *    An answer a person edited is that person's (`editedAnswerSender`); one
+ *    stored before its sender said so is told by the audit trail
+ *    (`editOfAnswer`). One approved as it was stays the AI's;
  *  - the text: the message's own, or the caption of its media;
  *  - the media: its kind only (`mediaKind`). The media itself, its key and its
  *    file name never leave the database;
@@ -42,7 +45,7 @@
  * What is read here is what a customer wrote: nothing of it is logged, and
  * no error carries it. Parameterized SQL; no static `@db` import.
  */
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 
 import type { getDb } from "@/db/client.js";
 import { localDayTime } from "@/shared/business-clock.js";
@@ -92,15 +95,33 @@ export function personMessageSender(
   return { ...personSender(membershipId), client_message_id: clientMessageId };
 }
 
-/** Who spoke, from the message's direction and what its sender says. */
+/**
+ * The sender of an answer of the AI that a person edited: that person, since
+ * the words are theirs, and the execution the answer is of, by which the
+ * proof that it was sent is found.
+ */
+export function editedAnswerSender(
+  membershipId: string,
+  executionId: string,
+): ReturnType<typeof personSender> & { execution_id: string } {
+  return { ...personSender(membershipId), execution_id: executionId };
+}
+
+/**
+ * Who spoke, from the message's direction, what its sender says and, for an
+ * answer stored as the AI's, whether the trail says a person edited it. An
+ * edit whose author nobody recorded is a person's with no name.
+ */
 export function messageFrom(
   direction: string,
   actor: string | null,
   membershipId: string | null,
+  edited = false,
 ): { from: MessageFrom; membershipId: string | null } {
   if (direction !== "outgoing") return { from: "customer", membershipId: null };
-  if (actor === "person" && membershipId !== null && UUID.test(membershipId)) {
-    return { from: "person", membershipId };
+  const known = membershipId !== null && UUID.test(membershipId) ? membershipId : null;
+  if (edited || (actor === "person" && known !== null)) {
+    return { from: "person", membershipId: known };
   }
   return { from: "ai", membershipId: null };
 }
@@ -133,6 +154,37 @@ const filled = (value: unknown): string | null =>
 // ---------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------
+
+/**
+ * What the audit trail says of an answer stored as the AI's: a row, to be
+ * joined LATERAL, when a person edited it before it was sent (`edited`, and
+ * the `membership_id` of who did, null when the trail names nobody); none
+ * otherwise. For the answers sent before the sender of an edited one was the
+ * person: a later one says it itself, and nothing is looked up.
+ *
+ * The execution's id is compared as an id, so that the trail's index by
+ * entity finds the event. Join it to the rows of a page, never to a whole
+ * conversation.
+ */
+export const editOfAnswer = (of: { organization: SQL; actor: SQL; executionId: SQL }): SQL =>
+  sql`(SELECT TRUE AS edited,
+              CASE event.actor_type
+                WHEN 'user' THEN event.actor_id::text
+                WHEN 'partner' THEN (SELECT pp.membership_id::text
+                                       FROM partner_people pp
+                                      WHERE pp.id = (event.after_json->>'partner_person_id')::uuid
+                                        AND pp.partner_id = event.actor_id
+                                        AND pp.organization_id = event.organization_id)
+              END AS membership_id
+         FROM audit_events event
+        WHERE event.entity_type = 'execution'
+          AND event.entity_id = CASE WHEN ${of.actor} = 'ai'
+                                      AND ${of.executionId} ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                                     THEN (${of.executionId})::uuid END
+          AND event.organization_id = ${of.organization}
+          AND event.action = 'execution.edited'
+        ORDER BY event.created_at DESC, event.id DESC
+        LIMIT 1)`;
 
 /** One message of a conversation, as read. */
 export interface ThreadMessage {
@@ -179,6 +231,7 @@ function toMessage(raw: Raw): ThreadMessage {
     String(raw["direction"]),
     typeof raw["actor"] === "string" ? raw["actor"] : null,
     typeof raw["membership_id"] === "string" ? raw["membership_id"] : null,
+    raw["edited"] === true,
   );
   const hasMedia = raw["has_media"] === true;
   return {
@@ -236,21 +289,34 @@ export async function readThread(db: ThreadDbOrTx, query: ThreadQuery): Promise<
   const before = query.before === undefined ? sql`` : sql`AND m.id < ${query.before}`;
   // One more than asked says whether older messages exist.
   const res = await db.execute(
-    sql`SELECT m.id, m.direction, m.content_text,
-               floor(extract(epoch FROM m.message_created_at) * 1000)::float8 AS created_ms,
-               m.sender_snapshot_json->>'actor' AS actor,
-               m.sender_snapshot_json->>'membership_id' AS membership_id,
-               (m.media_json->0 IS NOT NULL) AS has_media,
-               m.media_json->0->>'mime_type' AS media_mime,
-               m.media_json->0->>'caption' AS media_caption
-          FROM conversations c
-          JOIN conversation_pipeline_state cps
-            ON cps.conversation_id = c.id AND cps.organization_id = c.organization_id
-          JOIN message_records m ON m.conversation_key = cps.conversation_key
-         WHERE c.id = ${query.conversationId} AND c.organization_id = ${query.organizationId}
-           ${before}
-         ORDER BY m.id DESC
-         LIMIT ${limit + 1}`,
+    sql`WITH page AS MATERIALIZED (
+          SELECT m.id, m.direction, m.content_text,
+                 floor(extract(epoch FROM m.message_created_at) * 1000)::float8 AS created_ms,
+                 m.sender_snapshot_json->>'actor' AS actor,
+                 m.sender_snapshot_json->>'membership_id' AS membership_id,
+                 m.sender_snapshot_json->>'execution_id' AS execution_id,
+                 (m.media_json->0 IS NOT NULL) AS has_media,
+                 m.media_json->0->>'mime_type' AS media_mime,
+                 m.media_json->0->>'caption' AS media_caption
+            FROM conversations c
+            JOIN conversation_pipeline_state cps
+              ON cps.conversation_id = c.id AND cps.organization_id = c.organization_id
+            JOIN message_records m ON m.conversation_key = cps.conversation_key
+           WHERE c.id = ${query.conversationId} AND c.organization_id = ${query.organizationId}
+             ${before}
+           ORDER BY m.id DESC
+           LIMIT ${limit + 1}
+        )
+        SELECT page.id, page.direction, page.content_text, page.created_ms, page.actor,
+               COALESCE(page.membership_id, edit.membership_id) AS membership_id, edit.edited,
+               page.has_media, page.media_mime, page.media_caption
+          FROM page
+          LEFT JOIN LATERAL ${editOfAnswer({
+            organization: sql`${query.organizationId}`,
+            actor: sql`page.actor`,
+            executionId: sql`page.execution_id`,
+          })} edit ON page.direction = 'outgoing'
+         ORDER BY page.id DESC`,
   );
   const newestFirst = (res.rows as Raw[]).map(toMessage);
   const hasMore = newestFirst.length > limit;

@@ -82,14 +82,16 @@ describe("DispatchPayloadSchema.messages (.min(1) guard)", () => {
 
 const CONVERSATION_ID = "01956b00-0000-7000-8000-0000000000c1";
 
-// buildDispatchMessages runs two queries: the text messages, then the
-// changes of who held the conversation (from the audit trail).
+// buildDispatchMessages runs three queries: the text messages, then the
+// changes of who held the conversation and the tries at sending a person's
+// message (both from the audit trail).
 function dbReturning(messageRows: unknown[], ownerEventRows: unknown[] = []) {
   mockGetDb.mockReturnValue({
     execute: vi
       .fn()
       .mockResolvedValueOnce({ rows: messageRows })
-      .mockResolvedValueOnce({ rows: ownerEventRows }),
+      .mockResolvedValueOnce({ rows: ownerEventRows })
+      .mockResolvedValue({ rows: [] }),
   } as unknown as ReturnType<typeof getDb>);
 }
 

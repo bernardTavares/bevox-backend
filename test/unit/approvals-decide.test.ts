@@ -138,6 +138,7 @@ describe("an approval, step by step", () => {
       state: "sent",
       actions: [],
       conversation_owner: "ai",
+      send_unconfirmed: false,
       decided_at: expect.any(String),
       // The same instant, on the business's clock.
       decided_day: answer.decided_at.slice(0, 10),
@@ -216,7 +217,11 @@ describe("an approval, step by step", () => {
   it("an edit sends the person's text and keeps it as the answer's", async () => {
     await approve({ text: "the person's own words" });
     expect(doubles.deliverToChannel).toHaveBeenCalledWith(
-      expect.objectContaining({ responseText: "the person's own words" }),
+      expect.objectContaining({
+        responseText: "the person's own words",
+        // Kept in the conversation as that person's message, not as the AI's.
+        writtenBy: MEMBERSHIP,
+      }),
     );
     expect(finished()!.resultPayload["response_text"]).toBe("the person's own words");
     expect(readDecision(finished()!.resultPayload)).toMatchObject({ action: "edited" });
@@ -368,6 +373,72 @@ describe("what stops an approval, with nothing sent", () => {
       details: { approval_id: ANSWER_ID, conversation_id: CONVERSATION, newer_messages: 2 },
     });
     expect(doubles.deliverToChannel).not.toHaveBeenCalled();
+  });
+
+  describe("a try before it that the customer may have received", () => {
+    const TRIED = {
+      id: "attempt-1",
+      // Long enough ago for the gateway not to be running it still.
+      at: new Date(Date.now() - 600_000),
+      author: null,
+      edited: false,
+      actions: "run" as const,
+    };
+    beforeEach(() => {
+      withProposals(BOOKING);
+      doubles.readSendAttempts.mockResolvedValue([TRIED]);
+    });
+
+    it.each([
+      ["an approval", {}],
+      ["an edit", { text: "another text" }],
+      ["one that leaves the actions out", { actions: "skip" as const }],
+      // They cannot say that the person was told.
+      ["the older routes", { olderRoute: true, lastSeenMessageId: undefined }],
+    ])("%s by who was not told is refused before anything is done", async (_name, over) => {
+      expect(await refusal(approve(over))).toEqual({
+        code: "APPROVAL_SEND_UNCONFIRMED",
+        status: 409,
+        details: { approval_id: ANSWER_ID },
+      });
+      expect(doubles.executeProposals).not.toHaveBeenCalled();
+      expect(doubles.deliverToChannel).not.toHaveBeenCalled();
+      expect(doubles.finishAnswer).not.toHaveBeenCalled();
+      expect(doubles.saveWaitingPayload).not.toHaveBeenCalled();
+      expect(doubles.insertAnswerEvent).not.toHaveBeenCalled();
+    });
+
+    it("goes for who was told", async () => {
+      expect(await approve({ unconfirmedSeen: true })).toMatchObject({ state: "sent" });
+      expect(doubles.deliverToChannel).toHaveBeenCalledTimes(1);
+    });
+
+    it("is asked about last: what stops the message anyway is said first", async () => {
+      doubles.findMetaApiTenant.mockResolvedValue(null);
+      expect(await refusal(approve())).toMatchObject({ code: "MESSAGE_CANNOT_BE_SENT" });
+    });
+
+    it("being told lets nobody send while that try may still be running", async () => {
+      doubles.readSendAttempts.mockResolvedValue([{ ...TRIED, at: new Date(Date.now() - 5_000) }]);
+      expect(await refusal(approve({ unconfirmedSeen: true }))).toMatchObject({
+        code: "APPROVAL_BEING_DECIDED",
+      });
+      expect(doubles.deliverToChannel).not.toHaveBeenCalled();
+    });
+
+    it("one the gateway said it did not send is no doubt, and nobody is asked", async () => {
+      scene.answer = waitingAnswer({
+        resultPayload: {
+          response_text: "ok",
+          sending: { attempt_id: "attempt-1", in_doubt: false, unconfirmed: false },
+        },
+      });
+      expect(await approve()).toMatchObject({ state: "sent" });
+    });
+
+    it("rejecting sends nothing, and is not refused for it", async () => {
+      expect(await reject()).toMatchObject({ state: "rejected" });
+    });
   });
 
   it("a message seen that is none of this conversation is a bad request", async () => {
@@ -567,9 +638,10 @@ describe("how a sending may end", () => {
     ]);
     doubles.insertAnswerEvent.mockResolvedValue({ id: "attempt-2", at: new Date() });
     doubles.deliverToChannel.mockResolvedValue(exhausted("RATE_LIMITED"));
-    expect((await refusal(approve())).details).toEqual({ send_unconfirmed: true });
+    const told = { unconfirmedSeen: true };
+    expect((await refusal(approve(told))).details).toEqual({ send_unconfirmed: true });
     doubles.deliverToChannel.mockResolvedValue({ status: "skipped_missing_recipient" });
-    await refusal(approve());
+    await refusal(approve(told));
     for (const [, , payload] of doubles.saveWaitingPayload.mock.calls) {
       expect(payload["sending"]).toEqual({
         attempt_id: "attempt-2",
@@ -623,6 +695,51 @@ describe("how a sending may end", () => {
       outcome: "not_delivered",
       delivery_status: "failed_rejected",
     });
+  });
+
+  it("refused after a try that may have arrived: the end goes on saying that nobody knows", async () => {
+    const refuses = {
+      status: "failed_rejected",
+      channel: "whatsapp",
+      error_code: "META_REJECTED",
+      error_message: "x",
+    } as const;
+    doubles.deliverToChannel.mockResolvedValue(refuses);
+    // With no such try, the customer has nothing and that is what is said.
+    expect(await approve()).toMatchObject({ state: "not_delivered", send_unconfirmed: false });
+    expect(finished()!.resultPayload["sending"]).toMatchObject({ unconfirmed: false });
+    expect(eventOf("execution.approved")!.input["after"]).not.toHaveProperty("send_unconfirmed");
+
+    resetDecideDoubles();
+    doubles.deliverToChannel.mockResolvedValue(refuses);
+    doubles.readSendAttempts.mockResolvedValue([
+      {
+        id: "attempt-1",
+        at: new Date(Date.now() - 600_000),
+        author: null,
+        edited: false,
+        actions: "run",
+      },
+    ]);
+    doubles.insertAnswerEvent.mockResolvedValue({ id: "attempt-2", at: new Date() });
+    expect(await approve({ unconfirmedSeen: true })).toMatchObject({
+      state: "not_delivered",
+      send_unconfirmed: true,
+    });
+    expect(finished()!.resultPayload["sending"]).toEqual({
+      attempt_id: "attempt-2",
+      in_doubt: false,
+      unconfirmed: true,
+    });
+    expect(eventOf("execution.approved")!.input["after"]).toMatchObject({
+      outcome: "not_delivered",
+      send_unconfirmed: true,
+    });
+    // And the team gets the conversation for that reason, not for a message that failed.
+    expect(doubles.handoffAiConversationToQueue).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "delivery_unconfirmed" }),
+      TX,
+    );
   });
 
   it("a conversation a person took meanwhile stays with that person", async () => {
@@ -738,7 +855,8 @@ describe("an answer that is already with the channel is never sent again", () =>
       error_message: "x",
     });
 
-    expect(await refusal(approve({ text: "a later edit" }))).toMatchObject({
+    const later = { text: "a later edit", unconfirmedSeen: true };
+    expect(await refusal(approve(later))).toMatchObject({
       code: "APPROVAL_NOT_WAITING",
       details: { state: "sent" },
     });
@@ -775,7 +893,7 @@ describe("an answer that is already with the channel is never sent again", () =>
     doubles.readSendAttempts.mockResolvedValue([
       { ...earlier, at: new Date(Date.now() - 120_000) },
     ]);
-    await approve();
+    await approve({ unconfirmedSeen: true });
     expect(doubles.deliverToChannel).toHaveBeenCalledTimes(1);
   });
 

@@ -58,6 +58,7 @@ export const DECISION_ROUTES: readonly DecisionRoute[] = Object.freeze([
         caller,
         actions: input.actions,
         lastSeenMessageId: input.last_seen_message_id,
+        unconfirmedSeen: input.send_unconfirmed_seen,
       });
       return { status: 200, body: toApprovalDecision(answer) };
     },
@@ -77,6 +78,7 @@ export const DECISION_ROUTES: readonly DecisionRoute[] = Object.freeze([
         text: input.text,
         actions: input.actions,
         lastSeenMessageId: input.last_seen_message_id,
+        unconfirmedSeen: input.send_unconfirmed_seen,
       });
       return { status: 200, body: toApprovalDecision(answer) };
     },

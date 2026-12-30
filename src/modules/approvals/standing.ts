@@ -46,7 +46,12 @@ import {
 import { lastCustomerMessages, type LastCustomerMessage } from "@/modules/conversations/thread.js";
 import { conversationOwner, type ConversationOwner } from "@/modules/conversations/waiting.js";
 
-import { readSendingNote, sendInDoubtUntil, sendUnconfirmed } from "./decide-policy.js";
+import {
+  endedUnconfirmed,
+  readSendingNote,
+  sendInDoubtUntil,
+  sendUnconfirmed,
+} from "./decide-policy.js";
 import {
   readSendAttempts,
   readSendEvidence,
@@ -104,7 +109,8 @@ export interface AnswerStanding {
   attempts: SendAttempt[];
   /**
    * Whether a try at sending it was not confirmed, and nothing cleared it up
-   * since: the customer may have received the message.
+   * since: the customer may have received the message. Also of an answer that
+   * ended as not delivered: a later try was refused, and that clears nothing.
    */
   sendUnconfirmed: boolean;
   /** Until when that try may still be running at the gateway; null when it cannot be. */
@@ -195,7 +201,14 @@ export async function readAnswerStanding(
       now,
     },
     attempts,
-    sendUnconfirmed: !ended && sendUnconfirmed({ lastAttempt, note }),
+    sendUnconfirmed:
+      state === "not_delivered"
+        ? endedUnconfirmed({
+            note,
+            deliveryStatus: row.delivery_status,
+            deliveryErrorCode: row.delivery_error_code,
+          })
+        : !ended && sendUnconfirmed({ lastAttempt, note }),
     sendInDoubtUntil:
       doubtUntil !== null && doubtUntil.getTime() > now.getTime() ? doubtUntil : null,
   };

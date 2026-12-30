@@ -9,9 +9,11 @@
  *
  * The same job then finishes what a process that died left in the middle:
  * the completions (`finishInterruptedCompletions`, the only step that may
- * call the gateway) and the conversations (`settleLeftConversations`).
+ * call the gateway), the replies of a person that were sent and not recorded
+ * (`completeLeftReplies`) and the conversations (`settleLeftConversations`).
  */
 
+import { completeLeftReplies } from "@/modules/conversations/reply.js";
 import { finishInterruptedCompletions } from "@/modules/executions/completion.js";
 
 import { settleLeftConversations } from "./leftovers.js";
@@ -23,5 +25,6 @@ export async function handleTimeoutScan(): Promise<void> {
     await handoffConversationOnTimeout(e);
   }
   await finishInterruptedCompletions();
+  await completeLeftReplies();
   await settleLeftConversations();
 }

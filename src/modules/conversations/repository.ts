@@ -15,7 +15,7 @@
  * **The list reads no text.** Of a message it selects whose it is, who of the
  * team wrote it and when, never what it says and never the customer's contact
  * as the channel sent it. Of why a conversation left the AI it selects the
- * recorded action and whether the recorded reason is one of two fixed codes
+ * recorded action and whether the recorded reason is one of three fixed codes
  * of the server's own: the reason itself, which may be the AI's own words,
  * never leaves the database. Of a phone only its last four digits do
  * (`phoneTail`), and the phone is the number a message goes to
@@ -43,12 +43,14 @@ import { phoneTail } from "@/modules/customers/repository.js";
 import type { PersonAuthor } from "./person-routes.js";
 import {
   DELIVERY_FAILED_REASON,
+  DELIVERY_UNCONFIRMED_REASON,
   LEFT_OR_RETURNED_ACTIONS,
   OWNER_CHANGE_ACTIONS,
   SENSITIVE_TOPIC_REASON,
   type OwnerChange,
 } from "./policy.js";
 import { ownChannel, primaryChannelPhones, recipientPhone } from "./recipient.js";
+import { editOfAnswer } from "./thread.js";
 import { waitingConversations } from "./waiting.js";
 
 type Db = ReturnType<typeof getDb>;
@@ -90,19 +92,22 @@ const RECIPIENT = recipientPhone({
 
 /**
  * What a recorded change of who has a conversation says, without its reason:
- * the action, and whether the reason is one of the two fixed codes. `event`
+ * the action, and whether the reason is one of the three fixed codes. `event`
  * is the alias of `audit_events`.
  */
 const changeColumns = (event: SQL): SQL =>
   sql`${event}.action,
       (${event}.after_json->>'reason' = ${SENSITIVE_TOPIC_REASON}) IS TRUE AS sensitive,
-      (${event}.after_json->>'reason' = ${DELIVERY_FAILED_REASON}) IS TRUE AS delivery_failed`;
+      (${event}.after_json->>'reason' = ${DELIVERY_FAILED_REASON}) IS TRUE AS delivery_failed,
+      (${event}.after_json->>'reason' = ${DELIVERY_UNCONFIRMED_REASON}) IS TRUE
+        AS delivery_unconfirmed`;
 
 function toOwnerChange(raw: Raw): OwnerChange {
   return {
     action: String(raw["action"]),
     sensitive: raw["sensitive"] === true,
     deliveryFailed: raw["delivery_failed"] === true,
+    deliveryUnconfirmed: raw["delivery_unconfirmed"] === true,
   };
 }
 
@@ -160,6 +165,8 @@ export interface WaitingConversationRow {
   last_direction: string | null;
   last_actor: string | null;
   last_membership_id: string | null;
+  /** Whether it is an answer of the AI the trail says a person edited. */
+  last_edited: boolean;
   /** When the newest message was sent: the channel's stamp, or the recorded time without one. */
   last_at: Date | null;
   /** Since when the customer waits: its oldest message nobody answered. Null unless it waits. */
@@ -179,6 +186,7 @@ function toWaitingRow(raw: Raw): WaitingConversationRow {
     last_direction: textOrNull(raw["last_direction"]),
     last_actor: textOrNull(raw["last_actor"]),
     last_membership_id: textOrNull(raw["last_membership_id"]),
+    last_edited: raw["last_edited"] === true,
     last_at: dateOrNull(raw["last_at_ms"]),
     waiting_since: dateOrNull(raw["waiting_ms"]),
     left: typeof raw["action"] === "string" ? toOwnerChange(raw) : null,
@@ -207,7 +215,8 @@ export function waitingPageStatement(organizationId: string, page: number, perPa
                SELECT w.id, w.customer_id, w.channel_connection_id, w.customer_channel_id,
                       COALESCE(last.direction = 'incoming', FALSE) AS needs_reply,
                       last.direction AS last_direction, last.actor AS last_actor,
-                      last.membership_id AS last_membership_id, last.at_ms AS last_at_ms,
+                      last.membership_id AS last_membership_id,
+                      last.execution_id AS last_execution_id, last.at_ms AS last_at_ms,
                       unanswered.since_ms AS waiting_ms,
                       COALESCE(unanswered.since_ms, last.at_ms, ${ms(sql`w.updated_at`)}) AS order_ms
                  FROM waiting w
@@ -215,6 +224,7 @@ export function waitingPageStatement(organizationId: string, page: number, perPa
                         SELECT m.direction,
                                m.sender_snapshot_json->>'actor' AS actor,
                                m.sender_snapshot_json->>'membership_id' AS membership_id,
+                               m.sender_snapshot_json->>'execution_id' AS execution_id,
                                COALESCE(${ms(sql`m.message_created_at`)}, ${recordedMs(sql`m.id`)})
                                  AS at_ms
                           FROM message_records m
@@ -246,11 +256,13 @@ export function waitingPageStatement(organizationId: string, page: number, perPa
                 LIMIT ${perPage} OFFSET ${offset}
              )
              SELECT page.id, page.needs_reply, page.last_direction, page.last_actor,
-                    page.last_membership_id, page.last_at_ms, page.waiting_ms,
+                    COALESCE(page.last_membership_id, edit.membership_id) AS last_membership_id,
+                    edit.edited AS last_edited, page.last_at_ms, page.waiting_ms,
                     cu.id AS customer_id, cu.full_name AS customer_name,
                     ${phoneTail(RECIPIENT)} AS phone_tail,
                     cc.provider AS channel_provider,
-                    left_ai.action, left_ai.sensitive, left_ai.delivery_failed
+                    left_ai.action, left_ai.sensitive, left_ai.delivery_failed,
+                    left_ai.delivery_unconfirmed
                FROM page
                JOIN customers cu
                  ON cu.id = page.customer_id AND cu.organization_id = ${organizationId}
@@ -270,6 +282,11 @@ export function waitingPageStatement(organizationId: string, page: number, perPa
                        ORDER BY a.created_at DESC, a.id DESC
                        LIMIT 1
                     ) left_ai ON TRUE
+               LEFT JOIN LATERAL ${editOfAnswer({
+                 organization: sql`${organizationId}`,
+                 actor: sql`page.last_actor`,
+                 executionId: sql`page.last_execution_id`,
+               })} edit ON TRUE
               ORDER BY page.needs_reply DESC, page.order_ms ASC, page.id ASC`;
 }
 

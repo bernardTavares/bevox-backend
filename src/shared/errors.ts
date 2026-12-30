@@ -50,6 +50,7 @@ export const ERROR_CODES = [
   "CONVERSATION_NOT_WITH_PEOPLE",
   "CONVERSATION_MOVED",
   "MESSAGE_REFUSED_BY_CHANNEL",
+  "APPROVAL_SEND_UNCONFIRMED",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -93,6 +94,7 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   APPROVAL_BEING_DECIDED: 409,
   APPROVAL_CONVERSATION_NOT_WITH_AI: 409,
   APPROVAL_CONVERSATION_MOVED: 409,
+  APPROVAL_SEND_UNCONFIRMED: 409,
   APPROVAL_ACTION_FAILED: 409,
   MESSAGE_CANNOT_BE_SENT: 409,
   CONVERSATION_NOT_WITH_PEOPLE: 409,
@@ -611,6 +613,18 @@ export const errors = {
     }),
 
   /**
+   * The customer may have this answer already, by a try nobody confirmed, and
+   * the request does not say that the person was told so. Nothing was booked
+   * and nothing was sent.
+   */
+  approvalSendUnconfirmed: (approvalId: string) =>
+    new AppError({
+      code: "APPROVAL_SEND_UNCONFIRMED",
+      message: "An earlier sending of this answer was not confirmed, and the person was not told",
+      details: { approval_id: approvalId },
+    }),
+
+  /**
    * An action of the answer was not made, so nothing was sent and the answer
    * keeps waiting. `action` is the action in words (`book`, `move`, `cancel`,
    * `waitlist`, `charge`, `refund`, or `unknown`). `partial` says that another
@@ -661,12 +675,18 @@ export const errors = {
       details: { conversation_id: conversationId, newer_messages: newerMessages },
     }),
 
-  /** The channel refused the message a person wrote: nothing reached the customer. */
-  messageRefusedByChannel: (conversationId: string) =>
+  /**
+   * The channel refused the message a person wrote: nothing reached the
+   * customer, unless a try of the same message before this one may have.
+   */
+  messageRefusedByChannel: (conversationId: string, sendUnconfirmed = false) =>
     new AppError({
       code: "MESSAGE_REFUSED_BY_CHANNEL",
       message: "The channel refused the message",
-      details: { conversation_id: conversationId },
+      details: {
+        conversation_id: conversationId,
+        ...(sendUnconfirmed ? { send_unconfirmed: true } : {}),
+      },
     }),
 };
 

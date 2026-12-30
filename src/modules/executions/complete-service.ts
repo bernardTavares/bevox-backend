@@ -299,6 +299,11 @@ export async function resolveComplete(input: {
     // guard is released, so a pending open window is closed instead of
     // dispatched. Only while the AI still owns the conversation: one that a
     // person already took stays with that person.
+    // The team is told which: that it failed, or that the customer may have it.
+    const failureReason =
+      "send_unconfirmed" in delivery && delivery.send_unconfirmed
+        ? "delivery_unconfirmed"
+        : "delivery_failed";
     let escalated = "skipped_no_conversation";
     if (conversationId) {
       const handedOff = await handoffAiConversationToQueue({
@@ -306,7 +311,7 @@ export async function resolveComplete(input: {
         conversationId,
         executionId: input.executionId,
         action: "conversation.handoff_execution_failed",
-        reason: "delivery_failed",
+        reason: failureReason,
       });
       escalated = handedOff ? "execution_failed" : "skipped_owner";
     }
@@ -318,7 +323,7 @@ export async function resolveComplete(input: {
         proposal_execution: proposalExecution,
         delivery,
         escalated,
-        failure_reason: "delivery_failed",
+        failure_reason: failureReason,
       },
       releaseConversationGuard: true,
     };

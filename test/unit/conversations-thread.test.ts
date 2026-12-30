@@ -13,6 +13,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   THREAD_PAGE_SIZE,
+  editedAnswerSender,
   firstName,
   mediaKind,
   messageFrom,
@@ -46,6 +47,33 @@ describe("who spoke", () => {
     expect(messageFrom("outgoing", "person", null).from).toBe("ai");
     expect(messageFrom("outgoing", "person", "not-an-id").from).toBe("ai");
     expect(messageFrom("outgoing", "person", `${MEMBERSHIP}' OR 1=1`).from).toBe("ai");
+  });
+
+  it("an answer a person edited is that person's, and still says which answer it was", () => {
+    const sender = editedAnswerSender(MEMBERSHIP, "execution-1");
+    expect(sender).toEqual({
+      actor: "person",
+      membership_id: MEMBERSHIP,
+      execution_id: "execution-1",
+    });
+    expect(messageFrom("outgoing", sender.actor, sender.membership_id).from).toBe("person");
+  });
+
+  it("one stored as the AI's, that the trail says a person edited, is a person's", () => {
+    expect(messageFrom("outgoing", "ai", MEMBERSHIP, true)).toEqual({
+      from: "person",
+      membershipId: MEMBERSHIP,
+    });
+    // Edited before the trail named who: a person all the same, with nobody to name.
+    for (const nobody of [null, "not-an-id"]) {
+      expect(messageFrom("outgoing", "ai", nobody, true)).toEqual({
+        from: "person",
+        membershipId: null,
+      });
+    }
+    // What the trail does not say was edited stays the AI's, and the customer's stays the customer's.
+    expect(messageFrom("outgoing", "ai", null, false).from).toBe("ai");
+    expect(messageFrom("incoming", null, MEMBERSHIP, true).from).toBe("customer");
   });
 
   it("a person's message is stored with the membership, and read back as that person's", () => {
@@ -137,6 +165,8 @@ describe("a message, as a route answers it", () => {
     expect(
       view({ from: "person", membershipId: "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e09" }),
     ).toBeNull();
+    // A person's, with nobody to name: no name, and nobody's own.
+    expect(view({ from: "person", membershipId: null })).toBeNull();
     // The name is of who wrote as a person: never put on the customer's or the AI's message.
     expect(view({ from: "customer", membershipId: MEMBERSHIP })).toBeNull();
     expect(view({ from: "ai", membershipId: MEMBERSHIP })).toBeNull();

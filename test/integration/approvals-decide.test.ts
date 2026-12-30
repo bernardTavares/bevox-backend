@@ -881,22 +881,39 @@ describe("the gateway does not confirm the message", () => {
     expect(await statusOf(id)).toBe("waiting_approval");
   });
 
-  it("once the first request cannot still be running, the next press sends, with the same key", async () => {
-    const { w, id } = await seedCase();
+  it("once the first request cannot still be running, the next press of who was told sends, with the same key", async () => {
+    const { w, id, seen } = await seedCase();
     const person = await seedPerson(w);
     script(silent);
     await older(w, id, "approve", person);
     await ageTheTries(id);
 
-    const again = await older(w, id, "approve", person);
-    expect(again.statusCode, again.body).toBe(200);
+    // The older routes cannot say that the person was told: refused, with nothing sent.
+    for (const [what, body] of [
+      ["approve", undefined],
+      ["edit", { response_text: EDITED }],
+    ] as const) {
+      const blind = await older(w, id, what, person, body);
+      expect(blind.statusCode, blind.body).toBe(409);
+      expect(blind.json().error).toMatchObject({
+        code: "APPROVAL_SEND_UNCONFIRMED",
+        details: { approval_id: id },
+      });
+    }
+    expect(gateway.state.calls).toHaveLength(1);
+
+    const again = await line(w, id, "approve", person, {
+      last_seen_message_id: seen,
+      send_unconfirmed_seen: true,
+    });
+    expect(again.body).toMatchObject({ state: "sent" });
     expect(gateway.state.calls.map((c) => c.key)).toEqual([`delivery:${id}`, `delivery:${id}`]);
     expect(gateway.state.delivered).toHaveLength(1);
     expect(await statusOf(id)).toBe("done");
   });
 
   it("the message had arrived and its answer was lost: the next press delivers nothing more", async () => {
-    const { w, talk, id } = await seedCase();
+    const { w, talk, id, seen } = await seedCase();
     const person = await seedPerson(w);
     script(deliveredThenSilent);
     const lost = await older(w, id, "approve", person);
@@ -904,8 +921,11 @@ describe("the gateway does not confirm the message", () => {
     expect(gateway.state.delivered).toHaveLength(1);
     await ageTheTries(id);
 
-    const again = await older(w, id, "approve", person);
-    expect(again.statusCode, again.body).toBe(200);
+    const again = await line(w, id, "approve", person, {
+      last_seen_message_id: seen,
+      send_unconfirmed_seen: true,
+    });
+    expect(again.body).toMatchObject({ state: "sent" });
     // The gateway answered the repeat with what it had answered: one message.
     expect(gateway.state.delivered).toHaveLength(1);
     expect(await sentMessagesOf(talk)).toEqual([ANSWER]);
@@ -913,16 +933,22 @@ describe("the gateway does not confirm the message", () => {
   });
 
   it("an edit after a message that had arrived: nothing more is sent, and nobody is told it was refused", async () => {
-    const { w, talk, id } = await seedCase();
+    const { w, talk, id, seen } = await seedCase();
     const first = await seedPerson(w);
     const second = await seedPerson(w);
     script(deliveredThenSilent);
     await older(w, id, "approve", first);
     await ageTheTries(id);
 
-    const edit = await older(w, id, "edit", second, { response_text: EDITED });
-    expect(edit.statusCode, edit.body).toBe(409);
-    expect(edit.json().error).toMatchObject({
+    const edit = await refusalOf(
+      line(w, id, "edit", second, {
+        last_seen_message_id: seen,
+        text: EDITED,
+        send_unconfirmed_seen: true,
+      }),
+    );
+    expect(edit).toMatchObject({
+      status: 409,
       code: "APPROVAL_NOT_WAITING",
       details: { state: "sent" },
     });
@@ -945,7 +971,7 @@ describe("the gateway does not confirm the message", () => {
   });
 
   it("the gateway answers that it could not reach the channel: 502, one try, and a press again goes at once", async () => {
-    const { w, id } = await seedCase();
+    const { w, id, seen } = await seedCase();
     const person = await seedPerson(w);
     script(answers("META_UNAVAILABLE"));
 
@@ -954,8 +980,11 @@ describe("the gateway does not confirm the message", () => {
     expect(gateway.state.calls).toHaveLength(1);
     expect(await statusOf(id)).toBe("waiting_approval");
 
-    const again = await older(w, id, "approve", person);
-    expect(again.statusCode, again.body).toBe(200);
+    const again = await line(w, id, "approve", person, {
+      last_seen_message_id: seen,
+      send_unconfirmed_seen: true,
+    });
+    expect(again.body).toMatchObject({ state: "sent" });
     expect(gateway.state.delivered).toHaveLength(1);
   });
 
@@ -1294,7 +1323,7 @@ describe("the customer is never told what was not done", () => {
   it("booked, and then the gateway does not answer: the next try books nothing more and sends once", async () => {
     const w = await newWorld();
     const talk = await seedTalk(w);
-    await customerWrote(talk);
+    const seen = await customerWrote(talk);
     const id = await seedWaiting(w, talk, { proposals: [createFor(w, day(3), "10:00")] });
     const person = await seedPerson(w);
     script(answers("META_UNAVAILABLE"));
@@ -1304,8 +1333,11 @@ describe("the customer is never told what was not done", () => {
     expect(booked).toHaveLength(1);
     expect(await statusOf(id)).toBe("waiting_approval");
 
-    const again = await older(w, id, "approve", person);
-    expect(again.statusCode, again.body).toBe(200);
+    const again = await line(w, id, "approve", person, {
+      last_seen_message_id: seen,
+      send_unconfirmed_seen: true,
+    });
+    expect(again.body).toMatchObject({ state: "sent" });
     expect(await appointmentsOf(w.orgId)).toEqual(booked);
     expect(gateway.state.delivered).toHaveLength(1);
   });
@@ -1524,6 +1556,7 @@ describe("the three lines of the approvals", () => {
       state: "sent",
       actions: [{ type: "book", outcome: "done", appointment_id: appointment!.id }],
       conversation_owner: "ai",
+      send_unconfirmed: false,
       decided_at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
       decided_day: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
       decided_time: expect.stringMatching(/^([01]\d|2[0-3]):[0-5]\d$/),
@@ -1547,6 +1580,17 @@ describe("the three lines of the approvals", () => {
       { to: WROTE_FROM, text: EDITED, key: `delivery:${id}` },
     ]);
     expect(await sentMessagesOf(talk)).toEqual([EDITED]);
+    // Stored as that person's, and still as this answer's: by it the proof of the sending is found.
+    const stored = await pool.query<{ sender: Record<string, unknown> }>(
+      `SELECT sender_snapshot_json AS sender FROM message_records
+        WHERE conversation_key = $1 AND direction = 'outgoing'`,
+      [talk.conversationKey],
+    );
+    expect(stored.rows[0]!.sender).toEqual({
+      actor: "person",
+      membership_id: person.membershipId,
+      execution_id: id,
+    });
     const row = await answerRow(id);
     expect(row.result_payload["response_text"]).toBe(EDITED);
     expect(row.result_payload["decision"]).toMatchObject({

@@ -15,7 +15,7 @@
  * time it left the AI. The audit trail records each time the AI hands a
  * conversation over, with a reason that may be the AI's own words about a
  * customer. That reason is never read: the word comes from the recorded
- * action and from whether the reason is one of two fixed codes of the
+ * action and from whether the reason is one of three fixed codes of the
  * server's own, which the statement compares inside the database. A
  * conversation nothing records the AI handing over, or that went back to the
  * AI since, was taken by the team.
@@ -78,6 +78,7 @@ export const WAITING_REASONS = [
   "asked_person",
   "ai_could_not_answer",
   "send_failed",
+  "send_unconfirmed",
   "sensitive_topic",
   "business_suspended",
   "team_took",
@@ -86,7 +87,7 @@ export type WaitingReason = (typeof WAITING_REASONS)[number];
 
 /**
  * A recorded change of who has a conversation, as far as these rules read
- * it: the action, and whether its recorded reason is one of the two fixed
+ * it: the action, and whether its recorded reason is one of the three fixed
  * codes below. The reason itself never reaches this file.
  */
 export interface OwnerChange {
@@ -95,6 +96,8 @@ export interface OwnerChange {
   sensitive: boolean;
   /** The recorded reason is `DELIVERY_FAILED_REASON`. */
   deliveryFailed: boolean;
+  /** The recorded reason is `DELIVERY_UNCONFIRMED_REASON`. */
+  deliveryUnconfirmed: boolean;
 }
 
 /** The reason the AI's side records when a search found a subject marked as sensitive. */
@@ -102,6 +105,9 @@ export const SENSITIVE_TOPIC_REASON = "sensitive_topic";
 
 /** The reason the server records when an answer could not be delivered. */
 export const DELIVERY_FAILED_REASON = "delivery_failed";
+
+/** The reason it records when nobody knows whether the answer reached the customer. */
+export const DELIVERY_UNCONFIRMED_REASON = "delivery_unconfirmed";
 
 /**
  * The word of each way the AI hands a conversation over. Keyed by every
@@ -111,8 +117,10 @@ export const DELIVERY_FAILED_REASON = "delivery_failed";
 const HANDOFF_WORD: Record<QueueHandoffAction, (change: OwnerChange) => WaitingReason> = {
   "conversation.handoff_request_human": (change) =>
     change.sensitive ? "sensitive_topic" : "asked_person",
-  "conversation.handoff_execution_failed": (change) =>
-    change.deliveryFailed ? "send_failed" : "ai_could_not_answer",
+  "conversation.handoff_execution_failed": (change) => {
+    if (change.deliveryUnconfirmed) return "send_unconfirmed";
+    return change.deliveryFailed ? "send_failed" : "ai_could_not_answer";
+  },
   "conversation.handoff_dispatch_failed": () => "ai_could_not_answer",
   "conversation.handoff_timeout": () => "ai_could_not_answer",
   "conversation.handoff_organization_suspended": () => "business_suspended",

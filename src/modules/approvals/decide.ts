@@ -27,7 +27,9 @@
  *  3. its conversation is still the AI's;
  *  4. the customer did not write after the last message the person saw;
  *  5. the message can go: a text, a number, the channel connected, its
- *     window open. Asked before anything is booked;
+ *     window open. Asked before anything is booked. And, when an earlier try
+ *     may have reached the customer, the person was told so: a second message
+ *     is somebody's choice, never an accident;
  *  6. each action of the answer is made, unless the person left them out;
  *  7. the message is sent, once: a failure that may have delivered it is not
  *     tried again by the server;
@@ -55,6 +57,10 @@
 import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
 import { clockAt } from "@/modules/conversations/clock.js";
 import { requireMembership, takeConversation } from "@/modules/conversations/owner.js";
+import {
+  DELIVERY_FAILED_REASON,
+  DELIVERY_UNCONFIRMED_REASON,
+} from "@/modules/conversations/policy.js";
 import { sendProblem } from "@/modules/conversations/reply-window.js";
 import { recordedAfter } from "@/modules/conversations/thread.js";
 import type { ConversationOwner } from "@/modules/conversations/waiting.js";
@@ -113,6 +119,12 @@ export interface SendDecisionInput {
    * which never knew it: there the step is not asked.
    */
   lastSeenMessageId?: string;
+  /**
+   * The person was told that the customer may have this answer already, by a
+   * try nobody confirmed. The older routes cannot say it, and so never send
+   * over such a try.
+   */
+  unconfirmedSeen?: boolean;
   /** The older routes by execution: an execution that never waited is their 409, not a 404. */
   olderRoute?: boolean;
 }
@@ -123,6 +135,8 @@ export interface SendDecisionAnswer {
   state: "sent" | "not_delivered";
   actions: ActionOutcome[];
   conversation_owner: ConversationOwner;
+  /** Of `not_delivered`: a try before the one the channel refused may have reached the customer. */
+  send_unconfirmed: boolean;
   decided_at: string;
   decided_day: string;
   decided_time: string;
@@ -391,6 +405,13 @@ async function sendUnderLock(
   const text = input.text ?? standing.text ?? "";
   const notSendable = sendProblem({ ...standing.delivery, text });
   if (notSendable) return refuse(errors.messageCannotBeSent(notSendable, answer.conversationId));
+  // Under the lock, so that a doubt that began after the person's screen was
+  // read is asked about too. Last, so that who says yes is not then refused.
+  if (standing.sendUnconfirmed && input.unconfirmedSeen !== true) {
+    return refuse(errors.approvalSendUnconfirmed(approvalId));
+  }
+  // An edited text is its writer's, and the conversation keeps it as theirs.
+  const writtenBy = edited ? await requireMembership(tx, organizationId, caller.author) : undefined;
 
   // Step 6. What was made is kept on the answer whatever comes next.
   let payload = answer.resultPayload;
@@ -432,6 +453,7 @@ async function sendUnderLock(
     responseText: text,
     executionId: approvalId,
     retryOn: "not_sent_only",
+    ...(writtenBy === undefined ? {} : { writtenBy }),
   });
   // What is not known of an earlier try stays not known when this one sends nothing.
   const noteOf = (end: Omit<SendingNote, "attempt_id">): SendingNote => ({
@@ -499,9 +521,16 @@ async function sendUnderLock(
   // Step 8: sent, or refused by the channel. Either way the answer is over.
   const sent = delivery.status === "sent";
   const decidedAt = new Date();
+  // This try was refused; one before it may have arrived, and is not forgotten.
+  const unconfirmed = !sent && standing.sendUnconfirmed;
   const { [SENDING_KEY]: _note, ...kept } = payload;
   const finalPayload = withDecision(
-    { ...kept, response_text: text, delivery: deliveryCodes(delivery) },
+    {
+      ...kept,
+      response_text: text,
+      delivery: deliveryCodes(delivery),
+      ...(sent ? {} : { [SENDING_KEY]: noteOf({ in_doubt: false, unconfirmed: false }) }),
+    },
     decisionMark({
       action: edited ? "edited" : "approved",
       outcome: sent ? "sent" : "not_delivered",
@@ -529,7 +558,8 @@ async function sendUnderLock(
         conversationId: answer.conversationId,
         executionId: approvalId,
         action: "conversation.handoff_execution_failed",
-        reason: "delivery_failed",
+        // Why the team gets it: that it failed, or that nobody knows.
+        reason: unconfirmed ? DELIVERY_UNCONFIRMED_REASON : DELIVERY_FAILED_REASON,
       },
       tx,
     );
@@ -547,6 +577,7 @@ async function sendUnderLock(
       edited,
       actions: input.actions,
       delivery_status: delivery.status,
+      ...(unconfirmed ? { send_unconfirmed: true } : {}),
     },
   });
   return {
@@ -555,6 +586,7 @@ async function sendUnderLock(
       state: sent ? "sent" : "not_delivered",
       actions: actionOutcomes(proposals, finalPayload),
       conversation_owner: owner,
+      send_unconfirmed: unconfirmed,
       decided_at: decidedAt.toISOString(),
     },
     announce: status,

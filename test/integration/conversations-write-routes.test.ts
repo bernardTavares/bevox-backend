@@ -181,7 +181,7 @@ const seeds = talkSeeds(
     profileName: PROFILE_NAME,
   },
 );
-const { seedOrganization, seedTalk, say, recordChange, seedExecution } = seeds;
+const { idAt, seedOrganization, seedTalk, say, recordChange, seedExecution } = seeds;
 
 beforeAll(async () => {
   pgContainer = await new GenericContainer(PG_IMAGE)
@@ -507,6 +507,16 @@ interface Detail {
   events: Array<{ kind: string }>;
   can: Record<string, { allowed: boolean; because: string | null }>;
   pending_approval_id: string | null;
+  send_unconfirmed: boolean;
+  unconfirmed_messages: Array<{
+    by_me: boolean;
+    person_name: string | null;
+    at: string;
+    day: string;
+    time: string;
+    running_until: string | null;
+  }>;
+  now: string;
 }
 async function detailOf(c: Pick<Case, "org" | "id" | "helena">): Promise<Detail> {
   const res = await app.inject({
@@ -530,6 +540,7 @@ async function waitingOf(c: Pick<Case, "org" | "helena">) {
       data: Array<{
         id: string;
         needs_reply: boolean;
+        send_unconfirmed: boolean;
         last_reply: { person_name: string | null } | null;
       }>;
     }
@@ -851,6 +862,114 @@ describe("the gateway does not confirm the message", () => {
     expect((await outgoingOf(c.talk)).map((m) => m.content_text)).toEqual([ANSWER]);
   });
 
+  it("a colleague who opens the conversation is told, until that very message is known to have arrived", async () => {
+    const c = await seedCase();
+    const rui = await seedPerson(c.org, "operator", RUI);
+    /** What the read of the conversation tells him; the list marks its line with the same. */
+    const told = async () => {
+      const detail = await detailOf({ ...c, helena: rui });
+      const line = (await waitingOf(c)).find((one) => one.id === c.id);
+      expect(line?.send_unconfirmed).toBe(detail.send_unconfirmed);
+      expect(detail.unconfirmed_messages.length > 0).toBe(detail.send_unconfirmed);
+      return detail.send_unconfirmed;
+    };
+    expect(await told()).toBe(false);
+
+    const body = messageOf(c);
+    script(deliveredThenSilent);
+    const pressed = Date.now();
+    expect((await reply(c, body)).statusCode).toBe(502);
+    expect(await told()).toBe(true);
+    // Whose, since when, and until when it may still be on its way.
+    const [fresh] = (await detailOf({ ...c, helena: rui })).unconfirmed_messages;
+    expect(fresh).toMatchObject({ by_me: false, person_name: "Helena" });
+    expect(Math.abs(Date.parse(fresh!.at) - pressed)).toBeLessThan(5_000);
+    expect(new Date(Date.parse(fresh!.at) - 3 * 3_600_000).toISOString().slice(0, 16)).toBe(
+      `${fresh!.day}T${fresh!.time}`,
+    );
+    const runs = Date.parse(fresh!.running_until!) - Date.parse(fresh!.at);
+    expect(Math.abs(runs - 42_000)).toBeLessThan(1_000);
+    await ageTheTries(c.id);
+    expect(await told()).toBe(true);
+    // The same for who wrote it, as after a reload, and in no other conversation of the business.
+    const mine = await detailOf(c);
+    expect(mine.unconfirmed_messages).toMatchObject([
+      { by_me: true, person_name: "Helena", running_until: null },
+    ]);
+    // Neither its text, which is kept nowhere, nor any id.
+    expect(JSON.stringify(mine)).not.toContain(ANSWER);
+    for (const id of [body.client_message_id, c.helena.membershipId]) {
+      expect(JSON.stringify(mine)).not.toContain(id);
+    }
+    const other = await seedTalk(c.org, { owner: "queue" });
+    expect((await detailOf({ ...c, id: other.conversationId })).send_unconfirmed).toBe(false);
+
+    // Another message that arrives says nothing of the first one.
+    const another = sentOf(await reply(c, messageOf(c, { text: OTHER_ANSWER }), rui.headers));
+    expect(await told()).toBe(true);
+
+    // The message itself, sent again by its name: known.
+    sentOf(await reply(c, { ...body, last_seen_message_id: another.message.id }));
+    expect(await told()).toBe(false);
+  });
+
+  it("several in one conversation, each with who tried it first, a partner's person too", async () => {
+    const c = await seedCase();
+    const partner = await partnerOwning(c.org);
+    const theirs = await personOf(partner, c.org, ["conversations"]);
+    const first = messageOf(c);
+    script(answers("META_UNAVAILABLE"), answers("META_UNAVAILABLE"), answers("INTERNAL"));
+    await reply(c, first, theirs.headers);
+    // Tried again by somebody else: still the message of who wrote it.
+    await reply(c, first);
+    await reply(c, messageOf(c, { text: OTHER_ANSWER }));
+    const names = async (headers: Record<string, string>) =>
+      (await detailOf({ ...c, helena: { ...c.helena, headers } })).unconfirmed_messages.map((m) => [
+        m.person_name,
+        m.by_me,
+      ]);
+    expect(await names(theirs.headers)).toEqual([
+      ["Rui", true],
+      ["Helena", false],
+    ]);
+    expect(await names(c.helena.headers)).toEqual([
+      ["Rui", false],
+      ["Helena", true],
+    ]);
+  });
+
+  it("one that arrived and that the conversation could not keep is told too: it is nowhere to be read", async () => {
+    const c = await seedCase();
+    script(deliveredThenWithout("message_records"));
+    await reply(c, messageOf(c));
+    await bringBack("message_records");
+    expect(await outgoingOf(c.talk)).toEqual([]);
+    expect((await detailOf(c)).unconfirmed_messages).toMatchObject([
+      { by_me: true, running_until: null },
+    ]);
+  });
+
+  it("a message the gateway or the channel said it did not take is no doubt", async () => {
+    const c = await seedCase();
+    script(answers("META_REJECTED"));
+    expect(refusalOf(await reply(c, messageOf(c)))).toEqual({
+      status: 409,
+      code: "MESSAGE_REFUSED_BY_CHANNEL",
+      details: { conversation_id: c.id },
+    });
+    expect((await detailOf(c)).send_unconfirmed).toBe(false);
+    // Tried again after one that may have arrived, and refused: still nobody knows.
+    const body = messageOf(c);
+    script(answers("META_UNAVAILABLE"), answers("META_REJECTED"));
+    expect((await reply(c, body)).statusCode).toBe(502);
+    expect(refusalOf(await reply(c, body))).toEqual({
+      status: 409,
+      code: "MESSAGE_REFUSED_BY_CHANNEL",
+      details: { conversation_id: c.id, send_unconfirmed: true },
+    });
+    expect((await detailOf(c)).send_unconfirmed).toBe(true);
+  });
+
   it("the same name with other words, after one that arrived: refused, and nothing more is sent", async () => {
     const c = await seedCase();
     const body = messageOf(c);
@@ -1033,6 +1152,75 @@ describe("sent, and the request dies before its record", () => {
     ]);
   });
 
+  describe("and nobody sends it again", () => {
+    const sweep = async () =>
+      (await import("@/modules/orchestration/timeout.js")).handleTimeoutScan();
+    /** A message with the customer and in the conversation, whose last step was not done. */
+    async function left(over: TalkSeed = {}): Promise<Case> {
+      const c = await seedCase(over);
+      script(deliveredThenWithout("conversations"));
+      const broken = await reply(c, messageOf(c));
+      await bringBack("conversations");
+      expect(broken.statusCode).toBe(500);
+      return c;
+    }
+
+    it("the sweep puts the conversation in the name of who sent it, once, and sends nothing", async () => {
+      const c = await left();
+      // A request that is still at it is left alone.
+      await sweep();
+      expect(await ownerOf(c.id)).toMatchObject({ owner: "queue" });
+      await ageTheTries(c.id);
+      await sweep();
+      await sweep();
+      expect(await ownerOf(c.id)).toEqual({
+        owner: "user",
+        owner_id: c.helena.membershipId,
+        status: "waiting_human",
+      });
+      const [message] = await outgoingOf(c.talk);
+      expect(await auditOf(c.org, "conversation.person_replied")).toMatchObject([
+        {
+          actor_type: "user",
+          actor_id: c.helena.membershipId,
+          after_json: { message_id: message!.id },
+        },
+      ]);
+      expect(await auditOf(c.org, "conversation.taken_by_person")).toHaveLength(1);
+      expect(gateway.state.calls).toHaveLength(1);
+      expect((await detailOf(c)).with).toEqual({ person_name: "Helena" });
+    });
+
+    it("one a colleague has by then stays with the colleague, and the reply is recorded", async () => {
+      const c = await left();
+      const rui = await seedPerson(c.org, "operator", RUI);
+      const last = (await outgoingOf(c.talk)).at(-1)!.id;
+      sentOf(await reply(c, messageOf(c, { last_seen_message_id: last }), rui.headers));
+      await ageTheTries(c.id);
+      await sweep();
+      expect(await ownerOf(c.id)).toMatchObject({ owner_id: rui.membershipId });
+      const replied = await auditOf(c.org, "conversation.person_replied");
+      expect(replied.map((e) => e.actor_id).sort()).toEqual(
+        [rui.membershipId, c.helena.membershipId].sort(),
+      );
+    });
+
+    it("one given back to the AI since is not taken from it, nor from the queue it came to after", async () => {
+      const c = await left();
+      const last = (await outgoingOf(c.talk)).at(-1)!.id;
+      await ageTheTries(c.id);
+      expect((await giveBack(c, last)).statusCode).toBe(200);
+      await sweep();
+      expect((await ownerOf(c.id)).owner).toBe("ai");
+      await pool.query(
+        `UPDATE conversations SET status = 'waiting_human', current_owner_type = 'queue' WHERE id = $1`,
+        [c.id],
+      );
+      await sweep();
+      expect((await ownerOf(c.id)).owner).toBe("queue");
+    });
+  });
+
   it("the message itself was not recorded: the retry records it and sends nothing", async () => {
     const c = await seedCase();
     const body = messageOf(c);
@@ -1060,11 +1248,14 @@ describe("sent, and the request dies before its record", () => {
     const broken = await reply(c, body);
     await bringBack("audit_events");
     expect(broken.statusCode).toBe(500);
+    // The end of the try was not written, but the message is there for everybody to read.
+    expect((await detailOf(c)).send_unconfirmed).toBe(false);
     // As a process that died with the message on its way: not even the message is recorded.
     await pool.query(
       `DELETE FROM message_records WHERE conversation_key = $1 AND direction = 'outgoing'`,
       [c.talk.key],
     );
+    expect((await detailOf(c)).send_unconfirmed).toBe(true);
     expect(refusalOf(await reply(c, body))).toMatchObject({ status: 502 });
     expect(gateway.state.calls).toHaveLength(1);
     await ageTheTries(c.id);
@@ -1311,6 +1502,43 @@ describe("giving a conversation back to the AI", () => {
     ]);
   });
 
+  it("the AI is told of a message nobody knows to have arrived, where it was sent and without its words", async () => {
+    const c = await seedCase();
+    script(silent);
+    const body = messageOf(c);
+    await reply(c, body);
+    expect((await giveBack(c)).statusCode).toBe(200);
+    await say(c.talk, "customer", CUSTOMER_SAID_AGAIN, 0);
+    const told = {
+      role: "system",
+      content:
+        "A person of the human team sent a message that does not appear here; " +
+        "it is not known whether the customer received it.",
+    };
+    const history = async () => orchestration.buildDispatchMessages(c.talk.key, c.id);
+    const first = await history();
+    expect(first.map((m) => m.content)).toEqual([
+      CUSTOMER_SAID,
+      "The AI assistant handed the conversation to the human team.",
+      told.content,
+      "The human team returned the conversation to the AI assistant.",
+      CUSTOMER_SAID_AGAIN,
+    ]);
+    expect(first[2]).toEqual(told);
+    expect(JSON.stringify(first)).not.toContain(ANSWER);
+
+    // Days later the AI still reads it, as long as it reads the messages around it.
+    await pool.query(`UPDATE message_records SET id = $2 WHERE id = $1`, [
+      c.seen,
+      idAt(Date.now() - 50 * HOUR),
+    ]);
+    await pool.query(
+      `UPDATE audit_events SET created_at = created_at - interval '49 hours' WHERE entity_id = $1`,
+      [c.id],
+    );
+    expect(await history()).toContainEqual(told);
+  });
+
   it("a message whose doubt was cleared up is not said to be unconfirmed", async () => {
     const c = await seedCase();
     const body = messageOf(c);
@@ -1322,6 +1550,22 @@ describe("giving a conversation back to the AI", () => {
     expect((await auditOf(c.org, "conversation.returned_to_ai"))[0]!.after_json).toEqual({
       last_seen_message_id: sent.message.id,
     });
+  });
+
+  it("the AI reads the messages in the order a person reads them, whatever second the channel stamped", async () => {
+    const c = await seedCase();
+    // The channel stamps the customer's in whole seconds: earlier than what it answers.
+    await say(c.talk, { membershipId: c.helena.membershipId }, ANSWER, 5_000, {
+      stampedMsAgo: 5_000,
+    });
+    await say(c.talk, "customer", CUSTOMER_SAID_AGAIN, 4_900, { stampedMsAgo: 5_800 });
+    // And one the channel gave no time to.
+    await say(c.talk, "customer", OTHER_ANSWER, 4_800, { stampedMsAgo: null });
+    const read = (await orchestration.buildDispatchMessages(c.talk.key, c.id))
+      .filter((m) => m.role !== "system")
+      .map((m) => m.content);
+    expect(read).toEqual([CUSTOMER_SAID, ANSWER, CUSTOMER_SAID_AGAIN, OTHER_ANSWER]);
+    expect(read).toEqual((await detailOf(c)).messages.map((m) => m.text));
   });
 
   it("the AI then reads who really wrote each message", async () => {

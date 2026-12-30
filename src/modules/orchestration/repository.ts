@@ -10,6 +10,9 @@ import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
 import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
+import { messagesInDoubt } from "@/modules/conversations/in-doubt.js";
+import { DELIVERY_UNCONFIRMED_REASON } from "@/modules/conversations/policy.js";
+import { editOfAnswer } from "@/modules/conversations/thread.js";
 import { closeAttempts } from "@/modules/executions/attempts.js";
 import { parseRoutingConfig } from "@/modules/channels/routing-config.schema.js";
 import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
@@ -17,6 +20,7 @@ import { uuidv7, uuidv7Timestamp } from "@/shared/uuid.js";
 
 import { DEFAULT_SYSTEM_PROMPT, DISPATCH_HISTORY_LIMIT } from "./constants.js";
 import {
+  MESSAGE_IN_DOUBT,
   OWNER_EVENT_ACTIONS,
   withOwnerEvents,
   type DispatchHistoryMessage,
@@ -601,32 +605,41 @@ export class EmptyDispatchMessagesError extends Error {
 /**
  * The conversation as the harness receives it: the most recent text messages
  * and, between them, the changes of who held the conversation (handed to the
- * human team, taken by a person, returned to the AI) and which replies a
- * person wrote, as `system` messages.
+ * human team, taken by a person, returned to the AI), which replies a
+ * person wrote and where one was sent that nobody knows to have arrived, as
+ * `system` messages.
  */
 export async function buildDispatchMessages(
   conversationKey: string,
   conversationId: string,
 ): Promise<DispatchHistoryMessage[]> {
   // The most recent DISPATCH_HISTORY_LIMIT text messages, returned oldest
-  // first. The inner ORDER BY is the exact reverse of the outer one, so the
+  // first, in the order the backend recorded them (the time inside each row's
+  // UUIDv7): the order the screens show, and the one events are placed by.
+  // The channel stamps in whole seconds, which would swap two messages of one
+  // second. The inner ORDER BY is the exact reverse of the outer one, so the
   // LIMIT keeps the tail of the conversation.
   const res = await getDb().execute(
-    sql`SELECT id, external_message_id, direction, content_text, actor
+    sql`SELECT recent.id, recent.external_message_id, recent.direction, recent.content_text,
+               recent.actor, edit.edited,
+               (SELECT organization_id FROM conversations WHERE id = ${conversationId})
+                 AS organization_id
           FROM (
-            SELECT id, external_message_id, direction, content_text, message_created_at,
-                   sender_snapshot_json->>'actor' AS actor
+            SELECT id, external_message_id, direction, content_text,
+                   sender_snapshot_json->>'actor' AS actor,
+                   sender_snapshot_json->>'execution_id' AS execution_id
               FROM message_records
              WHERE conversation_key = ${conversationKey} AND content_text IS NOT NULL
-             ORDER BY message_created_at DESC NULLS FIRST, external_message_id DESC
+             ORDER BY id DESC
              LIMIT ${DISPATCH_HISTORY_LIMIT}
           ) recent
-         ORDER BY message_created_at ASC NULLS LAST, external_message_id ASC`,
+          LEFT JOIN LATERAL ${editOfAnswer({
+            organization: sql`(SELECT organization_id FROM conversations WHERE id = ${conversationId})`,
+            actor: sql`recent.actor`,
+            executionId: sql`recent.execution_id`,
+          })} edit ON recent.direction = 'outgoing'
+         ORDER BY recent.id ASC`,
   );
-  // The channel stamps a customer message in whole seconds, so a message that
-  // arrives in the same second as an event would sort before it. Events are
-  // placed by when the backend recorded each message: the timestamp inside
-  // the row's UUIDv7.
   const messages: RecordedMessage[] = (
     res.rows as unknown as Array<{
       id: string;
@@ -634,18 +647,30 @@ export async function buildDispatchMessages(
       direction: string;
       content_text: string;
       actor: string | null;
+      edited: boolean | null;
+      organization_id: string;
     }>
   ).map((m) => ({
     role: directionToRole(m.direction),
     content: m.content_text,
     message_id: m.external_message_id,
     recordedAtMs: uuidv7Timestamp(m.id),
-    byPerson: m.direction === "outgoing" && m.actor === "person",
+    // Also an answer of the AI a person edited: the words are the person's.
+    byPerson: m.direction === "outgoing" && (m.actor === "person" || m.edited === true),
   }));
   if (messages.length === 0) {
     throw new EmptyDispatchMessagesError(conversationKey);
   }
-  return withOwnerEvents(messages, await findOwnerEvents(conversationId));
+  const { organization_id: organizationId } = res.rows[0] as { organization_id: string };
+  const events = await findOwnerEvents(conversationId);
+  // From the oldest message shown on, however long ago: what is told of one
+  // stays true for as long as the messages around it are read.
+  const oldest = new Date(Math.min(...messages.map((message) => message.recordedAtMs)));
+  const inDoubt = await messagesInDoubt(getDb(), organizationId, [conversationId], oldest);
+  for (const { at } of inDoubt.get(conversationId) ?? []) {
+    events.push({ action: MESSAGE_IN_DOUBT, atMs: at.getTime() });
+  }
+  return withOwnerEvents(messages, events);
 }
 
 /**
@@ -655,7 +680,8 @@ export async function buildDispatchMessages(
  */
 async function findOwnerEvents(conversationId: string): Promise<OwnerEvent[]> {
   const res = await getDb().execute(
-    sql`SELECT action, floor(extract(epoch FROM created_at) * 1000)::float8 AS at_ms
+    sql`SELECT action, floor(extract(epoch FROM created_at) * 1000)::float8 AS at_ms,
+               (after_json->>'reason' = ${DELIVERY_UNCONFIRMED_REASON}) IS TRUE AS unconfirmed
           FROM audit_events
          WHERE entity_type = 'conversation' AND entity_id = ${conversationId}
            AND action IN (${sql.join(
@@ -665,9 +691,12 @@ async function findOwnerEvents(conversationId: string): Promise<OwnerEvent[]> {
          ORDER BY created_at DESC
          LIMIT ${DISPATCH_HISTORY_LIMIT}`,
   );
-  return (res.rows as unknown as Array<{ action: string; at_ms: number }>).map((row) => ({
+  return (
+    res.rows as unknown as Array<{ action: string; at_ms: number; unconfirmed: boolean }>
+  ).map((row) => ({
     action: row.action,
     atMs: Number(row.at_ms),
+    unconfirmed: row.unconfirmed,
   }));
 }
 

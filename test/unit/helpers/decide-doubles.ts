@@ -81,7 +81,7 @@ export interface SceneConversation {
 /** The execution as the reader of one answer finds it: the one the lock holds. */
 export function rowOf(answer: LockedAnswer, conversation: SceneConversation): ApprovalRow {
   const payload = answer.resultPayload;
-  const delivery = payload["delivery"] as { status?: string } | undefined;
+  const delivery = payload["delivery"] as { status?: string; error_code?: string } | undefined;
   const text = payload["response_text"];
   const proposals = payload["proposals"];
   return {
@@ -103,6 +103,7 @@ export function rowOf(answer: LockedAnswer, conversation: SceneConversation): Ap
     mark: readDecision(payload),
     text: typeof text === "string" ? text : null,
     delivery_status: delivery?.status ?? null,
+    delivery_error_code: delivery?.error_code ?? null,
     sending_note: payload["sending"] ?? null,
     proposals: Array.isArray(proposals) ? (proposals as ApprovalRow["proposals"]) : [],
     action_results: [],

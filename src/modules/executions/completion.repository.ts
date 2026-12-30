@@ -23,7 +23,7 @@ import { releaseConversationGuard } from "@/modules/orchestration/repository.js"
 import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
 
 import { closeAttempt } from "./attempts.js";
-import type { Proposal } from "./seams.js";
+import { mayHaveArrived, type Proposal } from "./seams.js";
 
 type ExecutionMode = "manual_assisted" | "copilot" | "autonomous_supervised";
 
@@ -201,8 +201,11 @@ export type EarlierSending =
   | { end: "sent"; sentAt: Date }
   /** The delivery ended without sending, for a reason of its own (no number, no account). */
   | { end: "skipped"; reason: string }
-  /** The delivery ended without the gateway's word that it sent. */
-  | { end: "failed"; errorCode: string | null }
+  /**
+   * The delivery ended without the gateway's word that it sent;
+   * `unconfirmed` when one of its tries may have reached the customer.
+   */
+  | { end: "failed"; errorCode: string | null; unconfirmed: boolean }
   /** Nothing says how it ended: the customer may have the message. */
   | { end: "unknown" };
 
@@ -216,7 +219,8 @@ export async function readEarlierSending(taken: RetakenCompletion): Promise<Earl
   });
   if (evidence) return { end: "sent", sentAt: evidence.sentAt };
   const res = await db.execute(
-    sql`SELECT action, after_json->>'reason' AS reason, after_json->>'error_code' AS error_code
+    sql`SELECT action, after_json->>'reason' AS reason, after_json->>'error_code' AS error_code,
+               (after_json->'send_unconfirmed' = 'true'::jsonb) IS TRUE AS send_unconfirmed
           FROM audit_events
          WHERE organization_id = ${taken.organizationId} AND entity_id = ${taken.executionId}
            AND ((entity_type = 'execution' AND action = 'execution.send_attempted')
@@ -228,12 +232,21 @@ export async function readEarlierSending(taken: RetakenCompletion): Promise<Earl
     action: string;
     reason: string | null;
     error_code: string | null;
+    send_unconfirmed: boolean;
   }>;
   const end = events.find((event) => event.action !== "execution.send_attempted");
   if (end?.action === "metaapi.send.skipped") {
     return { end: "skipped", reason: end.reason ?? "unknown" };
   }
-  if (end) return { end: "failed", errorCode: end.error_code };
+  if (end) {
+    return {
+      end: "failed",
+      errorCode: end.error_code,
+      // The code says it alone for a delivery recorded before its record did.
+      unconfirmed:
+        end.send_unconfirmed || end.error_code === null || mayHaveArrived(end.error_code),
+    };
+  }
   return events.length > 0 ? { end: "unknown" } : null;
 }
 

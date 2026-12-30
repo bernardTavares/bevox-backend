@@ -63,7 +63,8 @@ interface WaitingRoute {
  */
 const SEND_CONFLICTS =
   "APPROVAL_BEING_DECIDED,APPROVAL_NOT_WAITING,APPROVAL_CONVERSATION_NOT_WITH_AI," +
-  "APPROVAL_CONVERSATION_MOVED,MESSAGE_CANNOT_BE_SENT,APPROVAL_ACTION_FAILED";
+  "APPROVAL_CONVERSATION_MOVED,MESSAGE_CANNOT_BE_SENT,APPROVAL_SEND_UNCONFIRMED," +
+  "APPROVAL_ACTION_FAILED";
 
 const TABLE = `
 GET  /approvals                       approvals     200 ApprovalPage
@@ -258,6 +259,7 @@ const NEW_CODES = [
   "APPROVAL_CONVERSATION_MOVED",
   "APPROVAL_ACTION_FAILED",
   "MESSAGE_CANNOT_BE_SENT",
+  "APPROVAL_SEND_UNCONFIRMED",
   "MESSAGE_REFUSED_BY_CHANNEL",
   "CONVERSATION_NOT_WITH_PEOPLE",
   "CONVERSATION_MOVED",
@@ -367,7 +369,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
   });
 
   it("declares the formats of the two areas as closed components", () => {
-    expect(AREA_COMPONENTS.length).toBe(32);
+    expect(AREA_COMPONENTS.length).toBe(33);
     for (const name of AREA_COMPONENTS) {
       expect(componentBlock(name), name).toMatch(/^ {6}additionalProperties: false$/m);
       expect(componentBlock(name), name).not.toContain("additionalProperties: true");
@@ -503,6 +505,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "reply_until_day",
       "reply_until_time",
       "customer_wrote_after",
+      "send_unconfirmed",
     ]);
     expect(propertiesOf("ApprovalPage")).toEqual([
       "data",
@@ -518,6 +521,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "waiting",
       "oldest_waiting_since",
       "conversations_waiting_person",
+      "conversations_needs_reply",
       "now",
       "today",
       "timezone",
@@ -535,6 +539,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "reply_until_day",
       "reply_until_time",
       "last_reply",
+      "send_unconfirmed",
     ]);
     expect(propertiesOf("ConversationLastReply")).toEqual(["person_name", "at", "day", "time"]);
     expect(propertiesOf("ConversationPage")).toEqual([
@@ -556,7 +561,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
     ]);
     // Why a conversation waits is a fixed word, never the AI's own reason.
     expect(componentBlock("ConversationSummary")).toContain(
-      "enum: [asked_person, ai_could_not_answer, send_failed, sensitive_topic, business_suspended, team_took]",
+      "enum: [asked_person, ai_could_not_answer, send_failed, send_unconfirmed, sensitive_topic, business_suspended, team_took]",
     );
   });
 
@@ -854,6 +859,8 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "reply_until_time",
       "messages",
       "has_more",
+      "send_unconfirmed",
+      "unconfirmed_messages",
       "events",
       "pending_approval_id",
       "can",
@@ -896,6 +903,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "APPROVAL_CONVERSATION_NOT_WITH_AI",
       "APPROVAL_CONVERSATION_MOVED",
       "MESSAGE_CANNOT_BE_SENT",
+      "APPROVAL_SEND_UNCONFIRMED",
       "APPROVAL_ACTION_FAILED",
       "UPSTREAM_UNAVAILABLE",
     ]) {
@@ -955,9 +963,55 @@ describe("openapi contract — approvals and the conversations that wait for a p
     expect(componentBlock("ApprovalDetail")).toMatch(
       /^ {8}send_unconfirmed:\n {10}type: boolean$/m,
     );
-    expect(requiredOf("ApprovalDetail")).toContain("send_unconfirmed");
-    // Of one answer only: a line of the queue is the same as before.
-    expect(propertiesOf("ApprovalSummary")).not.toContain("send_unconfirmed");
+    // Of one answer, of its line in the queue, of a decision and of a conversation: a yes or a no.
+    for (const name of [
+      "ApprovalDetail",
+      "ApprovalSummary",
+      "ApprovalDecision",
+      "ConversationSummary",
+      "ConversationDetail",
+    ]) {
+      expect(componentBlock(name), name).toMatch(/^ {8}send_unconfirmed:\n {10}type: boolean$/m);
+      expect(requiredOf(name), name).toContain("send_unconfirmed");
+    }
+    // An answer that was not delivered no longer promises that the customer has nothing.
+    for (const name of ["ApprovalDetail", "ApprovalDecision"]) {
+      expect(text(componentBlock(name)), name).not.toContain("the customer received nothing and");
+    }
+  });
+
+  it("a message in doubt says whose it is, since when and until when it may be on its way, not its text", () => {
+    expect(propertiesOf("ConversationMessageInDoubt")).toEqual([
+      "by_me",
+      "person_name",
+      "at",
+      "day",
+      "time",
+      "running_until",
+    ]);
+    expect(requiredOf("ConversationMessageInDoubt")).toEqual(
+      propertiesOf("ConversationMessageInDoubt"),
+    );
+    expect(text(componentBlock("ConversationMessageInDoubt"))).toContain("is kept nowhere");
+    // Of one conversation only: a line of the list has the boolean and nothing else of it.
+    expect(propertiesOf("ConversationSummary")).not.toContain("unconfirmed_messages");
+  });
+
+  it("a sending over one nobody confirmed says that the person was told, or is refused", () => {
+    for (const name of ["ApprovalApproveRequest", "ApprovalEditRequest"]) {
+      expect(componentBlock(name), name).toMatch(
+        /^ {8}send_unconfirmed_seen:\n {10}type: boolean$/m,
+      );
+      // It may be left out: only an answer with such a try asks for it.
+      expect(requiredOf(name), name).not.toContain("send_unconfirmed_seen");
+    }
+    expect(propertiesOf("ApprovalRejectRequest")).not.toContain("send_unconfirmed_seen");
+    // The older routes cannot say it, and say that they are refused.
+    for (const verb of ["approve", "edit"]) {
+      const older = operationBlock(`${ORG}/executions/{id}/${verb}`, "POST") ?? "";
+      expect(text(answerBlock(older, "409")), verb).toContain("APPROVAL_SEND_UNCONFIRMED");
+      expect(text(older), verb).toContain("cannot say that the person was told");
+    }
   });
 
   it("says that a rejection may take the conversation, and what it asks for that", () => {
@@ -1020,6 +1074,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "APPROVAL_NOT_WAITING",
       "APPROVAL_CONVERSATION_NOT_WITH_AI",
       "MESSAGE_CANNOT_BE_SENT",
+      "APPROVAL_SEND_UNCONFIRMED",
       "APPROVAL_ACTION_FAILED",
     ];
     for (const verb of ["approve", "edit"]) {
@@ -1110,6 +1165,9 @@ export type ApprovalsContractAssertions = [
   Expect<Equal<Api["ApprovalRejectRequest"]["last_seen_message_id"], string>>,
   Expect<Equal<Api["ConversationMessageCreate"]["last_seen_message_id"], string>>,
   Expect<Equal<Api["ConversationReturnRequest"]["last_seen_message_id"], string>>,
+  // What may be left out: a caller that says nothing says that nobody was told.
+  Expect<Equal<Api["ApprovalApproveRequest"]["send_unconfirmed_seen"], boolean | undefined>>,
+  Expect<Equal<Api["ApprovalEditRequest"]["send_unconfirmed_seen"], boolean | undefined>>,
   // The states a screen tells apart.
   Expect<
     Equal<

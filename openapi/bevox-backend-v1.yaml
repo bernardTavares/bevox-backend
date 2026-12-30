@@ -229,6 +229,13 @@ tags:
         the customer's card. `channel_not_connected`, the business's channel
         is not connected: try again once it is. `empty_text`, there is no
         text to send: edit.
+      - `APPROVAL_SEND_UNCONFIRMED` (`details.approval_id`): the customer may
+        have this answer already, by a try nobody confirmed, and the request
+        does not say that the person was told so. Nothing was booked and
+        nothing was sent. Next: read the answer again, which says it
+        (`send_unconfirmed`), tell the person that the customer may receive
+        two messages, and only after a yes send again with
+        `send_unconfirmed_seen` true. A rejection is never refused for it.
       - `APPROVAL_ACTION_FAILED` (`details.approval_id`, `details.action`,
         `details.reason`, `details.partial`): an action of the answer was not
         done, so nothing was sent and the answer keeps waiting.
@@ -255,7 +262,8 @@ tags:
         Next: tell the person, when it is so, that the message may have left;
         send the same request again, with the same `Idempotency-Key` or
         another, after `details.retry_after_seconds` when it is there (before
-        that it is `APPROVAL_BEING_DECIDED`). Every try names the message to
+        that it is `APPROVAL_BEING_DECIDED`), and with
+        `send_unconfirmed_seen` true once the person was told. Every try names the message to
         the gateway by the answer's id, so that the gateway can refuse to
         deliver it twice.
       - 429 `RATE_LIMITED` (`details.scope` `approval_sends`,
@@ -275,7 +283,10 @@ tags:
       each is said in the route. Their three decisions go through the same
       rules as the ones above, with the same codes, except that they carry no
       `last_seen_message_id` and so are never refused with
-      `APPROVAL_CONVERSATION_MOVED`. An execution that never waited for a
+      `APPROVAL_CONVERSATION_MOVED`. They cannot say that the person was told
+      of a sending nobody confirmed either, and so never send again over one:
+      it is always `APPROVAL_SEND_UNCONFIRMED` there, and such an answer is
+      sent by the routes above, or rejected. An execution that never waited for a
       person is their `APPROVAL_NOT_WAITING` with `details.state` null, where
       the routes above answer 404. Their list still answers each execution
       as the AI left it, text and proposals included, in any status asked:
@@ -296,8 +307,8 @@ tags:
       the team (`queue`) or a person of the team (`person`). The AI answers
       only in a conversation it has. A conversation leaves the AI when the
       customer asks for a person, when the AI could not answer, when a message
-      could not be delivered, on a sensitive subject, when the business is
-      suspended, or when the team takes it; the list says which in a fixed
+      could not be delivered, when nobody knows whether one was, on a sensitive
+      subject, when the business is suspended, or when the team takes it; the list says which in a fixed
       word (`why`), never in the AI's own words. The first message a person
       writes in a conversation of the queue puts the conversation in that
       person's name; anybody else of the team with this module may still
@@ -342,9 +353,11 @@ tags:
         writes again: the field is off until then, and giving the conversation
         back to the AI stays possible. `no_recipient` and
         `channel_not_connected`: as in the `approvals` tag.
-      - `MESSAGE_REFUSED_BY_CHANNEL` (`details.conversation_id`): the channel
-        refused the message. Nothing reached the customer and nothing was
-        recorded. Next: the text stays with the person, who may change it and
+      - `MESSAGE_REFUSED_BY_CHANNEL` (`details.conversation_id`, and
+        `details.send_unconfirmed` when it applies): the channel refused the
+        message and nothing was recorded. Nothing reached the customer, unless
+        `details.send_unconfirmed` is true: a try of the same message before
+        this one may have arrived. Next: the text stays with the person, who may change it and
         send it again.
       - 502 `UPSTREAM_UNAVAILABLE` (`details.send_unconfirmed` and
         `details.retry_after_seconds`, each only when it applies): the
@@ -875,6 +888,7 @@ components:
                 - APPROVAL_CONVERSATION_NOT_WITH_AI
                 - APPROVAL_CONVERSATION_MOVED
                 - APPROVAL_ACTION_FAILED
+                - APPROVAL_SEND_UNCONFIRMED
                 - MESSAGE_CANNOT_BE_SENT
                 - MESSAGE_REFUSED_BY_CHANNEL
                 - CONVERSATION_NOT_WITH_PEOPLE
@@ -7320,9 +7334,10 @@ components:
       description: |
         One message of a conversation. `from` says who spoke: the customer,
         the AI (an answer the AI wrote, sent by itself or after a person
-        approved or edited it) or a person of the team (a message written in
-        `POST …/conversations/{id}/messages`). A message has a text, a kind of
-        media, or both. The media itself is not served: a screen says that a
+        approved it as it was) or a person of the team (a message written in
+        `POST …/conversations/{id}/messages`, or an answer of the AI that a
+        person edited before it was sent: the words are that person's). A
+        message has a text, a kind of media, or both. The media itself is not served: a screen says that a
         picture, an audio or a document exists and opens nothing. `at` is the
         instant in UTC; `day` and `time` are that instant in the business's
         time zone.
@@ -7342,12 +7357,13 @@ components:
           type: [string, "null"]
           description: |
             For `person`, the first name of the member of the team who wrote
-            it; null when that person's account was deleted. Always null for
+            or edited it; null when that person's account was deleted, or for
+            an old edit recorded with nobody's name. Always null for
             `customer` and `ai`.
         by_me:
           type: boolean
           description: |
-            Whether whoever reads is the member of the team who wrote it.
+            Whether whoever reads is the member of the team who wrote or edited it.
             False for every other message: a colleague's, the customer's and
             the AI's.
         text:
@@ -7393,7 +7409,7 @@ components:
           enum: [handed_to_team, taken_by_person, returned_to_ai]
         why:
           type: [string, "null"]
-          enum: [asked_person, ai_could_not_answer, send_failed, sensitive_topic, business_suspended, team_took, null]
+          enum: [asked_person, ai_could_not_answer, send_failed, send_unconfirmed, sensitive_topic, business_suspended, team_took, null]
           description: Why it passed to the team, as in `ConversationSummary`; null for the other two kinds.
         at: { type: string, format: date-time }
         day:
@@ -7425,6 +7441,7 @@ components:
         - reply_until_day
         - reply_until_time
         - customer_wrote_after
+        - send_unconfirmed
       additionalProperties: false
       properties:
         id:
@@ -7486,6 +7503,12 @@ components:
           description: |
             Whether the customer wrote again after the AI prepared this
             answer: the answer does not take those messages into account.
+        send_unconfirmed:
+          type: boolean
+          description: |
+            Whether a try at sending this answer was not confirmed and nothing
+            has cleared it up since: the customer may have it already. As in
+            `ApprovalDetail`.
       examples:
         - id: 0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f30
           kind: reply
@@ -7502,6 +7525,7 @@ components:
           reply_until_day: "2027-01-06"
           reply_until_time: "14:31"
           customer_wrote_after: false
+          send_unconfirmed: false
     ApprovalPage:
       type: object
       description: |
@@ -7540,9 +7564,10 @@ components:
       type: object
       description: |
         The counts a menu and a first page show: how many answers wait for
-        approval and since when the oldest waits, and how many conversations
-        wait for a person. Numbers and one instant: no name, no text.
-      required: [waiting, oldest_waiting_since, conversations_waiting_person, now, today, timezone]
+        approval and since when the oldest waits, how many conversations wait
+        for a person, and in how many of those the customer waits for a reply.
+        Numbers and one instant: no name, no text.
+      required: [waiting, oldest_waiting_since, conversations_waiting_person, conversations_needs_reply, now, today, timezone]
       additionalProperties: false
       properties:
         waiting:
@@ -7560,6 +7585,13 @@ components:
             The conversations that wait for a person, the number
             `GET …/conversations/summary` answers as `waiting_person`. Here
             for a caller that has this module and not that one.
+        conversations_needs_reply:
+          type: integer
+          minimum: 0
+          description: |
+            Those of them whose last message is the customer's, who waits for
+            a reply: the number `GET …/conversations/summary` answers as
+            `needs_reply`.
         now:
           type: string
           format: date-time
@@ -7858,11 +7890,13 @@ components:
           description: |
             `waiting`: a person may still decide it. `sent`: approved, with
             or without an edit, and delivered to the channel. `rejected`: a
-            person discarded it. `expired`: nobody decided it by `expires_at`;
-            the customer received nothing. `not_delivered`: approved, and the
-            channel refused the message; the customer received nothing and
-            the conversation passed to the team. `cancelled`: the Bevox staff
-            cancelled it; nothing was sent.
+            person discarded it. `expired`: nobody decided it by `expires_at`,
+            and nothing more is sent. `not_delivered`: approved, and the
+            channel refused the message; the conversation passed to the team.
+            The customer has nothing, unless `send_unconfirmed` says that a
+            try before that one may have arrived. `cancelled`: the Bevox staff
+            cancelled it; nothing more is sent. In every state but `sent`,
+            `send_unconfirmed` says whether the customer may have the message.
         customer:
           $ref: "#/components/schemas/ConversationCustomer"
         channel:
@@ -7912,8 +7946,8 @@ components:
             True when a try at sending this answer was not confirmed by the
             channel's gateway and nothing has cleared it up since: the
             customer may have received the message, although the answer is not
-            `sent`. It stays true on an answer that is then rejected or
-            expires. A person should know it before sending again, rejecting
+            `sent`. It stays true on an answer that is then rejected, expires
+            or ends as `not_delivered`. A person should know it before sending again, rejecting
             or writing to the customer.
         actions:
           type: array
@@ -7982,6 +8016,13 @@ components:
             `skip` sends the text and does none of the answer's actions:
             nothing is booked, moved or cancelled. It changes nothing for an
             answer with no action.
+        send_unconfirmed_seen:
+          type: boolean
+          description: |
+            True when the person was told that the customer may have this
+            answer already (`send_unconfirmed`) and chose to send it all the
+            same. Without it, or false, an answer in that doubt is refused
+            (`APPROVAL_SEND_UNCONFIRMED`). It changes nothing for any other.
       examples:
         - last_seen_message_id: 0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f21
     ApprovalEditRequest:
@@ -8008,6 +8049,9 @@ components:
           type: string
           enum: [run, skip]
           default: run
+          description: As in `ApprovalApproveRequest`.
+        send_unconfirmed_seen:
+          type: boolean
           description: As in `ApprovalApproveRequest`.
     ApprovalRejectRequest:
       type: object
@@ -8085,10 +8129,10 @@ components:
         What an approval or an edit did. It has no text and no name: it is
         kept for a day to answer a repeat of the same `Idempotency-Key`.
         `sent`: the message was delivered to the channel. `not_delivered`: the
-        channel refused it; the answer is over, the customer received nothing,
-        the conversation passed to the team (`conversation_owner`), and an
-        action that was `done` stays done.
-      required: [id, state, actions, conversation_owner, decided_at, decided_day, decided_time]
+        channel refused it; the answer is over, the conversation passed to the
+        team (`conversation_owner`), and an action that was `done` stays done.
+        The customer then has nothing, unless `send_unconfirmed` is true.
+      required: [id, state, actions, conversation_owner, send_unconfirmed, decided_at, decided_day, decided_time]
       additionalProperties: false
       properties:
         id: { type: string, format: uuid }
@@ -8104,6 +8148,12 @@ components:
           type: string
           enum: [ai, queue, person]
           description: Who has the conversation after the decision.
+        send_unconfirmed:
+          type: boolean
+          description: |
+            True only with `not_delivered`, when a try before the refused one
+            was not confirmed: the customer may have the message all the same.
+            The read of the answer goes on saying it.
         decided_at: { type: string, format: date-time }
         decided_day:
           type: string
@@ -8118,6 +8168,7 @@ components:
           state: sent
           actions: []
           conversation_owner: ai
+          send_unconfirmed: false
           decided_at: "2027-01-05T17:44:02.000Z"
           decided_day: "2027-01-05"
           decided_time: "14:44"
@@ -8164,6 +8215,7 @@ components:
         - reply_until_day
         - reply_until_time
         - last_reply
+        - send_unconfirmed
       additionalProperties: false
       properties:
         id: { type: string, format: uuid }
@@ -8171,13 +8223,16 @@ components:
           $ref: "#/components/schemas/ConversationCustomer"
         why:
           type: string
-          enum: [asked_person, ai_could_not_answer, send_failed, sensitive_topic, business_suspended, team_took]
+          enum: [asked_person, ai_could_not_answer, send_failed, send_unconfirmed, sensitive_topic, business_suspended, team_took]
           description: |
             Why it waits for a person, in a fixed word, for the last time it
             left the AI; never the AI's own reason. `asked_person`: the
             customer asked for one.
             `ai_could_not_answer`: the AI failed, took too long, or could not
-            be called. `send_failed`: a message could not be delivered.
+            be called. `send_failed`: the AI's answer could not be delivered,
+            and the customer does not have it. `send_unconfirmed`: nobody
+            knows whether the AI's answer reached the customer, who may have
+            it although the conversation does not show it.
             `sensitive_topic`: the subject is marked as sensitive.
             `business_suspended`: the business was suspended. `team_took`:
             somebody took it from the AI.
@@ -8207,6 +8262,11 @@ components:
             - $ref: "#/components/schemas/ConversationLastReply"
             - type: "null"
           description: The conversation's last message when a person of the team wrote it; null otherwise.
+        send_unconfirmed:
+          type: boolean
+          description: |
+            Whether the customer may have received a message a person wrote
+            that the conversation does not show, as in `ConversationDetail`.
       examples:
         - id: 0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f10
           customer:
@@ -8220,6 +8280,7 @@ components:
           reply_until_day: "2027-01-06"
           reply_until_time: "14:31"
           last_reply: null
+          send_unconfirmed: false
     ConversationLastReply:
       type: object
       description: Who of the team wrote a conversation's last message, and when. No text.
@@ -8340,6 +8401,43 @@ components:
           $ref: "#/components/schemas/ConversationPermission"
         return_to_ai:
           $ref: "#/components/schemas/ConversationPermission"
+    ConversationMessageInDoubt:
+      type: object
+      description: |
+        A message a person of the team wrote that the customer may have
+        received and that the conversation does not show: the channel's
+        gateway did not confirm it, or it was confirmed and could not be
+        recorded. Its text is not here: until the gateway takes a message it
+        is kept nowhere on the server.
+      required: [by_me, person_name, at, day, time, running_until]
+      additionalProperties: false
+      properties:
+        by_me:
+          type: boolean
+          description: Whether whoever reads is the member of the team who wrote it.
+        person_name:
+          type: [string, "null"]
+          description: The first name of who wrote it; null as in `ConversationMessage`.
+        at:
+          type: string
+          format: date-time
+          description: When it was first sent, in UTC.
+        day:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}$'
+          description: The day of `at`, in the business's time zone.
+        time:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          description: The time of `at`, in the business's time zone.
+        running_until:
+          type: [string, "null"]
+          format: date-time
+          description: |
+            Until when its sending may still be running, so that what is not
+            known may yet be; read the conversation again then. A message on
+            its way at this moment has it too. Null when nothing more is
+            expected of it.
     ConversationDetail:
       type: object
       description: |
@@ -8358,6 +8456,8 @@ components:
         - reply_until_time
         - messages
         - has_more
+        - send_unconfirmed
+        - unconfirmed_messages
         - events
         - pending_approval_id
         - can
@@ -8405,6 +8505,22 @@ components:
         has_more:
           type: boolean
           description: Whether the conversation has messages older than these.
+        send_unconfirmed:
+          type: boolean
+          description: |
+            Whether the customer may have received a message a person of the
+            team wrote that is not among these, whoever wrote it: whether
+            `unconfirmed_messages` has any. A person should know it before
+            writing. An answer of the AI in the same doubt is told by the
+            `why` of its event.
+        unconfirmed_messages:
+          type: array
+          description: |
+            Those messages, the oldest first. One leaves the list once it is
+            among the conversation's messages, and a day after it was last
+            tried, when nothing more can be learned of it.
+          items:
+            $ref: "#/components/schemas/ConversationMessageInDoubt"
         events:
           type: array
           description: |
@@ -13041,7 +13157,9 @@ paths:
         rejeitada, ou aprovada depois que a conversa voltar para a IA.
         Kept for callers from before 1.34.0, with its answer. It goes through the rules of
         `POST …/approvals/{id}/approve` but one: it carries no `last_seen_message_id`, so it is
-        never refused because the customer wrote again. Its refusals keep their status and name
+        never refused because the customer wrote again. It cannot say that the person was told of a
+        sending nobody confirmed, so it never sends again over one: 409
+        `APPROVAL_SEND_UNCONFIRMED`, always. Its refusals keep their status and name
         their reason in the code. When the channel refuses the message it answers 200 with
         `status` `error`: nothing reached the customer and the conversation passes to the team.
       security:
@@ -13067,6 +13185,8 @@ paths:
             instant. APPROVAL_NOT_WAITING: it is not waiting for approval.
             APPROVAL_CONVERSATION_NOT_WITH_AI: its conversation is in the team's hands.
             MESSAGE_CANNOT_BE_SENT: the message cannot go (`details.reason`).
+            APPROVAL_SEND_UNCONFIRMED: the customer may have the message already, by a try nobody
+            confirmed; send it by `/approvals`, once the person was told, or reject it.
             APPROVAL_ACTION_FAILED: an action of the agenda was not done (`details.action`,
             `details.reason`). The `details` are the ones of the `approvals` tag, with the
             execution's id as `details.approval_id`
@@ -13099,7 +13219,9 @@ paths:
         semânticas de conflito do approve.
         Kept for callers from before 1.34.0, with its body and its answer. It goes through the
         rules of `POST …/approvals/{id}/edit` but one: it carries no `last_seen_message_id`, so
-        it is never refused because the customer wrote again. Its refusals keep their status and
+        it is never refused because the customer wrote again. It cannot say that the person was
+        told of a sending nobody confirmed, so it never sends again over one: 409
+        `APPROVAL_SEND_UNCONFIRMED`, always. Its refusals keep their status and
         name their reason in the code. When the channel refuses the message it answers 200 with
         `status` `error`: nothing reached the customer and the conversation passes to the team.
       security:
@@ -13131,6 +13253,8 @@ paths:
             instant. APPROVAL_NOT_WAITING: it is not waiting for approval.
             APPROVAL_CONVERSATION_NOT_WITH_AI: its conversation is in the team's hands.
             MESSAGE_CANNOT_BE_SENT: the message cannot go (`details.reason`).
+            APPROVAL_SEND_UNCONFIRMED: the customer may have the message already, by a try nobody
+            confirmed; send it by `/approvals`, once the person was told, or reject it.
             APPROVAL_ACTION_FAILED: an action of the agenda was not done (`details.action`,
             `details.reason`). The `details` are the ones of the `approvals` tag, with the
             execution's id as `details.approval_id`
@@ -13401,13 +13525,16 @@ paths:
         (`APPROVAL_CONVERSATION_NOT_WITH_AI`); the customer must not have written after
         `last_seen_message_id` (`APPROVAL_CONVERSATION_MOVED`); the message must be able to go, with
         a text, a number of the customer, the business's channel connected and the channel's window
-        open (`MESSAGE_CANNOT_BE_SENT`); each action of the agenda is done, unless `actions` is
+        open (`MESSAGE_CANNOT_BE_SENT`); when an earlier try may have reached the customer, the
+        request must say that the person was told (`send_unconfirmed_seen`,
+        `APPROVAL_SEND_UNCONFIRMED`); each action of the agenda is done, unless `actions` is
         `skip` (`APPROVAL_ACTION_FAILED`); the message is sent. So nothing is booked when it is
         already known that the message cannot go, and the customer is told nothing when what the
         text says was not done.
         The answer says what happened. `sent`: the message was delivered to the channel.
-        `not_delivered`: the channel refused it; the answer is over, the customer received nothing
-        and the conversation passes to the team. When the channel's gateway does not confirm the
+        `not_delivered`: the channel refused it; the answer is over and the conversation passes to
+        the team. The customer has nothing, unless `send_unconfirmed` is true: a try before this one
+        may have arrived. When the channel's gateway does not confirm the
         message it is 502 `UPSTREAM_UNAVAILABLE`: no message is recorded as sent and the answer
         keeps waiting. An action that was done stays done in all three cases, shows
         as `done` when the answer is read, and is not done again by another try.
@@ -13486,8 +13613,9 @@ paths:
             wrote after `last_seen_message_id` (`details.newer_messages`); read it again, show the
             new messages and ask the person again. MESSAGE_CANNOT_BE_SENT: the message cannot go
             (`details.reason`: `window_closed`, `no_recipient`, `channel_not_connected` or
-            `empty_text`), and nothing was booked. APPROVAL_ACTION_FAILED: an action of the agenda
-            was not done (`details.action`, and `details.reason`: `slot_taken` or `not_possible`;
+            `empty_text`), and nothing was booked. APPROVAL_SEND_UNCONFIRMED: the
+            customer may have the answer already, and the request does not say that the person was
+            told; nothing was booked. APPROVAL_ACTION_FAILED: an action of the agenda was not done (`details.action`, and `details.reason`: `slot_taken` or `not_possible`;
             `details.partial` when another one of the answer had been done);
             the answer keeps waiting and can be sent without the action, or rejected
           content:
@@ -13591,6 +13719,8 @@ paths:
             (`details.newer_messages`); read it again, show the new messages, keep what the person
             typed and ask again. MESSAGE_CANNOT_BE_SENT: the message cannot go (`details.reason`:
             `window_closed`, `no_recipient` or `channel_not_connected`), and nothing was booked.
+            APPROVAL_SEND_UNCONFIRMED: the customer may have the answer already, and the request does
+            not say that the person was told; nothing was booked.
             APPROVAL_ACTION_FAILED: an action of the agenda was not done (`details.action`, and
             `details.reason`: `slot_taken` or `not_possible`); the answer keeps waiting and can be
             sent without the action, or rejected
@@ -14048,7 +14178,8 @@ paths:
             typed and send again with the new id and the same `client_message_id`.
             MESSAGE_CANNOT_BE_SENT: the message cannot go (`details.reason`: `window_closed`,
             `no_recipient` or `channel_not_connected`). MESSAGE_REFUSED_BY_CHANNEL: the channel
-            refused the message; nothing reached the customer and nothing was recorded
+            refused the message; nothing was recorded, and nothing reached the customer unless
+            `details.send_unconfirmed` is true (a try before this one may have arrived)
           content:
             application/json:
               schema:

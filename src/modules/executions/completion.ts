@@ -164,8 +164,7 @@ async function leaveToAPerson(
       conversationId: taken.conversationId,
       executionId: taken.executionId,
       action: "conversation.handoff_execution_failed",
-      // The reason a screen knows for an answer the customer may not have.
-      reason: failureReason === "completion_interrupted" ? failureReason : "delivery_failed",
+      reason: failureReason,
     }));
   return {
     finalStatus: "error",
@@ -204,7 +203,7 @@ async function outcomeOfEarlier(
     case "failed":
       return leaveToAPerson(
         taken,
-        "delivery_failed",
+        earlier.unconfirmed ? "delivery_unconfirmed" : "delivery_failed",
         known({ status: "failed", error_code: earlier.errorCode }),
       );
     case "unknown":
