@@ -46,6 +46,7 @@
  * No log line, audit event, error or answer carries a text, a name or a phone.
  */
 import { getDb } from "@/db/client.js";
+import { unconfirmedEnd } from "@/modules/approvals/decide-policy.js";
 import { gatewayTimeoutMs } from "@/modules/approvals/standing.js";
 import { insertMessageRecord } from "@/modules/channels/metaapi/repository.js";
 import { deliverPersonMessage, type DeliveryResult } from "@/modules/executions/seams.js";
@@ -57,7 +58,7 @@ import { requireMembership, takeConversation } from "./owner.js";
 import type { PersonAuthor } from "./person-routes.js";
 import { requireConversationsMinimum, type ConversationsCaller } from "./policy.js";
 import { toConversationMessageSent, type ConversationMessageSent } from "./schemas.js";
-import { inDoubtForMs, secondsOf } from "./send-tries.js";
+import { hasUnconfirmed, inDoubtForMs, secondsOf } from "./send-tries.js";
 import { readConversationStanding } from "./standing.js";
 import { personMessageSender } from "./thread.js";
 import { conversationOwner, type ConversationOwner } from "./waiting.js";
@@ -94,7 +95,14 @@ interface Done {
 }
 
 /** What the first step ends with: a message sent before, or a try to make. */
-type Opened = { sent: Done } | { sent?: undefined; tried: { id: string; at: Date } };
+type Opened =
+  | { sent: Done }
+  | {
+      sent?: undefined;
+      tried: { id: string; at: Date };
+      /** Whether a try before it, at this same message, may have delivered it. */
+      unsure: boolean;
+    };
 
 /** What a message the gateway took is recorded from, when the conversation does not have it. */
 interface Accepted {
@@ -117,7 +125,7 @@ export async function sendPersonMessage(
   const opened = await patiently(() => getDb().transaction((tx) => open(tx, input, membershipId)));
   if (opened.sent) return answerOf(organizationId, opened.sent);
 
-  const { tried } = opened;
+  const { tried, unsure } = opened;
   const startedAt = Date.now();
   const delivery = await deliverPersonMessage({
     organizationId,
@@ -128,7 +136,7 @@ export async function sendPersonMessage(
     membershipId,
   });
   if (delivery.status !== "sent") {
-    throw notSent(delivery, input, { ...tried, ageMs: Date.now() - startedAt });
+    throw notSent(delivery, input, { ...tried, ageMs: Date.now() - startedAt, unsure });
   }
   const done = await getDb().transaction((tx) =>
     record(tx, input, {
@@ -198,7 +206,7 @@ async function open(
     author: caller.author,
     after: { client_message_id: clientMessageId },
   });
-  return { busy: false, result: { tried } };
+  return { busy: false, result: { tried, unsure: hasUnconfirmed(own) } };
 }
 
 /** For how long the tries given may still be running, and whether one of them has no end yet. */
@@ -308,24 +316,34 @@ async function record(
   return { message, owner };
 }
 
-/** The gateway did not say whether the customer has the message, and may still be at it for `ms`. */
+/**
+ * Nobody knows whether the customer has the message, and the gateway may
+ * still be at it for `ms`: the details an answer's unconfirmed sending has.
+ */
 const unconfirmed = (ms: number): AppError =>
-  errors.upstreamUnavailable(undefined, { retry_after_seconds: secondsOf(ms) });
+  errors.upstreamUnavailable(undefined, {
+    send_unconfirmed: true,
+    ...(ms > 0 ? { retry_after_seconds: secondsOf(ms) } : {}),
+  });
 
 /** What to tell the person of a message the delivery did not confirm. */
 function notSent(
   delivery: Exclude<DeliveryResult, { status: "sent" }>,
   input: PersonMessageInput,
-  tried: { id: string; at: Date; ageMs: number },
+  tried: { id: string; at: Date; ageMs: number; unsure: boolean },
 ): AppError {
   const { conversationId, organizationId } = input;
   switch (delivery.status) {
     case "failed_retryable_exhausted": {
+      // Only the gateway's own rate limit says that nothing left, by this try.
+      if (!tried.unsure && !unconfirmedEnd(delivery.error_code).unconfirmed) {
+        return errors.upstreamUnavailable();
+      }
       const ms = inDoubtForMs(
         { ...tried, end: { kind: "not_sent", code: delivery.error_code } },
         gatewayTimeoutMs(),
       );
-      return ms > 0 ? unconfirmed(ms) : errors.upstreamUnavailable();
+      return unconfirmed(ms);
     }
     case "failed_rejected":
       switch (delivery.error_code) {

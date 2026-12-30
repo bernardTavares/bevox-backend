@@ -8050,10 +8050,10 @@ export interface paths {
                     };
                 };
                 /**
-                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message, and nobody
-                 *     knows whether the customer received it. No message is recorded as sent: the same
-                 *     request may be sent again, with the same `client_message_id`, after
-                 *     `details.retry_after_seconds` when it is there
+                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message. No message is
+                 *     recorded as sent: the same request may be sent again, with the same
+                 *     `client_message_id`, after `details.retry_after_seconds` when it is there.
+                 *     `details.send_unconfirmed` is true when nobody knows whether the customer received it
                  */
                 502: {
                     headers: {

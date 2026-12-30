@@ -346,9 +346,12 @@ tags:
         refused the message. Nothing reached the customer and nothing was
         recorded. Next: the text stays with the person, who may change it and
         send it again.
-      - 502 `UPSTREAM_UNAVAILABLE`: the channel's gateway did not confirm the
-        message, and nobody knows whether the customer received it. No message
-        is recorded as sent. The server does not try again by itself, since a
+      - 502 `UPSTREAM_UNAVAILABLE` (`details.send_unconfirmed` and
+        `details.retry_after_seconds`, each only when it applies): the
+        channel's gateway did not confirm the message. No message is recorded
+        as sent. With `details.send_unconfirmed` true nobody knows whether the
+        customer received it; without it, the gateway said that it did not
+        send it. The server does not try again by itself, since a
         second try could deliver it twice; only the gateway's own rate limit is
         waited for. Next: send the same request again with the same
         `client_message_id`: it names the message to the gateway, so that the
@@ -14064,10 +14067,10 @@ paths:
                 $ref: "#/components/schemas/Error"
         "502":
           description: |
-            UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message, and nobody
-            knows whether the customer received it. No message is recorded as sent: the same
-            request may be sent again, with the same `client_message_id`, after
-            `details.retry_after_seconds` when it is there
+            UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message. No message is
+            recorded as sent: the same request may be sent again, with the same
+            `client_message_id`, after `details.retry_after_seconds` when it is there.
+            `details.send_unconfirmed` is true when nobody knows whether the customer received it
           content:
             application/json:
               schema:

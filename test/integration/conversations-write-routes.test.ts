@@ -806,6 +806,7 @@ describe("the gateway does not confirm the message", () => {
     script(silent);
     const res = refusalOf(await reply(c, body));
     expect(res).toMatchObject({ status: 502, code: "UPSTREAM_UNAVAILABLE" });
+    expect(res.details?.["send_unconfirmed"]).toBe(true);
     const wait = res.details?.["retry_after_seconds"] as number;
     expect(wait).toBeGreaterThan(30);
     expect(wait).toBeLessThanOrEqual(42);
@@ -830,7 +831,7 @@ describe("the gateway does not confirm the message", () => {
     expect(refusalOf(await reply(c, body))).toMatchObject({
       status: 502,
       code: "UPSTREAM_UNAVAILABLE",
-      details: { retry_after_seconds: expect.any(Number) as number },
+      details: { send_unconfirmed: true, retry_after_seconds: expect.any(Number) as number },
     });
     expect(gateway.state.calls).toHaveLength(1);
     // Another message is not held: the person was told, and it is another message.
@@ -872,8 +873,12 @@ describe("the gateway does not confirm the message", () => {
     const body = messageOf(c);
     script(answers("META_UNAVAILABLE"));
     const res = refusalOf(await reply(c, body));
-    expect(res).toMatchObject({ status: 502, code: "UPSTREAM_UNAVAILABLE" });
-    expect(res.details?.["retry_after_seconds"]).toBeUndefined();
+    // It may have left all the same, and it is over there: no wait.
+    expect(res).toEqual({
+      status: 502,
+      code: "UPSTREAM_UNAVAILABLE",
+      details: { send_unconfirmed: true },
+    });
     expect(gateway.state.calls).toHaveLength(1);
     sentOf(await reply(c, body));
     expect(gateway.state.delivered).toHaveLength(1);
@@ -885,6 +890,22 @@ describe("the gateway does not confirm the message", () => {
     sentOf(await reply(c, messageOf(c)));
     expect(gateway.state.calls).toHaveLength(2);
     expect(gateway.state.delivered).toHaveLength(1);
+  });
+
+  it("the rate limit to the end sent nothing, unless a try before it may have", async () => {
+    const limited = () => script(...Array.from({ length: 4 }, () => answers("RATE_LIMITED")));
+    const c = await seedCase();
+    limited();
+    const nothing = refusalOf(await reply(c, messageOf(c)));
+    expect(nothing).toMatchObject({ status: 502, code: "UPSTREAM_UNAVAILABLE" });
+    expect(nothing.details?.["send_unconfirmed"]).toBeUndefined();
+
+    const body = messageOf(c);
+    script(answers("META_UNAVAILABLE"));
+    await reply(c, body);
+    limited();
+    expect(refusalOf(await reply(c, body)).details).toEqual({ send_unconfirmed: true });
+    expect(gateway.state.delivered).toEqual([]);
   });
 
   it("the channel refuses the message: said so, nothing recorded, and it may be sent again", async () => {
@@ -957,6 +978,36 @@ describe("the gateway does not confirm the message", () => {
     sentOf(await first);
     expect(gateway.state.delivered).toHaveLength(1);
     expect((await ownerOf(c.id)).owner_id).toBe(c.helena.membershipId);
+  });
+});
+
+describe("many at once", () => {
+  it("thirty messages on their way hold no connection: the others read and write meanwhile", async () => {
+    const cases = await Promise.all(Array.from({ length: 30 }, () => seedCase()));
+    const gates = cases.map(() => gate());
+    script(...gates.map((one) => one.step));
+    const sending = cases.map((c) => reply(c, messageOf(c)));
+    await Promise.all(gates.map((one) => one.entered));
+    // More than the pool has: with one held by each, nothing below would be answered.
+    const other = await seedCase();
+    expect((await detailOf(other)).owner).toBe("queue");
+    sentOf(await reply(other, messageOf(other)));
+    expect((await giveBack(other, (await detailOf(other)).messages.at(-1)!.id)).statusCode).toBe(
+      200,
+    );
+    for (const one of gates) one.open();
+    for (const res of await Promise.all(sending)) sentOf(res);
+    expect(gateway.state.delivered).toHaveLength(31);
+  });
+
+  it("forty writes at the same instant on one conversation are all answered", async () => {
+    const c = await seedCase();
+    const all = await Promise.all(
+      Array.from({ length: 40 }, (_, i) => (i % 2 === 0 ? reply(c, messageOf(c)) : giveBack(c))),
+    );
+    for (const res of all) expect([200, 201, 409, 429], res.body).toContain(res.statusCode);
+    expect(all.filter((res) => res.statusCode < 300)).toHaveLength(1);
+    expect(gateway.state.delivered.length).toBeLessThanOrEqual(1);
   });
 });
 
