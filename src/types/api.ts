@@ -6507,6 +6507,10 @@ export interface paths {
          *     (`reply|slot|charge|refund`). LIMIT 200 hardcoded no repository;
          *     paginação real é follow-on. Scoped pelo `organizationId` do
          *     principal Clerk (`requireOrganizationScope`).
+         *     Kept for callers from before 1.34.0, with its answer: each item still carries the
+         *     execution as the AI left it (`result_payload`, with the AI's text and what it proposed,
+         *     which may hold a customer's name and phone), in whatever status is asked. A screen uses
+         *     `GET …/approvals`, whose lines carry neither.
          */
         get: {
             parameters: {
@@ -6573,6 +6577,11 @@ export interface paths {
          *     por exemplo após um override-human do staff): nada é executado nem
          *     entregue, e a execução continua `waiting_approval` — pode ser
          *     rejeitada, ou aprovada depois que a conversa voltar para a IA.
+         *     Kept for callers from before 1.34.0, with its answer. It goes through the rules of
+         *     `POST …/approvals/{id}/approve` but one: it carries no `last_seen_message_id`, so it is
+         *     never refused because the customer wrote again. Its refusals keep their status and name
+         *     their reason in the code. When the channel refuses the message it answers 200 with
+         *     `status` `error`: nothing reached the customer and the conversation passes to the team.
          */
         post: {
             parameters: {
@@ -6603,7 +6612,35 @@ export interface paths {
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
-                409: components["responses"]["Conflict"];
+                /**
+                 * @description Nothing was sent. APPROVAL_BEING_DECIDED: another request is deciding it at this
+                 *     instant. APPROVAL_NOT_WAITING: it is not waiting for approval.
+                 *     APPROVAL_CONVERSATION_NOT_WITH_AI: its conversation is in the team's hands.
+                 *     MESSAGE_CANNOT_BE_SENT: the message cannot go (`details.reason`).
+                 *     APPROVAL_ACTION_FAILED: an action of the agenda was not done (`details.action`,
+                 *     `details.reason`). The `details` are the ones of the `approvals` tag, with the
+                 *     execution's id as `details.approval_id`
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
+                 *     sent and the execution keeps waiting: the same request may be sent again
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -6629,6 +6666,11 @@ export interface paths {
          *     Substitui o `response_text` proposto pela IA e aprova a execução
          *     no mesmo passo (transição waiting_approval → done). Mesmas
          *     semânticas de conflito do approve.
+         *     Kept for callers from before 1.34.0, with its body and its answer. It goes through the
+         *     rules of `POST …/approvals/{id}/edit` but one: it carries no `last_seen_message_id`, so
+         *     it is never refused because the customer wrote again. Its refusals keep their status and
+         *     name their reason in the code. When the channel refuses the message it answers 200 with
+         *     `status` `error`: nothing reached the customer and the conversation passes to the team.
          */
         post: {
             parameters: {
@@ -6663,7 +6705,35 @@ export interface paths {
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
-                409: components["responses"]["Conflict"];
+                /**
+                 * @description Nothing was sent. APPROVAL_BEING_DECIDED: another request is deciding it at this
+                 *     instant. APPROVAL_NOT_WAITING: it is not waiting for approval.
+                 *     APPROVAL_CONVERSATION_NOT_WITH_AI: its conversation is in the team's hands.
+                 *     MESSAGE_CANNOT_BE_SENT: the message cannot go (`details.reason`).
+                 *     APPROVAL_ACTION_FAILED: an action of the agenda was not done (`details.action`,
+                 *     `details.reason`). The `details` are the ones of the `approvals` tag, with the
+                 *     execution's id as `details.approval_id`
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
+                 *     sent and the execution keeps waiting: the same request may be sent again
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -6690,6 +6760,10 @@ export interface paths {
          *     (`rejection_reason_code`) e opcionalmente texto livre
          *     (`rejection_reason_text`). 409 se não estiver em
          *     `waiting_approval`.
+         *     Kept for callers from before 1.34.0, with its body and its answer. It goes through the
+         *     rules of `POST …/approvals/{id}/reject` but one: it carries no `last_seen_message_id`,
+         *     so it is never refused because the customer wrote again. Its refusals keep their status
+         *     and name their reason in the code.
          */
         post: {
             parameters: {
@@ -6724,7 +6798,1362 @@ export interface paths {
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
-                409: components["responses"]["Conflict"];
+                /**
+                 * @description Nothing changed. APPROVAL_BEING_DECIDED: another request is deciding it at this instant.
+                 *     APPROVAL_NOT_WAITING: it is not waiting for approval. The `details` are the ones of the
+                 *     `approvals` tag, with the execution's id as `details.approval_id`
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/approvals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the answers that wait for approval (paginated)
+         * @description A page of the answers the AI prepared and that wait for a person, the one that waits longest
+         *     first, 25 a page unless `per_page` says otherwise. Only what waits is listed: an answer
+         *     sent, rejected, not delivered or cancelled is not, and neither is one past its `expires_at`.
+         *     A line has the customer's name and `phone_tail`, the kind of the answer, since when it
+         *     waits, when it expires, until when the channel takes it and whether the customer wrote again
+         *     after it was prepared: never the text of a message, the AI's text, a whole phone or what
+         *     the AI proposed. The text is only in the read of one answer. It takes no search term and no
+         *     filter. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `approvals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`). A member with the role
+         *     `professional_viewer` reaches no route of this module. A partner key opens none of them
+         *     either: it is answered 403 `FORBIDDEN` with `details.reason` `person_required` before
+         *     anything is read (404 when the organization is not the partner's, the same for another
+         *     partner's, one with no partner and one that does not exist; the request counts against the
+         *     per-key limit, 429).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of the answers that wait */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ApprovalPage"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `approvals` module (`details.module`), or the caller
+                 *     is a partner key (`details.reason` `person_required`), or another organization is in the
+                 *     path (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/approvals/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Count what waits for a person
+         * @description How many answers wait for approval and since when the oldest one waits, for the number a
+         *     menu shows and the card of a first page; and how many conversations wait for a person, for
+         *     a caller that has this module and not the `conversations` one. Numbers and one instant: no
+         *     name, no text. An answer past its `expires_at` is not counted. A screen reads it again
+         *     every 30 seconds while its window is in view. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `approvals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`). A member with the role
+         *     `professional_viewer` reaches no route of this module. A partner key opens none of them
+         *     either: it is answered 403 `FORBIDDEN` with `details.reason` `person_required` before
+         *     anything is read (404 when the organization is not the partner's, the same for another
+         *     partner's, one with no partner and one that does not exist; the request counts against the
+         *     per-key limit, 429).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The counts */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ApprovalCounts"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `approvals` module (`details.module`), or the caller
+                 *     is a partner key (`details.reason` `person_required`), or another organization is in the
+                 *     path (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/approvals/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read one answer, with its conversation
+         * @description One answer the AI prepared, with what a person needs to decide it: the customer, the AI's
+         *     text, what approving does in the agenda (in words, never the AI's proposal as the AI wrote
+         *     it), the last 50 messages of its conversation, the oldest first, and what the caller may do
+         *     now (`can`). An answer already decided is read the same way, with what happened (`state`,
+         *     `decided_*`) and nothing allowed. An id that is no answer of this organization answers 404,
+         *     exactly as one that does not exist; so does an execution of the AI that never waited for a
+         *     person. A screen reads it again every 20 seconds while it is in view, when its window comes
+         *     back and after every write. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `approvals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`). A member with the role
+         *     `professional_viewer` reaches no route of this module. A partner key opens none of them
+         *     either: it is answered 403 `FORBIDDEN` with `details.reason` `person_required` before
+         *     anything is read (404 when the organization is not the partner's, the same for another
+         *     partner's, one with no partner and one that does not exist; the request counts against the
+         *     per-key limit, 429).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The answer, its conversation and what the caller may do */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ApprovalDetail"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `approvals` module (`details.module`), or the caller
+                 *     is a partner key (`details.reason` `person_required`), or another organization is in the
+                 *     path (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The answer is another organization's or does not exist, with no difference between the
+                 *     two, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/approvals/{id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve an answer and send it
+         * @description Sends the AI's text to the customer as it is, after doing what the answer proposes in the
+         *     agenda. The steps, in this order, each stopping the request with nothing sent: the answer is
+         *     locked for this request, and a second one at the same instant is answered
+         *     `APPROVAL_BEING_DECIDED` at once, without waiting; the answer must still wait
+         *     (`APPROVAL_NOT_WAITING`); its conversation must still be the AI's
+         *     (`APPROVAL_CONVERSATION_NOT_WITH_AI`); the customer must not have written after
+         *     `last_seen_message_id` (`APPROVAL_CONVERSATION_MOVED`); the message must be able to go, with
+         *     a text, a number of the customer, the business's channel connected and the channel's window
+         *     open (`MESSAGE_CANNOT_BE_SENT`); each action of the agenda is done, unless `actions` is
+         *     `skip` (`APPROVAL_ACTION_FAILED`); the message is sent. So nothing is booked when it is
+         *     already known that the message cannot go, and the customer is told nothing when what the
+         *     text says was not done.
+         *     The answer says what happened. `sent`: the message was delivered to the channel.
+         *     `not_delivered`: the channel refused it; the answer is over, the customer received nothing
+         *     and the conversation passes to the team. When the channel's gateway does not answer, after
+         *     the server's own retries, it is 502 `UPSTREAM_UNAVAILABLE`: no message is recorded as sent
+         *     and the answer keeps waiting. An action that was done stays done in all three cases, shows
+         *     as `done` when the answer is read, and is not done again by another try.
+         *     Repeating the request with the same `Idempotency-Key` answers what the first one answered
+         *     and sends nothing; a refusal is not kept, so the same key may be sent again after one. The
+         *     answer carries no text. Recorded as `execution.approved`, with the membership of who
+         *     approved, ids and codes: never a text, a name or a phone. An answer of kind `money` asks
+         *     the organization role `admin`.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `approvals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`). A member with the role
+         *     `professional_viewer` reaches no route of this module. A partner key opens none of them
+         *     either: it is answered 403 `FORBIDDEN` with `details.reason` `person_required` before
+         *     anything is read (404 when the organization is not the partner's, the same for another
+         *     partner's, one with no partner and one that does not exist; the request counts against the
+         *     per-key limit, 429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ApprovalApproveRequest"];
+                };
+            };
+            responses: {
+                /** @description What the approval did */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ApprovalDecision"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its
+                 *     format (a field missing, out of its bounds, or unknown), or a `last_seen_message_id`
+                 *     that is no message of the answer's conversation
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The answer is of kind `money` and the caller's role is below `admin`
+                 *     (`details.required_role`), or the caller's role is below `operator`
+                 *     (`details.required_role`), or a Bevox login or a partner's person does not have the
+                 *     `approvals` module (`details.module`), or the caller is a partner key (`details.reason`
+                 *     `person_required`), or another organization is in the path (`FORBIDDEN`); or the
+                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The answer is another organization's or does not exist, with no difference between the
+                 *     two, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description Nothing was sent. APPROVAL_BEING_DECIDED: another request is deciding the answer at this
+                 *     instant; read it again in a moment. APPROVAL_NOT_WAITING: it is decided
+                 *     (`details.state`); read it again, nothing more can be done with it.
+                 *     APPROVAL_CONVERSATION_NOT_WITH_AI: its conversation is in the team's hands
+                 *     (`details.owner`); it can only be rejected. APPROVAL_CONVERSATION_MOVED: the customer
+                 *     wrote after `last_seen_message_id` (`details.newer_messages`); read it again, show the
+                 *     new messages and ask the person again. MESSAGE_CANNOT_BE_SENT: the message cannot go
+                 *     (`details.reason`: `window_closed`, `no_recipient`, `channel_not_connected` or
+                 *     `empty_text`), and nothing was booked. APPROVAL_ACTION_FAILED: an action of the agenda
+                 *     was not done (`details.action`, and `details.reason`: `slot_taken` or `not_possible`);
+                 *     the answer keeps waiting and can be sent without the action, or rejected
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
+                 *     sent and the answer keeps waiting: the same request may be sent again
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/approvals/{id}/edit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Edit an answer and send it
+         * @description The same as approving, with the text the person wrote in the place of the AI's: the customer
+         *     receives `text`, exactly. The steps, their order, the three outcomes and the refusals are
+         *     the ones of `POST …/approvals/{id}/approve`; the AI's own text being empty refuses nothing
+         *     here. With `actions` `skip` it is how a person sends an answer without booking what the AI
+         *     proposed, after reading the text again, since the AI's text may say that it was booked.
+         *     Repeating the request with the same `Idempotency-Key` answers what the first one answered
+         *     and sends nothing. The answer carries no text. Recorded as `execution.edited`, which says
+         *     that the text was edited and never the text, with the membership of who edited, ids and
+         *     codes. An answer of kind `money` asks the organization role `admin`.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `approvals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`). A member with the role
+         *     `professional_viewer` reaches no route of this module. A partner key opens none of them
+         *     either: it is answered 403 `FORBIDDEN` with `details.reason` `person_required` before
+         *     anything is read (404 when the organization is not the partner's, the same for another
+         *     partner's, one with no partner and one that does not exist; the request counts against the
+         *     per-key limit, 429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ApprovalEditRequest"];
+                };
+            };
+            responses: {
+                /** @description What the edit did */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ApprovalDecision"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its
+                 *     format (a field missing, out of its bounds, or unknown; a `text` of white space only),
+                 *     or a `last_seen_message_id` that is no message of the answer's conversation. The answer
+                 *     does not repeat `text`
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The answer is of kind `money` and the caller's role is below `admin`
+                 *     (`details.required_role`), or the caller's role is below `operator`
+                 *     (`details.required_role`), or a Bevox login or a partner's person does not have the
+                 *     `approvals` module (`details.module`), or the caller is a partner key (`details.reason`
+                 *     `person_required`), or another organization is in the path (`FORBIDDEN`); or the
+                 *     organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The answer is another organization's or does not exist, with no difference between the
+                 *     two, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description Nothing was sent. APPROVAL_BEING_DECIDED: another request is deciding the answer at this
+                 *     instant; read it again in a moment. APPROVAL_NOT_WAITING: it is decided
+                 *     (`details.state`); read it again, nothing more can be done with it, and what the person
+                 *     typed can be copied. APPROVAL_CONVERSATION_NOT_WITH_AI: its conversation is in the
+                 *     team's hands (`details.owner`); it can only be rejected.
+                 *     APPROVAL_CONVERSATION_MOVED: the customer wrote after `last_seen_message_id`
+                 *     (`details.newer_messages`); read it again, show the new messages, keep what the person
+                 *     typed and ask again. MESSAGE_CANNOT_BE_SENT: the message cannot go (`details.reason`:
+                 *     `window_closed`, `no_recipient` or `channel_not_connected`), and nothing was booked.
+                 *     APPROVAL_ACTION_FAILED: an action of the agenda was not done (`details.action`, and
+                 *     `details.reason`: `slot_taken` or `not_possible`); the answer keeps waiting and can be
+                 *     sent without the action, or rejected
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
+                 *     sent and the answer keeps waiting: the same request may be sent again
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/approvals/{id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reject an answer
+         * @description Discards the answer: nothing is sent and nothing is booked. It is possible whenever the
+         *     answer waits, also when approving is not: with its conversation in the team's hands, and
+         *     with the channel's window closed. It is refused only when another request is deciding the
+         *     answer (`APPROVAL_BEING_DECIDED`), when the answer is decided (`APPROVAL_NOT_WAITING`), and
+         *     when the customer wrote after `last_seen_message_id` (`APPROVAL_CONVERSATION_MOVED`).
+         *     What happens next is answered in `next`, whatever `reason_code` says. The conversation is
+         *     freed for the AI: when the customer had written after the answer was prepared, the AI is
+         *     called for those messages at once and a new answer comes (`new_answer_coming`); otherwise
+         *     the AI answers the customer's next message (`none`). With `then` `take` the conversation is
+         *     put in the caller's name instead and the AI is not called (`with_me`); one already in
+         *     another person's name stays there (`none`). `then` `take` asks the `conversations` module
+         *     of the caller as well.
+         *     Repeating the request with the same `Idempotency-Key` answers what the first one answered.
+         *     Recorded as `execution.rejected`, with the membership of who rejected and `reason_code`;
+         *     `reason_text` goes to the record's reason and is answered by no route.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `approvals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`). A member with the role
+         *     `professional_viewer` reaches no route of this module. A partner key opens none of them
+         *     either: it is answered 403 `FORBIDDEN` with `details.reason` `person_required` before
+         *     anything is read (404 when the organization is not the partner's, the same for another
+         *     partner's, one with no partner and one that does not exist; the request counts against the
+         *     per-key limit, 429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ApprovalRejectRequest"];
+                };
+            };
+            responses: {
+                /** @description What the rejection did */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ApprovalRejection"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its
+                 *     format (a field missing, out of its bounds, or unknown), or a `last_seen_message_id`
+                 *     that is no message of the answer's conversation. The answer does not repeat
+                 *     `reason_text`
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The body asks `then` `take` and the caller does not have the `conversations` module
+                 *     (`details.module`), or the caller's role is below `operator` (`details.required_role`),
+                 *     or a Bevox login or a partner's person does not have the `approvals` module
+                 *     (`details.module`), or the caller is a partner key (`details.reason` `person_required`),
+                 *     or another organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The answer is another organization's or does not exist, with no difference between the
+                 *     two, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description Nothing changed. APPROVAL_BEING_DECIDED: another request is deciding the answer at this
+                 *     instant; read it again in a moment. APPROVAL_NOT_WAITING: it is decided
+                 *     (`details.state`); read it again. APPROVAL_CONVERSATION_MOVED: the customer wrote after
+                 *     `last_seen_message_id` (`details.newer_messages`); read it again, show the new messages
+                 *     and ask the person again
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/conversations/waiting": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the conversations that wait for a person (paginated)
+         * @description A page of the conversations the team has: in the queue, or in a person's name. First the
+         *     ones whose last message is the customer's, the customer that waits longest first; then the
+         *     others, the one answered longest ago first; 25 a page unless `per_page` says otherwise. A
+         *     conversation the AI has is not listed. A line has the customer's name and `phone_tail`,
+         *     why it waits in a fixed word, times and the first name of the person who answered last:
+         *     never the text of a message, a whole phone or the AI's own reason. It takes no search term
+         *     and no filter. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `conversations` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`). A member with the role
+         *     `professional_viewer` reaches no route of this module. A partner key opens none of them
+         *     either: it is answered 403 `FORBIDDEN` with `details.reason` `person_required` before
+         *     anything is read (404 when the organization is not the partner's, the same for another
+         *     partner's, one with no partner and one that does not exist; the request counts against the
+         *     per-key limit, 429).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of the conversations that wait */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ConversationPage"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `conversations` module (`details.module`), or the
+                 *     caller is a partner key (`details.reason` `person_required`), or another organization is
+                 *     in the path (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/conversations/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Count the conversations that wait for a person
+         * @description How many conversations the team has, and how many of them have the customer's message as
+         *     the last one, for the number a menu shows and the card of a first page. Numbers only. A
+         *     screen reads it again every 30 seconds while its window is in view. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `conversations` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`). A member with the role
+         *     `professional_viewer` reaches no route of this module. A partner key opens none of them
+         *     either: it is answered 403 `FORBIDDEN` with `details.reason` `person_required` before
+         *     anything is read (404 when the organization is not the partner's, the same for another
+         *     partner's, one with no partner and one that does not exist; the request counts against the
+         *     per-key limit, 429).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The counts */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ConversationCounts"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `conversations` module (`details.module`), or the
+                 *     caller is a partner key (`details.reason` `person_required`), or another organization is
+                 *     in the path (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/conversations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read one conversation
+         * @description One conversation of the business: the customer, who has it, its last 50 messages (the
+         *     oldest first), what happened to it among them, whether an answer of the AI waits for
+         *     approval in it, and what the caller may do now (`can`). Any conversation of the business is
+         *     read here, whoever has it: one the AI has comes with nothing allowed. An id that is no
+         *     conversation of this organization answers 404, exactly as one that does not exist. A screen
+         *     reads it again every 20 seconds while it is in view, when its window comes back and after
+         *     every write, without losing what the person is typing. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `conversations` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`). A member with the role
+         *     `professional_viewer` reaches no route of this module. A partner key opens none of them
+         *     either: it is answered 403 `FORBIDDEN` with `details.reason` `person_required` before
+         *     anything is read (404 when the organization is not the partner's, the same for another
+         *     partner's, one with no partner and one that does not exist; the request counts against the
+         *     per-key limit, 429).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The conversation and what the caller may do */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ConversationDetail"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `conversations` module (`details.module`), or the
+                 *     caller is a partner key (`details.reason` `person_required`), or another organization is
+                 *     in the path (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The conversation is another organization's or does not exist, with no difference between
+                 *     the two, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/conversations/{id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read older messages of a conversation
+         * @description The messages of a conversation that come before the message `before`, 50 of them unless
+         *     `limit` says otherwise, the oldest first, with what happened to the conversation among
+         *     them. Without `before` it answers the newest messages, the ones the read of the
+         *     conversation answers. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `conversations` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`). A member with the role
+         *     `professional_viewer` reaches no route of this module. A partner key opens none of them
+         *     either: it is answered 403 `FORBIDDEN` with `details.reason` `person_required` before
+         *     anything is read (404 when the organization is not the partner's, the same for another
+         *     partner's, one with no partner and one that does not exist; the request counts against the
+         *     per-key limit, 429).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description The id of a message of this conversation; the answer has the ones older than it. */
+                    before?: string;
+                    limit?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Older messages, the oldest first */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ConversationMessagePage"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, or a `before` that is no message of this
+                 *     conversation
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `conversations` module (`details.module`), or the
+                 *     caller is a partner key (`details.reason` `person_required`), or another organization is
+                 *     in the path (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The conversation is another organization's or does not exist, with no difference between
+                 *     the two, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        /**
+         * Send a message written by a person
+         * @description Sends the customer a message a person of the team wrote, through the business's channel:
+         *     the customer sees the business, and the conversation shows the writer's first name. It is
+         *     refused, with nothing sent, when the AI has the conversation
+         *     (`CONVERSATION_NOT_WITH_PEOPLE`), when a message arrived after `last_seen_message_id`, the
+         *     customer's or somebody else's of the team (`CONVERSATION_MOVED`), and when the message
+         *     cannot go (`MESSAGE_CANNOT_BE_SENT`). Then it is sent, with the server's own retries, and
+         *     recorded in the conversation with its author's membership. A conversation that was in the
+         *     queue passes to the writer's name; one in another person's name stays there. The AI is not
+         *     called: it reads this message as an answer already given if the conversation goes back to
+         *     it.
+         *     `client_message_id` names the text to the channel's gateway: a retry of the same text
+         *     carries the same one, so that it is not delivered twice, and a `client_message_id` already
+         *     recorded in this conversation sends nothing and answers that message. Repeating the request with the
+         *     same `Idempotency-Key` answers what the first one answered. The answer carries no text.
+         *     Recorded as `conversation.person_replied` (and `conversation.taken_by_person` when the
+         *     conversation changes hands), with the author's membership, the conversation and the
+         *     message's id: never the text.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `conversations` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`). A member with the role
+         *     `professional_viewer` reaches no route of this module. A partner key opens none of them
+         *     either: it is answered 403 `FORBIDDEN` with `details.reason` `person_required` before
+         *     anything is read (404 when the organization is not the partner's, the same for another
+         *     partner's, one with no partner and one that does not exist; the request counts against the
+         *     per-key limit, 429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ConversationMessageCreate"];
+                };
+            };
+            responses: {
+                /** @description The message as it was recorded, without its text */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ConversationMessageSent"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its
+                 *     format (a field missing, out of its bounds, or unknown; a `text` of white space only),
+                 *     or a `last_seen_message_id` that is no message of this conversation. The answer does
+                 *     not repeat `text`
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `conversations` module (`details.module`), or the
+                 *     caller is a partner key (`details.reason` `person_required`), or another organization is
+                 *     in the path (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The conversation is another organization's or does not exist, with no difference between
+                 *     the two, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description Nothing was sent. CONVERSATION_NOT_WITH_PEOPLE: the AI has the conversation
+                 *     (`details.owner`); show it read only, what the person typed can be copied.
+                 *     CONVERSATION_MOVED: a message arrived after `last_seen_message_id`
+                 *     (`details.newer_messages`); read the conversation again, show it, keep what the person
+                 *     typed and send again with the new id and the same `client_message_id`.
+                 *     MESSAGE_CANNOT_BE_SENT: the message cannot go (`details.reason`: `window_closed`,
+                 *     `no_recipient` or `channel_not_connected`). MESSAGE_REFUSED_BY_CHANNEL: the channel
+                 *     refused the message; nothing reached the customer and nothing was recorded
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+                /**
+                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
+                 *     sent: the same request may be sent again, with the same `client_message_id`
+                 */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/conversations/{id}/return-to-ai": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Give a conversation back to the AI
+         * @description Puts a conversation the team has back in the AI's hands. Nothing is sent and the AI is not
+         *     called: it answers the customer's next message, with the conversation's history, the
+         *     messages a person wrote included. So it is refused when a message arrived after
+         *     `last_seen_message_id` (`CONVERSATION_MOVED`): a message of the customer nobody saw would be
+         *     left with no answer. It is also refused when the AI already has the conversation
+         *     (`CONVERSATION_NOT_WITH_PEOPLE`) and when the business is suspended
+         *     (`ORGANIZATION_NOT_ACTIVE`). An answer of the AI that waited for approval in the
+         *     conversation can be approved again after it. Repeating the request with the same
+         *     `Idempotency-Key` answers what the first one answered. Recorded as
+         *     `conversation.returned_to_ai`, with the membership of who did it and the conversation's id.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `conversations` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`). A member with the role
+         *     `professional_viewer` reaches no route of this module. A partner key opens none of them
+         *     either: it is answered 403 `FORBIDDEN` with `details.reason` `person_required` before
+         *     anything is read (404 when the organization is not the partner's, the same for another
+         *     partner's, one with no partner and one that does not exist; the request counts against the
+         *     per-key limit, 429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ConversationReturnRequest"];
+                };
+            };
+            responses: {
+                /** @description The conversation, back with the AI */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ConversationReturned"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its
+                 *     format (a field missing or unknown), or a `last_seen_message_id` that is no message of
+                 *     this conversation
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `conversations` module (`details.module`), or the
+                 *     caller is a partner key (`details.reason` `person_required`), or another organization is
+                 *     in the path (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The conversation is another organization's or does not exist, with no difference between
+                 *     the two, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description Nothing changed. CONVERSATION_NOT_WITH_PEOPLE: the AI already has the conversation
+                 *     (`details.owner`). CONVERSATION_MOVED: a message arrived after `last_seen_message_id`
+                 *     (`details.newer_messages`); read the conversation again, show it and ask the person
+                 *     again. ORGANIZATION_NOT_ACTIVE: the business is suspended (`details.status`)
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         delete?: never;
@@ -21029,6 +22458,15 @@ export interface components {
                  * @example CUSTOMER_VERSION_CONFLICT
                  * @example AUTONOMY_VERSION_CONFLICT
                  * @example APPOINTMENT_INVALID_STATE
+                 * @example APPROVAL_NOT_WAITING
+                 * @example APPROVAL_BEING_DECIDED
+                 * @example APPROVAL_CONVERSATION_NOT_WITH_AI
+                 * @example APPROVAL_CONVERSATION_MOVED
+                 * @example APPROVAL_ACTION_FAILED
+                 * @example MESSAGE_CANNOT_BE_SENT
+                 * @example MESSAGE_REFUSED_BY_CHANNEL
+                 * @example CONVERSATION_NOT_WITH_PEOPLE
+                 * @example CONVERSATION_MOVED
                  */
                 code: string;
                 message: string;
@@ -22390,12 +23828,15 @@ export interface components {
         /**
          * @description Resultado de approve/edit. `status: done` indica que a transição
          *     foi guardada e seams (proposals + delivery) rodaram com sucesso.
+         *     `status: error`: the channel refused the message; the execution is
+         *     over, nothing reached the customer and its conversation passed to the
+         *     team.
          */
         ExecutionApprovalResult: {
             /** Format: uuid */
             id: string;
             /** @enum {string} */
-            status: "done";
+            status: "done" | "error";
         };
         ExecutionRejectionResult: {
             /** Format: uuid */
@@ -24072,8 +25513,8 @@ export interface components {
         TeamAdjustments: {
             /** @enum {string} */
             role?: "owner" | "admin" | "operator" | "professional_viewer";
-            add_modules?: ("diagnostic" | "faq" | "team" | "services" | "professionals" | "customers" | "agenda" | "autonomy")[];
-            remove_modules?: ("diagnostic" | "faq" | "team" | "services" | "professionals" | "customers" | "agenda" | "autonomy")[];
+            add_modules?: ("diagnostic" | "faq" | "team" | "services" | "professionals" | "customers" | "agenda" | "autonomy" | "approvals" | "conversations")[];
+            remove_modules?: ("diagnostic" | "faq" | "team" | "services" | "professionals" | "customers" | "agenda" | "autonomy" | "approvals" | "conversations")[];
             /** @description Parts to hide, by name (`faq.import`). */
             hide?: string[];
             /** @description Parts to show again, by name. */
@@ -24260,7 +25701,7 @@ export interface components {
         /** @description A module of a profile and the parts of it hidden, by name (`team.profiles`). */
         TeamProfileModule: {
             /** @enum {string} */
-            module: "diagnostic" | "faq" | "team" | "services" | "professionals" | "customers" | "agenda" | "autonomy";
+            module: "diagnostic" | "faq" | "team" | "services" | "professionals" | "customers" | "agenda" | "autonomy" | "approvals" | "conversations";
             hidden: string[];
         };
         /**
@@ -25506,6 +26947,961 @@ export interface components {
             confidence_thresholds_json?: {
                 [key: string]: unknown;
             };
+        };
+        /**
+         * @description The customer of a conversation, as a list and a conversation show it:
+         *     the name on its card and the end of its phone. Never the whole phone,
+         *     an e-mail or the team's notes: those are only in the customer's card
+         *     (`GET …/customers/{id}`, under the `customers` module).
+         * @example {
+         *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e03",
+         *       "name": "Marina Duarte",
+         *       "phone_tail": "0042"
+         *     }
+         */
+        ConversationCustomer: {
+            /** Format: uuid */
+            id: string;
+            /** @description The name on the customer's card, the one the customers' list answers as `full_name`. */
+            name: string;
+            /**
+             * @description The last four digits of the customer's phone, as the customers'
+             *     list answers them; null when there is none, or one with fewer than
+             *     four digits.
+             */
+            phone_tail: string | null;
+        };
+        /**
+         * @description One message of a conversation. `from` says who spoke: the customer,
+         *     the AI (an answer the AI wrote, sent by itself or after a person
+         *     approved or edited it) or a person of the team (a message written in
+         *     `POST …/conversations/{id}/messages`). A message has a text, a kind of
+         *     media, or both. The media itself is not served: a screen says that a
+         *     picture, an audio or a document exists and opens nothing. `at` is the
+         *     instant in UTC; `day` and `time` are that instant in the business's
+         *     time zone.
+         * @example {
+         *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f21",
+         *       "from": "customer",
+         *       "person_name": null,
+         *       "text": "Bom dia! Vocês abrem no sábado?",
+         *       "media": null,
+         *       "at": "2027-01-05T17:31:00.000Z",
+         *       "day": "2027-01-05",
+         *       "time": "14:31"
+         *     }
+         */
+        ConversationMessage: {
+            /**
+             * Format: uuid
+             * @description The message's id. The id of the last message a screen shows is
+             *     what a write sends back as `last_seen_message_id`.
+             */
+            id: string;
+            /** @enum {string} */
+            from: "customer" | "ai" | "person";
+            /**
+             * @description For `person`, the first name of the member of the team who wrote
+             *     it; null when that person's account was deleted. Always null for
+             *     `customer` and `ai`.
+             */
+            person_name: string | null;
+            /** @description The text, or the caption of a media; null for a media with none. */
+            text: string | null;
+            /**
+             * @description The kind of media the message has; null for a message of text only.
+             * @enum {string|null}
+             */
+            media: "image" | "audio" | "document" | "video" | "sticker" | null;
+            /** Format: date-time */
+            at: string;
+            /** @description The day of `at`, in the business's time zone. */
+            day: string;
+            /** @description The time of `at`, in the business's time zone. */
+            time: string;
+        };
+        /**
+         * @description Something that happened to a conversation, to be shown between its
+         *     messages: it passed to the team (`handed_to_team`, with the fixed word
+         *     `why`), a person of the team took it by writing in it or by choosing
+         *     to answer in the AI's place (`taken_by_person`), or it went back to
+         *     the AI (`returned_to_ai`). Read from the audit trail; never the AI's
+         *     own words, never a name.
+         */
+        ConversationEvent: {
+            /** @enum {string} */
+            kind: "handed_to_team" | "taken_by_person" | "returned_to_ai";
+            /**
+             * @description Why it passed to the team, as in `ConversationSummary`; null for the other two kinds.
+             * @enum {string|null}
+             */
+            why: "asked_person" | "ai_could_not_answer" | "send_failed" | "sensitive_topic" | "business_suspended" | "team_took" | null;
+            /** Format: date-time */
+            at: string;
+            /** @description The day of `at`, in the business's time zone. */
+            day: string;
+            /** @description The time of `at`, in the business's time zone. */
+            time: string;
+        };
+        /**
+         * @description One answer that waits for approval, as a line of the queue. It has no
+         *     text: not a message's, not the AI's. `waiting_since` is for "waiting
+         *     for 12 minutes", counted from the answer's `now`. The `*_day` and
+         *     `*_time` beside an instant are that instant in the business's time
+         *     zone.
+         * @example {
+         *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f30",
+         *       "kind": "reply",
+         *       "customer": {
+         *         "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e03",
+         *         "name": "Marina Duarte",
+         *         "phone_tail": "0042"
+         *       },
+         *       "conversation_id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f10",
+         *       "waiting_since": "2027-01-05T17:31:20.000Z",
+         *       "expires_at": "2027-01-06T17:31:20.000Z",
+         *       "expires_day": "2027-01-06",
+         *       "expires_time": "14:31",
+         *       "reply_until": "2027-01-06T17:31:00.000Z",
+         *       "reply_until_day": "2027-01-06",
+         *       "reply_until_time": "14:31",
+         *       "customer_wrote_after": false
+         *     }
+         */
+        ApprovalSummary: {
+            /**
+             * Format: uuid
+             * @description The answer's id, which is the id of the AI's execution that prepared it.
+             */
+            id: string;
+            /**
+             * @description What approving does besides sending the text. `reply`: nothing.
+             *     `agenda`: it books, moves or cancels an appointment, or puts the
+             *     customer on the waiting list. `money`: it charges or refunds; such
+             *     an answer is decided by an admin, and wins over `agenda` when an
+             *     answer has both.
+             * @enum {string}
+             */
+            kind: "reply" | "agenda" | "money";
+            customer: components["schemas"]["ConversationCustomer"];
+            /** Format: uuid */
+            conversation_id: string;
+            /**
+             * Format: date-time
+             * @description Since when the answer waits for a person.
+             */
+            waiting_since: string;
+            /**
+             * Format: date-time
+             * @description When the answer expires if nobody decides it. From this instant on
+             *     it is `expired`, is not listed and is not sent.
+             */
+            expires_at: string;
+            /** @description The day of `expires_at`, in the business's time zone. */
+            expires_day: string;
+            /** @description The time of `expires_at`, in the business's time zone. */
+            expires_time: string;
+            /**
+             * Format: date-time
+             * @description Until when the channel takes a free message to this customer: on
+             *     WhatsApp, 24 hours after the customer's last message. The server
+             *     refuses to send from one minute before it
+             *     (`MESSAGE_CANNOT_BE_SENT`, `window_closed`). Null when the
+             *     conversation's channel has no such rule, or the conversation has
+             *     no channel any more.
+             */
+            reply_until: string | null;
+            /** @description The day of `reply_until`, in the business's time zone; null with it. */
+            reply_until_day: string | null;
+            /** @description The time of `reply_until`, in the business's time zone; null with it. */
+            reply_until_time: string | null;
+            /**
+             * @description Whether the customer wrote again after the AI prepared this
+             *     answer: the answer does not take those messages into account.
+             */
+            customer_wrote_after: boolean;
+        };
+        /**
+         * @description A page of the answers that wait for approval, the one that waits
+         *     longest first, with the server's clock and the business's today and
+         *     time zone.
+         */
+        ApprovalPage: {
+            /** @description By `waiting_since`, the oldest first. */
+            data: components["schemas"]["ApprovalSummary"][];
+            pagination: {
+                page: number;
+                per_page: number;
+                total: number;
+                total_pages: number;
+            };
+            /**
+             * Format: date-time
+             * @description The server's clock when it answered, in UTC. Waiting times are counted from it.
+             */
+            now: string;
+            /** @description Today's date in the business's time zone. */
+            today: string;
+            /** @description The business's time zone, an IANA name. */
+            timezone: string;
+        };
+        /**
+         * @description The counts a menu and a first page show: how many answers wait for
+         *     approval and since when the oldest waits, and how many conversations
+         *     wait for a person. Numbers and one instant: no name, no text.
+         */
+        ApprovalCounts: {
+            /** @description The answers that wait for approval, the `total` of the queue. */
+            waiting: number;
+            /**
+             * Format: date-time
+             * @description The `waiting_since` of the answer that waits longest; null when none waits.
+             */
+            oldest_waiting_since: string | null;
+            /**
+             * @description The conversations that wait for a person, the number
+             *     `GET …/conversations/summary` answers as `waiting_person`. Here
+             *     for a caller that has this module and not that one.
+             */
+            conversations_waiting_person: number;
+            /**
+             * Format: date-time
+             * @description The server's clock when it answered, in UTC. Waiting times are counted from it.
+             */
+            now: string;
+            /** @description Today's date in the business's time zone. */
+            today: string;
+            /** @description The business's time zone, an IANA name. */
+            timezone: string;
+        };
+        /**
+         * @description The appointment an action moves or cancels, as it is now: its day and
+         *     its start, in the business's time zone, and its professional.
+         */
+        ApprovalActionAppointment: {
+            /** Format: uuid */
+            id: string;
+            /** @description In the business's time zone. */
+            date: string;
+            /** @description In the business's time zone. */
+            start_time: string;
+            professional: components["schemas"]["AgendaProfessional"];
+        };
+        /**
+         * @description What approving an answer does in the agenda, in words: never the AI's
+         *     proposal as the AI wrote it. `book` makes an appointment of `service`
+         *     on `date` at `start_time`, with `professional` or with whoever is
+         *     free; `move` takes `appointment` to `date` and `start_time`; `cancel`
+         *     cancels `appointment`; `waitlist` puts the customer on the waiting
+         *     list, and is answered by its type only. `date` and `start_time` are in
+         *     the business's time zone. An action that charges or refunds is not put
+         *     in words in this version and is not listed: the answer's `kind` is
+         *     then `money`.
+         *
+         *     `runnable` says whether the server understands the action well enough
+         *     to do it: the service and the professional are the business's, there
+         *     is a day and an hour still to come, the appointment to move or cancel
+         *     is this customer's and still open. When it is false `problem` says
+         *     why, nothing is booked from a guess, and the answer can be sent only
+         *     without the action; the other fields are then null, since nothing of
+         *     what the AI wrote is passed on unread. `runnable` does not promise
+         *     that the slot is still free: that is judged when the action runs.
+         *
+         *     `outcome` is null until a decision ran the action or left it out.
+         * @example {
+         *       "type": "book",
+         *       "service": {
+         *         "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e01",
+         *         "name": "Corte de cabelo",
+         *         "duration_minutes": 45,
+         *         "price_cents": 9000,
+         *         "currency": "BRL"
+         *       },
+         *       "professional": {
+         *         "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e02",
+         *         "name": "Caio Mendes"
+         *       },
+         *       "date": "2027-01-12",
+         *       "start_time": "10:30",
+         *       "appointment": null,
+         *       "runnable": true,
+         *       "problem": null,
+         *       "outcome": null,
+         *       "appointment_id": null
+         *     }
+         */
+        ApprovalAction: {
+            /** @enum {string} */
+            type: "book" | "move" | "cancel" | "waitlist";
+            /**
+             * @description The service to book or, for a move or a cancellation, the
+             *     appointment's own, with its duration and its price as they are
+             *     now. Null for the waiting list.
+             */
+            service: components["schemas"]["AgendaService"] | null;
+            /**
+             * @description The professional the action names; for a cancellation, and for a
+             *     move that names none, the appointment's own. Null when a booking
+             *     names none (whoever is free takes it) and for the waiting list.
+             */
+            professional: components["schemas"]["AgendaProfessional"] | null;
+            /** @description The day to book or to move to; null for a cancellation and for the waiting list. */
+            date: string | null;
+            /** @description The start to book or to move to; null for a cancellation and for the waiting list. */
+            start_time: string | null;
+            /** @description For `move` and `cancel`, the appointment as it is now; null for the other two. */
+            appointment: components["schemas"]["ApprovalActionAppointment"] | null;
+            runnable: boolean;
+            /**
+             * @description Why the action cannot be run; null when `runnable`.
+             *     `conversation_unknown`: the conversation's customer is no longer
+             *     the business's. `service_unknown`: no service, or none that is an
+             *     active one of the business. `professional_unknown`: a professional
+             *     that is not an active one of the business. `time_unknown`: no day
+             *     and hour that can be read. `time_past`: the slot has already
+             *     started. `appointment_unknown`: no appointment of this customer to
+             *     move or cancel. `appointment_closed`: that appointment is
+             *     cancelled or over. `not_understood`: anything else the server
+             *     cannot read in what the AI asked.
+             * @enum {string|null}
+             */
+            problem: "conversation_unknown" | "service_unknown" | "professional_unknown" | "time_unknown" | "time_past" | "appointment_unknown" | "appointment_closed" | "not_understood" | null;
+            /**
+             * @description `done`: a decision ran the action, and what it made stays, also
+             *     when the message then did not go; another try does not run it
+             *     again. `skipped`: the answer was sent without it, on the person's
+             *     request. Null: not run.
+             * @enum {string|null}
+             */
+            outcome: "done" | "skipped" | null;
+            /**
+             * Format: uuid
+             * @description The appointment the action made (a booking, or the new one of a
+             *     move) once it is `done`; null otherwise.
+             */
+            appointment_id: string | null;
+        };
+        /**
+         * @description Whether the caller may do one thing with an answer now and, when not,
+         *     why. The server decides it again when the write arrives: this is for
+         *     the screen to show the right buttons and the right sentence.
+         */
+        ApprovalPermission: {
+            allowed: boolean;
+            /**
+             * @description Null when `allowed`. `not_waiting`: the answer is decided (see
+             *     `state`). `conversation_with_people`: the conversation is in the
+             *     team's hands. `window_closed`, `no_recipient`,
+             *     `channel_not_connected`, `empty_text`: the message cannot go, as
+             *     the reasons of `MESSAGE_CANNOT_BE_SENT`. `needs_admin`: an answer
+             *     of kind `money`, and a caller below `admin`.
+             *     `action_not_runnable`: an action of the agenda is not `runnable`.
+             *     `module_missing`: the caller does not have the `conversations`
+             *     module.
+             * @enum {string|null}
+             */
+            because: "not_waiting" | "conversation_with_people" | "window_closed" | "no_recipient" | "channel_not_connected" | "empty_text" | "needs_admin" | "action_not_runnable" | "module_missing" | null;
+        };
+        /**
+         * @description What the caller may do with the answer now. `approve`: send the AI's
+         *     text as it is. `edit`: send another text in its place. `run_actions`:
+         *     have the decision do the answer's actions of the agenda (true when it
+         *     has none); when it is false, approving and editing are possible only
+         *     with `actions: "skip"`. `reject`: discard the answer. `take`: reject
+         *     it and take the conversation (`then: "take"`).
+         */
+        ApprovalCan: {
+            approve: components["schemas"]["ApprovalPermission"];
+            edit: components["schemas"]["ApprovalPermission"];
+            run_actions: components["schemas"]["ApprovalPermission"];
+            reject: components["schemas"]["ApprovalPermission"];
+            take: components["schemas"]["ApprovalPermission"];
+        };
+        /**
+         * @description The conversation of an answer, beside it: who has it and its last 50
+         *     messages, the oldest first. The older ones are read in
+         *     `GET …/conversations/{id}/messages`, under the `conversations` module.
+         */
+        ApprovalConversation: {
+            /** Format: uuid */
+            id: string;
+            /**
+             * @description Who has the conversation: the AI, nobody in particular of the team
+             *     (`queue`) or a person of the team. Only an answer whose
+             *     conversation is the AI's can be sent.
+             * @enum {string}
+             */
+            owner: "ai" | "queue" | "person";
+            /** @description The last 50 messages, the oldest first. Never empty. */
+            messages: components["schemas"]["ConversationMessage"][];
+            /** @description Whether the conversation has messages older than these. */
+            has_more: boolean;
+            /**
+             * Format: uuid
+             * @description The last message the AI had read when it prepared the answer: a
+             *     screen marks it, and what the customer wrote after it is new to
+             *     the answer. Null when that message is not among `messages`.
+             */
+            prepared_through_message_id: string | null;
+        };
+        /**
+         * @description One answer the AI prepared, with what a person needs to decide it: the
+         *     fields of its line in the queue, its state, the AI's text, what
+         *     approving does in the agenda, its conversation, and what the caller
+         *     may do now. An answer already decided is read the same way: `state`
+         *     and `decided_*` say what happened, and `can` allows nothing.
+         */
+        ApprovalDetail: {
+            /**
+             * Format: uuid
+             * @description The answer's id, which is the id of the AI's execution that prepared it.
+             */
+            id: string;
+            /**
+             * @description As in `ApprovalSummary`.
+             * @enum {string}
+             */
+            kind: "reply" | "agenda" | "money";
+            /**
+             * @description `waiting`: a person may still decide it. `sent`: approved, with
+             *     or without an edit, and delivered to the channel. `rejected`: a
+             *     person discarded it. `expired`: nobody decided it by `expires_at`;
+             *     the customer received nothing. `not_delivered`: approved, and the
+             *     channel refused the message; the customer received nothing and
+             *     the conversation passed to the team. `cancelled`: the Bevox staff
+             *     cancelled it; nothing was sent.
+             * @enum {string}
+             */
+            state: "waiting" | "sent" | "rejected" | "expired" | "not_delivered" | "cancelled";
+            customer: components["schemas"]["ConversationCustomer"];
+            /**
+             * @description The channel the customer writes through; null when the conversation has none any more.
+             * @enum {string|null}
+             */
+            channel: "whatsapp" | "instagram" | null;
+            /** Format: uuid */
+            conversation_id: string;
+            /**
+             * Format: date-time
+             * @description Since when the answer waits, or waited, for a person.
+             */
+            waiting_since: string;
+            /**
+             * Format: date-time
+             * @description As in `ApprovalSummary`.
+             */
+            expires_at: string;
+            /** @description The day of `expires_at`, in the business's time zone. */
+            expires_day: string;
+            /** @description The time of `expires_at`, in the business's time zone. */
+            expires_time: string;
+            /**
+             * Format: date-time
+             * @description As in `ApprovalSummary`.
+             */
+            reply_until: string | null;
+            /** @description The day of `reply_until`, in the business's time zone; null with it. */
+            reply_until_day: string | null;
+            /** @description The time of `reply_until`, in the business's time zone; null with it. */
+            reply_until_time: string | null;
+            /** @description As in `ApprovalSummary`. */
+            customer_wrote_after: boolean;
+            /**
+             * @description The text the AI prepared; for an answer sent after an edit, the
+             *     text that was sent. Null when the AI prepared none.
+             */
+            text: string | null;
+            /**
+             * @description What approving does in the agenda, in the order it is done; empty
+             *     for an answer that only replies.
+             */
+            actions: components["schemas"]["ApprovalAction"][];
+            /**
+             * Format: date-time
+             * @description When the answer left `waiting`: when it was sent, rejected, found
+             *     not delivered or cancelled, or `expires_at` for an expired one.
+             *     Null while it waits.
+             */
+            decided_at: string | null;
+            /** @description The day of `decided_at`, in the business's time zone; null with it. */
+            decided_day: string | null;
+            /** @description The time of `decided_at`, in the business's time zone; null with it. */
+            decided_time: string | null;
+            /**
+             * @description Whether it was the caller who approved, edited or rejected it.
+             *     False while it waits, when somebody else decided it, and when
+             *     nobody did (expired, cancelled). It tells a person whose answer to
+             *     a decision was lost that the decision is their own.
+             */
+            decided_by_me: boolean;
+            conversation: components["schemas"]["ApprovalConversation"];
+            can: components["schemas"]["ApprovalCan"];
+            /**
+             * Format: date-time
+             * @description The server's clock when it answered, in UTC. Waiting times are counted from it.
+             */
+            now: string;
+            /** @description Today's date in the business's time zone. */
+            today: string;
+            /** @description The business's time zone, an IANA name. */
+            timezone: string;
+        };
+        /**
+         * @description The body of an approval: what the person had seen, and whether the
+         *     answer's actions of the agenda are done (`run`, the default) or left
+         *     out (`skip`).
+         * @example {
+         *       "last_seen_message_id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f21"
+         *     }
+         */
+        ApprovalApproveRequest: {
+            /**
+             * Format: uuid
+             * @description The id of the newest message of the conversation the screen had
+             *     shown. An id that is no message of this conversation is 400.
+             */
+            last_seen_message_id: string;
+            /**
+             * @description `skip` sends the text and does none of the answer's actions:
+             *     nothing is booked, moved or cancelled. It changes nothing for an
+             *     answer with no action.
+             * @default run
+             * @enum {string}
+             */
+            actions: "run" | "skip";
+        };
+        /**
+         * @description The body of an edit: what the person had seen, the text the customer
+         *     receives in the place of the AI's, and whether the answer's actions of
+         *     the agenda are done or left out.
+         */
+        ApprovalEditRequest: {
+            /**
+             * Format: uuid
+             * @description As in `ApprovalApproveRequest`.
+             */
+            last_seen_message_id: string;
+            /**
+             * @description What the customer receives, sent as it is written. A text with
+             *     nothing but white space is refused (400).
+             */
+            text: string;
+            /**
+             * @description As in `ApprovalApproveRequest`.
+             * @default run
+             * @enum {string}
+             */
+            actions: "run" | "skip";
+        };
+        /**
+         * @description The body of a rejection: what the person had seen, why (a fixed code,
+         *     and a free detail when the person gives one), and whether the person
+         *     takes the conversation.
+         * @example {
+         *       "last_seen_message_id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f21",
+         *       "reason_code": "wrong_tone"
+         *     }
+         */
+        ApprovalRejectRequest: {
+            /**
+             * Format: uuid
+             * @description As in `ApprovalApproveRequest`.
+             */
+            last_seen_message_id: string;
+            /**
+             * @description Why, recorded with the rejection. The first three and `other` are
+             *     a person's judgement of the answer. `customer_wrote_again`: the
+             *     answer is discarded so that the AI prepares another with the
+             *     customer's new messages. `window_closed` and
+             *     `conversation_with_people`: the answer can no longer be sent and
+             *     is taken out of the queue. `answer_myself`: the person answers in
+             *     the AI's place. The code only records the reason: what happens
+             *     next depends on the conversation and on `then`, and is answered
+             *     in `next`.
+             * @enum {string}
+             */
+            reason_code: "wrong_information" | "wrong_tone" | "missing_context" | "customer_wrote_again" | "window_closed" | "conversation_with_people" | "answer_myself" | "other";
+            /**
+             * @description A free detail, when the person gives one. Trimmed; blank is
+             *     refused. Kept in the audit trail with the rejection, and answered
+             *     by no route: a screen asks the person to write no customer data
+             *     in it.
+             */
+            reason_text?: string;
+            /**
+             * @description `take` puts the conversation in the caller's name, so the caller
+             *     answers it as a person. It asks the `conversations` module of the
+             *     caller as well.
+             * @enum {string}
+             */
+            then?: "take";
+        };
+        /** @description What a decision did with one action of the agenda. Ids and codes, no day and no name. */
+        ApprovalActionOutcome: {
+            /** @enum {string} */
+            type: "book" | "move" | "cancel" | "waitlist";
+            /**
+             * @description `done`: it was run. `skipped`: it was left out, on request.
+             * @enum {string}
+             */
+            outcome: "done" | "skipped";
+            /**
+             * Format: uuid
+             * @description The appointment a booking or a move made; null otherwise.
+             */
+            appointment_id: string | null;
+        };
+        /**
+         * @description What an approval or an edit did. It has no text and no name: it is
+         *     kept for a day to answer a repeat of the same `Idempotency-Key`.
+         *     `sent`: the message was delivered to the channel. `not_delivered`: the
+         *     channel refused it; the answer is over, the customer received nothing,
+         *     the conversation passed to the team (`conversation_owner`), and an
+         *     action that was `done` stays done.
+         * @example {
+         *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f30",
+         *       "state": "sent",
+         *       "actions": [],
+         *       "conversation_owner": "ai",
+         *       "decided_at": "2027-01-05T17:44:02.000Z",
+         *       "decided_day": "2027-01-05",
+         *       "decided_time": "14:44"
+         *     }
+         */
+        ApprovalDecision: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            state: "sent" | "not_delivered";
+            /** @description The answer's actions of the agenda, in the order they were done; empty when it has none. */
+            actions: components["schemas"]["ApprovalActionOutcome"][];
+            /**
+             * @description Who has the conversation after the decision.
+             * @enum {string}
+             */
+            conversation_owner: "ai" | "queue" | "person";
+            /** Format: date-time */
+            decided_at: string;
+            /** @description The day of `decided_at`, in the business's time zone. */
+            decided_day: string;
+            /** @description The time of `decided_at`, in the business's time zone. */
+            decided_time: string;
+        };
+        /**
+         * @description What a rejection did. Nothing was sent and nothing was booked. `next`
+         *     says what happens now. `new_answer_coming`: the customer had written
+         *     after the answer was prepared, and the AI was called for those
+         *     messages; a new answer comes to the queue. `with_me`: the conversation
+         *     is in the caller's name (`then: "take"`). `none`: nothing more; when
+         *     `conversation_owner` is `ai`, the AI answers the customer's next
+         *     message.
+         */
+        ApprovalRejection: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            state: "rejected";
+            /** @enum {string} */
+            next: "new_answer_coming" | "none" | "with_me";
+            /**
+             * @description Who has the conversation after the rejection.
+             * @enum {string}
+             */
+            conversation_owner: "ai" | "queue" | "person";
+        };
+        /**
+         * @description One conversation that waits for a person, as a line of the list. It
+         *     has no text. Three cases, by its last message. The customer's:
+         *     `needs_reply` is true and `waiting_since` says since when the customer
+         *     waits. A person's of the team: `last_reply` says who answered and
+         *     when. The AI's (the team took the conversation after the AI answered):
+         *     neither.
+         * @example {
+         *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f10",
+         *       "customer": {
+         *         "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e03",
+         *         "name": "Marina Duarte",
+         *         "phone_tail": "0042"
+         *       },
+         *       "why": "asked_person",
+         *       "needs_reply": true,
+         *       "waiting_since": "2027-01-05T17:31:00.000Z",
+         *       "reply_until": "2027-01-06T17:31:00.000Z",
+         *       "reply_until_day": "2027-01-06",
+         *       "reply_until_time": "14:31",
+         *       "last_reply": null
+         *     }
+         */
+        ConversationSummary: {
+            /** Format: uuid */
+            id: string;
+            customer: components["schemas"]["ConversationCustomer"];
+            /**
+             * @description Why it waits for a person, in a fixed word, for the last time it
+             *     left the AI; never the AI's own reason. `asked_person`: the
+             *     customer asked for one.
+             *     `ai_could_not_answer`: the AI failed, took too long, or could not
+             *     be called. `send_failed`: a message could not be delivered.
+             *     `sensitive_topic`: the subject is marked as sensitive.
+             *     `business_suspended`: the business was suspended. `team_took`:
+             *     somebody took it from the AI.
+             * @enum {string}
+             */
+            why: "asked_person" | "ai_could_not_answer" | "send_failed" | "sensitive_topic" | "business_suspended" | "team_took";
+            /** @description Whether the conversation's last message is the customer's. */
+            needs_reply: boolean;
+            /**
+             * Format: date-time
+             * @description When `needs_reply`, the instant of the customer's oldest message
+             *     that nobody answered; null otherwise.
+             */
+            waiting_since: string | null;
+            /**
+             * Format: date-time
+             * @description As in `ApprovalSummary`.
+             */
+            reply_until: string | null;
+            /** @description The day of `reply_until`, in the business's time zone; null with it. */
+            reply_until_day: string | null;
+            /** @description The time of `reply_until`, in the business's time zone; null with it. */
+            reply_until_time: string | null;
+            /** @description The conversation's last message when a person of the team wrote it; null otherwise. */
+            last_reply: components["schemas"]["ConversationLastReply"] | null;
+        };
+        /** @description Who of the team wrote a conversation's last message, and when. No text. */
+        ConversationLastReply: {
+            /** @description The first name of the member who wrote it; null when that person's account was deleted. */
+            person_name: string | null;
+            /** Format: date-time */
+            at: string;
+            /** @description The day of `at`, in the business's time zone. */
+            day: string;
+            /** @description The time of `at`, in the business's time zone. */
+            time: string;
+        };
+        /**
+         * @description A page of the conversations that wait for a person: first the ones
+         *     that need a reply, the customer that waits longest first; then the
+         *     others, the one answered longest ago first. With the server's clock
+         *     and the business's today and time zone.
+         */
+        ConversationPage: {
+            data: components["schemas"]["ConversationSummary"][];
+            pagination: {
+                page: number;
+                per_page: number;
+                total: number;
+                total_pages: number;
+            };
+            /**
+             * Format: date-time
+             * @description The server's clock when it answered, in UTC. Waiting times are counted from it.
+             */
+            now: string;
+            /** @description Today's date in the business's time zone. */
+            today: string;
+            /** @description The business's time zone, an IANA name. */
+            timezone: string;
+        };
+        /**
+         * @description The counts a menu and a first page show: how many conversations wait
+         *     for a person, and how many of them need a reply. Numbers only.
+         */
+        ConversationCounts: {
+            /** @description The conversations that wait for a person, the `total` of the list. */
+            waiting_person: number;
+            /** @description Those of them whose last message is the customer's. */
+            needs_reply: number;
+            /**
+             * Format: date-time
+             * @description The server's clock when it answered, in UTC. Waiting times are counted from it.
+             */
+            now: string;
+            /** @description Today's date in the business's time zone. */
+            today: string;
+            /** @description The business's time zone, an IANA name. */
+            timezone: string;
+        };
+        /** @description The person of the team a conversation is in the name of. A first name, nothing else. */
+        ConversationHolder: {
+            /** @description The member's first name; null when that person's account was deleted. */
+            person_name: string | null;
+        };
+        /**
+         * @description Whether the caller may do one thing with a conversation now and, when
+         *     not, why. The server decides it again when the write arrives.
+         */
+        ConversationPermission: {
+            allowed: boolean;
+            /**
+             * @description Null when `allowed`. `with_ai`: the AI has the conversation.
+             *     `window_closed`, `no_recipient`, `channel_not_connected`: the
+             *     message cannot go, as the reasons of `MESSAGE_CANNOT_BE_SENT`.
+             *     `organization_not_active`: the business is suspended.
+             * @enum {string|null}
+             */
+            because: "with_ai" | "window_closed" | "no_recipient" | "channel_not_connected" | "organization_not_active" | null;
+        };
+        /**
+         * @description What the caller may do with the conversation now: write a message in
+         *     it (`reply`), and give it back to the AI (`return_to_ai`).
+         */
+        ConversationCan: {
+            reply: components["schemas"]["ConversationPermission"];
+            return_to_ai: components["schemas"]["ConversationPermission"];
+        };
+        /**
+         * @description One conversation: the customer, who has it, its last 50 messages (the
+         *     oldest first), what happened to it among them, and what the caller may
+         *     do now. Any conversation of the business is read here, also one the
+         *     AI has: it is then read only.
+         */
+        ConversationDetail: {
+            /** Format: uuid */
+            id: string;
+            customer: components["schemas"]["ConversationCustomer"];
+            /**
+             * @description The channel the customer writes through; null when the conversation has none any more.
+             * @enum {string|null}
+             */
+            channel: "whatsapp" | "instagram" | null;
+            /**
+             * @description Who has the conversation, which is the AI, nobody in particular of the team (`queue`) or a person of the team.
+             * @enum {string}
+             */
+            owner: "ai" | "queue" | "person";
+            /** @description The person it is in the name of, when `owner` is `person`; null otherwise. */
+            with: components["schemas"]["ConversationHolder"] | null;
+            /**
+             * Format: date-time
+             * @description As in `ApprovalSummary`.
+             */
+            reply_until: string | null;
+            /** @description The day of `reply_until`, in the business's time zone; null with it. */
+            reply_until_day: string | null;
+            /** @description The time of `reply_until`, in the business's time zone; null with it. */
+            reply_until_time: string | null;
+            /** @description The last 50 messages, the oldest first. Never empty. */
+            messages: components["schemas"]["ConversationMessage"][];
+            /** @description Whether the conversation has messages older than these. */
+            has_more: boolean;
+            /**
+             * @description What happened to the conversation from its oldest message here on
+             *     (all of it when `has_more` is false), the oldest first. A screen
+             *     places each among the messages by `at`.
+             */
+            events: components["schemas"]["ConversationEvent"][];
+            /**
+             * Format: uuid
+             * @description The answer of the AI that waits for approval in this conversation,
+             *     when there is one; null otherwise. While the team has the
+             *     conversation that answer cannot be sent.
+             */
+            pending_approval_id: string | null;
+            can: components["schemas"]["ConversationCan"];
+            /**
+             * Format: date-time
+             * @description The server's clock when it answered, in UTC. Waiting times are counted from it.
+             */
+            now: string;
+            /** @description Today's date in the business's time zone. */
+            today: string;
+            /** @description The business's time zone, an IANA name. */
+            timezone: string;
+        };
+        /**
+         * @description Messages of a conversation older than one of them, the oldest first,
+         *     with what happened to the conversation among them.
+         */
+        ConversationMessagePage: {
+            /** @description The oldest first. */
+            messages: components["schemas"]["ConversationMessage"][];
+            /** @description Whether the conversation has messages older than these. */
+            has_more: boolean;
+            /**
+             * @description What happened to the conversation between the oldest message here
+             *     and the message asked before (and before the oldest, when
+             *     `has_more` is false), the oldest first.
+             */
+            events: components["schemas"]["ConversationEvent"][];
+            /**
+             * Format: date-time
+             * @description The server's clock when it answered, in UTC. Waiting times are counted from it.
+             */
+            now: string;
+            /** @description Today's date in the business's time zone. */
+            today: string;
+            /** @description The business's time zone, an IANA name. */
+            timezone: string;
+        };
+        /**
+         * @description A message a person of the team writes to the customer, with what the
+         *     person had seen and an id the screen makes for this text.
+         * @example {
+         *       "text": "Bom dia, Marina! Abrimos no sábado das 9h às 13h.",
+         *       "client_message_id": "7c1f3f52-0c0b-4f6e-9a55-1c2b3d4e5f60",
+         *       "last_seen_message_id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f21"
+         *     }
+         */
+        ConversationMessageCreate: {
+            /**
+             * @description What the customer receives, sent as it is written. A text with
+             *     nothing but white space is refused (400).
+             */
+            text: string;
+            /**
+             * Format: uuid
+             * @description An id the screen makes once for each text and sends again on every
+             *     retry of that text. It names the message to the channel's gateway,
+             *     so that a retry is not delivered twice; a text the person changed
+             *     gets a new one.
+             */
+            client_message_id: string;
+            /**
+             * Format: uuid
+             * @description The id of the newest message of the conversation the screen had
+             *     shown. An id that is no message of this conversation is 400.
+             */
+            last_seen_message_id: string;
+        };
+        /** @description The id and the moment of the message a write recorded. Never its text. */
+        ConversationMessageReceipt: {
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            at: string;
+            /** @description The day of `at`, in the business's time zone. */
+            day: string;
+            /** @description The time of `at`, in the business's time zone. */
+            time: string;
+        };
+        /**
+         * @description What sending a person's message did: the message as it was recorded,
+         *     without its text, and who has the conversation now. It has no text: it
+         *     is kept for a day to answer a repeat of the same `Idempotency-Key`.
+         */
+        ConversationMessageSent: {
+            message: components["schemas"]["ConversationMessageReceipt"];
+            /**
+             * @description The conversation is in a person's name once a person wrote in it.
+             * @enum {string}
+             */
+            owner: "person";
+        };
+        /** @description The body of giving a conversation back to the AI, which says what the person had seen. */
+        ConversationReturnRequest: {
+            /**
+             * Format: uuid
+             * @description As in `ConversationMessageCreate`.
+             */
+            last_seen_message_id: string;
+        };
+        /** @description The conversation, back with the AI. */
+        ConversationReturned: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            owner: "ai";
         };
     };
     responses: {
