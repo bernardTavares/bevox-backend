@@ -65,6 +65,16 @@ vi.mock("@/modules/executions/seams.js", async () => {
 vi.mock("@/modules/approvals/decide.repository.js", async () =>
   (await import("./helpers/decide-doubles.js")).decideRepositoryDouble(),
 );
+vi.mock("@/modules/approvals/repository.js", async () =>
+  (await import("./helpers/decide-doubles.js")).approvalsRepositoryDouble(),
+);
+vi.mock("@/modules/conversations/thread.js", async () =>
+  (await import("./helpers/decide-doubles.js")).threadDouble(),
+);
+vi.mock("@/modules/agenda/repository.js", async () =>
+  (await import("./helpers/decide-doubles.js")).agendaRepositoryDouble(),
+);
+vi.mock("@/db/client.js", () => ({ getDb: () => "the pool" }));
 vi.mock("@/modules/channels/metaapi/repository.js", async () =>
   (await import("./helpers/decide-doubles.js")).metaApiRepositoryDouble(),
 );

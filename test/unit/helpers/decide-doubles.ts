@@ -1,7 +1,9 @@
 /**
  * Unit helper — stand-ins for everything deciding an answer talks to
- * (src/modules/approvals/decide.ts): its repository, the delivery, the
- * actions, the conversation's guard and the live events. No database.
+ * (src/modules/approvals/decide.ts): its repository, the readers of where
+ * an answer stands, the delivery, the actions, the conversation's guard and
+ * the live events. No database. The rules that judge what was read
+ * (`standing.ts`, `policy.ts`, `reply-window.ts`) are the real ones.
  *
  * A test file mocks each module with the stand-in of the same name:
  *
@@ -17,11 +19,13 @@ import { vi } from "vitest";
 
 import type { DecisionCaller } from "@/modules/approvals/decide-policy.js";
 import type {
-  AnswerConversation,
   LockedAnswer,
   SendAttempt,
   SendEvidence,
 } from "@/modules/approvals/decide.repository.js";
+import { readDecision } from "@/modules/approvals/decision-record.js";
+import type { ApprovalRow } from "@/modules/approvals/repository.js";
+import type { LastCustomerMessage, RecordedAfter } from "@/modules/conversations/thread.js";
 import type { DeliveryContext } from "@/modules/channels/metaapi/repository.js";
 import type { DeliveryResult, ProposalExecutionResult } from "@/modules/executions/seams.js";
 
@@ -49,7 +53,6 @@ export function waitingAnswer(over: Partial<LockedAnswer> = {}): LockedAnswer {
     status: "waiting_approval",
     resultPayload: { response_text: "ok", proposals: [] },
     completedAt: new Date(Date.now() - 60_000),
-    expiredByClock: false,
     now: new Date(),
     ...over,
   };
@@ -69,12 +72,55 @@ export function callerOf(
   };
 }
 
-/** The conversation of the answer: the AI has it, and its channel is connected. */
-export function conversationOf(over: Partial<AnswerConversation> = {}): AnswerConversation {
-  return { ownerType: "ai", conversationKey: "key-1", channelStatus: "connected", ...over };
+/** What the scene says of the answer's conversation: who has it, and its channel's connection. */
+export interface SceneConversation {
+  owner: string;
+  channelStatus: string | null;
 }
 
-export const scene: { answer: LockedAnswer } = { answer: waitingAnswer() };
+/** The execution as the reader of one answer finds it: the one the lock holds. */
+export function rowOf(answer: LockedAnswer, conversation: SceneConversation): ApprovalRow {
+  const payload = answer.resultPayload;
+  const delivery = payload["delivery"] as { status?: string } | undefined;
+  const text = payload["response_text"];
+  const proposals = payload["proposals"];
+  return {
+    id: answer.id,
+    status: answer.status,
+    conversation_id: answer.conversationId,
+    conversation_owner: conversation.owner,
+    customer_id: "customer-1",
+    customer_name: "Example Customer",
+    phone_tail: "0011",
+    conversation_key: "key-1",
+    channel_status: conversation.channelStatus,
+    completed_at: answer.completedAt,
+    created_at: answer.completedAt ?? answer.now,
+    updated_at: answer.now,
+    dispatched_at: answer.completedAt,
+    marked_waiting_at: null,
+    decision: null,
+    mark: readDecision(payload),
+    text: typeof text === "string" ? text : null,
+    delivery_status: delivery?.status ?? null,
+    sending_note: payload["sending"] ?? null,
+    proposals: Array.isArray(proposals) ? (proposals as ApprovalRow["proposals"]) : [],
+    action_results: [],
+  };
+}
+
+/** The customer's newest message, written `msAgo` ago. */
+export function wroteAgo(msAgo: number): Map<string, LastCustomerMessage> {
+  const at = new Date(Date.now() - msAgo);
+  return new Map([[CONVERSATION, { id: "message-1", at, recordedAt: at }]]);
+}
+
+const WITH_THE_AI: SceneConversation = { owner: "ai", channelStatus: "connected" };
+
+export const scene: { answer: LockedAnswer; conversation: SceneConversation } = {
+  answer: waitingAnswer(),
+  conversation: { ...WITH_THE_AI },
+};
 
 export const doubles = {
   // The repository.
@@ -82,9 +128,10 @@ export const doubles = {
     async (_input: unknown, fn: (tx: unknown, answer: LockedAnswer) => Promise<unknown>) =>
       fn(TX, scene.answer),
   ),
-  readConversation: vi.fn<() => Promise<AnswerConversation | null>>(),
-  readSeen: vi.fn<() => Promise<{ known: boolean; newerFromCustomer: number }>>(),
-  readLastCustomerMessageAt: vi.fn<() => Promise<Date | null>>(),
+  // The readers a read of an answer asks too.
+  findApproval: vi.fn<(db: unknown) => Promise<ApprovalRow | null>>(),
+  recordedAfter: vi.fn<(db: unknown) => Promise<RecordedAfter>>(),
+  lastCustomerMessages: vi.fn<(db: unknown) => Promise<Map<string, LastCustomerMessage>>>(),
   readSendEvidence: vi.fn<() => Promise<SendEvidence | null>>(),
   readSendAttempts: vi.fn<() => Promise<SendAttempt[]>>(),
   insertAnswerEvent:
@@ -92,13 +139,14 @@ export const doubles = {
   saveWaitingPayload:
     vi.fn<(tx: unknown, id: string, payload: Record<string, unknown>) => Promise<void>>(),
   finishAnswer: vi.fn<(tx: unknown, input: Record<string, unknown>) => Promise<boolean>>(),
-  readBusinessClock: vi.fn<() => Promise<{ day: string; time: string }>>(),
+  readBusinessFrame: vi.fn<() => Promise<{ timezone: string; today: string }>>(),
   findSentNotRecorded: vi.fn<() => Promise<Array<{ id: string; organizationId: string }>>>(),
   // The delivery and the actions.
   deliverToChannel: vi.fn<(input: Record<string, unknown>) => Promise<DeliveryResult>>(),
   executeProposals: vi.fn<(input: Record<string, unknown>) => Promise<ProposalExecutionResult>>(),
-  findExecutionDeliveryContext: vi.fn<() => Promise<DeliveryContext | null>>(),
-  findMetaApiTenant: vi.fn<() => Promise<string | null>>(),
+  findExecutionDeliveryContext:
+    vi.fn<(id: string, db?: unknown) => Promise<DeliveryContext | null>>(),
+  findMetaApiTenant: vi.fn<(id: string, db?: unknown) => Promise<string | null>>(),
   // The conversation.
   handoffAiConversationToQueue: vi.fn<(input: unknown, db?: unknown) => Promise<boolean>>(),
   releaseConversationGuard:
@@ -110,16 +158,17 @@ export const doubles = {
 export function resetDecideDoubles(): void {
   for (const double of Object.values(doubles)) double.mockReset();
   scene.answer = waitingAnswer();
+  scene.conversation = { ...WITH_THE_AI };
   doubles.withAnswerLock.mockImplementation(async (_input, fn) => fn(TX, scene.answer));
-  doubles.readConversation.mockResolvedValue(conversationOf());
-  doubles.readSeen.mockResolvedValue({ known: true, newerFromCustomer: 0 });
-  doubles.readLastCustomerMessageAt.mockResolvedValue(new Date(Date.now() - 60_000));
+  doubles.findApproval.mockImplementation(async () => rowOf(scene.answer, scene.conversation));
+  doubles.recordedAfter.mockResolvedValue({ known: true, fromCustomer: 0, fromAnyone: 0 });
+  doubles.lastCustomerMessages.mockImplementation(async () => wroteAgo(60_000));
   doubles.readSendEvidence.mockResolvedValue(null);
   doubles.readSendAttempts.mockResolvedValue([]);
   doubles.insertAnswerEvent.mockResolvedValue({ id: "event-1", at: new Date() });
   doubles.saveWaitingPayload.mockResolvedValue(undefined);
   doubles.finishAnswer.mockResolvedValue(true);
-  doubles.readBusinessClock.mockResolvedValue({ day: "2027-01-05", time: "14:44" });
+  doubles.readBusinessFrame.mockResolvedValue({ timezone: "UTC", today: "2027-01-05" });
   doubles.findSentNotRecorded.mockResolvedValue([]);
   doubles.deliverToChannel.mockResolvedValue(SENT);
   doubles.executeProposals.mockResolvedValue({ status: "deferred", results: [] });
@@ -157,17 +206,22 @@ export function eventOf(action: string): { tx: unknown; input: Record<string, un
 
 export const decideRepositoryDouble = () => ({
   withAnswerLock: doubles.withAnswerLock,
-  readConversation: doubles.readConversation,
-  readSeen: doubles.readSeen,
-  readLastCustomerMessageAt: doubles.readLastCustomerMessageAt,
   readSendEvidence: doubles.readSendEvidence,
   readSendAttempts: doubles.readSendAttempts,
   insertAnswerEvent: doubles.insertAnswerEvent,
   saveWaitingPayload: doubles.saveWaitingPayload,
   finishAnswer: doubles.finishAnswer,
-  readBusinessClock: doubles.readBusinessClock,
   findSentNotRecorded: doubles.findSentNotRecorded,
 });
+
+export const approvalsRepositoryDouble = () => ({ findApproval: doubles.findApproval });
+
+export const threadDouble = () => ({
+  recordedAfter: doubles.recordedAfter,
+  lastCustomerMessages: doubles.lastCustomerMessages,
+});
+
+export const agendaRepositoryDouble = () => ({ readBusinessFrame: doubles.readBusinessFrame });
 
 export const metaApiRepositoryDouble = () => ({
   findExecutionDeliveryContext: doubles.findExecutionDeliveryContext,

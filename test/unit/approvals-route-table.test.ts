@@ -5,7 +5,7 @@
  * What it holds:
  *
  *  - the reads of the table: the queue, its count and one answer, each asking
- *    the role `operator`, none writing;
+ *    the role `operator`, none writing; and its three decisions, each writing;
  *  - how every route of the table is guarded on the real server: the actor,
  *    then a guard that refuses a partner key, then the scope, then the role
  *    with the `approvals` module and, on a write, the idempotency guard;
@@ -146,6 +146,15 @@ describe("the approvals' table of routes", () => {
     ]);
   });
 
+  it("has the three decisions, each for an operator, each writing", () => {
+    const decisions = APPROVAL_ROUTES.filter((route) => route.method !== "GET");
+    expect(decisions.map((route) => [label(route), route.minimum, route.write])).toEqual([
+      ["POST /:id/approve", "operator", true],
+      ["POST /:id/edit", "operator", true],
+      ["POST /:id/reject", "operator", true],
+    ]);
+  });
+
   it("asks the role operator on every route, and names no route twice", () => {
     for (const route of APPROVAL_ROUTES) expect(route.minimum, label(route)).toBe("operator");
     expect(new Set(APPROVAL_ROUTES.map(label)).size).toBe(APPROVAL_ROUTES.length);
@@ -168,7 +177,7 @@ describe("how the server mounts the table", () => {
   });
 
   it("guards each: the actor, no partner key, the scope, the role with the module, then the key of a write", () => {
-    expect(mounted.length).toBeGreaterThanOrEqual(3);
+    expect(mounted.length).toBe(6);
     for (const route of mounted) {
       const guards = route.preHandler.map((fn) => guardOf(fn) ?? null);
       const expected: Array<RouteGuard | null> = [

@@ -16,6 +16,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/modules/approvals/decide.repository.js", async () =>
   (await import("./helpers/decide-doubles.js")).decideRepositoryDouble(),
 );
+vi.mock("@/modules/approvals/repository.js", async () =>
+  (await import("./helpers/decide-doubles.js")).approvalsRepositoryDouble(),
+);
+vi.mock("@/modules/conversations/thread.js", async () =>
+  (await import("./helpers/decide-doubles.js")).threadDouble(),
+);
+vi.mock("@/modules/agenda/repository.js", async () =>
+  (await import("./helpers/decide-doubles.js")).agendaRepositoryDouble(),
+);
+vi.mock("@/db/client.js", () => ({ getDb: () => "the pool" }));
 vi.mock("@/modules/channels/metaapi/repository.js", async () =>
   (await import("./helpers/decide-doubles.js")).metaApiRepositoryDouble(),
 );
@@ -62,12 +72,12 @@ import {
   TX,
   calledInOrder,
   callerOf,
-  conversationOf,
   doubles,
   eventOf,
   resetDecideDoubles,
   scene,
   waitingAnswer,
+  wroteAgo,
 } from "./helpers/decide-doubles.js";
 
 const SEEN = "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f21";
@@ -126,8 +136,9 @@ describe("an approval, step by step", () => {
       actions: [],
       conversation_owner: "ai",
       decided_at: expect.any(String),
-      decided_day: "2027-01-05",
-      decided_time: "14:44",
+      // The same instant, on the business's clock.
+      decided_day: answer.decided_at.slice(0, 10),
+      decided_time: answer.decided_at.slice(11, 16),
     });
     expect(doubles.deliverToChannel).toHaveBeenCalledTimes(1);
     expect(doubles.deliverToChannel).toHaveBeenCalledWith({
@@ -264,6 +275,33 @@ describe("an approval, step by step", () => {
   });
 });
 
+describe("where an answer stands, under its lock", () => {
+  it("is read on the transaction that holds the lock, never through a second connection", async () => {
+    for (const decide of [() => approve(), () => reject()]) {
+      resetDecideDoubles();
+      await decide();
+      for (const name of [
+        "findApproval",
+        "readSendEvidence",
+        "readSendAttempts",
+        "lastCustomerMessages",
+        "recordedAfter",
+      ] as const) {
+        expect(
+          doubles[name].mock.calls.map((call: unknown[]) => call[0]),
+          name,
+        ).toEqual([TX]);
+      }
+      for (const name of ["findExecutionDeliveryContext", "findMetaApiTenant"] as const) {
+        expect(
+          doubles[name].mock.calls.map((call: unknown[]) => call[1]),
+          name,
+        ).toEqual([TX]);
+      }
+    }
+  });
+});
+
 describe("what stops an approval, with nothing sent", () => {
   it.each([
     [
@@ -287,7 +325,7 @@ describe("what stops an approval, with nothing sent", () => {
   });
 
   it("an answer whose hour has passed, though no sweep wrote it yet", async () => {
-    scene.answer = waitingAnswer({ expiredByClock: true });
+    scene.answer = waitingAnswer({ completedAt: new Date(Date.now() - 24 * 3600_000) });
     expect((await refusal(approve())).details).toEqual({
       approval_id: ANSWER_ID,
       state: "expired",
@@ -309,7 +347,7 @@ describe("what stops an approval, with nothing sent", () => {
     ["queue", "queue"],
     ["user", "person"],
   ])("a conversation the team has (%s)", async (ownerType, owner) => {
-    doubles.readConversation.mockResolvedValue(conversationOf({ ownerType }));
+    scene.conversation.owner = ownerType;
     expect(await refusal(approve())).toEqual({
       code: "APPROVAL_CONVERSATION_NOT_WITH_AI",
       status: 409,
@@ -320,7 +358,7 @@ describe("what stops an approval, with nothing sent", () => {
   });
 
   it("the customer wrote after what the person saw", async () => {
-    doubles.readSeen.mockResolvedValue({ known: true, newerFromCustomer: 2 });
+    doubles.recordedAfter.mockResolvedValue({ known: true, fromCustomer: 2, fromAnyone: 3 });
     expect(await refusal(approve())).toEqual({
       code: "APPROVAL_CONVERSATION_MOVED",
       status: 409,
@@ -330,22 +368,22 @@ describe("what stops an approval, with nothing sent", () => {
   });
 
   it("a message seen that is none of this conversation is a bad request", async () => {
-    doubles.readSeen.mockResolvedValue({ known: false, newerFromCustomer: 0 });
-    expect(await refusal(approve())).toMatchObject({ code: "INVALID_INPUT", status: 400 });
-    doubles.readConversation.mockResolvedValue(conversationOf({ conversationKey: null }));
+    doubles.recordedAfter.mockResolvedValue({ known: false, fromCustomer: 0, fromAnyone: 0 });
     expect(await refusal(approve())).toMatchObject({ code: "INVALID_INPUT", status: 400 });
   });
 
   it("the older routes are not asked what was seen", async () => {
     await approve({ olderRoute: true, lastSeenMessageId: undefined });
-    expect(doubles.readSeen).not.toHaveBeenCalled();
+    expect(doubles.recordedAfter).not.toHaveBeenCalled();
     expect(doubles.deliverToChannel).toHaveBeenCalledTimes(1);
   });
 
   it.each([
     [
       "no text",
-      () => (scene.answer = waitingAnswer({ resultPayload: { response_text: " " } })),
+      (): void => {
+        scene.answer = waitingAnswer({ resultPayload: { response_text: " " } });
+      },
       "empty_text",
     ],
     [
@@ -368,18 +406,19 @@ describe("what stops an approval, with nothing sent", () => {
     ],
     [
       "the conversation's connection down",
-      () => doubles.readConversation.mockResolvedValue(conversationOf({ channelStatus: "error" })),
+      (): void => {
+        scene.conversation.channelStatus = "error";
+      },
       "channel_not_connected",
     ],
     [
       "the channel's window closed",
-      () =>
-        doubles.readLastCustomerMessageAt.mockResolvedValue(new Date(Date.now() - 24 * 3600_000)),
+      () => doubles.lastCustomerMessages.mockResolvedValue(wroteAgo(24 * 3600_000)),
       "window_closed",
     ],
     [
       "no message of the customer to count the window from",
-      () => doubles.readLastCustomerMessageAt.mockResolvedValue(null),
+      () => doubles.lastCustomerMessages.mockResolvedValue(new Map()),
       "window_closed",
     ],
   ] as const)(
@@ -471,6 +510,8 @@ describe("how a sending may end", () => {
 
     const refused = await refusal(approve());
     expect(refused).toMatchObject({ code: "UPSTREAM_UNAVAILABLE", status: 502 });
+    // The person is told that it is not known whether the message left.
+    expect(refused.details?.["send_unconfirmed"]).toBe(true);
     expect(refused.details?.["retry_after_seconds"]).toBeGreaterThan(30);
     expect(doubles.finishAnswer).not.toHaveBeenCalled();
     expect(doubles.handoffAiConversationToQueue).not.toHaveBeenCalled();
@@ -479,27 +520,62 @@ describe("how a sending may end", () => {
     expect(doubles.saveWaitingPayload).toHaveBeenCalledWith(
       TX,
       ANSWER_ID,
-      expect.objectContaining({ sending: { attempt_id: "attempt-9", in_doubt: true } }),
+      expect.objectContaining({
+        sending: { attempt_id: "attempt-9", in_doubt: true, unconfirmed: true },
+      }),
     );
     expect(eventOf("execution.approved")).toBeNull();
   });
 
-  it.each(["META_UNAVAILABLE", "INTERNAL", "RATE_LIMITED"])(
-    "the gateway answered %s: 502, the answer waits, and the try is over",
-    async (code) => {
+  it.each([
+    // The channel did not answer the gateway, or it failed after the channel took the message.
+    ["META_UNAVAILABLE", true],
+    ["INTERNAL", true],
+    // Its own limit: the only end that says that nothing was sent.
+    ["RATE_LIMITED", false],
+  ])(
+    "the gateway answered %s: 502, the answer waits, the try is over, and the message may have left: %s",
+    async (code, unconfirmed) => {
       doubles.insertAnswerEvent.mockResolvedValue({ id: "attempt-9", at: new Date() });
       doubles.deliverToChannel.mockResolvedValue(exhausted(code));
       const refused = await refusal(approve());
       expect(refused).toMatchObject({ code: "UPSTREAM_UNAVAILABLE", status: 502 });
-      expect(refused.details?.["retry_after_seconds"]).toBeUndefined();
+      expect(refused.details).toEqual(unconfirmed ? { send_unconfirmed: true } : undefined);
       expect(doubles.finishAnswer).not.toHaveBeenCalled();
       expect(doubles.saveWaitingPayload).toHaveBeenCalledWith(
         TX,
         ANSWER_ID,
-        expect.objectContaining({ sending: { attempt_id: "attempt-9", in_doubt: false } }),
+        expect.objectContaining({
+          sending: { attempt_id: "attempt-9", in_doubt: false, unconfirmed },
+        }),
       );
     },
   );
+
+  it("what is not known of an earlier try is still not known after one that sent nothing", async () => {
+    doubles.readSendAttempts.mockResolvedValue([
+      {
+        id: "attempt-1",
+        at: new Date(Date.now() - 600_000),
+        author: null,
+        edited: false,
+        actions: "run",
+      },
+    ]);
+    doubles.insertAnswerEvent.mockResolvedValue({ id: "attempt-2", at: new Date() });
+    doubles.deliverToChannel.mockResolvedValue(exhausted("RATE_LIMITED"));
+    expect((await refusal(approve())).details).toEqual({ send_unconfirmed: true });
+    doubles.deliverToChannel.mockResolvedValue({ status: "skipped_missing_recipient" });
+    await refusal(approve());
+    for (const [, , payload] of doubles.saveWaitingPayload.mock.calls) {
+      expect(payload["sending"]).toEqual({
+        attempt_id: "attempt-2",
+        in_doubt: false,
+        unconfirmed: true,
+      });
+    }
+    expect(doubles.saveWaitingPayload).toHaveBeenCalledTimes(2);
+  });
 
   it("the channel refused it: the answer is over, and the team takes the conversation in the same transaction", async () => {
     doubles.deliverToChannel.mockResolvedValue({
@@ -764,13 +840,13 @@ describe("a rejection", () => {
   });
 
   it("does not depend on who has the conversation nor on whether a message could go", async () => {
-    doubles.readConversation.mockResolvedValue(conversationOf({ ownerType: "queue" }));
+    scene.conversation.owner = "queue";
     doubles.findMetaApiTenant.mockResolvedValue(null);
     expect(await reject()).toMatchObject({ state: "rejected", conversation_owner: "queue" });
   });
 
   it("is refused when the customer wrote after what the person saw, and when the answer no longer waits", async () => {
-    doubles.readSeen.mockResolvedValue({ known: true, newerFromCustomer: 1 });
+    doubles.recordedAfter.mockResolvedValue({ known: true, fromCustomer: 1, fromAnyone: 1 });
     expect(await refusal(reject())).toMatchObject({ code: "APPROVAL_CONVERSATION_MOVED" });
     scene.answer = waitingAnswer({ status: "rejected" });
     expect(await refusal(reject())).toMatchObject({

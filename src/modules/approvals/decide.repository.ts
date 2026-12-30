@@ -11,6 +11,11 @@
  * (an audit event, a trace) are still written by the other connections the
  * decision itself uses while it holds the lock.
  *
+ * What tells where an answer stands (its conversation, what the person saw,
+ * the customer's last message, the business's clock) is not read here: a
+ * read and a decision ask the same readers (`standing.ts`,
+ * `src/modules/conversations/thread.ts`).
+ *
  * Every instant leaves the database as milliseconds, never as the driver's
  * text of a timestamp.
  *
@@ -50,9 +55,7 @@ export interface LockedAnswer {
   resultPayload: Record<string, unknown>;
   /** Since when it waits, or waited: a decision leaves it as it is. */
   completedAt: Date | null;
-  /** Whether its hour has passed, by the database's clock. */
-  expiredByClock: boolean;
-  /** The database's clock when the lock was taken. */
+  /** The database's clock when the lock was taken: the instant the decision is judged at. */
   now: Date;
 }
 
@@ -66,7 +69,7 @@ export interface LockedAnswer {
  *   once, without waiting.
  */
 export async function withAnswerLock<T>(
-  input: { organizationId: string; approvalId: string; ttlHours: number },
+  input: { organizationId: string; approvalId: string },
   fn: (tx: DecideTx, answer: LockedAnswer) => Promise<T>,
 ): Promise<T> {
   return getDb().transaction(async (tx) => {
@@ -75,9 +78,6 @@ export async function withAnswerLock<T>(
       const res = await tx.execute(
         sql`SELECT e.id, e.organization_id, e.conversation_id, e.status, e.result_payload,
                    (extract(epoch FROM e.completed_at) * 1000)::float8 AS completed_at_ms,
-                   (e.completed_at IS NOT NULL
-                    AND e.completed_at <= now() - (${input.ttlHours} || ' hours')::interval)
-                     AS expired_by_clock,
                    (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS now_ms
               FROM executions e
              WHERE e.organization_id = ${input.organizationId} AND e.id = ${input.approvalId}
@@ -103,94 +103,9 @@ export async function withAnswerLock<T>(
           ? (payload as Record<string, unknown>)
           : {},
       completedAt: instant(row["completed_at_ms"]),
-      expiredByClock: row["expired_by_clock"] === true,
       now: new Date(Number(row["now_ms"])),
     });
   });
-}
-
-/** The conversation of an answer: who has it, and the key its messages are kept under. */
-export interface AnswerConversation {
-  ownerType: string;
-  /** Null for a conversation that never received a message through a channel. */
-  conversationKey: string | null;
-  /** The status of the conversation's channel connection; null when it has none any more. */
-  channelStatus: string | null;
-}
-
-export async function readConversation(
-  db: DecideDb,
-  organizationId: string,
-  conversationId: string,
-): Promise<AnswerConversation | null> {
-  const res = await db.execute(
-    sql`SELECT c.current_owner_type, cps.conversation_key, cc.status AS channel_status
-          FROM conversations c
-          LEFT JOIN conversation_pipeline_state cps ON cps.conversation_id = c.id
-          LEFT JOIN channel_connections cc
-            ON cc.id = c.channel_connection_id AND cc.organization_id = c.organization_id
-         WHERE c.id = ${conversationId} AND c.organization_id = ${organizationId}
-         LIMIT 1`,
-  );
-  const row = res.rows[0] as Raw | undefined;
-  if (!row) return null;
-  const key = row["conversation_key"];
-  return {
-    ownerType: String(row["current_owner_type"]),
-    conversationKey: typeof key === "string" && key !== "" ? key : null,
-    channelStatus: typeof row["channel_status"] === "string" ? row["channel_status"] : null,
-  };
-}
-
-/**
- * Whether the message named is one of the conversation, and how many
- * messages of the customer were recorded after it.
- *
- * "After" is the order in which the server recorded the messages, which is
- * the order of their ids (the instant inside each id, then the id). Whoever
- * shows a conversation shows it in that order, so that the last message
- * shown is the newest recorded.
- */
-export async function readSeen(
-  db: DecideDb,
-  conversationKey: string,
-  lastSeenMessageId: string,
-): Promise<{ known: boolean; newerFromCustomer: number }> {
-  const res = await db.execute(
-    sql`SELECT
-          (SELECT count(*) FROM message_records s
-            WHERE s.id = ${lastSeenMessageId} AND s.conversation_key = ${conversationKey})::int
-            AS known,
-          (SELECT count(*) FROM message_records m
-            WHERE m.conversation_key = ${conversationKey} AND m.direction = 'incoming'
-              AND m.id > ${lastSeenMessageId})::int AS newer`,
-  );
-  const row = res.rows[0] as Raw;
-  return { known: Number(row["known"]) > 0, newerFromCustomer: Number(row["newer"]) };
-}
-
-/**
- * When the customer last wrote: the newest message of the customer the
- * server recorded, at the instant the channel stamped on it, or at the
- * instant the server recorded it when the channel gave no time (or one later
- * than that). Null when no message of the customer is recorded.
- */
-export async function readLastCustomerMessageAt(
-  db: DecideDb,
-  conversationKey: string,
-): Promise<Date | null> {
-  const res = await db.execute(
-    sql`SELECT m.id, (extract(epoch FROM m.message_created_at) * 1000)::float8 AS stamped_ms
-          FROM message_records m
-         WHERE m.conversation_key = ${conversationKey} AND m.direction = 'incoming'
-         ORDER BY m.id DESC
-         LIMIT 1`,
-  );
-  const row = res.rows[0] as Raw | undefined;
-  if (!row) return null;
-  const recorded = uuidv7Timestamp(String(row["id"]));
-  const stamped = row["stamped_ms"] === null ? null : Number(row["stamped_ms"]);
-  return new Date(stamped === null ? recorded : Math.min(stamped, recorded));
 }
 
 /** The proof that an answer's message reached the channel. */
@@ -384,24 +299,6 @@ export async function finishAnswer(
         RETURNING id`,
   );
   return res.rows.length > 0;
-}
-
-/** An instant on the business's clock: its day and its time. */
-export async function readBusinessClock(
-  organizationId: string,
-  at: Date,
-): Promise<{ day: string; time: string }> {
-  const iso = at.toISOString();
-  const res = await getDb().execute(
-    sql`SELECT to_char(${iso}::timestamptz AT TIME ZONE o.timezone, 'YYYY-MM-DD') AS day,
-               to_char(${iso}::timestamptz AT TIME ZONE o.timezone, 'HH24:MI') AS time
-          FROM organizations o
-         WHERE o.id = ${organizationId}
-         LIMIT 1`,
-  );
-  const row = res.rows[0] as Raw | undefined;
-  if (!row) throw errors.internal("approval: the organization of an answer was not found");
-  return { day: String(row["day"]), time: String(row["time"]) };
 }
 
 /**

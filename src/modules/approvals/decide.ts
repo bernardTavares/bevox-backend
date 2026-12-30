@@ -45,40 +45,39 @@
  * end holds every decision of the answer until the gateway cannot still be
  * running it.
  *
+ * Where the answer stands is read once, under the lock, by the reading that
+ * also tells a screen what may be done (`readAnswerStanding`), and judged by
+ * the same rules: a decision refuses what the read said it would.
+ *
  * No log line, audit event, error or answer of a write carries a text, a
  * name or a phone.
  */
-import { env } from "@/config/env.js";
+import { getDb } from "@/db/client.js";
 import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
-import {
-  findExecutionDeliveryContext,
-  findMetaApiTenant,
-} from "@/modules/channels/metaapi/repository.js";
+import { readBusinessFrame } from "@/modules/agenda/repository.js";
+import { sendProblem } from "@/modules/conversations/reply-window.js";
+import { recordedAfter } from "@/modules/conversations/thread.js";
+import type { ConversationOwner } from "@/modules/conversations/waiting.js";
 import { deliverToChannel, executeProposals } from "@/modules/executions/seams.js";
 import { settlePendingWindow } from "@/modules/orchestration/guard.js";
 import { releaseConversationGuard } from "@/modules/orchestration/repository.js";
 import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
+import { localDayTime } from "@/shared/business-clock.js";
 import { type AppError, errors, isAppError } from "@/shared/errors.js";
 import { errorForLog } from "@/shared/error-log.js";
 import { logger } from "@/shared/logger.js";
 
 import { approvalHold } from "./actions.js";
 import {
-  CONVERSATIONS_MODULE,
   MAX_SENDS_IN_FLIGHT,
   SENDING_KEY,
   actionOutcomes,
   actionWord,
-  answerKind,
   deliveryCodes,
-  ownerWord,
-  preparedTextOf,
   proposalsOf,
-  readSendingNote,
   sendInDoubtUntil,
-  whyNotSendable,
+  unconfirmedEnd,
   type ActionOutcome,
-  type ConversationOwnerWord,
   type DecisionCaller,
   type SendingNote,
 } from "./decide-policy.js";
@@ -86,27 +85,16 @@ import {
   finishAnswer,
   findSentNotRecorded,
   insertAnswerEvent,
-  readBusinessClock,
-  readConversation,
-  readLastCustomerMessageAt,
-  readSeen,
-  readSendAttempts,
-  readSendEvidence,
   saveWaitingPayload,
   withAnswerLock,
-  type AnswerConversation,
   type DecideTx,
   type LockedAnswer,
   type SendAttempt,
   type SendEvidence,
 } from "./decide.repository.js";
-import {
-  approvalStateOf,
-  decisionMark,
-  withDecision,
-  type ApprovalState,
-  type DecidingAuthor,
-} from "./decision-record.js";
+import { decisionMark, withDecision, type DecidingAuthor } from "./decision-record.js";
+import { APPROVALS_MINIMUM, CONVERSATIONS_MODULE } from "./policy.js";
+import { gatewayTimeoutMs, readAnswerStanding, type AnswerStanding } from "./standing.js";
 
 // ---------------------------------------------------------------------------
 // What a decision is asked and what it answers
@@ -134,7 +122,7 @@ export interface SendDecisionAnswer {
   /** `not_delivered`: the channel refused the message, and the conversation passed to the team. */
   state: "sent" | "not_delivered";
   actions: ActionOutcome[];
-  conversation_owner: ConversationOwnerWord;
+  conversation_owner: ConversationOwner;
   decided_at: string;
   decided_day: string;
   decided_time: string;
@@ -157,7 +145,7 @@ export interface RejectDecisionAnswer {
   id: string;
   state: "rejected";
   next: "new_answer_coming" | "none" | "with_me";
-  conversation_owner: ConversationOwnerWord;
+  conversation_owner: ConversationOwner;
 }
 
 /** What the transaction of a decision ends with: an answer or a refusal, and what follows the commit. */
@@ -191,26 +179,6 @@ function requireOperator(caller: DecisionCaller): void {
       required_role: "operator",
     });
   }
-}
-
-function gatewayTimeoutMs(): number {
-  const parsed = Number.parseInt(env().META_API_TIMEOUT_MS ?? "", 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 12_000;
-}
-
-function stateOf(answer: LockedAnswer): ApprovalState | null {
-  return approvalStateOf({
-    status: answer.status,
-    completedAt: answer.completedAt,
-    resultPayload: answer.resultPayload,
-    expiredByClock: answer.expiredByClock,
-  });
-}
-
-async function conversationOf(tx: DecideTx, answer: LockedAnswer): Promise<AnswerConversation> {
-  const conversation = await readConversation(tx, answer.organizationId, answer.conversationId);
-  if (!conversation) throw errors.internal("approval: the conversation of an answer was not found");
-  return conversation;
 }
 
 /**
@@ -270,69 +238,68 @@ async function recordSentEarlier(
 }
 
 /**
- * The steps every decision starts with, under the lock: the answer waits,
- * nothing of it reached the channel already, and no try at sending it may
- * still be running. Answers the refusal, or what the later steps need.
+ * The first steps of every decision, under the lock: the execution is an
+ * answer, nothing of it reached the channel already, and it still waits.
+ * Answers the refusal, or where the answer stands for the later steps.
  */
 async function openDecision(
   tx: DecideTx,
   answer: LockedAnswer,
   olderRoute: boolean,
-): Promise<
-  | { finish: Finish<never> }
-  | { finish?: undefined; conversation: AnswerConversation; attempts: SendAttempt[] }
-> {
-  const state = stateOf(answer);
-  if (state === null) {
+): Promise<{ finish: Finish<never> } | { finish?: undefined; standing: AnswerStanding }> {
+  const standing = await readAnswerStanding(tx, answer.organizationId, answer.id, answer.now);
+  if (standing === null) {
     // An execution that never waited for a person is no answer at all.
     if (olderRoute) return { finish: refuse(errors.approvalNotWaiting(answer.id, null)) };
     throw errors.notFound("Approval", answer.id);
   }
-  const conversation = await conversationOf(tx, answer);
-  const attempts = await readSendAttempts(tx, answer.organizationId, answer.id);
-
-  if (answer.status === "waiting_approval") {
-    // Asked before the clock: an answer that was sent is sent, not expired.
-    const evidence = await readSendEvidence(tx, {
-      organizationId: answer.organizationId,
-      approvalId: answer.id,
-      conversationKey: conversation.conversationKey,
-    });
-    if (evidence) {
-      return { finish: await recordSentEarlier(tx, answer, evidence, attempts[0] ?? null) };
-    }
+  if (standing.sentUnrecorded) {
+    // Its message is with the channel and its record still says it waits:
+    // the record is completed, and nothing is sent again.
+    return {
+      finish: await recordSentEarlier(
+        tx,
+        answer,
+        standing.sentUnrecorded,
+        standing.attempts[0] ?? null,
+      ),
+    };
   }
-  if (state !== "waiting") return { finish: refuse(errors.approvalNotWaiting(answer.id, state)) };
-
-  const lastAttempt = attempts[0] ?? null;
-  const doubtUntil = sendInDoubtUntil({
-    lastAttempt,
-    note: readSendingNote(answer.resultPayload),
-    gatewayTimeoutMs: gatewayTimeoutMs(),
-  });
-  if (doubtUntil !== null && doubtUntil.getTime() > answer.now.getTime()) {
-    const wait = Math.max(1, Math.ceil((doubtUntil.getTime() - answer.now.getTime()) / 1000));
-    return { finish: refuse(errors.approvalBeingDecided(answer.id, wait)) };
+  if (standing.state !== "waiting") {
+    return { finish: refuse(errors.approvalNotWaiting(answer.id, standing.state)) };
   }
-  return { conversation, attempts };
+  return { standing };
+}
+
+/** Step 2: no earlier try at sending the answer may still be running. Null when none may. */
+function doubtRefusal(answer: LockedAnswer, standing: AnswerStanding): AppError | null {
+  if (standing.sendInDoubtUntil === null) return null;
+  const wait = Math.max(
+    1,
+    Math.ceil((standing.sendInDoubtUntil.getTime() - answer.now.getTime()) / 1000),
+  );
+  return errors.approvalBeingDecided(answer.id, wait);
 }
 
 /** Step 4: the person saw the customer's newest message. Null when they did. */
 async function seenRefusal(
   tx: DecideTx,
   answer: LockedAnswer,
-  conversation: AnswerConversation,
   lastSeenMessageId: string,
 ): Promise<AppError | null> {
-  const unknown = errors.invalidInput(
-    "last_seen_message_id is not a message of this answer's conversation",
-    { field: "last_seen_message_id" },
-  );
-  if (conversation.conversationKey === null) throw unknown;
-  const seen = await readSeen(tx, conversation.conversationKey, lastSeenMessageId);
-  if (!seen.known) throw unknown;
-  if (seen.newerFromCustomer === 0) return null;
-  return errors.approvalConversationMoved(answer.id, answer.conversationId, seen.newerFromCustomer);
+  const seen = await recordedAfter(tx, {
+    organizationId: answer.organizationId,
+    conversationId: answer.conversationId,
+    messageId: lastSeenMessageId,
+  });
+  if (!seen.known) {
+    throw errors.invalidInput(
+      "last_seen_message_id is not a message of this answer's conversation",
+      { field: "last_seen_message_id" },
+    );
+  }
+  if (seen.fromCustomer === 0) return null;
+  return errors.approvalConversationMoved(answer.id, answer.conversationId, seen.fromCustomer);
 }
 
 /** After the commit: what arrived meanwhile is settled and the new status announced. */
@@ -365,17 +332,20 @@ export async function sendAnswer(input: SendDecisionInput): Promise<SendDecision
   sendsInFlight++;
   let finish: Finish<Omit<SendDecisionAnswer, "decided_day" | "decided_time">>;
   try {
-    finish = await withAnswerLock(
-      { organizationId, approvalId, ttlHours: env().AI_SUGGESTION_TTL_HOURS },
-      (tx, answer) => sendUnderLock(tx, answer, input),
+    finish = await withAnswerLock({ organizationId, approvalId }, (tx, answer) =>
+      sendUnderLock(tx, answer, input),
     );
   } finally {
     sendsInFlight--;
   }
   await afterCommit(organizationId, approvalId, finish);
   if (finish.refusal) throw finish.refusal;
-  const clock = await readBusinessClock(organizationId, new Date(finish.answer.decided_at));
-  return { ...finish.answer, decided_day: clock.day, decided_time: clock.time };
+  // The day and the time a read of the same answer shows: the business's
+  // own zone, by the one conversion every answer of these routes uses.
+  const decidedAt = new Date(finish.answer.decided_at);
+  const frame = await readBusinessFrame(getDb(), organizationId, decidedAt);
+  const local = localDayTime(decidedAt, frame.timezone);
+  return { ...finish.answer, decided_day: local.day, decided_time: local.time };
 }
 
 async function sendUnderLock(
@@ -386,55 +356,41 @@ async function sendUnderLock(
   const { organizationId, approvalId, caller } = input;
   const proposals = proposalsOf(answer.resultPayload);
 
-  // An answer that charges or refunds is decided by an admin. Asked of an
-  // answer only: an execution that never waited is refused below as none.
-  if (stateOf(answer) !== null && answerKind(proposals) === "money" && !caller.atLeast("admin")) {
+  // Step 1, and the record of an answer already sent.
+  const opened = await openDecision(tx, answer, input.olderRoute === true);
+  if (opened.finish) return opened.finish;
+  const { standing } = opened;
+  const { attempts } = standing;
+
+  // An answer that charges or refunds is decided by an admin.
+  if (standing.kind === "money" && !caller.atLeast(APPROVALS_MINIMUM.decide_money)) {
     throw errors.forbidden("An answer that charges or refunds needs the organization role admin", {
-      required_role: "admin",
+      required_role: APPROVALS_MINIMUM.decide_money,
     });
   }
 
-  // Steps 1 and 2.
-  const opened = await openDecision(tx, answer, input.olderRoute === true);
-  if (opened.finish) return opened.finish;
-  const { conversation, attempts } = opened;
+  // Step 2.
+  const held = doubtRefusal(answer, standing);
+  if (held) return refuse(held);
 
   // Step 3.
-  if (conversation.ownerType !== "ai") {
+  if (standing.owner !== "ai") {
     return refuse(
-      errors.approvalConversationNotWithAi(
-        approvalId,
-        answer.conversationId,
-        ownerWord(conversation.ownerType) === "queue" ? "queue" : "person",
-      ),
+      errors.approvalConversationNotWithAi(approvalId, answer.conversationId, standing.owner),
     );
   }
 
   // Step 4.
   if (input.lastSeenMessageId !== undefined) {
-    const moved = await seenRefusal(tx, answer, conversation, input.lastSeenMessageId);
+    const moved = await seenRefusal(tx, answer, input.lastSeenMessageId);
     if (moved) return refuse(moved);
   }
 
-  // Step 5, by the same reading the delivery itself uses.
+  // Step 5, by the rule that tells a screen whether the answer can be sent,
+  // over the reading the delivery itself uses.
   const edited = input.text !== undefined;
-  const text = input.text ?? preparedTextOf(answer.resultPayload);
-  const context = await findExecutionDeliveryContext(approvalId);
-  const tenant = await findMetaApiTenant(organizationId);
-  const lastCustomerMessageAt =
-    conversation.conversationKey === null
-      ? null
-      : await readLastCustomerMessageAt(tx, conversation.conversationKey);
-  const notSendable = whyNotSendable(
-    {
-      text,
-      channel: context?.provider ?? null,
-      channelConnected: tenant !== null && conversation.channelStatus === "connected",
-      hasRecipient: Boolean(context?.customerPhone),
-      lastCustomerMessageAt,
-    },
-    answer.now,
-  );
+  const text = input.text ?? standing.text ?? "";
+  const notSendable = sendProblem({ ...standing.delivery, text });
   if (notSendable) return refuse(errors.messageCannotBeSent(notSendable, answer.conversationId));
 
   // Step 6. What was made is kept on the answer whatever comes next.
@@ -478,7 +434,12 @@ async function sendUnderLock(
     executionId: approvalId,
     retryOn: "not_sent_only",
   });
-  const note = (inDoubt: boolean): SendingNote => ({ attempt_id: attempt.id, in_doubt: inDoubt });
+  // What is not known of an earlier try stays not known when this one sends nothing.
+  const noteOf = (end: Omit<SendingNote, "attempt_id">): SendingNote => ({
+    attempt_id: attempt.id,
+    in_doubt: end.in_doubt,
+    unconfirmed: end.unconfirmed || standing.sendUnconfirmed,
+  });
 
   if (delivery.status === "failed_rejected" && delivery.error_code === "IDEMPOTENCY_CONFLICT") {
     // The gateway holds this answer's key with another text: an earlier try
@@ -494,29 +455,33 @@ async function sendUnderLock(
 
   if (delivery.status === "failed_retryable_exhausted") {
     // The gateway did not confirm the message. Nothing is recorded as sent
-    // and the answer keeps waiting. With no word at all from the gateway the
-    // request may still be running there: the try stays in doubt.
-    const inDoubt = delivery.error_code === "UNKNOWN";
-    await saveWaitingPayload(tx, approvalId, { ...payload, [SENDING_KEY]: note(inDoubt) });
-    const wait = inDoubt
-      ? Math.ceil(
-          (sendInDoubtUntil({
-            lastAttempt: attempt,
-            note: note(true),
-            gatewayTimeoutMs: gatewayTimeoutMs(),
-          })!.getTime() -
-            Date.now()) /
-            1000,
-        )
-      : 0;
+    // and the answer keeps waiting, with what is not known of it: whether the
+    // request may still be running there, and whether the message left.
+    const note = noteOf(unconfirmedEnd(delivery.error_code));
+    await saveWaitingPayload(tx, approvalId, { ...payload, [SENDING_KEY]: note });
+    const until = sendInDoubtUntil({
+      lastAttempt: attempt,
+      note,
+      gatewayTimeoutMs: gatewayTimeoutMs(),
+    });
+    const wait = until === null ? 0 : Math.ceil((until.getTime() - Date.now()) / 1000);
     return refuse(
-      errors.upstreamUnavailable(undefined, wait > 0 ? { retry_after_seconds: wait } : undefined),
+      errors.upstreamUnavailable(
+        undefined,
+        // The person is told when the message may have left all the same.
+        note.unconfirmed
+          ? { send_unconfirmed: true, ...(wait > 0 ? { retry_after_seconds: wait } : {}) }
+          : undefined,
+      ),
     );
   }
 
   if (delivery.status !== "sent" && delivery.status !== "failed_rejected") {
     // The delivery found, after step 5, that the message cannot go.
-    await saveWaitingPayload(tx, approvalId, { ...payload, [SENDING_KEY]: note(false) });
+    await saveWaitingPayload(tx, approvalId, {
+      ...payload,
+      [SENDING_KEY]: noteOf({ in_doubt: false, unconfirmed: false }),
+    });
     if (delivery.status === "skipped_organization_disabled") {
       return refuse(errors.organizationDisabled(organizationId));
     }
@@ -557,7 +522,7 @@ async function sendUnderLock(
   // The channel refused the message: a person takes the conversation, while
   // the AI still has it. Before the release, so that what the customer wrote
   // meanwhile is left for that person and not dispatched to the AI.
-  let owner = ownerWord(conversation.ownerType);
+  let owner: ConversationOwner = standing.owner;
   if (!sent) {
     const handedOff = await handoffAiConversationToQueue(
       {
@@ -627,20 +592,24 @@ export async function rejectAnswer(input: RejectDecisionInput): Promise<RejectDe
   }
 
   const finish = await withAnswerLock(
-    { organizationId, approvalId, ttlHours: env().AI_SUGGESTION_TTL_HOURS },
-    async (tx, answer): Promise<Finish<{ owner: ConversationOwnerWord }>> => {
+    { organizationId, approvalId },
+    async (tx, answer): Promise<Finish<{ owner: ConversationOwner }>> => {
       const opened = await openDecision(tx, answer, input.olderRoute === true);
       if (opened.finish) return opened.finish;
-      const { conversation, attempts } = opened;
+      const { standing } = opened;
+
+      const held = doubtRefusal(answer, standing);
+      if (held) return refuse(held);
 
       if (input.lastSeenMessageId !== undefined) {
-        const moved = await seenRefusal(tx, answer, conversation, input.lastSeenMessageId);
+        const moved = await seenRefusal(tx, answer, input.lastSeenMessageId);
         if (moved) return refuse(moved);
       }
 
-      // A try at sending this answer ended with no word from the gateway and
-      // was never cleared up: the rejection says so in its record.
-      const unconfirmed = attempts.length > 0 && readSendingNote(answer.resultPayload)?.in_doubt;
+      // A try at sending this answer has no known end and nothing cleared it
+      // up: the customer may have the message. The rejection says so in its
+      // record, and a read of the answer goes on saying it.
+      const unconfirmed = standing.sendUnconfirmed;
       const ended = await finishAnswer(tx, {
         organizationId,
         approvalId,
@@ -674,7 +643,7 @@ export async function rejectAnswer(input: RejectDecisionInput): Promise<RejectDe
         },
       });
       return {
-        answer: { owner: ownerWord(conversation.ownerType) },
+        answer: { owner: standing.owner },
         announce: "rejected",
         released,
       };
@@ -706,21 +675,12 @@ export async function settleSentAnswer(
 ): Promise<boolean> {
   let finish: Finish<never> | null;
   try {
-    finish = await withAnswerLock(
-      { organizationId, approvalId, ttlHours: env().AI_SUGGESTION_TTL_HOURS },
-      async (tx, answer) => {
-        if (answer.status !== "waiting_approval") return null;
-        const conversation = await conversationOf(tx, answer);
-        const evidence = await readSendEvidence(tx, {
-          organizationId,
-          approvalId,
-          conversationKey: conversation.conversationKey,
-        });
-        if (!evidence) return null;
-        const attempts = await readSendAttempts(tx, organizationId, approvalId);
-        return recordSentEarlier(tx, answer, evidence, attempts[0] ?? null);
-      },
-    );
+    finish = await withAnswerLock({ organizationId, approvalId }, async (tx, answer) => {
+      if (answer.status !== "waiting_approval") return null;
+      const standing = await readAnswerStanding(tx, organizationId, approvalId, answer.now);
+      if (!standing?.sentUnrecorded) return null;
+      return recordSentEarlier(tx, answer, standing.sentUnrecorded, standing.attempts[0] ?? null);
+    });
   } catch (err) {
     // Being decided at this instant: whoever decides it completes the record.
     if (isAppError(err) && err.code === "APPROVAL_BEING_DECIDED") return false;

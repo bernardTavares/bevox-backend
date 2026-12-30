@@ -14,6 +14,9 @@ import { uuidv7 } from "@/shared/uuid.js";
 
 import { toMetaApiChannel, type MetaApiChannel } from "./provider-vocabulary.js";
 
+/** A database handle or a transaction. Whoever already holds a transaction reads on it. */
+type DbOrTx = Pick<ReturnType<typeof getDb>, "execute">;
+
 export interface SubscriptionRow {
   id: string;
   appId: string;
@@ -90,8 +93,11 @@ export interface TenantMapping {
   metaApiTenantId: string;
 }
 
-export async function findMetaApiTenant(organizationId: string): Promise<string | null> {
-  const res = await getDb().execute(
+export async function findMetaApiTenant(
+  organizationId: string,
+  db: DbOrTx = getDb(),
+): Promise<string | null> {
+  const res = await db.execute(
     sql`SELECT meta_api_tenant_id FROM organization_meta_api_tenant
          WHERE organization_id = ${organizationId}
          LIMIT 1`,
@@ -183,8 +189,9 @@ interface DeliveryContextRow {
  */
 export async function findExecutionDeliveryContext(
   executionId: string,
+  db: DbOrTx = getDb(),
 ): Promise<DeliveryContext | null> {
-  const res = await getDb().execute(
+  const res = await db.execute(
     sql`SELECT
           cc.id AS channel_connection_id,
           cc.provider AS provider,

@@ -107,12 +107,14 @@ export type ApprovalKind = (typeof APPROVAL_KINDS)[number];
 /**
  * What approving does besides sending the text, from the names of the
  * answer's actions: money wins over the agenda, wherever each is among them.
+ * An action this server does not know is held like one of the agenda: the
+ * answer asks for more than its text, which may say that it was done, and a
+ * person who reads `reply` would not be warned.
  */
 export function approvalKind(actions: readonly string[]): ApprovalKind {
   const kinds = actions.map(proposalActionKind);
   if (kinds.includes("money")) return "money";
-  if (kinds.includes("agenda")) return "agenda";
-  return "reply";
+  return kinds.every((kind) => kind === "reply") ? "reply" : "agenda";
 }
 
 /** Whether every action is one this server knows; one it does not know cannot be run. */
@@ -256,6 +258,8 @@ export const PERMISSION_REASONS = [
   "needs_admin",
   "action_not_runnable",
   "module_missing",
+  "being_sent",
+  "not_built",
 ] as const;
 export type PermissionReason = (typeof PERMISSION_REASONS)[number];
 
@@ -276,7 +280,8 @@ export interface ApprovalCan {
 /**
  * Whether a rejection can also put the conversation in the caller's name.
  * Nothing does that yet: until the conversations take it, no caller is told
- * that it may.
+ * that it may, and a caller that has the module is told why not in its own
+ * word (`not_built`), which is also what asking for it answers (501).
  */
 export const TAKING_IS_BUILT = false;
 
@@ -289,6 +294,11 @@ export interface ApprovalFacts extends DeliveryFacts {
   text: string | null;
   /** Whether every action of the answer is known here and can be made. */
   actionsRunnable: boolean;
+  /**
+   * Whether a try at sending the answer may still be running at the gateway:
+   * until it cannot be, every decision of the answer is held.
+   */
+  sendInDoubt: boolean;
   caller: Pick<ApprovalsCaller, "atLeast" | "hasModule">;
   /** Default `TAKING_IS_BUILT`. */
   takingIsBuilt?: boolean;
@@ -300,34 +310,43 @@ const no = (because: PermissionReason): ApprovalPermission => ({ allowed: false,
 /**
  * What the caller may do with the answer now, each with why not.
  *
+ * It is what a decision is refused by, asked in the order a decision asks
+ * (`decide.ts`), so that a screen is never offered what the server then
+ * refuses for a reason it knew when it answered the read.
+ *
  * Nothing, once it no longer waits. To send it (as it is, or after an edit):
- * an answer that charges or refunds asks an admin; the conversation must
- * still be the AI's; and the message must be able to go, where only the AI's
- * own text can be empty. The actions run only when each can be made. A
- * rejection is always left: it is how an answer that can no longer be sent
- * leaves the queue.
+ * an answer that charges or refunds asks an admin; no try at sending it may
+ * still be running; the conversation must still be the AI's; and the message
+ * must be able to go, where only the AI's own text can be empty. The actions
+ * run only when each can be made. A rejection is left whenever no try may
+ * still be running: it is how an answer that can no longer be sent leaves
+ * the queue. Taking the conversation asks the `conversations` module, and is
+ * not built yet.
  */
 export function approvalCan(facts: ApprovalFacts): ApprovalCan {
   if (facts.state !== "waiting") {
     const over = no("not_waiting");
     return { approve: over, edit: over, run_actions: over, reject: over, take: over };
   }
+  const held = facts.sendInDoubt ? no("being_sent") : null;
   const sending = (problem: SendProblem | null): ApprovalPermission => {
     if (facts.kind === "money" && !facts.caller.atLeast(APPROVALS_MINIMUM.decide_money)) {
       return no("needs_admin");
     }
+    if (held) return held;
     if (facts.owner !== "ai") return no("conversation_with_people");
     return problem === null ? ALLOWED : no(problem);
   };
-  const takingIsBuilt = facts.takingIsBuilt ?? TAKING_IS_BUILT;
+  const taking = (): ApprovalPermission => {
+    if (!facts.caller.hasModule(CONVERSATIONS_MODULE)) return no("module_missing");
+    if (!(facts.takingIsBuilt ?? TAKING_IS_BUILT)) return no("not_built");
+    return held ?? ALLOWED;
+  };
   return {
     approve: sending(sendProblem(facts)),
     edit: sending(deliveryProblem(facts)),
     run_actions: facts.actionsRunnable ? ALLOWED : no("action_not_runnable"),
-    reject: ALLOWED,
-    take:
-      takingIsBuilt && facts.caller.hasModule(CONVERSATIONS_MODULE)
-        ? ALLOWED
-        : no("module_missing"),
+    reject: held ?? ALLOWED,
+    take: taking(),
   };
 }

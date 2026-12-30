@@ -167,6 +167,7 @@ export const ApprovalDetailSchema = z.strictObject({
   state: z.enum(APPROVAL_STATES),
   channel: z.enum(["whatsapp", "instagram"]).nullable(),
   text: z.string().nullable(),
+  send_unconfirmed: z.boolean(),
   actions: z.array(ApprovalActionSchema),
   decided_at: instant.nullable(),
   decided_day: day.nullable(),
