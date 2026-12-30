@@ -32,32 +32,52 @@ export async function releaseGuardAndPromote(
 ): Promise<boolean> {
   const released = await releaseConversationGuard(executionId, outcome);
   if (!released) return false;
+  await settlePendingWindow(executionId);
+  return true;
+}
 
-  // Best effort from here: the execution's terminal state and the release
-  // are already durable. A failure below must not fail the caller (a harness
-  // callback would be retried against an execution that is already final);
-  // the next inbound message schedules its own cutoff anyway.
+/**
+ * What became of the messages that arrived while the execution held the
+ * conversation: `dispatched` (the AI owns it, and its cutoff was scheduled),
+ * `closed` (a person or the queue owns it), `none` (nothing was pending) or
+ * `failed` (it could not be settled; the next message schedules its own).
+ */
+export type PendingWindowOutcome = "dispatched" | "closed" | "none" | "failed";
+
+/**
+ * Settles the buffer window left open under an execution whose guard was just
+ * released. For a caller that releases the guard itself, inside the
+ * transaction of its terminal write, and settles the window after the
+ * commit.
+ *
+ * Best effort: the execution's terminal state and the release are already
+ * durable. A failure here must not fail the caller (a harness callback would
+ * be retried against an execution that is already final); the next inbound
+ * message schedules its own cutoff anyway.
+ */
+export async function settlePendingWindow(executionId: string): Promise<PendingWindowOutcome> {
   try {
     const pending = await findOpenWindowOfExecution(executionId);
-    if (!pending) return true;
+    if (!pending) return "none";
     if (pending.ownerType === "ai") {
       await getBufferCutoffQueue().add(
         CUTOFF_JOB_NAME,
         { buffer_window_id: pending.bufferWindowId, conversation_id: pending.conversationId },
         { jobId: cutoffReleaseJobId(pending.bufferWindowId, executionId) },
       );
-    } else {
-      await closeBufferWindow({
-        bufferWindowId: pending.bufferWindowId,
-        executionId: null,
-        status: "skipped_owner",
-      });
+      return "dispatched";
     }
+    await closeBufferWindow({
+      bufferWindowId: pending.bufferWindowId,
+      executionId: null,
+      status: "skipped_owner",
+    });
+    return "closed";
   } catch (err) {
     logger().error(
       { err: errorForLog(err), execution_id: executionId },
       "guard released but the pending buffer window could not be settled",
     );
+    return "failed";
   }
-  return true;
 }

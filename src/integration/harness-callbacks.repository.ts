@@ -55,9 +55,9 @@ export async function findExecutionIdByTokenHash(tokenHash: string): Promise<str
  * (done, error, cancelled, dead_letter) at most
  * `TRACE_GRACE_AFTER_END_MINUTES` ago, so the harness can send its last steps
  * after /complete. The end is `COALESCE(completed_at, updated_at)`: /complete
- * and the approval path write completed_at; a dead letter, a cancel and the
- * staff transitions write only updated_at. Storing traces writes neither, so
- * the window does not move.
+ * writes completed_at; a person's decision of an answer, a dead letter, a
+ * cancel and the staff transitions write only updated_at. Storing traces
+ * writes neither, so the window does not move.
  */
 export async function findExecutionIdByTokenHashForTraces(
   tokenHash: string,
@@ -368,6 +368,9 @@ export type QueueHandoffAction =
  * may be handed off while the execution stays in 'completing', bounded by
  * the Marco-1 lock.
  */
+/** A database handle or a transaction. */
+type HandoffDb = Pick<ReturnType<typeof getDb>, "execute">;
+
 interface QueueHandoffInput {
   organizationId: string;
   conversationId: string;
@@ -377,10 +380,13 @@ interface QueueHandoffInput {
   reason: string;
 }
 
-async function insertQueueHandoffAudit(input: QueueHandoffInput): Promise<void> {
+async function insertQueueHandoffAudit(
+  input: QueueHandoffInput,
+  db: HandoffDb = getDb(),
+): Promise<void> {
   // The agent asked for a person; a failed run is the system's decision.
   const actorType = input.action === "conversation.handoff_request_human" ? "ai" : "system";
-  await getDb().execute(
+  await db.execute(
     sql`INSERT INTO audit_events
           (organization_id, entity_type, entity_id, action,
            actor_type, actor_id, execution_id, after_json)
@@ -410,8 +416,13 @@ export async function handoffConversationToQueue(input: QueueHandoffInput): Prom
  * in the queue, and must not be audited twice), or a failure that lands after
  * a person took the conversation (it must stay with that person).
  */
-export async function handoffAiConversationToQueue(input: QueueHandoffInput): Promise<boolean> {
-  const res = await getDb().execute(
+export async function handoffAiConversationToQueue(
+  input: QueueHandoffInput,
+  // The caller's transaction, when the handoff belongs to a write of its own:
+  // the two statements are then part of it.
+  db: HandoffDb = getDb(),
+): Promise<boolean> {
+  const res = await db.execute(
     sql`UPDATE conversations
           SET status = 'waiting_human', current_owner_type = 'queue',
               current_owner_id = NULL, updated_at = now()
@@ -419,6 +430,6 @@ export async function handoffAiConversationToQueue(input: QueueHandoffInput): Pr
         RETURNING id`,
   );
   if (res.rows.length === 0) return false;
-  await insertQueueHandoffAudit(input);
+  await insertQueueHandoffAudit(input, db);
   return true;
 }

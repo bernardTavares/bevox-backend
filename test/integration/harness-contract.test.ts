@@ -18,6 +18,22 @@
 
 import { createHash, randomBytes } from "node:crypto";
 
+import { vi } from "vitest";
+
+// The gateway that sends an answer to the customer. It is the real client
+// (which reaches nothing here) unless a case says what it answers.
+const gateway = vi.hoisted(() => ({
+  answer: null as null | (() => unknown),
+}));
+vi.mock("@/modules/channels/metaapi/client.js", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, (...args: unknown[]) => unknown>>();
+  return {
+    ...actual,
+    sendMessage: (...args: unknown[]) =>
+      gateway.answer ? gateway.answer() : actual["sendMessage"]!(...args),
+  };
+});
+
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
@@ -1626,9 +1642,8 @@ describe("a pending approval is only approved while the AI owns the conversation
 
     expect(res.statusCode, res.body).toBe(409);
     expect(JSON.parse(res.body).error).toMatchObject({
-      code: "CONFLICT",
-      message: "Conversation is no longer owned by the AI",
-      details: { execution_id: s.executionId, conversation_id: s.conversationId },
+      code: "APPROVAL_CONVERSATION_NOT_WITH_AI",
+      details: { approval_id: s.executionId, conversation_id: s.conversationId, owner: "person" },
     });
     expect(await statusOf(s.executionId)).toBe("waiting_approval");
     expect(await deliveryAuditsOf(s.executionId)).toEqual([]);
@@ -1643,8 +1658,8 @@ describe("a pending approval is only approved while the AI owns the conversation
 
     expect(res.statusCode, res.body).toBe(409);
     expect(JSON.parse(res.body).error).toMatchObject({
-      code: "CONFLICT",
-      details: { execution_id: s.executionId, conversation_id: s.conversationId },
+      code: "APPROVAL_CONVERSATION_NOT_WITH_AI",
+      details: { approval_id: s.executionId, conversation_id: s.conversationId, owner: "person" },
     });
     expect(await statusOf(s.executionId)).toBe("waiting_approval");
     expect(await deliveryAuditsOf(s.executionId)).toEqual([]);
@@ -1666,10 +1681,11 @@ describe("a pending approval is only approved while the AI owns the conversation
     expect((await ownerOf(s.conversationId)).current_owner_type).toBe("user");
   });
 
-  it("approve works again once the conversation is returned to the AI", async () => {
+  it("approve is no longer refused for the owner once the conversation is returned to the AI", async () => {
     const s = await seedApprovalTakenOverByStaff();
     const refused = await decide(s.executionId, "approve");
     expect(refused.statusCode, refused.body).toBe(409);
+    expect(JSON.parse(refused.body).error.code).toBe("APPROVAL_CONVERSATION_NOT_WITH_AI");
 
     const returned = await app.inject({
       method: "POST",
@@ -1682,13 +1698,17 @@ describe("a pending approval is only approved while the AI owns the conversation
 
     const res = await decide(s.executionId, "approve");
 
-    expect(res.statusCode, res.body).toBe(200);
-    expect(JSON.parse(res.body)).toEqual({ id: s.executionId, status: "done" });
-    expect(await statusOf(s.executionId)).toBe("done");
-    expect(await approvalAuditsOf(s.executionId)).toEqual(["execution.approved"]);
-    // The delivery step ran this time. The seeded conversation has no channel,
-    // so it is audited as skipped; the refused attempt above left no such row.
-    expect(await deliveryAuditsOf(s.executionId)).toEqual(["metaapi.send.skipped"]);
+    // The owner no longer stops it. The seeded conversation has no number and
+    // no channel, so the next check does: an answer that cannot be sent is
+    // never approved as if it had been, and goes on waiting.
+    expect(res.statusCode, res.body).toBe(409);
+    expect(JSON.parse(res.body).error).toMatchObject({
+      code: "MESSAGE_CANNOT_BE_SENT",
+      details: { reason: "no_recipient", conversation_id: s.conversationId },
+    });
+    expect(await statusOf(s.executionId)).toBe("waiting_approval");
+    expect(await approvalAuditsOf(s.executionId)).toEqual([]);
+    expect(await deliveryAuditsOf(s.executionId)).toEqual([]);
   });
 
   it("staff override-ai cancels the pending approval it replaces", async () => {
@@ -1724,8 +1744,8 @@ describe("a pending approval is only approved while the AI owns the conversation
 
     expect(res.statusCode, res.body).toBe(409);
     expect(JSON.parse(res.body).error).toMatchObject({
-      code: "CONFLICT",
-      message: "Execution is not awaiting approval",
+      code: "APPROVAL_NOT_WAITING",
+      details: { approval_id: pending.executionId },
     });
     expect(await statusOf(pending.executionId)).toBe("cancelled");
     expect(await deliveryAuditsOf(pending.executionId)).toEqual([]);
@@ -2549,19 +2569,8 @@ describe("realtime: execution.updated on every status change", () => {
     expect(await statusesOf(e.executionId)).toEqual(["timeout"]);
   });
 
-  it("an approval → done, a rejection → rejected, a second decision publishes nothing", async () => {
-    const approved = await seedPendingApproval();
-    expect((await decide(approved.executionId, "approve")).statusCode).toBe(200);
-    expect(await statusesOf(approved.executionId)).toEqual(["done"]);
-
-    const rejected = await seedPendingApproval();
-    expect((await decide(rejected.executionId, "reject")).statusCode).toBe(200);
-    expect((await decide(rejected.executionId, "reject")).statusCode).toBe(409);
-    expect(await statusesOf(rejected.executionId)).toEqual(["rejected"]);
-  });
-
-  // Takes about 7s: the delivery seam really retries before it gives up.
-  it("an approval whose delivery fails → error", async () => {
+  /** Gives the conversation what a delivery needs, for as long as `fn` runs. */
+  async function withAChannel<T>(conversationId: string, fn: () => Promise<T>): Promise<T> {
     const { uuidv7 } = await import("@/shared/uuid.js");
     const gatewayEnv: Record<string, string> = {
       META_API_BASE_URL: "http://test-meta-api.invalid",
@@ -2580,7 +2589,6 @@ describe("realtime: execution.updated on every status change", () => {
       [orgId],
     );
     try {
-      const p = await seedPendingApproval();
       const channelConnectionId = uuidv7();
       await pool.query(
         `INSERT INTO channel_connections
@@ -2590,19 +2598,27 @@ describe("realtime: execution.updated on every status change", () => {
       );
       await pool.query(`UPDATE conversations SET channel_connection_id = $1 WHERE id = $2`, [
         channelConnectionId,
-        p.conversationId,
+        conversationId,
       ]);
       await pool.query(
         `UPDATE customers SET primary_phone = '5500000000000'
           WHERE id = (SELECT customer_id FROM conversations WHERE id = $1)`,
-        [p.conversationId],
+        [conversationId],
       );
-
-      const res = await decide(p.executionId, "approve");
-      expect(res.statusCode, res.body).toBe(200);
-      expect(JSON.parse(res.body)).toMatchObject({ status: "error" });
-      expect(await statusesOf(p.executionId)).toEqual(["error"]);
+      // The customer wrote a minute ago: the channel's window to answer is open.
+      const messageId = uuidv7();
+      await pool.query(
+        `INSERT INTO message_records
+           (id, conversation_key, external_message_id, direction, content_text,
+            message_created_at, sender_snapshot_json)
+         SELECT $1, cps.conversation_key, $2, 'incoming', 'a question', now() - interval '1 minute',
+                '{}'::jsonb
+           FROM conversation_pipeline_state cps WHERE cps.conversation_id = $3`,
+        [messageId, `wamid.in.${messageId}`, conversationId],
+      );
+      return await fn();
     } finally {
+      gateway.answer = null;
       await pool.query(`DELETE FROM organization_meta_api_tenant WHERE organization_id = $1`, [
         orgId,
       ]);
@@ -2611,7 +2627,54 @@ describe("realtime: execution.updated on every status change", () => {
         else process.env[name] = value;
       }
     }
-  }, 30_000);
+  }
+
+  it("an approval → done, a rejection → rejected, a second decision publishes nothing", async () => {
+    const approved = await seedPendingApproval();
+    await withAChannel(approved.conversationId, async () => {
+      gateway.answer = () => ({
+        status: "sent",
+        channel: "whatsapp",
+        message_id: "msg_realtime_1",
+        provider_message_id: "wamid.realtime.1",
+      });
+      expect((await decide(approved.executionId, "approve")).statusCode).toBe(200);
+      expect((await decide(approved.executionId, "approve")).statusCode).toBe(409);
+    });
+    expect(await statusesOf(approved.executionId)).toEqual(["done"]);
+
+    const rejected = await seedPendingApproval();
+    expect((await decide(rejected.executionId, "reject")).statusCode).toBe(200);
+    expect((await decide(rejected.executionId, "reject")).statusCode).toBe(409);
+    expect(await statusesOf(rejected.executionId)).toEqual(["rejected"]);
+  });
+
+  it("an approval the channel refuses → error", async () => {
+    const p = await seedPendingApproval();
+    await withAChannel(p.conversationId, async () => {
+      gateway.answer = () => ({ status: "error", code: "META_REJECTED", message: "refused" });
+      const res = await decide(p.executionId, "approve");
+      expect(res.statusCode, res.body).toBe(200);
+      expect(JSON.parse(res.body)).toMatchObject({ status: "error" });
+    });
+    expect(await statusesOf(p.executionId)).toEqual(["error"]);
+  });
+
+  it("an approval the gateway does not confirm changes no status: nothing is published", async () => {
+    const p = await seedPendingApproval();
+    await withAChannel(p.conversationId, async () => {
+      // The real client, which reaches nothing here: no word from the gateway.
+      const res = await decide(p.executionId, "approve");
+      expect(res.statusCode, res.body).toBe(502);
+      expect(JSON.parse(res.body).error.code).toBe("UPSTREAM_UNAVAILABLE");
+    });
+    const status = await pool.query<{ status: string }>(
+      `SELECT status FROM executions WHERE id = $1`,
+      [p.executionId],
+    );
+    expect(status.rows[0]!.status).toBe("waiting_approval");
+    expect(await statusesOf(p.executionId)).toEqual([]);
+  });
 
   it("the expiry scan → expired", async () => {
     const { handleExpiryScan } = await import("@/modules/executions/expiry.js");

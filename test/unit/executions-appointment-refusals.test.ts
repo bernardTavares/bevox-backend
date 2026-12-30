@@ -1,11 +1,13 @@
 /**
  * Unit — what the AI's booking seam and an approval do with an action of the
  * agenda that cannot be made, or that the calendar refuses
- * (src/modules/executions/seams.ts, src/modules/executions/service.ts).
+ * (src/modules/executions/seams.ts, src/modules/approvals/decide.ts through
+ * the older routes' service, src/modules/executions/service.ts).
  *
  * The real seam and the real approval run here; the calendar's functions, the
- * reading of a proposal against the business, the execution's rows and the
- * delivery are replaced. What must hold:
+ * reading of a proposal against the business, what the approval reads and
+ * writes (test/unit/helpers/decide-doubles.ts) and the delivery are replaced.
+ * What must hold:
  *
  *  - an action that was not understood books nothing, and no other action of
  *    the same answer runs;
@@ -28,14 +30,6 @@ const mocks = vi.hoisted(() => ({
   ensureBusinessCalendar: vi.fn(),
   findMembershipByClerkUser: vi.fn(),
   handleCreateCharge: vi.fn(),
-  deliverToChannel: vi.fn(async () => ({ status: "skipped_empty_text" })),
-  findApprovable: vi.fn(),
-  insertApprovalAudit: vi.fn(async () => undefined),
-  listPendingApprovals: vi.fn(),
-  transitionApproved: vi.fn(async () => true),
-  transitionError: vi.fn(async () => true),
-  transitionRejected: vi.fn(async () => true),
-  releaseGuardAndPromote: vi.fn(async () => true),
 }));
 vi.mock("@/modules/calendar/booking.js", () => ({
   createAppointment: mocks.createAppointment,
@@ -64,19 +58,30 @@ vi.mock("@/modules/payments/seam-tool.js", () => ({
 vi.mock("@/modules/executions/seams.js", async () => {
   // The real seam of the proposals; only the delivery is replaced.
   const actual = await vi.importActual<typeof SeamsModule>("@/modules/executions/seams.js");
-  return { ...actual, deliverToChannel: mocks.deliverToChannel };
+  const { doubles } = await import("./helpers/decide-doubles.js");
+  return { ...actual, deliverToChannel: doubles.deliverToChannel };
 });
-vi.mock("@/modules/executions/repository.js", () => ({
-  findApprovable: mocks.findApprovable,
-  insertApprovalAudit: mocks.insertApprovalAudit,
-  listPendingApprovals: mocks.listPendingApprovals,
-  transitionApproved: mocks.transitionApproved,
-  transitionError: mocks.transitionError,
-  transitionRejected: mocks.transitionRejected,
-}));
-vi.mock("@/modules/orchestration/guard.js", () => ({
-  releaseGuardAndPromote: mocks.releaseGuardAndPromote,
-}));
+// What an approval reads and writes, and what it tells the conversation.
+vi.mock("@/modules/approvals/decide.repository.js", async () =>
+  (await import("./helpers/decide-doubles.js")).decideRepositoryDouble(),
+);
+vi.mock("@/modules/channels/metaapi/repository.js", async () =>
+  (await import("./helpers/decide-doubles.js")).metaApiRepositoryDouble(),
+);
+vi.mock("@/modules/orchestration/guard.js", async () =>
+  (await import("./helpers/decide-doubles.js")).guardDouble(),
+);
+vi.mock("@/modules/orchestration/repository.js", async () =>
+  (await import("./helpers/decide-doubles.js")).orchestrationRepositoryDouble(),
+);
+vi.mock("@/modules/realtime/publish.js", async () =>
+  (await import("./helpers/decide-doubles.js")).realtimeDouble(),
+);
+vi.mock("@/config/env.js", async () => (await import("./helpers/decide-doubles.js")).envDouble());
+vi.mock("@/integration/harness-callbacks.repository.js", async () => {
+  const { doubles } = await import("./helpers/decide-doubles.js");
+  return { handoffAiConversationToQueue: doubles.handoffAiConversationToQueue };
+});
 
 import type * as SeamContext from "@/modules/calendar/seam-context.js";
 import type * as SeamsModule from "@/modules/executions/seams.js";
@@ -91,6 +96,14 @@ import {
   harnessProposal,
   rescheduleAppointmentParams,
 } from "../fixtures/harness-agenda-proposals.js";
+import {
+  callerOf,
+  doubles,
+  eventOf,
+  resetDecideDoubles,
+  scene,
+  waitingAnswer,
+} from "./helpers/decide-doubles.js";
 
 const ORG = "0190d1a0-0000-7000-8000-0000000000a1";
 const CALENDAR = "0190d1a0-0000-7000-8000-0000000000c1";
@@ -218,15 +231,16 @@ function run(proposals: Proposal[], over: Partial<Parameters<typeof executePropo
 
 /** An execution that waits for approval, with the AI's text and its proposals. */
 function waiting(...proposals: Proposal[]) {
-  mocks.findApprovable.mockResolvedValue({
+  scene.answer = waitingAnswer({
     id: "ex-1",
-    organization_id: ORG,
-    conversation_id: "conv-1",
-    status: "waiting_approval",
-    current_owner_type: "ai",
-    result_payload: { response_text: "It is done.", proposals },
+    organizationId: ORG,
+    resultPayload: { response_text: "It is done.", proposals },
   });
 }
+
+/** The reception approving through the older route; its membership is the author. */
+const approver = callerOf("admin", { author: { kind: "user", userId: APPROVER } });
+const approveIt = () => approve(ORG, "ex-1", approver);
 
 function expectNothingBooked() {
   expect(mocks.createAppointment).not.toHaveBeenCalled();
@@ -235,15 +249,17 @@ function expectNothingBooked() {
 }
 
 function expectNothingSent() {
-  expect(mocks.deliverToChannel).not.toHaveBeenCalled();
-  expect(mocks.transitionApproved).not.toHaveBeenCalled();
-  expect(mocks.transitionError).not.toHaveBeenCalled();
-  expect(mocks.releaseGuardAndPromote).not.toHaveBeenCalled();
-  expect(mocks.insertApprovalAudit).not.toHaveBeenCalled();
+  expect(doubles.deliverToChannel).not.toHaveBeenCalled();
+  // The answer goes on waiting: not ended, its conversation not released,
+  // no try at sending and no decision recorded.
+  expect(doubles.finishAnswer).not.toHaveBeenCalled();
+  expect(doubles.releaseConversationGuard).not.toHaveBeenCalled();
+  expect(doubles.insertAnswerEvent).not.toHaveBeenCalled();
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetDecideDoubles();
   mocks.readAgendaAction.mockImplementation(
     async ({ proposal }: { proposal: Proposal }) => READ[proposal.action]!,
   );
@@ -616,11 +632,11 @@ describe("the seam names who approved as the author of what is written", () => {
 });
 
 describe("an approval never tells the customer what was not done", () => {
-  const refusal = (message: string, action: string, reason: string) => ({
-    code: "CONFLICT",
+  /** The action is named in words; `partial` says whether another one had been made. */
+  const refusal = (action: string, reason: string, partial = false) => ({
+    code: "APPROVAL_ACTION_FAILED",
     httpStatus: 409,
-    message,
-    details: { execution_id: "ex-1", action, reason },
+    details: { approval_id: "ex-1", action, reason, partial },
   });
 
   it.each([
@@ -639,29 +655,23 @@ describe("an approval never tells the customer what was not done", () => {
     async (problem, proposal, type) => {
       waiting(proposal);
       readAs(proposal.action, notUnderstood(type, problem));
-      await expect(approve(ORG, "ex-1", "clerk_approver")).rejects.toMatchObject(
-        refusal("action_not_possible", proposal.action, "not_possible"),
-      );
+      await expect(approveIt()).rejects.toMatchObject(refusal(type, "not_possible"));
       expectNothingBooked();
       expectNothingSent();
     },
   );
 
-  it("a slot somebody took: 409 by the name it always had, nothing sent", async () => {
+  it("a slot somebody took: 409 by its own reason, nothing sent", async () => {
     waiting(createProposal);
     mocks.createAppointment.mockResolvedValue({ status: "slot_conflict", reason: "slot_conflict" });
-    await expect(approve(ORG, "ex-1", "clerk_approver")).rejects.toMatchObject(
-      refusal("slot_conflict", "create-appointment", "slot_taken"),
-    );
+    await expect(approveIt()).rejects.toMatchObject(refusal("book", "slot_taken"));
     expectNothingSent();
   });
 
   it("a booking that failed: 409, nothing sent", async () => {
     waiting(createProposal);
     mocks.createAppointment.mockRejectedValue(errors.notFound("Service", SERVICE));
-    await expect(approve(ORG, "ex-1", "clerk_approver")).rejects.toMatchObject(
-      refusal("action_not_possible", "create-appointment", "not_possible"),
-    );
+    await expect(approveIt()).rejects.toMatchObject(refusal("book", "not_possible"));
     expectNothingSent();
   });
 
@@ -670,9 +680,7 @@ describe("an approval never tells the customer what was not done", () => {
     mocks.transitionAppointment.mockRejectedValue(
       errors.appointmentInvalidState(APPOINTMENT, "cancel", "completed"),
     );
-    await expect(approve(ORG, "ex-1", "clerk_approver")).rejects.toMatchObject(
-      refusal("action_not_possible", "cancel-appointment", "not_possible"),
-    );
+    await expect(approveIt()).rejects.toMatchObject(refusal("cancel", "not_possible"));
     expectNothingSent();
   });
 
@@ -682,52 +690,61 @@ describe("an approval never tells the customer what was not done", () => {
       status: "invalid_state",
       current_status: "cancelled",
     });
-    await expect(approve(ORG, "ex-1", "clerk_approver")).rejects.toMatchObject(
-      refusal("action_not_possible", "reschedule-appointment", "not_possible"),
-    );
+    await expect(approveIt()).rejects.toMatchObject(refusal("move", "not_possible"));
     expectNothingSent();
   });
 
   it("a reschedule past the service's notice: 409, nothing sent", async () => {
     waiting(rescheduleProposal);
     mocks.rescheduleAppointment.mockResolvedValue({ status: "reschedule_notice" });
-    await expect(approve(ORG, "ex-1", "clerk_approver")).rejects.toMatchObject(
-      refusal("action_not_possible", "reschedule-appointment", "not_possible"),
-    );
+    await expect(approveIt()).rejects.toMatchObject(refusal("move", "not_possible"));
     expectNothingSent();
   });
 
   it("a charge that was not made: 409, nothing sent", async () => {
     waiting({ action: "create-charge", params: {}, idempotency_key: "k-charge" });
     mocks.handleCreateCharge.mockResolvedValue({ status: "error" });
-    await expect(approve(ORG, "ex-1", "clerk_approver")).rejects.toMatchObject(
-      refusal("action_not_possible", "create-charge", "not_possible"),
-    );
+    await expect(approveIt()).rejects.toMatchObject(refusal("charge", "not_possible"));
     expectNothingSent();
   });
 
   it("one action understood and one not: nothing is cancelled, nothing is sent", async () => {
     waiting(cancelProposal, createProposal);
     readAs("create-appointment", notUnderstood("book", "service_unknown"));
-    await expect(approve(ORG, "ex-1", "clerk_approver")).rejects.toMatchObject(
-      refusal("action_not_possible", "create-appointment", "not_possible"),
-    );
+    await expect(approveIt()).rejects.toMatchObject(refusal("book", "not_possible"));
     expectNothingBooked();
     expectNothingSent();
   });
 
+  it("one action made and the next not: 409 that says half was made, and nothing sent", async () => {
+    waiting(cancelProposal, createProposal);
+    mocks.createAppointment.mockResolvedValue({ status: "slot_conflict", reason: "slot_conflict" });
+    await expect(approveIt()).rejects.toMatchObject(refusal("book", "slot_taken", true));
+    expect(mocks.transitionAppointment).toHaveBeenCalledTimes(1);
+    expectNothingSent();
+    // What was made is kept on the answer, which goes on waiting.
+    expect(doubles.saveWaitingPayload.mock.calls[0]![2]).toMatchObject({
+      proposal_execution: {
+        results: [
+          { action: "cancel-appointment", status: "success" },
+          { action: "create-appointment", status: "slot_conflict", reason: "slot_taken" },
+        ],
+      },
+    });
+  });
+
   it("a booking with the harness's names that was made is approved and answered once", async () => {
     waiting(createProposal);
-    await expect(approve(ORG, "ex-1", "clerk_approver")).resolves.toEqual({
-      id: "ex-1",
-      status: "done",
-    });
+    await expect(approveIt()).resolves.toEqual({ id: "ex-1", status: "done" });
     expect(mocks.createAppointment).toHaveBeenCalledTimes(1);
     expect(mocks.createAppointment.mock.calls[0]![0]).toMatchObject({
       author: { kind: "user", userId: APPROVER },
     });
-    expect(mocks.deliverToChannel).toHaveBeenCalledTimes(1);
-    expect(mocks.transitionApproved).toHaveBeenCalledTimes(1);
+    // The author is the caller's own: no login is looked up for it.
+    expect(mocks.findMembershipByClerkUser).not.toHaveBeenCalled();
+    expect(doubles.deliverToChannel).toHaveBeenCalledTimes(1);
+    expect(doubles.finishAnswer).toHaveBeenCalledTimes(1);
+    expect(eventOf("execution.approved")).not.toBeNull();
   });
 
   it("a cancel of an appointment already cancelled is approved and answered once", async () => {
@@ -737,11 +754,8 @@ describe("an approval never tells the customer what was not done", () => {
       status: "cancelled",
       changed: false,
     });
-    await expect(approve(ORG, "ex-1", "clerk_approver")).resolves.toEqual({
-      id: "ex-1",
-      status: "done",
-    });
-    expect(mocks.deliverToChannel).toHaveBeenCalledTimes(1);
-    expect(mocks.transitionApproved).toHaveBeenCalledTimes(1);
+    await expect(approveIt()).resolves.toEqual({ id: "ex-1", status: "done" });
+    expect(doubles.deliverToChannel).toHaveBeenCalledTimes(1);
+    expect(doubles.finishAnswer).toHaveBeenCalledTimes(1);
   });
 });

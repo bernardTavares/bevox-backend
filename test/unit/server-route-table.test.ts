@@ -210,10 +210,10 @@ const LOOSE: Array<[route: string, asks: string, loginOnly: boolean]> = [
   // The channels a business is reached by.
   [`GET ${ORG}/channel-connections`, "admin -", true],
   // What the AI proposes, and a person approves, edits or rejects.
-  [`GET ${ORG}/executions`, "operator -", true],
-  [`POST ${ORG}/executions/:id/approve`, "operator -", true],
-  [`POST ${ORG}/executions/:id/edit`, "operator -", true],
-  [`POST ${ORG}/executions/:id/reject`, "operator -", true],
+  [`GET ${ORG}/executions`, "operator approvals", true],
+  [`POST ${ORG}/executions/:id/approve`, "operator approvals", true],
+  [`POST ${ORG}/executions/:id/edit`, "operator approvals", true],
+  [`POST ${ORG}/executions/:id/reject`, "operator approvals", true],
   // The live events: every member connects; what each receives is the route's.
   ["GET /api/v1/realtime", "professional_viewer -", false],
 ];
