@@ -35,6 +35,7 @@ import {
   approvalKind,
   approvalState,
   decidedBy,
+  markedBy,
   requireApprovalsMinimum,
   requirePerson,
   waitedForPerson,
@@ -315,11 +316,12 @@ describe("the kind of an answer", () => {
 });
 
 describe("whether an execution ever waited for a person", () => {
-  const unmarked = { markedWaiting: false, decided: false };
+  const unmarked = { ranToTheEnd: true, markedWaiting: false, decided: false };
 
   it("its status says so while it waits, and after a rejection or an expiry", () => {
     for (const status of ["waiting_approval", "rejected", "expired"]) {
       expect(waitedForPerson({ status, ...unmarked }), status).toBe(true);
+      expect(waitedForPerson({ status, ...unmarked, ranToTheEnd: false }), status).toBe(true);
     }
   });
 
@@ -327,7 +329,6 @@ describe("whether an execution ever waited for a person", () => {
     for (const status of [
       "done",
       "error",
-      "cancelled",
       "dead_letter",
       "timeout",
       "processing",
@@ -341,12 +342,19 @@ describe("whether an execution ever waited for a person", () => {
     }
   });
 
+  it("a cancelled one waited when its run had ended, and not when it was cancelled at work", () => {
+    expect(waitedForPerson({ status: "cancelled", ...unmarked })).toBe(true);
+    expect(waitedForPerson({ status: "cancelled", ...unmarked, ranToTheEnd: false })).toBe(false);
+  });
+
   it("what was recorded when it started to wait, or when a person decided it, says so", () => {
-    expect(waitedForPerson({ status: "done", markedWaiting: true, decided: false })).toBe(true);
-    expect(waitedForPerson({ status: "done", markedWaiting: false, decided: true })).toBe(true);
-    expect(waitedForPerson({ status: "cancelled", markedWaiting: true, decided: false })).toBe(
-      true,
-    );
+    const of = (status: string, markedWaiting: boolean, decided: boolean) =>
+      waitedForPerson({ status, ranToTheEnd: false, markedWaiting, decided });
+    expect(of("done", true, false)).toBe(true);
+    expect(of("done", false, true)).toBe(true);
+    expect(of("error", false, true)).toBe(true);
+    expect(of("cancelled", true, false)).toBe(true);
+    expect(of("dead_letter", true, false)).toBe(true);
   });
 });
 
@@ -434,6 +442,26 @@ describe("whose decision a recorded one is", () => {
     expect(decidedBy(nobody, login)).toBe(false);
     expect(decidedBy(nobody, { kind: "user", userId: null })).toBe(false);
     expect(decidedBy({ ...nobody, actor_type: "system" }, login)).toBe(false);
+  });
+});
+
+describe("whose decision a mark names", () => {
+  const login = { kind: "user", userId: MEMBERSHIP } as const;
+  const person = { kind: "partner_person", partnerId: PARTNER, personId: PERSON } as const;
+
+  it("a login's by its membership, a partner's person's by its id", () => {
+    expect(markedBy({ kind: "user", id: MEMBERSHIP }, login)).toBe(true);
+    expect(markedBy({ kind: "partner_person", id: PERSON }, person)).toBe(true);
+  });
+
+  it("nobody else's: another id, the other kind with the same id, or no author", () => {
+    expect(markedBy({ kind: "user", id: PERSON }, login)).toBe(false);
+    expect(markedBy({ kind: "partner_person", id: MEMBERSHIP }, login)).toBe(false);
+    expect(markedBy({ kind: "user", id: PERSON }, person)).toBe(false);
+    expect(markedBy({ kind: "partner_person", id: PARTNER }, person)).toBe(false);
+    expect(markedBy({ kind: "something", id: MEMBERSHIP }, login)).toBe(false);
+    expect(markedBy(null, login)).toBe(false);
+    expect(markedBy({ kind: "user", id: MEMBERSHIP }, { kind: "user", userId: null })).toBe(false);
   });
 });
 

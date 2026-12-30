@@ -128,18 +128,27 @@ const ONLY_AFTER_WAITING: ReadonlySet<string> = new Set([WAITING_STATUS, "reject
 
 /**
  * Whether an execution ever waited for a person. Its status says so while it
- * waits and after a rejection or an expiry; after anything else, only what
- * was recorded when it started to wait, or when a person decided it, tells
+ * waits and after a rejection or an expiry. A cancelled one waited when its
+ * run had ended: a run cancelled while it worked has no end. After anything
+ * else, only what was recorded when it started to wait, or when a person
+ * decided it (the mark the decision left on it, or its audit event), tells
  * it from an execution the AI finished by itself.
  */
 export function waitedForPerson(input: {
   status: string;
+  /** Its run ended: the instant it came to wait, or finished, is stored. */
+  ranToTheEnd: boolean;
   /** The event of when it started to wait is recorded. */
   markedWaiting: boolean;
   /** A person's decision is recorded. */
   decided: boolean;
 }): boolean {
-  return ONLY_AFTER_WAITING.has(input.status) || input.markedWaiting || input.decided;
+  return (
+    ONLY_AFTER_WAITING.has(input.status) ||
+    (input.status === "cancelled" && input.ranToTheEnd) ||
+    input.markedWaiting ||
+    input.decided
+  );
 }
 
 /** When an answer that started to wait at `waitingSince` expires. */
@@ -216,6 +225,21 @@ export function decidedBy(decision: DecisionAuthor, author: ApprovalsAuthor): bo
     decision.actor_id === author.partnerId &&
     decision.partner_person_id === author.personId
   );
+}
+
+/**
+ * Whether the mark a decision left on an answer names the caller: the same
+ * kind of author and the same id (a login's membership, a partner's person).
+ */
+export function markedBy(
+  by: { kind: string; id: string } | null,
+  author: ApprovalsAuthor,
+): boolean {
+  if (by === null) return false;
+  if (author.kind === "user") {
+    return by.kind === "user" && author.userId !== null && by.id === author.userId;
+  }
+  return by.kind === "partner_person" && by.id === author.personId;
 }
 
 // ---------------------------------------------------------------------------

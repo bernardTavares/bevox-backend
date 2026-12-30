@@ -196,6 +196,17 @@ export interface RecordedDecision {
   partner_person_id: string | null;
 }
 
+/**
+ * The mark a decision leaves in the execution's own payload, under
+ * `decision`, as far as a read needs it: when, who (a login's membership or
+ * a partner's person, by its id) and whether the actions were left out.
+ */
+export interface DecisionMark {
+  at: Date;
+  by: { kind: string; id: string } | null;
+  actions: "run" | "skip" | null;
+}
+
 /** One execution of the organization, with what tells whether and how it waited. */
 export interface ApprovalRow {
   id: string;
@@ -218,8 +229,10 @@ export interface ApprovalRow {
   dispatched_at: Date | null;
   /** When the event of its starting to wait was recorded; null without one. */
   marked_waiting_at: Date | null;
-  /** The last decision a person made of it; null without one. */
+  /** The last decision a person made of it, as the audit trail records it; null without one. */
   decision: RecordedDecision | null;
+  /** The mark of that decision in the execution's payload; null without one. */
+  mark: DecisionMark | null;
   /** The AI's text or, after an edit, the text sent. */
   text: string | null;
   delivery_status: string | null;
@@ -259,6 +272,36 @@ function resultsOf(value: unknown): StoredActionResult[] {
   return results;
 }
 
+/**
+ * The mark of a decision, or null. Anything that is not a whole mark reads
+ * as none: a payload is never taken for somebody's decision.
+ */
+function markOf(value: unknown): DecisionMark | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const raw = value as Raw;
+  const at = typeof raw["at"] === "string" ? Date.parse(raw["at"]) : Number.NaN;
+  if (Number.isNaN(at)) return null;
+  let by: DecisionMark["by"] = null;
+  if (raw["by"] !== null && raw["by"] !== undefined) {
+    const author = raw["by"] as Raw;
+    if (
+      typeof author !== "object" ||
+      typeof author["kind"] !== "string" ||
+      typeof author["id"] !== "string" ||
+      author["id"] === ""
+    ) {
+      return null;
+    }
+    by = { kind: author["kind"], id: author["id"] };
+  }
+  const actions = raw["actions"];
+  return {
+    at: new Date(at),
+    by,
+    actions: actions === "run" || actions === "skip" ? actions : null,
+  };
+}
+
 /** The actions an execution's audit trail records a person's decision under. */
 const DECISIONS = sql`'execution.approved', 'execution.edited', 'execution.rejected'`;
 
@@ -280,6 +323,7 @@ export async function findApproval(
                e.result_payload->>'response_text' AS response_text,
                e.result_payload->'proposals' AS proposals,
                e.result_payload->'delivery'->>'status' AS delivery_status,
+               e.result_payload->'decision' AS decision_mark,
                e.result_payload->'proposal_execution'->'results' AS action_results,
                co.current_owner_type AS conversation_owner,
                cu.id AS customer_id, cu.full_name AS customer_name,
@@ -358,6 +402,7 @@ export async function findApproval(
             actor_id: textOrNull(raw["decision_actor_id"]),
             partner_person_id: textOrNull(raw["decision_partner_person_id"]),
           },
+    mark: markOf(raw["decision_mark"]),
     text: textOrNull(raw["response_text"]),
     delivery_status: textOrNull(raw["delivery_status"]),
     proposals: proposalsOf(raw["proposals"]),

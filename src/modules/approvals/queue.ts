@@ -21,6 +21,10 @@
  * An execution that never waited for a person is no answer: it reads as one
  * that does not exist, exactly as another organization's does.
  *
+ * Who decided an answer, and when, is read from the mark the decision left in
+ * the execution's own payload (`decision`) and, for an answer decided before
+ * that mark existed, from the decision's event in the audit trail.
+ *
  * Every read writes nothing, and logs nothing.
  */
 import { env } from "@/config/env.js";
@@ -50,6 +54,7 @@ import {
   approvalKind,
   approvalState,
   decidedBy,
+  markedBy,
   requireApprovalsMinimum,
   waitedForPerson,
   WAITING_STATUS,
@@ -195,7 +200,14 @@ function waitingSinceOf(row: ApprovalRow): Date {
 function decidedAtOf(row: ApprovalRow, state: ApprovalState, expiresAt: Date): Date | null {
   if (state === "waiting") return null;
   if (state === "expired") return expiresAt;
-  return row.decision?.at ?? row.updated_at;
+  // The decision's own mark first, then its audit event, then the last write.
+  return row.mark?.at ?? row.decision?.at ?? row.updated_at;
+}
+
+/** Whether the caller is who decided the answer, by the mark or by the audit trail. */
+function decidedByCaller(row: ApprovalRow, caller: ApprovalsCaller): boolean {
+  if (row.mark !== null) return markedBy(row.mark.by, caller.author);
+  return row.decision !== null && decidedBy(row.decision, caller.author);
 }
 
 /** The last message the AI had read when it was handed the conversation, among those shown. */
@@ -215,7 +227,8 @@ function preparedThrough(
 /**
  * An action as the answer shows it: in words, with what became of it. Done,
  * when a decision recorded it as made or the agenda already holds what it
- * makes; skipped, when the answer was sent without it.
+ * makes; skipped, when the answer was sent without it. What was made stays
+ * made: done wins over a later sending that left the actions out.
  */
 function actionView(
   action: AnswerAction,
@@ -262,8 +275,9 @@ export async function readApproval(
     !row ||
     !waitedForPerson({
       status: row.status,
+      ranToTheEnd: row.completed_at !== null,
       markedWaiting: row.marked_waiting_at !== null,
-      decided: row.decision !== null,
+      decided: row.decision !== null || row.mark !== null,
     })
   ) {
     throw errors.notFound("Approval", id);
@@ -322,8 +336,7 @@ export async function readApproval(
       decided_time: decided.time,
       decided_by_me:
         (state === "sent" || state === "not_delivered" || state === "rejected") &&
-        row.decision !== null &&
-        decidedBy(row.decision, caller.author),
+        decidedByCaller(row, caller),
       conversation: {
         id: row.conversation_id,
         owner,

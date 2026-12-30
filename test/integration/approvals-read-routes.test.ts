@@ -508,8 +508,12 @@ interface AnswerSeed {
   delivery?: Record<string, unknown>;
   /** What a decision recorded of each action it ran. */
   results?: Array<Record<string, unknown>>;
+  /** The mark a decision leaves in the answer's own payload. */
+  decision?: Record<string, unknown>;
   /** Whether the event of when it started to wait is recorded. Default true. */
   mark?: boolean;
+  /** Whether its run ended: false for one stopped while it worked. Default true. */
+  completed?: boolean;
   mode?: string;
 }
 
@@ -530,6 +534,7 @@ async function seedAnswer(talk: Talk, over: AnswerSeed = {}): Promise<string> {
     handoff_reason: HANDOFF_REASON,
     ...(over.delivery ? { delivery: over.delivery } : {}),
     ...(over.results ? { proposal_execution: { status: "executed", results: over.results } } : {}),
+    ...(over.decision ? { decision: over.decision } : {}),
   };
   const decided = over.decidedMsAgo === undefined ? null : ago(over.decidedMsAgo);
   await pool.query(
@@ -547,7 +552,7 @@ async function seedAnswer(talk: Talk, over: AnswerSeed = {}): Promise<string> {
       `hash-${id}`,
       JSON.stringify(payload),
       ago(waitingMsAgo + 20_000),
-      decided ?? ago(waitingMsAgo),
+      over.completed === false ? null : (decided ?? ago(waitingMsAgo)),
       decided ?? ago(waitingMsAgo),
     ],
   );
@@ -1726,6 +1731,117 @@ describe("one answer, with its conversation", () => {
     ]);
   });
 
+  it("reads who decided, and when, from the mark the decision left on the answer", async () => {
+    const org = await seedOrganization();
+    const me = await seedLogin(org, "operator");
+    const other = await seedLogin(org, "admin");
+    const partner = await partnerOwning(org);
+    const person = await personOf(partner, org, "operator", ["approvals"]);
+    const at = ago(3 * MINUTE).toISOString();
+    // As a decision leaves it: the mark in the payload, the instant it came to
+    // wait untouched, and here no event of the audit trail at all.
+    const marked = async (status: string, decision: Record<string, unknown>) =>
+      (
+        await seedWaiting(org, {
+          answer: { status, waitingMsAgo: HOUR, mark: false, decision },
+        })
+      ).id;
+
+    const sent = await marked("done", {
+      action: "approved",
+      outcome: "sent",
+      at,
+      by: { kind: "user", id: me },
+      actions: "run",
+    });
+    const mine = await detailOf(org, sent);
+    expect(mine).toMatchObject({ state: "sent", decided_at: at, decided_by_me: true });
+    near(mine.waiting_since, Date.now() - HOUR);
+    expect((await detailOf(org, sent, asRole(org, "admin"))).decided_by_me).toBe(false);
+    expect((await detailOf(org, sent, bearer(person.token))).decided_by_me).toBe(false);
+
+    const refused = await marked("error", {
+      action: "edited",
+      outcome: "not_delivered",
+      at,
+      by: { kind: "user", id: other },
+    });
+    expect(await detailOf(org, refused)).toMatchObject({
+      state: "not_delivered",
+      decided_at: at,
+      decided_by_me: false,
+    });
+
+    const byPerson = await marked("rejected", {
+      action: "rejected",
+      outcome: "rejected",
+      at,
+      by: { kind: "partner_person", id: person.personId },
+      reason_code: "wrong_tone",
+    });
+    expect(await detailOf(org, byPerson, bearer(person.token))).toMatchObject({
+      state: "rejected",
+      decided_at: at,
+      decided_by_me: true,
+    });
+    // The same id under the other kind of author is not this caller.
+    const otherKind = await marked("rejected", {
+      action: "rejected",
+      outcome: "rejected",
+      at,
+      by: { kind: "user", id: person.personId },
+    });
+    expect((await detailOf(org, otherKind, bearer(person.token))).decided_by_me).toBe(false);
+
+    // Completed afterwards, with nobody to name: sent, and nobody's own.
+    const recovered = await marked("done", {
+      action: "approved",
+      outcome: "sent",
+      at,
+      by: null,
+      recovered: true,
+    });
+    expect(await detailOf(org, recovered)).toMatchObject({
+      state: "sent",
+      decided_at: at,
+      decided_by_me: false,
+    });
+    // Nothing of the mark itself is answered.
+    expect(JSON.stringify(mine)).not.toMatch(/reason_code|recovered|"by"/);
+  });
+
+  it("takes no payload for a decision unless it carries a whole mark", async () => {
+    const org = await seedOrganization();
+    await seedLogin(org, "operator");
+    for (const decision of [
+      { action: "approved", outcome: "sent" },
+      { action: "approved", outcome: "sent", at: "not an instant", by: null },
+      { action: "approved", outcome: "sent", at: new Date().toISOString(), by: { kind: "user" } },
+    ]) {
+      const { id } = await seedWaiting(org, {
+        answer: { status: "done", mark: false, mode: "autonomous_supervised", decision },
+      });
+      expect(
+        (await get(answerUrl(org, id), asRole(org, "operator"))).statusCode,
+        JSON.stringify(decision),
+      ).toBe(404);
+    }
+  });
+
+  it("reads as cancelled an answer whose wait the staff ended, with nothing else recorded", async () => {
+    const org = await seedOrganization();
+    await seedLogin(org, "operator");
+    const { id } = await seedWaiting(org, {
+      answer: { status: "cancelled", mark: false, waitingMsAgo: HOUR },
+    });
+    const detail = await detailOf(org, id);
+    expect(detail).toMatchObject({ state: "cancelled", decided_by_me: false });
+    near(detail.waiting_since, Date.now() - HOUR);
+    for (const permission of Object.values(detail.can)) {
+      expect(permission).toEqual({ allowed: false, because: "not_waiting" });
+    }
+  });
+
   it("is expired by the clock from its limit on, whatever its stored status", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "operator");
@@ -1763,10 +1879,18 @@ describe("one answer, with its conversation", () => {
     await seedLogin(org, "operator");
     const missing = await get(answerUrl(org, newId()), asRole(org, "operator"));
     expect(missing.statusCode).toBe(404);
-    // The AI answered by itself, failed, was cancelled while it ran, or still runs.
-    for (const status of ["done", "error", "cancelled", "dead_letter", "processing", "timeout"]) {
+    // The AI answered by itself or failed; or the run was stopped while it worked.
+    const never: Array<[string, boolean]> = [
+      ["done", true],
+      ["error", true],
+      ["cancelled", false],
+      ["dead_letter", false],
+      ["processing", false],
+      ["timeout", false],
+    ];
+    for (const [status, completed] of never) {
       const { id } = await seedWaiting(org, {
-        answer: { status, mark: false, mode: "autonomous_supervised" },
+        answer: { status, completed, mark: false, mode: "autonomous_supervised" },
       });
       const res = await get(answerUrl(org, id), asRole(org, "operator"));
       expect(res.statusCode, status).toBe(404);
