@@ -3,13 +3,15 @@
  * module the routes belong to, the lowest organization role for each thing
  * the module does, who calls, the version conflict, which fields a change
  * really changes, how stored hours are shown, and what a working week must
- * be to be written. Pure functions; `service.ts`, `hours.ts` and `links.ts`
- * apply them inside one transaction per write.
+ * be to be written. Pure functions; `service.ts`, `hours.ts`, `links.ts` and
+ * `time-off.ts` apply them inside one transaction per write.
  *
  * A professional has one revision, for itself, its working hours and the
  * services it attends: it goes up by one on every write of any of them, and
  * every change carries the revision the caller read (`base_revision`). Any
- * other is a version conflict, checked before the change is looked at.
+ * other is a version conflict, checked before the change is looked at. Its
+ * days off and blocked periods are added and deleted one by one, and neither
+ * carry the revision nor move it.
  *
  * The link of a professional to a person of the team
  * (`professionals.membership_id`) is the team's: it is written by the team's
@@ -46,6 +48,8 @@ export const PROFESSIONALS_MINIMUM = Object.freeze({
   deactivate: "admin",
   set_hours: "admin",
   set_services: "admin",
+  add_time_off: "admin",
+  delete_time_off: "admin",
 } as const satisfies Record<string, "operator" | "admin">);
 export type ProfessionalsAction = keyof typeof PROFESSIONALS_MINIMUM;
 
@@ -97,6 +101,8 @@ export const PROFESSIONAL_CREATED = "professional.created";
 export const PROFESSIONAL_UPDATED = "professional.updated";
 export const PROFESSIONAL_HOURS_CHANGED = "professional.hours_changed";
 export const PROFESSIONAL_SERVICES_CHANGED = "professional.services_changed";
+export const PROFESSIONAL_TIME_OFF_ADDED = "professional.time_off_added";
+export const PROFESSIONAL_TIME_OFF_DELETED = "professional.time_off_deleted";
 
 /**
  * The fields a change may write, in the order an audit event names them.

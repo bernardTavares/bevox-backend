@@ -369,8 +369,9 @@ plataforma. O escopo continua sendo a organização (regra
   o módulo). O token e a resposta da troca (`EmbedAccess`, com
   `person.role` efetivo, `modules` e `hidden`) levam esse acesso efetivo,
   de modo que o parceiro só consegue pedir menos do que está guardado.
-  As rotas com `requireOrganizationRole()` (hoje, as da FAQ e as do
-  time, seções 15 e 16)
+  As rotas com `requireOrganizationRole()` (hoje, as da FAQ, as do time,
+  seções 15 e 16, e as das cinco áreas do negócio, cada uma com o módulo
+  dela: `services`, `professionals`, `customers`, `agenda` e `autonomy`)
   cruzam de novo a cada pedido, numa leitura do banco: módulo que a
   pessoa não tem mais é 403 com `details.module`, mesmo que o token o
   traga. Por isso **baixar** o acesso de alguém vale no pedido seguinte,
@@ -508,8 +509,10 @@ Nenhuma regra mora na porta.
   sem papel de organização). A chave é reconhecida pelo prefixo do valor;
   a organização do caminho tem de ser do parceiro, senão 404, a mesma
   resposta para alheia e inexistente. Com a chave: ler e editar dados e
-  ajustes, ler e avançar o onboarding. A pessoa embutida continua só com a
-  leitura dos dados. A resposta dessas rotas não leva `partner_id`,
+  ajustes, ler e avançar o onboarding; e as rotas da FAQ, do time e das
+  cinco áreas do negócio (regra `backend-routes`, "Guarda de papel"). Das
+  rotas desta seção, a pessoa embutida continua só com a leitura dos
+  dados. A resposta dessas rotas não leva `partner_id`,
   `external_id` nem os campos de quem mudou o estado.
 - **Registro:** toda escrita numa organização vai para `audit_events`
   (`src/modules/organizations/audit.ts`): parceiro como `actor_type`
@@ -1280,9 +1283,10 @@ próprio login, em `src/modules/me/`.
   da `organization_id` do token; o vínculo é conferido como num token de
   verdade.
 - **O papel e o módulo do login** (`requireOrganizationRole()`,
-  `src/plugins/organization-role.ts`), nas rotas da FAQ e do time e na
-  lista antiga `GET …/users` (do módulo `team`), nesta ordem: o papel
-  efetivo guardado alcança o mínimo da rota (senão 403 com
+  `src/plugins/organization-role.ts`), nas rotas da FAQ, do time e das
+  cinco áreas do negócio e na lista antiga `GET …/users` (do módulo
+  `team`), nesta ordem: o papel efetivo guardado alcança o mínimo da
+  rota (senão 403 com
   `details.required_role`); depois, o módulo da rota está no acesso
   efetivo do vínculo, o mesmo que `GET …/team/me` mostra (senão 403 com
   `details.module`). Para a pessoa de um parceiro a ordem é a outra, o
@@ -1769,7 +1773,7 @@ moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
   Nada além delas (log, erro, evento) os leva. A lista dos
   profissionais não é o time: leva só o nome do profissional, nunca o
   e-mail nem o telefone dele.
-- **Contrato:** OpenAPI 1.30.0, componentes `Team*` (e `TeamStaff*`, com
+- **Contrato:** OpenAPI 1.33.0, componentes `Team*` (e `TeamStaff*`, com
   `reason`) e `StaffPerson*`, nos dois prefixos, e `Me*`, das rotas do
   próprio login (`MeDeletion*` para apagar a conta). `test/unit/openapi-team-contract.test.ts` lê `TEAM_ROUTES` e
   `test/unit/openapi-me-contract.test.ts`, `ME_ROUTES`. `GET

@@ -63,6 +63,7 @@ import {
   priceCentsOf,
   type ServiceCreateBody,
   type ServiceListFilters,
+  type ServiceListView,
   type ServicePatchBody,
 } from "./schemas.js";
 
@@ -168,14 +169,23 @@ async function record(
 // Reads
 // ---------------------------------------------------------------------------
 
-/** The organization's services, by name; `active` keeps the active or the inactive ones. */
+/**
+ * The organization's services, by name, with the organization's currency:
+ * a business with no service yet has no other place to read it from.
+ * `active` keeps the active or the inactive ones.
+ */
 export async function listServices(
   organizationId: string,
   filters: ServiceListFilters,
   caller: ServicesCaller,
-): Promise<ServiceRow[]> {
+): Promise<ServiceListView> {
   requireServicesMinimum(caller, "read");
-  return listServiceRows(getDb(), organizationId, filters.active);
+  const db = getDb();
+  const [currency, services] = await Promise.all([
+    organizationCurrency(db, organizationId, undefined),
+    listServiceRows(db, organizationId, filters.active),
+  ]);
+  return { currency, services };
 }
 
 /** One service of the organization; 404 for another organization's as for an unknown one. */

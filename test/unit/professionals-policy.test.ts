@@ -70,16 +70,28 @@ describe("who may do what with the professionals", () => {
       deactivate: "admin",
       set_hours: "admin",
       set_services: "admin",
+      add_time_off: "admin",
+      delete_time_off: "admin",
     });
   });
 
   it("lets through the roles that reach the minimum and refuses the others with the role asked", () => {
     const actions = Object.keys(PROFESSIONALS_MINIMUM) as Array<keyof typeof PROFESSIONALS_MINIMUM>;
+    const everything = [
+      "read",
+      "create",
+      "update",
+      "deactivate",
+      "set_hours",
+      "set_services",
+      "add_time_off",
+      "delete_time_off",
+    ];
     const allowed: Record<string, string[]> = {
       professional_viewer: [],
       operator: ["read"],
-      admin: ["read", "create", "update", "deactivate", "set_hours", "set_services"],
-      owner: ["read", "create", "update", "deactivate", "set_hours", "set_services"],
+      admin: everything,
+      owner: everything,
     };
     for (const role of ["professional_viewer", "operator", "admin", "owner"] as const) {
       for (const action of actions) {
