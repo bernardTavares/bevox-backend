@@ -5,17 +5,24 @@
  *  - ended in the middle of a transaction, while a write waits for a lock: that
  *    request is a 500, nothing of it is written, the broken connection leaves
  *    the pool, the other requests and the ones after it are answered;
+ *  - ended while it opens a transaction, before BEGIN is answered: it leaves the
+ *    pool too, and holds none of its places;
+ *  - ended under a query outside a transaction: that query is refused, once;
  *  - ended while idle in the pool: the next request is answered on another;
- *  - neither reaches `uncaughtException`, which in a process that listens to
- *    nothing else ends it; each is one log line, by the error's class and
+ *  - none of them reaches `uncaughtException`, which in a process that listens
+ *    to nothing else ends it; each is one log line, by the error's class and
  *    codes, never with the statement or a parameter.
  *
  * The connections are ended by the database (`pg_terminate_backend`), as a
- * restart of it, a failover or an administrator would. Starts Postgres
- * (pg_uuidv7) and Redis with testcontainers on their own ephemeral ports.
+ * restart of it, a failover or an administrator would; the ones at the first
+ * query, by their socket, as a network cut would. Starts Postgres (pg_uuidv7)
+ * and Redis with testcontainers on their own ephemeral ports.
  *
  * Run: pnpm vitest run --config vitest.integration.config.ts test/integration/db-connection-loss.test.ts
  */
+import type { Socket } from "node:net";
+
+import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import type { FastifyInstance } from "fastify";
@@ -31,7 +38,7 @@ const PG_USER = "bevox";
 const PG_PASSWORD = "bevox_test_password";
 /** Tells the connections of the server's pool from the ones of the test. */
 const APPLICATION = "test-connection-loss";
-const NAME = "Zelda Testcustomer";
+const QUESTION = "Does Zelda Testcustomer have a parking space?";
 
 let pgContainer: StartedTestContainer;
 let redisContainer: StartedTestContainer;
@@ -105,7 +112,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await outside.query(`DELETE FROM audit_events`);
-  await outside.query(`DELETE FROM customers`);
+  await outside.query(`TRUNCATE faq_items CASCADE`);
   logLines.length = 0;
   uncaught.length = 0;
 });
@@ -128,13 +135,13 @@ const headers = () => ({
   "x-test-clerk-organization": organizationId,
   "x-test-clerk-user": TEST_LOGIN_CLERK_USER,
 });
-const url = () => `/api/v1/organizations/${organizationId}/customers`;
+const url = () => `/api/v1/organizations/${organizationId}/faq/items`;
 const create = (key: string) =>
   app.inject({
     method: "POST",
     url: url(),
     headers: { ...headers(), "idempotency-key": key },
-    payload: { full_name: NAME },
+    payload: { question: QUESTION },
   });
 const list = () => app.inject({ method: "GET", url: url(), headers: headers() });
 
@@ -160,27 +167,34 @@ async function backends(state: "waiting" | "idle"): Promise<number[]> {
 const end = (pids: number[]) =>
   outside.query(`SELECT pg_terminate_backend(pid) FROM unnest($1::int[]) AS pid`, [pids]);
 
+/** Closes the socket of the next connection lent, before its first query is answered. */
+function cutNextConnection(): void {
+  serverPool().once("acquire", (client) => {
+    (client as unknown as { connection: { stream: Socket } }).connection.stream.destroy();
+  });
+}
+
 /** The log lines about a lost connection, parsed. */
 const lost = () =>
   logLines
     .filter((line) => line.includes("database connection lost"))
     .map((line) => JSON.parse(line) as { level: number; err: Record<string, unknown> });
 
-async function stored(): Promise<[customers: number, events: number]> {
+async function stored(): Promise<[items: number, events: number]> {
   const count = async (table: string) =>
     Number((await outside.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0].n);
-  return [await count("customers"), await count("audit_events")];
+  return [await count("faq_items"), await count("audit_events")];
 }
 
 function expectNothingPersonalLogged(): void {
   const logged = logLines.join("\n");
-  expect(logged).not.toContain(NAME);
+  expect(logged).not.toContain(QUESTION);
   expect(logged).not.toMatch(/insert into|params:/i);
 }
 
 describe("a database connection that ends", () => {
   it("in the middle of a transaction: that request is a 500, nothing is half written, the rest go on", async () => {
-    // The creation writes the customer and then waits to write its event.
+    // The creation writes the FAQ item and then waits to write its event.
     const holder = await outside.connect();
     await holder.query("BEGIN");
     await holder.query("LOCK TABLE audit_events IN EXCLUSIVE MODE");
@@ -199,7 +213,7 @@ describe("a database connection that ends", () => {
     holder.release();
 
     expect(refused.statusCode, refused.body).toBe(500);
-    expect(refused.body).not.toContain(NAME);
+    expect(refused.body).not.toContain(QUESTION);
     // The end of the connection is told apart from the refused query, a moment later.
     await until(
       "the broken connection is gone",
@@ -243,6 +257,38 @@ describe("a database connection that ends", () => {
     expect(lost()).toHaveLength(idle.length);
     for (const line of lost()) expect(line.err).toMatchObject({ sqlstate: "57P01" });
     expectNothingPersonalLogged();
+  });
+
+  it("while it opens a transaction: it leaves the pool, however many times it happens", async () => {
+    const { getDb } = await import("@/db/client.js");
+    const pool = serverPool();
+    let ran = false;
+    // One more than the pool holds: with a place lost each time, the last one
+    // would wait for a connection that never comes.
+    for (let i = 0; i <= pool.options.max; i++) {
+      cutNextConnection();
+      await expect(getDb().transaction(async () => void (ran = true))).rejects.toThrow();
+      await until(
+        "the broken connection leaves the pool",
+        () => pool.totalCount === pool.idleCount,
+      );
+    }
+    expect(ran).toBe(false);
+    expect(uncaught).toEqual([]);
+    expect(lost()).toHaveLength(pool.options.max + 1);
+    expectNothingPersonalLogged();
+    expect((await create(newId())).statusCode).toBe(201);
+  });
+
+  it("while a query outside a transaction runs: that query is refused, the next one is answered", async () => {
+    const { getDb } = await import("@/db/client.js");
+    cutNextConnection();
+    await expect(getDb().execute(sql`SELECT 1`)).rejects.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(uncaught).toEqual([]);
+    expect(lost()).toHaveLength(1);
+    expect(serverPool().totalCount).toBe(serverPool().idleCount);
+    expect((await list()).statusCode).toBe(200);
   });
 
   it("each connection has one listener of ours, however many times it is used", async () => {
