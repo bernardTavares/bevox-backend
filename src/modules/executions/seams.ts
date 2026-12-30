@@ -274,7 +274,12 @@ export async function executeProposals(input: {
     if (p.action === "waitlist-add") {
       try {
         const { handleWaitlistAdd } = await import("@/modules/calendar/waitlist/seam-tool.js");
-        const out = await handleWaitlistAdd(input.organizationId, p.params, p.idempotency_key);
+        const out = await handleWaitlistAdd(
+          input.organizationId,
+          p.params,
+          p.idempotency_key,
+          input.conversationId,
+        );
         if (out.status === "success") record(p, "success");
         else record(p, "error", { reason: "failed" });
       } catch {
@@ -433,6 +438,16 @@ export async function deliverToChannel(input: {
   // preserved). Quando true + signal provided, retry sleeps são abortable
   // (graceful shutdown vs. up to 7s hang per retry cycle).
   signal?: AbortSignal;
+  /**
+   * Which failed tries are tried again. `any` (the default, the AI sending by
+   * itself): every code that may pass on another try. `not_sent_only` (a
+   * person approving, who can press again): only the gateway's rate limit,
+   * the one failure that says nothing was sent. After any other, the message
+   * may have reached the channel, or the request may still be running at the
+   * gateway, which records a message's key only when it ends: a second
+   * request then would deliver the message twice.
+   */
+  retryOn?: "any" | "not_sent_only";
 }): Promise<DeliveryResult> {
   // Step 0: a disabled organization sends nothing, whoever asks (the AI, a
   // person, an approved suggestion). A suspended one still sends.
@@ -593,6 +608,7 @@ export async function deliverToChannel(input: {
     );
     if (lastResult.status === "sent") break;
     if (!RETRYABLE_CODES.has(lastResult.code)) break;
+    if (input.retryOn === "not_sent_only" && lastResult.code !== "RATE_LIMITED") break;
     if (attempt > RETRY_DELAYS_MS.length) break;
     metaapiOutboundRetriesTotal.inc({ channel: ctx.provider });
     const delayMs = RETRY_DELAYS_MS[attempt - 1]!;

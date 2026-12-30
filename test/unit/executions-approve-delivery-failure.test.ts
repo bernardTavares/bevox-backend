@@ -1,25 +1,16 @@
 /**
- * Unit test: PRD §8.1 delivery failure → execution.status='error'.
+ * Unit test: a failed delivery of an answer the AI sends by itself makes the
+ * execution `error` (PRD §8.1), in resolveComplete (complete-service.ts,
+ * autonomous_supervised reply): when deliverToChannel answers `failed_*`,
+ * finalStatus is 'error', never 'done', and the conversation goes to the
+ * human queue (only while the AI still owns it) with reason
+ * `delivery_failed`. Skips (empty text, no recipient, no tenant) are audited
+ * in the seam itself and keep `done` there.
  *
- * Cobre os 2 caminhos do achado `complete-ignores-delivery-failure-status-done`:
- *
- *   1. approve / edit (service.ts runApproval): quando deliverToChannel retorna
- *      `failed_rejected` / `failed_retryable_exhausted`, transitionError é chamado
- *      (NÃO transitionApproved); retorno = `{ status: 'error' }`; audit registra
- *      final_status='error' + delivery_status.
- *
- *   2. resolveComplete (complete-service.ts autonomous_supervised reply): quando
- *      deliverToChannel retorna `failed_*`, finalStatus = 'error' (NÃO 'done').
- *
- * Skips (texto vazio / recipient ausente / tenant ausente) NÃO degradam para error
- * — auditados no próprio seam como `metaapi.send.skipped` e mantêm `done`.
- *
- * A delivery failure is an execution failure: on both paths the conversation
- * goes to the human queue (only while the AI still owns it) with reason
- * `delivery_failed`, before the execution guard is released. Skips are not
- * failures and leave the conversation with the AI.
- *
- * Mock pattern espelha test/unit/executions-approve-threading.test.ts (vi.hoisted).
+ * The same failure of an answer a person approves is decided by the
+ * approvals' own rules, which differ on purpose (a gateway that does not
+ * confirm leaves the answer waiting, and a delivery that sent nothing is
+ * never an answer that was sent): test/unit/approvals-decide.test.ts.
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -36,17 +27,9 @@ const mocks = vi.hoisted(() => ({
   deliverToChannel: vi.fn<() => Promise<DeliveryResult>>(async () => ({
     status: "skipped_empty_text",
   })),
-  findApprovable: vi.fn(),
-  insertApprovalAudit: vi.fn(async () => undefined),
-  listPendingApprovals: vi.fn(),
-  transitionApproved: vi.fn(async () => true),
-  transitionError: vi.fn(async () => true),
-  transitionRejected: vi.fn(),
   findExecutionContext: vi.fn(async () => ({ conversation_id: "conv-1" })),
   handoffConversationToQueue: vi.fn(async () => undefined),
   handoffAiConversationToQueue: vi.fn(async () => true),
-  publishRealtime: vi.fn(async () => undefined),
-  releaseGuardAndPromote: vi.fn(async () => true),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(async () => "active"),
 }));
 vi.mock("@/modules/executions/seams.js", async () => {
@@ -60,34 +43,15 @@ vi.mock("@/modules/executions/seams.js", async () => {
     deliverToChannel: mocks.deliverToChannel,
   };
 });
-vi.mock("@/modules/executions/repository.js", () => ({
-  findApprovable: mocks.findApprovable,
-  insertApprovalAudit: mocks.insertApprovalAudit,
-  listPendingApprovals: mocks.listPendingApprovals,
-  transitionApproved: mocks.transitionApproved,
-  transitionError: mocks.transitionError,
-  transitionRejected: mocks.transitionRejected,
-}));
 vi.mock("@/integration/harness-callbacks.repository.js", () => ({
   findExecutionContext: mocks.findExecutionContext,
   handoffConversationToQueue: mocks.handoffConversationToQueue,
   handoffAiConversationToQueue: mocks.handoffAiConversationToQueue,
 }));
-vi.mock("@/modules/realtime/publish.js", () => ({
-  publishRealtime: mocks.publishRealtime,
-}));
-// The service logs a handoff that fails; the real logger reads the env.
-vi.mock("@/shared/logger.js", () => ({
-  logger: () => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn() }),
-}));
-vi.mock("@/modules/orchestration/guard.js", () => ({
-  releaseGuardAndPromote: mocks.releaseGuardAndPromote,
-}));
 vi.mock("@/modules/organizations/repository.js", () => ({
   getOrganizationStatus: mocks.getOrganizationStatus,
 }));
 
-import { approve, edit } from "@/modules/executions/service.js";
 import { resolveComplete } from "@/modules/executions/complete-service.js";
 
 const REJECTED: DeliveryResult = {
@@ -137,131 +101,8 @@ function firstCallOrder(
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.getOrganizationStatus.mockResolvedValue("active");
-  mocks.findApprovable.mockResolvedValue({
-    status: "waiting_approval",
-    conversation_id: "conv-1",
-    result_payload: {
-      response_text: "ok",
-      proposals: [],
-    },
-  });
-  mocks.transitionApproved.mockResolvedValue(true);
-  mocks.transitionError.mockResolvedValue(true);
   mocks.findExecutionContext.mockResolvedValue({ conversation_id: "conv-1" });
   mocks.handoffAiConversationToQueue.mockResolvedValue(true);
-});
-
-describe("PRD §8.1 — approve/edit honra delivery failure → status='error'", () => {
-  it("approve com delivery.failed_rejected → transitionError (não transitionApproved), retorna status='error'", async () => {
-    mocks.deliverToChannel.mockResolvedValueOnce({
-      status: "failed_rejected",
-      channel: "whatsapp",
-      error_code: "META_REJECTED",
-      error_message: "recipient blocked",
-    });
-
-    const result = await approve("org-1", "ex-1", "clerk_approver");
-
-    expect(result).toEqual({ id: "ex-1", status: "error" });
-    expect(mocks.transitionError).toHaveBeenCalledTimes(1);
-    expect(mocks.transitionApproved).not.toHaveBeenCalled();
-    // O delivery payload completo é persistido para forensic (error_code + channel).
-    expect(mocks.transitionError).toHaveBeenCalledWith(
-      "org-1",
-      "ex-1",
-      expect.objectContaining({
-        delivery: expect.objectContaining({
-          status: "failed_rejected",
-          error_code: "META_REJECTED",
-        }),
-      }),
-    );
-    // Audit registra final_status='error' + delivery_status p/ forensic.
-    expect(mocks.insertApprovalAudit).toHaveBeenCalledWith(
-      expect.objectContaining({
-        action: "execution.approved",
-        afterJson: expect.objectContaining({
-          final_status: "error",
-          delivery_status: "failed_rejected",
-        }),
-      }),
-    );
-  });
-
-  it("approve com delivery.failed_retryable_exhausted → transitionError, status='error'", async () => {
-    mocks.deliverToChannel.mockResolvedValueOnce({
-      status: "failed_retryable_exhausted",
-      channel: "whatsapp",
-      error_code: "META_UNAVAILABLE",
-      last_error_message: "503 upstream",
-      attempt_count: 4,
-    });
-
-    const result = await approve("org-1", "ex-1", "clerk_approver");
-
-    expect(result).toEqual({ id: "ex-1", status: "error" });
-    expect(mocks.transitionError).toHaveBeenCalledTimes(1);
-    expect(mocks.transitionApproved).not.toHaveBeenCalled();
-  });
-
-  it("edit com delivery.failed_rejected → transitionError, status='error'", async () => {
-    mocks.deliverToChannel.mockResolvedValueOnce({
-      status: "failed_rejected",
-      channel: "whatsapp",
-      error_code: "META_REJECTED",
-      error_message: "blocked",
-    });
-
-    const result = await edit("org-1", "ex-1", { response_text: "edited text" }, "clerk_approver");
-
-    expect(result).toEqual({ id: "ex-1", status: "error" });
-    expect(mocks.transitionError).toHaveBeenCalledTimes(1);
-    expect(mocks.insertApprovalAudit).toHaveBeenCalledWith(
-      expect.objectContaining({
-        action: "execution.edited",
-        afterJson: expect.objectContaining({
-          final_status: "error",
-          edited: true,
-        }),
-      }),
-    );
-  });
-
-  it("approve com delivery.sent → transitionApproved (caminho feliz preservado)", async () => {
-    mocks.deliverToChannel.mockResolvedValueOnce({
-      status: "sent",
-      channel: "whatsapp",
-      message_id: "msg-1",
-      provider_message_id: "wamid.1",
-      attempt_count: 1,
-    });
-
-    const result = await approve("org-1", "ex-1", "clerk_approver");
-
-    expect(result).toEqual({ id: "ex-1", status: "done" });
-    expect(mocks.transitionApproved).toHaveBeenCalledTimes(1);
-    expect(mocks.transitionError).not.toHaveBeenCalled();
-  });
-
-  it("approve com delivery.skipped_empty_text → mantém 'done' (skip é no-op intencional)", async () => {
-    mocks.deliverToChannel.mockResolvedValueOnce({ status: "skipped_empty_text" });
-
-    const result = await approve("org-1", "ex-1", "clerk_approver");
-
-    expect(result).toEqual({ id: "ex-1", status: "done" });
-    expect(mocks.transitionApproved).toHaveBeenCalledTimes(1);
-    expect(mocks.transitionError).not.toHaveBeenCalled();
-  });
-
-  it("approve com delivery.skipped_missing_recipient → mantém 'done'", async () => {
-    mocks.deliverToChannel.mockResolvedValueOnce({ status: "skipped_missing_recipient" });
-
-    const result = await approve("org-1", "ex-1", "clerk_approver");
-
-    expect(result).toEqual({ id: "ex-1", status: "done" });
-    expect(mocks.transitionApproved).toHaveBeenCalledTimes(1);
-    expect(mocks.transitionError).not.toHaveBeenCalled();
-  });
 });
 
 describe("PRD §8.1 — resolveComplete (autonomous_supervised reply) honra delivery failure", () => {
@@ -356,97 +197,6 @@ describe("PRD §8.1 — resolveComplete (autonomous_supervised reply) honra deli
       reason: "empty_response",
     });
   });
-});
-
-describe("a delivery failure on approve/edit hands the conversation to the queue", () => {
-  it.each([REJECTED, EXHAUSTED])("approve with delivery $status → handoff", async (delivery) => {
-    mocks.deliverToChannel.mockResolvedValueOnce(delivery);
-
-    const result = await approve("org-1", "ex-1", "clerk_approver");
-
-    expect(result).toEqual({ id: "ex-1", status: "error" });
-    expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledTimes(1);
-    expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledWith(DELIVERY_FAILED_HANDOFF);
-  });
-
-  it("edit with a delivery failure → handoff", async () => {
-    mocks.deliverToChannel.mockResolvedValueOnce(REJECTED);
-
-    const result = await edit("org-1", "ex-1", { response_text: "edited text" }, "clerk_approver");
-
-    expect(result).toEqual({ id: "ex-1", status: "error" });
-    expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledTimes(1);
-    expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledWith(DELIVERY_FAILED_HANDOFF);
-  });
-
-  it("hands off after the error transition won and before the guard is released", async () => {
-    mocks.deliverToChannel.mockResolvedValueOnce(REJECTED);
-
-    await approve("org-1", "ex-1", "clerk_approver");
-
-    // Releasing the guard settles a pending open window by the conversation
-    // owner: handed off first, that window is closed instead of dispatched.
-    expect(
-      firstCallOrder({
-        transitionError: mocks.transitionError,
-        handoff: mocks.handoffAiConversationToQueue,
-        releaseGuard: mocks.releaseGuardAndPromote,
-        approvalAudit: mocks.insertApprovalAudit,
-      }),
-    ).toEqual(["transitionError", "handoff", "releaseGuard", "approvalAudit"]);
-    expect(mocks.releaseGuardAndPromote).toHaveBeenCalledWith("ex-1", "error");
-  });
-
-  it("a lost error transition (409) hands nothing off and releases nothing", async () => {
-    mocks.deliverToChannel.mockResolvedValueOnce(REJECTED);
-    mocks.transitionError.mockResolvedValueOnce(false);
-
-    await expect(approve("org-1", "ex-1", "clerk_approver")).rejects.toThrow();
-
-    expect(mocks.handoffAiConversationToQueue).not.toHaveBeenCalled();
-    expect(mocks.releaseGuardAndPromote).not.toHaveBeenCalled();
-  });
-
-  it("a handoff that fails does not keep the guard held", async () => {
-    mocks.deliverToChannel.mockResolvedValueOnce(REJECTED);
-    mocks.handoffAiConversationToQueue.mockRejectedValueOnce(new Error("db unavailable"));
-
-    const result = await approve("org-1", "ex-1", "clerk_approver");
-
-    expect(result).toEqual({ id: "ex-1", status: "error" });
-    expect(mocks.releaseGuardAndPromote).toHaveBeenCalledWith("ex-1", "error");
-  });
-
-  it("a conversation the AI no longer owns stays where it is; the execution still ends as error", async () => {
-    mocks.deliverToChannel.mockResolvedValueOnce(REJECTED);
-    mocks.handoffAiConversationToQueue.mockResolvedValueOnce(false);
-
-    const result = await approve("org-1", "ex-1", "clerk_approver");
-
-    expect(result).toEqual({ id: "ex-1", status: "error" });
-    expect(mocks.releaseGuardAndPromote).toHaveBeenCalledWith("ex-1", "error");
-    expect(mocks.insertApprovalAudit).toHaveBeenCalledWith(
-      expect.objectContaining({
-        afterJson: expect.objectContaining({
-          final_status: "error",
-          delivery_status: "failed_rejected",
-        }),
-      }),
-    );
-  });
-
-  it.each([SENT, ...SKIPS])(
-    "approve with delivery $status is not a failure: 'done', no handoff",
-    async (delivery) => {
-      mocks.deliverToChannel.mockResolvedValueOnce(delivery);
-
-      const result = await approve("org-1", "ex-1", "clerk_approver");
-
-      expect(result).toEqual({ id: "ex-1", status: "done" });
-      expect(mocks.handoffAiConversationToQueue).not.toHaveBeenCalled();
-      expect(mocks.releaseGuardAndPromote).toHaveBeenCalledWith("ex-1", "done");
-    },
-  );
 });
 
 describe("a delivery failure in autonomous mode hands the conversation to the queue", () => {

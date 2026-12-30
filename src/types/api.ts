@@ -6500,8 +6500,9 @@ export interface paths {
         /**
          * Listar execuções aguardando aprovação humana
          * @description Who may call: a Bevox login with the organization role `operator` or above (403
-         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
-         *     A partner key and an embed access token are not taken here: 401.
+         *     `FORBIDDEN` with `details.required_role` below it) and the `approvals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it). The role is checked
+         *     first. A partner key and an embed access token are not taken here: 401.
          *     Fila de execuções `waiting_approval` (default) ou outro status
          *     explícito, opcionalmente filtradas por `suggestion_type`
          *     (`reply|slot|charge|refund`). LIMIT 200 hardcoded no repository;
@@ -6566,8 +6567,9 @@ export interface paths {
         /**
          * Aprovar execução (transição waiting_approval → done)
          * @description Who may call: a Bevox login with the organization role `operator` or above (403
-         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
-         *     A partner key and an embed access token are not taken here: 401.
+         *     `FORBIDDEN` with `details.required_role` below it) and the `approvals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it). The role is checked
+         *     first. A partner key and an embed access token are not taken here: 401.
          *     Aprova a execução pendente. Roda os seams (proposals +
          *     delivery) e transiciona para `done`. 409 se a execução não
          *     estiver em `waiting_approval` (reaprovar = conflict; idempotência
@@ -6661,8 +6663,9 @@ export interface paths {
         /**
          * Editar response_text antes de aprovar
          * @description Who may call: a Bevox login with the organization role `operator` or above (403
-         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
-         *     A partner key and an embed access token are not taken here: 401.
+         *     `FORBIDDEN` with `details.required_role` below it) and the `approvals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it). The role is checked
+         *     first. A partner key and an embed access token are not taken here: 401.
          *     Substitui o `response_text` proposto pela IA e aprova a execução
          *     no mesmo passo (transição waiting_approval → done). Mesmas
          *     semânticas de conflito do approve.
@@ -6754,8 +6757,9 @@ export interface paths {
         /**
          * Rejeitar execução (transição waiting_approval → rejected)
          * @description Who may call: a Bevox login with the organization role `operator` or above (403
-         *     `FORBIDDEN` with `details.required_role` below it). No module is asked.
-         *     A partner key and an embed access token are not taken here: 401.
+         *     `FORBIDDEN` with `details.required_role` below it) and the `approvals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it). The role is checked
+         *     first. A partner key and an embed access token are not taken here: 401.
          *     Rejeita a execução pendente com motivo canônico
          *     (`rejection_reason_code`) e opcionalmente texto livre
          *     (`rejection_reason_text`). 409 se não estiver em

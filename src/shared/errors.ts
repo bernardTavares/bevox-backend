@@ -41,6 +41,12 @@ export const ERROR_CODES = [
   "APPOINTMENT_INVALID_STATE",
   "CUSTOMER_VERSION_CONFLICT",
   "AUTONOMY_VERSION_CONFLICT",
+  "APPROVAL_NOT_WAITING",
+  "APPROVAL_BEING_DECIDED",
+  "APPROVAL_CONVERSATION_NOT_WITH_AI",
+  "APPROVAL_CONVERSATION_MOVED",
+  "APPROVAL_ACTION_FAILED",
+  "MESSAGE_CANNOT_BE_SENT",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -80,6 +86,12 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   APPOINTMENT_INVALID_STATE: 409,
   CUSTOMER_VERSION_CONFLICT: 409,
   AUTONOMY_VERSION_CONFLICT: 409,
+  APPROVAL_NOT_WAITING: 409,
+  APPROVAL_BEING_DECIDED: 409,
+  APPROVAL_CONVERSATION_NOT_WITH_AI: 409,
+  APPROVAL_CONVERSATION_MOVED: 409,
+  APPROVAL_ACTION_FAILED: 409,
+  MESSAGE_CANNOT_BE_SENT: 409,
 };
 
 export interface AppErrorOptions {
@@ -539,6 +551,92 @@ export const errors = {
       code: "APPOINTMENT_INVALID_STATE",
       message: `The action ${action} is not allowed on an appointment that is ${status}`,
       details: { appointment_id: appointmentId, action, status },
+    }),
+
+  /**
+   * The answer no longer waits for a person: it was sent, rejected, expired,
+   * not delivered or cancelled. `state` is which, in the contract's words;
+   * null for an execution that never waited (only the older routes say so).
+   */
+  approvalNotWaiting: (approvalId: string, state: string | null) =>
+    new AppError({
+      code: "APPROVAL_NOT_WAITING",
+      message: "The answer is not waiting for approval",
+      details: { approval_id: approvalId, state },
+    }),
+
+  /**
+   * Another request is deciding this answer at this instant, or a sending of
+   * it has no known end yet. Nothing was done for this request.
+   * `retry_after_seconds` is said when the wait is known.
+   */
+  approvalBeingDecided: (approvalId: string, retryAfterSeconds?: number) =>
+    new AppError({
+      code: "APPROVAL_BEING_DECIDED",
+      message: "The answer is being decided by another request",
+      details: {
+        approval_id: approvalId,
+        ...(retryAfterSeconds !== undefined ? { retry_after_seconds: retryAfterSeconds } : {}),
+      },
+    }),
+
+  /** The answer's conversation is in the team's hands: the AI's answer is not sent into it. */
+  approvalConversationNotWithAi: (
+    approvalId: string,
+    conversationId: string,
+    owner: "queue" | "person",
+  ) =>
+    new AppError({
+      code: "APPROVAL_CONVERSATION_NOT_WITH_AI",
+      message: "The conversation of this answer is no longer the AI's",
+      details: { approval_id: approvalId, conversation_id: conversationId, owner },
+    }),
+
+  /** The customer wrote after the last message the person had seen. A count, never a text. */
+  approvalConversationMoved: (approvalId: string, conversationId: string, newerMessages: number) =>
+    new AppError({
+      code: "APPROVAL_CONVERSATION_MOVED",
+      message: "The customer wrote after the last message seen",
+      details: {
+        approval_id: approvalId,
+        conversation_id: conversationId,
+        newer_messages: newerMessages,
+      },
+    }),
+
+  /**
+   * An action of the answer was not made, so nothing was sent and the answer
+   * keeps waiting. `action` is the action in words (`book`, `move`, `cancel`,
+   * `waitlist`, `charge`, `refund`, or `unknown`). `partial` says that another
+   * action of the same answer had been made before this one was not: what
+   * was made stays made.
+   */
+  approvalActionFailed: (details: {
+    approvalId: string;
+    action: string;
+    reason: "slot_taken" | "not_possible";
+    partial: boolean;
+  }) =>
+    new AppError({
+      code: "APPROVAL_ACTION_FAILED",
+      message: "An action of this answer was not made, so nothing was sent",
+      details: {
+        approval_id: details.approvalId,
+        action: details.action,
+        reason: details.reason,
+        partial: details.partial,
+      },
+    }),
+
+  /** The message cannot go: nothing was booked and nothing was sent. */
+  messageCannotBeSent: (
+    reason: "window_closed" | "no_recipient" | "channel_not_connected" | "empty_text",
+    conversationId: string,
+  ) =>
+    new AppError({
+      code: "MESSAGE_CANNOT_BE_SENT",
+      message: "The message cannot be sent",
+      details: { reason, conversation_id: conversationId },
     }),
 };
 

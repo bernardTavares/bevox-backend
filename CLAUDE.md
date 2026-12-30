@@ -386,9 +386,11 @@ plataforma. O escopo continua sendo a organização (regra
   numa organização fica sem papel**: as que não são de nenhum módulo do
   catálogo declaram `module: null` e o menor papel (os dados da
   organização e o tempo real, todo membro; ajustes, onboarding,
-  pagamentos e canais, `admin`; aprovações, `operator`), a lista de espera
+  pagamentos e canais, `admin`), a lista de espera
   pede `operator` e a ligação com o Google `admin`, as duas no módulo
-  `agenda`. `test/unit/server-route-table.test.ts` percorre a tabela
+  `agenda`, e as rotas antigas de aprovação (`…/executions`) pedem
+  `operator` no módulo `approvals` (seção 17).
+  `test/unit/server-route-table.test.ts` percorre a tabela
   inteira do servidor e falha quando uma rota nova esquece o papel
   (regra `backend-routes`, "Guarda de papel"). O backend não
   esconde parte nenhuma: só a entrega em `hidden`.
@@ -1813,3 +1815,94 @@ moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
   …/users` está marcada como obsoleta (`deprecated`): use
   `GET …/team/members`; ela responde os campos de sempre, só ao login, com
   o papel e o módulo daquela lista.
+
+## 17. Aprovações: decidir uma resposta
+
+Uma resposta que a IA preparou e que espera uma pessoa (execução em
+`waiting_approval`) é decidida por três ações: aprovar (o texto da IA é
+enviado como está), editar (outro texto é enviado no lugar) e rejeitar
+(nada é enviado). As regras moram num lugar só,
+`src/modules/approvals/decide.ts`, e por ali passam as três linhas das
+aprovações (`decide.route-lines.ts`: `POST …/approvals/:id/approve`,
+`/edit` e `/reject`) e as rotas antigas por execução
+(`…/executions/:id/approve|edit|reject`, `src/modules/executions/`), que
+continuam com os corpos e as respostas de sempre.
+
+- **Uma decisão de cada vez.** A decisão segura a linha da execução do
+  primeiro ao último passo, numa transação (`withAnswerLock`,
+  `FOR NO KEY UPDATE NOWAIT`): quem chega em segundo recebe na hora 409
+  `APPROVAL_BEING_DECIDED`, e a trava some no instante em que quem a
+  segura termina ou morre. Não é `FOR UPDATE`: as linhas que só apontam
+  para a execução (um evento de auditoria, um rastro) continuam sendo
+  gravadas pelas outras conexões que a própria decisão usa enquanto segura
+  a trava. A varredura de vencimento pula a resposta que está sendo
+  decidida (`SKIP LOCKED`).
+- **Os passos de um envio**, nesta ordem, cada um parando com nada
+  enviado: a resposta ainda espera (pelo estado e pelo relógio: passada a
+  hora, é vencida, com ou sem varredura); nada dela chegou ao canal ainda
+  e nenhuma tentativa pode estar rodando no gateway; a conversa ainda é da
+  IA; o cliente não escreveu depois da última mensagem que a pessoa viu
+  (`last_seen_message_id`; as rotas antigas não sabem disso e não são
+  perguntadas); a mensagem pode sair (texto, número, canal conectado,
+  dentro das 24 horas do WhatsApp, com um minuto de margem), perguntado
+  **antes** de marcar qualquer coisa; as ações da resposta são feitas, a
+  menos que a pessoa as deixe de fora (`actions: "skip"`), e qualquer uma
+  que não foi feita segura o envio (`approvalHold`); a mensagem é enviada;
+  o estado, a soltura da conversa e o registro de quem decidiu são
+  gravados juntos, na transação da trava.
+- **Uma tentativa por toque.** O envio de uma aprovação não repete
+  sozinho uma falha que pode ter entregado a mensagem
+  (`retryOn: "not_sent_only"` em `deliverToChannel`): só o limite de
+  pedidos do próprio gateway é tentado de novo. O gateway guarda a chave
+  de uma mensagem só quando ela termina, então um segundo pedido com a
+  mesma chave enquanto o primeiro ainda roda entregaria a mensagem duas
+  vezes. A IA respondendo sozinha continua com as tentativas de sempre.
+- **Gateway que não confirma:** 502 `UPSTREAM_UNAVAILABLE`, nada é
+  gravado como enviado e a resposta continua esperando. Quando não veio
+  palavra nenhuma do gateway (tempo esgotado, conexão cortada), a
+  tentativa fica em dúvida: toda decisão daquela resposta recebe
+  `APPROVAL_BEING_DECIDED` com `details.retry_after_seconds` até o gateway
+  não poder mais estar rodando o pedido (`sendInDoubtUntil`). A tentativa
+  é gravada antes de o gateway ser chamado (`execution.send_attempted`),
+  então a dúvida vale também quando o pedido que a fez morreu no caminho.
+- **Canal que recusa:** a resposta termina (`error`, com a marca
+  `not_delivered`) e a conversa passa para a fila de pessoas, na mesma
+  transação.
+- **Enviada e não gravada.** Entre o envio e a gravação a mensagem já
+  está com o cliente e a resposta ainda diz que espera. O que a própria
+  entrega grava logo depois de o gateway aceitar (o evento
+  `metaapi.send.success`, ou a mensagem na conversa) é a prova: a próxima
+  decisão daquela resposta, ou a varredura de vencimento
+  (`settleSentAnswers`, antes de vencer qualquer coisa), completa o
+  registro como enviada, por quem tinha pedido, e nada é enviado de novo.
+  O mesmo quando o gateway responde que a chave daquela resposta já foi
+  usada com outro texto (`IDEMPOTENCY_CONFLICT`): a mensagem foi entregue
+  antes, com aquele texto; nunca é "o canal recusou".
+- **A marca da decisão** (`decision-record.ts`): em `result_payload`, sob
+  `decision`, o que foi decidido, como terminou, quando e quem, pelo id
+  que a auditoria usa (o vínculo do login ou a pessoa de um parceiro),
+  nunca um nome e nunca o id do login. É o que distingue uma resposta que
+  uma pessoa aprovou (`done` com a marca) de uma que a IA enviou sozinha
+  (`done` sem ela). `completed_at` não é escrito por uma decisão: continua
+  dizendo desde quando a resposta esperava. As ações feitas ficam em
+  `result_payload.proposal_execution` mesmo quando a mensagem não saiu.
+- **Auditoria** (`entity_type` `execution`, com o autor da decisão):
+  `execution.approved`, `execution.edited` (diz que foi editada, nunca o
+  texto) e `execution.rejected` (o código do motivo; o detalhe livre vai
+  para `reason_text`), mais `execution.send_attempted`. Só ids e códigos.
+- **Dinheiro:** aprovar ou editar uma resposta que cobra ou reembolsa pede
+  `admin`. Rejeitar, não.
+- **Quantos envios ao mesmo tempo:** cada envio segura uma conexão do
+  conjunto enquanto o gateway trabalha, e usa uma segunda para as próprias
+  leituras. Um processo segura no máximo `MAX_SENDS_IN_FLIGHT` (6); o
+  seguinte recebe 429 com `Retry-After`.
+- **Para onde vai a resposta** (`findExecutionDeliveryContext`): para o
+  número de onde o cliente escreveu (o do canal da conversa); sem ele, o
+  do canal principal do cliente naquele provedor; só sem nenhum dos dois,
+  o telefone digitado na ficha. Vale também para a IA respondendo
+  sozinha.
+- **`then: "take"`** (a pessoa responde no lugar da IA) pede também o
+  módulo `conversations` e ainda não é feito: responde 501
+  `NOT_IMPLEMENTED` e nada é rejeitado.
+- **Texto:** nenhuma resposta de escrita, evento, erro ou linha de log
+  leva texto de mensagem, nome ou telefone.

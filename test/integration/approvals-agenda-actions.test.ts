@@ -297,6 +297,16 @@ async function seedTalk(
      VALUES ($1,$2) ON CONFLICT (organization_id) DO NOTHING`,
     [w.orgId, `tenant_${w.orgId}`],
   );
+  // The customer wrote a minute ago: the channel's window to answer is open.
+  const messageId = newId();
+  await pool.query(
+    `INSERT INTO message_records
+       (id, conversation_key, external_message_id, direction, content_text, message_created_at,
+        sender_snapshot_json)
+     VALUES ($1,$2,$3,'incoming','a question about a time', now() - interval '1 minute',
+             '{}'::jsonb)`,
+    [messageId, `channel:wa:${account}:${customerId}`, `wamid.in.${messageId}`],
+  );
   return { conversationId, customerId };
 }
 
@@ -1281,8 +1291,8 @@ describe("POST …/executions/:id/approve with an action of the agenda", () => {
     const res = await approve(w, executionId);
     expect(res.statusCode, res.body).toBe(409);
     expect(res.json().error).toMatchObject({
-      code: "CONFLICT",
-      details: { execution_id: executionId, action: "create-appointment", reason: "not_possible" },
+      code: "APPROVAL_ACTION_FAILED",
+      details: { approval_id: executionId, action: "book", reason: "not_possible", partial: false },
     });
     expect(mockSendMessage).not.toHaveBeenCalled();
     expect(await written(w.orgId)).toBe(snapshot);
@@ -1304,9 +1314,8 @@ describe("POST …/executions/:id/approve with an action of the agenda", () => {
     const res = await approve(w, executionId);
     expect(res.statusCode, res.body).toBe(409);
     expect(res.json().error).toMatchObject({
-      code: "CONFLICT",
-      message: "slot_conflict",
-      details: { action: "create-appointment", reason: "slot_taken" },
+      code: "APPROVAL_ACTION_FAILED",
+      details: { action: "book", reason: "slot_taken", partial: false },
     });
     expect(mockSendMessage).not.toHaveBeenCalled();
     expect(await statusOf(executionId)).toBe("waiting_approval");

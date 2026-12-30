@@ -307,8 +307,11 @@ export type TerminalExecutionOutcome =
 export async function releaseConversationGuard(
   executionId: string,
   outcome: TerminalExecutionOutcome,
+  // The transaction of the terminal write, when the caller has one: the
+  // release is then part of it, and never left undone after it.
+  db: Pick<ReturnType<typeof getDb>, "execute"> = getDb(),
 ): Promise<boolean> {
-  const res = await getDb().execute(
+  const res = await db.execute(
     sql`UPDATE conversation_pipeline_state cps
         SET active_execution_id = NULL,
             version = (CAST(cps.version AS bigint) + 1)::text,

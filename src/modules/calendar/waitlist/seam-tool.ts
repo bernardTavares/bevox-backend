@@ -7,6 +7,14 @@
  * sempre não-nulo); o backend NÃO computa sha256 — usa um dedup Redis
  * waitlist:idem:.
  *
+ * What the entry points at is never taken on a model's word. The calendar,
+ * the service and the professional must be the organization's: an id of
+ * another organization, or one that does not exist, is an error and nothing
+ * is written. The customer is the customer of the conversation the answer
+ * belongs to, with the name on the card and the number the conversation was
+ * written from: the customer, the name, the phone and the e-mail a model
+ * wrote are not read.
+ *
  * RISCO RESIDUAL V1 (documentado, aceito): ao contrário de booking
  * (appointments tem o índice único appointments_org_idempotency_uniq como
  * rede DB), waitlist_entries NÃO tem índice único em
@@ -23,7 +31,7 @@ import { z } from "zod";
 import { getRedis } from "@/lib/redis.js";
 
 import { waitlistIdemKey, WAITLIST_IDEM_TTL_SECONDS } from "./constants.js";
-import { insertWaitlistEntry, serviceAllowsWaitlist } from "./repository.js";
+import { insertWaitlistEntry, readWaitlistTargets, serviceAllowsWaitlist } from "./repository.js";
 
 const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const hm = z.string().regex(/^\d{2}:\d{2}$/);
@@ -33,6 +41,8 @@ const paramsSchema = z
     calendar_id: z.string().uuid(),
     service_id: z.string().uuid().optional(),
     professional_id: z.string().uuid().optional(),
+    // Taken, so that a proposal that carries them is still understood, and
+    // never written: the entry is for the conversation's customer.
     customer_id: z.string().uuid().optional(),
     customer_name: z.string().min(1).max(200).optional(),
     customer_phone: z.string().min(1).max(40).optional(),
@@ -62,6 +72,8 @@ export async function handleWaitlistAdd(
   organizationId: string,
   rawParams: Record<string, unknown>,
   idempotencyKey: string,
+  /** The conversation of the answer that asks for the entry: its customer is the entry's. */
+  conversationId: string,
 ): Promise<WaitlistAddOutcome> {
   const parsed = paramsSchema.safeParse(rawParams);
   if (!parsed.success) return { status: "error" };
@@ -72,6 +84,15 @@ export async function handleWaitlistAdd(
   const cached = await redis.get(idemK);
   if (cached) return { status: "success", waitlist_entry_id: cached };
 
+  const targets = await readWaitlistTargets({
+    organizationId,
+    conversationId,
+    calendarId: p.calendar_id,
+    professionalId: p.professional_id ?? null,
+  });
+  if (!targets.calendarIsOurs || !targets.professionalIsOurs || targets.customer === null) {
+    return { status: "error" };
+  }
   if (!(await serviceAllowsWaitlist(organizationId, p.service_id ?? null))) {
     return { status: "error" };
   }
@@ -81,10 +102,10 @@ export async function handleWaitlistAdd(
     calendarId: p.calendar_id,
     serviceId: p.service_id ?? null,
     professionalId: p.professional_id ?? null,
-    customerId: p.customer_id ?? null,
-    customerName: p.customer_name ?? null,
-    customerPhone: p.customer_phone ?? null,
-    customerEmail: p.customer_email ?? null,
+    customerId: targets.customer.id,
+    customerName: targets.customer.name,
+    customerPhone: targets.customer.phone,
+    customerEmail: null,
     preferredDateFrom: p.preferred_date_from ?? null,
     preferredDateTo: p.preferred_date_to ?? null,
     preferredTimeFrom: p.preferred_time_from ?? null,

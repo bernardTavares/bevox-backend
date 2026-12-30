@@ -19,14 +19,18 @@ import { findExecutionDeliveryContext } from "@/modules/channels/metaapi/reposit
 
 const mockGetDb = vi.mocked(getDb);
 
-function deliveryRow(provider: string | null) {
+function deliveryRow(
+  provider: string | null,
+  phones: { wrote_from?: string | null; channel_phone?: string | null; card?: string | null } = {},
+) {
   return {
     channel_connection_id: "01956b00-0000-7000-8000-000000000003",
     provider,
     external_account_id: "wa_phone_xyz",
     customer_id: "01956b00-0000-7000-8000-000000000005",
-    primary_phone: "5511988887777",
-    channel_phone: null,
+    primary_phone: phones.card === undefined ? "5511988887777" : phones.card,
+    wrote_from: phones.wrote_from ?? null,
+    channel_phone: phones.channel_phone ?? null,
     conversation_key: `channel:${provider}:wa_phone_xyz:5511988887777`,
   };
 }
@@ -51,6 +55,36 @@ describe("findExecutionDeliveryContext — stored provider → meta-api channel"
     dbReturning([deliveryRow("unknown")]);
     const ctx = await findExecutionDeliveryContext("01956b00-0000-7000-8000-000000000004");
     expect(ctx?.provider).toBeNull();
+  });
+});
+
+describe("findExecutionDeliveryContext — the number an answer goes to", () => {
+  const WROTE_FROM = "5500000000011";
+  const PRIMARY_CHANNEL = "5500000000022";
+  const CARD = "5500000000033";
+  const numberOf = async (phones: Parameters<typeof deliveryRow>[1]) => {
+    dbReturning([deliveryRow("wa", phones)]);
+    return (await findExecutionDeliveryContext("01956b00-0000-7000-8000-000000000004"))
+      ?.customerPhone;
+  };
+
+  it("is the number the conversation was written from, whatever the card says", async () => {
+    expect(
+      await numberOf({ wrote_from: WROTE_FROM, channel_phone: PRIMARY_CHANNEL, card: CARD }),
+    ).toBe(WROTE_FROM);
+  });
+
+  it("without it, the number of the customer's primary channel of that provider", async () => {
+    expect(await numberOf({ channel_phone: PRIMARY_CHANNEL, card: CARD })).toBe(PRIMARY_CHANNEL);
+  });
+
+  it("only with neither, the phone typed on the card", async () => {
+    expect(await numberOf({ card: CARD })).toBe(CARD);
+  });
+
+  it("a blank number counts as none, and with no number at all there is nowhere to send", async () => {
+    expect(await numberOf({ wrote_from: "  ", channel_phone: "", card: CARD })).toBe(CARD);
+    expect(await numberOf({ wrote_from: " ", card: null })).toBeNull();
   });
 });
 
