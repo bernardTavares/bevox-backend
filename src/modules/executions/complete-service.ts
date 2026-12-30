@@ -156,9 +156,14 @@ export async function resolveComplete(input: {
     };
   }
 
+  // The harness proposes also the sending of a message (`modeForHarness`): a
+  // blank one that would go by itself is an empty answer, not one sent.
+  const nothingToDo =
+    input.proposals.length === 0 ||
+    (input.executionMode === "autonomous_supervised" && runsWithoutApproval(input.proposals));
   const failureReason = FAILURE_STRATEGIES.has(input.strategy)
     ? input.strategy
-    : input.responseText.trim().length === 0 && input.proposals.length === 0
+    : input.responseText.trim().length === 0 && nothingToDo
       ? "empty_response"
       : null;
   if (failureReason !== null) {
