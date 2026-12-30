@@ -1581,6 +1581,7 @@ describe("what a person typed to search", () => {
       withoutModule: "Feldspar-Module",
       withoutCredentials: "Feldspar-Anonymous",
       otherPartner: "Feldspar-Partner",
+      notJson: "Feldspar-NotJson",
       inTheAddress: "Feldspar-Address",
       nulCharacter: "Feldspar\u0000Nul",
       brokenStatement: "Feldspar-Broken 98765432",
@@ -1623,6 +1624,20 @@ describe("what a person typed to search", () => {
       await search(org, bearer(other.key), { q: terms.otherPartner }),
     );
     expect(refused.map((res) => res.statusCode)).toEqual([400, 400, 400, 400, 403, 403, 401, 404]);
+
+    // A body that is not JSON: the parser's own error quotes the start of what it read.
+    const unread = await app.inject({
+      method: "POST",
+      url: customersUrl(org, "/search"),
+      headers: { ...operator, "content-type": "application/json" },
+      payload: `${terms.notJson} {"q":"${terms.notJson}"}`,
+    });
+    expect(unread.statusCode, unread.body).toBe(400);
+    expect(errorOf(unread)).toEqual({
+      code: "INVALID_INPUT",
+      message: "Request body could not be read",
+    });
+    refused.push(unread);
 
     // The database refuses the statement: a character it does not store.
     const nul = await search(org, operator, { q: terms.nulCharacter });
