@@ -13,6 +13,13 @@
  *    `phone`, `bio` and `can_take_handoffs` are taken as before.
  *  - `professionalPatchSchema`: a change, `base_revision` and at least one
  *    field; `null` clears `email`, `phone` and `bio`.
+ *  - `professionalHoursPutSchema`: a whole working week, `base_revision` and
+ *    at most seven days. The format asks only the shape; every rule of a
+ *    week (`weekProblems`, `policy.ts`) is asked after it, and each problem
+ *    names its day and its field (`days.1.end_time`).
+ *  - `professionalServicesPutSchema`: the whole set of services attended,
+ *    `base_revision` and at most 200 ids, none twice. An id is read in lower
+ *    case, as the database answers it.
  *
  * Answers, built by the `to*` functions field by field, which end in a
  * parse: only the declared keys leave, and a value of the wrong shape is a
@@ -29,7 +36,13 @@ import { z } from "zod";
 
 import { errors } from "@/shared/errors.js";
 
-import { clockTime, hoursSummary, PROFESSIONAL_FIELDS, PROFESSIONAL_ROLE_TYPES } from "./policy.js";
+import {
+  clockTime,
+  hoursSummary,
+  PROFESSIONAL_FIELDS,
+  PROFESSIONAL_ROLE_TYPES,
+  weekProblems,
+} from "./policy.js";
 import type {
   ProfessionalHoursRow,
   ProfessionalRow,
@@ -85,6 +98,53 @@ export const professionalPatchSchema = z
     message: "Nothing to change: send at least one field besides base_revision",
   });
 export type ProfessionalPatchBody = z.output<typeof professionalPatchSchema>;
+
+export const professionalHoursDayInputSchema = z.strictObject({
+  day_of_week: z.number(),
+  start_time: z.string(),
+  end_time: z.string(),
+  break_start: z.string().nullable().optional(),
+  break_end: z.string().nullable().optional(),
+});
+
+export const professionalHoursPutSchema = z
+  .strictObject({
+    base_revision: baseRevisionField,
+    days: z.array(professionalHoursDayInputSchema).max(7),
+  })
+  .superRefine((week, ctx) => {
+    for (const problem of weekProblems(week.days)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["days", problem.index, problem.field],
+        message: problem.message,
+      });
+    }
+  });
+export type ProfessionalHoursPutBody = z.output<typeof professionalHoursPutSchema>;
+
+/** The most services one professional may be linked to. */
+export const PROFESSIONAL_SERVICES_MAX = 200;
+
+export const professionalServicesPutSchema = z
+  .strictObject({
+    base_revision: baseRevisionField,
+    service_ids: z.array(z.string().uuid().toLowerCase()).max(PROFESSIONAL_SERVICES_MAX),
+  })
+  .superRefine((set, ctx) => {
+    const seen = new Set<string>();
+    set.service_ids.forEach((id, index) => {
+      if (seen.has(id)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["service_ids", index],
+          message: "A service comes at most once",
+        });
+      }
+      seen.add(id);
+    });
+  });
+export type ProfessionalServicesPutBody = z.output<typeof professionalServicesPutSchema>;
 
 // ----- Answers -----
 

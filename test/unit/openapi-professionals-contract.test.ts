@@ -9,15 +9,18 @@
  *    leaves that list;
  *  - every success answer points at its `Professional*` component, with only
  *    its success status, and no route answers a free object;
- *  - the creation and the change declare their body; a read and a
- *    deactivation take none;
+ *  - the creation, the change and the two PUTs declare their body; a read
+ *    and a deactivation take none;
  *  - the routes list the login, the embed access token and the partner key,
  *    name their minimum role and the module, and only the POST and the PATCH
  *    carry the `Idempotency-Key` parameter;
- *  - a write that carries the professional's revision (today, the change),
- *    and no other route, names the version conflict, with what its details
- *    carry; every route with an id answers 404 for a professional that is
- *    not the organization's;
+ *  - a write that carries the professional's revision (the change, the
+ *    working week and the services attended), and no other route, names the
+ *    version conflict, with what its details carry; every route with an id
+ *    answers 404 for a professional that is not the organization's;
+ *  - the working week and the services attended are written as the contract
+ *    says: the same pattern of a time of day, at most seven days, at most
+ *    200 services and none twice, and each names its audit event;
  *  - no answer format has a professional's e-mail or phone, while the two
  *    bodies still take them;
  *  - compile time: the zod wire formats of
@@ -33,23 +36,32 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { z } from "zod";
 
-import { PROFESSIONALS_MODULE } from "@/modules/professionals/policy.js";
+import {
+  PROFESSIONAL_HOURS_CHANGED,
+  PROFESSIONAL_SERVICES_CHANGED,
+  PROFESSIONALS_MODULE,
+  WORKING_TIME,
+} from "@/modules/professionals/policy.js";
 import {
   PROFESSIONALS_ROUTES,
   type ProfessionalsRoute,
 } from "@/modules/professionals/route-table.js";
 import { PROFESSIONALS_ORGANIZATION_PREFIX } from "@/modules/professionals/routes.js";
-import type {
-  ProfessionalCardSchema,
-  professionalCreateSchema,
-  ProfessionalDeactivatedSchema,
-  ProfessionalHoursDaySchema,
-  ProfessionalHoursSummaryDaySchema,
-  professionalListQuerySchema,
-  ProfessionalListSchema,
-  professionalPatchSchema,
-  ProfessionalServiceRefSchema,
-  ProfessionalSummarySchema,
+import {
+  PROFESSIONAL_SERVICES_MAX,
+  type ProfessionalCardSchema,
+  type professionalCreateSchema,
+  type ProfessionalDeactivatedSchema,
+  type professionalHoursDayInputSchema,
+  type ProfessionalHoursDaySchema,
+  type professionalHoursPutSchema,
+  type ProfessionalHoursSummaryDaySchema,
+  type professionalListQuerySchema,
+  type ProfessionalListSchema,
+  type professionalPatchSchema,
+  type ProfessionalServiceRefSchema,
+  type professionalServicesPutSchema,
+  type ProfessionalSummarySchema,
 } from "@/modules/professionals/schemas.js";
 import { ERROR_CODES } from "@/shared/errors.js";
 import type { components, paths } from "@/types/api.js";
@@ -62,13 +74,10 @@ const PREFIX = "/api/v1/organizations/{organization_id}/professionals";
 
 /**
  * What the contract already declares under the prefix and the table does not
- * serve yet: the working week, the services attended and the time off, each
- * added by its own change. Whoever adds one of them to the table takes its
- * line out of here.
+ * serve yet: the time off, added by its own change. Whoever adds one of them
+ * to the table takes its line out of here.
  */
 const DECLARED_AHEAD = [
-  "PUT /:id/hours",
-  "PUT /:id/services",
   "GET /:id/time-off",
   "POST /:id/time-off",
   "DELETE /:id/time-off/:time_off_id",
@@ -160,12 +169,24 @@ const FORMATS: Record<
     revised: true,
   },
   "DELETE /:id": { status: "200", answer: "ProfessionalDeactivated" },
+  "PUT /:id/hours": {
+    status: "200",
+    answer: "ProfessionalCard",
+    body: "ProfessionalHoursPut",
+    revised: true,
+  },
+  "PUT /:id/services": {
+    status: "200",
+    answer: "ProfessionalCard",
+    body: "ProfessionalServicesPut",
+    revised: true,
+  },
 };
 
 describe("openapi contract — professionals routes", () => {
-  it("has the five routes to check, under the contract's prefix, and is contract 1.33.0", () => {
-    expect(PROFESSIONALS_ROUTES).toHaveLength(5);
-    expect(new Set(PROFESSIONALS_ROUTES.map(label)).size).toBe(5);
+  it("has the seven routes to check, under the contract's prefix, and is contract 1.33.0", () => {
+    expect(PROFESSIONALS_ROUTES).toHaveLength(7);
+    expect(new Set(PROFESSIONALS_ROUTES.map(label)).size).toBe(7);
     expect(PROFESSIONALS_ROUTES.map(label).sort()).toEqual(Object.keys(FORMATS).sort());
     expect(contractPath(PROFESSIONALS_ORGANIZATION_PREFIX)).toBe(PREFIX);
     expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.33\.0$/m);
@@ -211,7 +232,7 @@ describe("openapi contract — professionals routes", () => {
     }
   });
 
-  it("declares the body of the creation and of the change, and none elsewhere", () => {
+  it("declares the body of the creation, of the change and of the two PUTs, and none elsewhere", () => {
     for (const r of PROFESSIONALS_ROUTES) {
       const { body } = FORMATS[label(r)]!;
       const operation = operationOf(r);
@@ -295,6 +316,50 @@ describe("openapi contract — professionals routes", () => {
     }
   });
 
+  it("writes the working week as the contract says: the time of day, the days, the event", () => {
+    // The same pattern of a time of day, character by character.
+    const day = componentBlock("ProfessionalHoursDayInput");
+    const patterns = [...day.matchAll(/^ {10}pattern: '(.+)'$/gm)].map((match) => match[1]);
+    expect(patterns).toEqual(Array.from({ length: 4 }, () => WORKING_TIME.source));
+    expect(day).toMatch(/^ {6}required: \[day_of_week, start_time, end_time\]$/m);
+    expect(propertiesOf("ProfessionalHoursDayInput")).toEqual([
+      "day_of_week",
+      "start_time",
+      "end_time",
+      "break_start",
+      "break_end",
+    ]);
+    // A break may be absent or null, never a field the day must carry.
+    for (const end of ["break_start", "break_end"]) {
+      expect(day).toMatch(new RegExp(`^ {8}${end}:\\n {10}type: \\[string, "null"\\]$`, "m"));
+    }
+    const week = componentBlock("ProfessionalHoursPut");
+    expect(week).toMatch(/^ {10}maxItems: 7$/m);
+    expect(week).toMatch(/^ {6}additionalProperties: false$/m);
+    expect(day).toMatch(/^ {6}additionalProperties: false$/m);
+    const operation = text(operationOf({ method: "PUT", path: "/:id/hours" }));
+    expect(operation).toContain(`Recorded as \`${PROFESSIONAL_HOURS_CHANGED}\``);
+    expect(operation).toContain("a day that is not sent is a day off");
+    expect(operation).toContain("Appointments already made do not change");
+    expect(operation).toContain("the week sent as it is stored writes nothing");
+  });
+
+  it("writes the services attended as the contract says: the ids, their number, the event", () => {
+    const set = componentBlock("ProfessionalServicesPut");
+    expect(set).toMatch(new RegExp(`^ {10}maxItems: ${PROFESSIONAL_SERVICES_MAX}$`, "m"));
+    expect(set).toMatch(/^ {10}uniqueItems: true$/m);
+    expect(set).toMatch(/^ {10}items: \{ type: string, format: uuid \}$/m);
+    expect(set).toMatch(/^ {6}additionalProperties: false$/m);
+    const operation = text(operationOf({ method: "PUT", path: "/:id/services" }));
+    expect(operation).toContain(`Recorded as \`${PROFESSIONAL_SERVICES_CHANGED}\``);
+    expect(operation).toContain("active or not");
+    expect(operation).toContain("the set sent as it is stored writes nothing");
+    // An id of another organization is the caller's mistake, never a 404 of the service.
+    expect(
+      text(answerBlock(operationOf({ method: "PUT", path: "/:id/services" }), "400")),
+    ).toContain("an id that is no service of the organization");
+  });
+
   it("the list takes only `active`, and has no page", () => {
     const list = operationOf({ method: "GET", path: "" });
     const query = [...list.matchAll(/^ {8}- name: ([a-z_]+)\n {10}in: query$/gm)].map((m) => m[1]);
@@ -355,12 +420,18 @@ type Without<T, K extends string> = Extract<keyof T, K> extends never ? true : f
 
 type Collection = paths["/api/v1/organizations/{organization_id}/professionals"];
 type One = paths["/api/v1/organizations/{organization_id}/professionals/{id}"];
+type Hours = paths["/api/v1/organizations/{organization_id}/professionals/{id}/hours"];
+type Links = paths["/api/v1/organizations/{organization_id}/professionals/{id}/services"];
 
 type ListAnswer = Json<Collection["get"]["responses"]["200"]>;
 type CreateAnswer = Json<Collection["post"]["responses"]["201"]>;
 type CardAnswer = Json<One["get"]["responses"]["200"]>;
 type PatchAnswer = Json<One["patch"]["responses"]["200"]>;
 type DeleteAnswer = Json<One["delete"]["responses"]["200"]>;
+type HoursAnswer = Json<Hours["put"]["responses"]["200"]>;
+type LinksAnswer = Json<Links["put"]["responses"]["200"]>;
+type HoursBody = Json<NonNullable<Hours["put"]["requestBody"]>>;
+type LinksBody = Json<NonNullable<Links["put"]["requestBody"]>>;
 type CreateBody = Json<NonNullable<Collection["post"]["requestBody"]>>;
 type PatchBody = Json<NonNullable<One["patch"]["requestBody"]>>;
 type ListQuery = NonNullable<Collection["get"]["parameters"]["query"]>;
@@ -383,6 +454,8 @@ export type ProfessionalsContractAssertions = [
   Expect<Same<CardAnswer, Api["ProfessionalCard"]>>,
   Expect<Same<PatchAnswer, Api["ProfessionalCard"]>>,
   Expect<Same<DeleteAnswer, Api["ProfessionalDeactivated"]>>,
+  Expect<Same<HoursAnswer, Api["ProfessionalCard"]>>,
+  Expect<Same<LinksAnswer, Api["ProfessionalCard"]>>,
   // A professional never comes with its e-mail or phone, from the server either.
   Expect<Without<z.infer<typeof ProfessionalSummarySchema>, "email" | "phone">>,
   Expect<Without<z.infer<typeof ProfessionalCardSchema>, "email" | "phone">>,
@@ -391,6 +464,11 @@ export type ProfessionalsContractAssertions = [
   Expect<Same<Api["ProfessionalPatch"], z.input<typeof professionalPatchSchema>>>,
   Expect<Same<CreateBody, Api["ProfessionalCreate"]>>,
   Expect<Same<PatchBody, Api["ProfessionalPatch"]>>,
+  Expect<Same<Api["ProfessionalHoursDayInput"], z.input<typeof professionalHoursDayInputSchema>>>,
+  Expect<Same<Api["ProfessionalHoursPut"], z.input<typeof professionalHoursPutSchema>>>,
+  Expect<Same<Api["ProfessionalServicesPut"], z.input<typeof professionalServicesPutSchema>>>,
+  Expect<Same<HoursBody, Api["ProfessionalHoursPut"]>>,
+  Expect<Same<LinksBody, Api["ProfessionalServicesPut"]>>,
   // The list's filter.
   Expect<Same<keyof ListQuery, keyof ZodListQuery>>,
   Expect<Same<ListQuery["active"], ZodListQuery["active"]>>,
