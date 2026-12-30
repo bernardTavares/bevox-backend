@@ -139,8 +139,9 @@ tags:
       (`/api/v1/customers/{id}/profile`, `/facts` and `/export`): the
       organization is the `organization_id` claim of the login's token, only a
       Bevox login opens them, and they ask the `customers` module with the
-      role `operator` (the export, `admin`). `POST
-      /api/v1/customers/{id}/facts` is as it was.
+      role `operator` (the export, `admin`). The one older write beside them,
+      `POST /api/v1/customers/{id}/facts`, asks the same: a Bevox login, the
+      `customers` module and the role `operator`.
   - name: harness
     description: Callbacks do bevox-harness (X-Execution-Token)
   - name: approvals
@@ -11222,7 +11223,17 @@ paths:
                 $ref: "#/components/schemas/Error"
     post:
       tags: [customers]
-      summary: Adicionar fato ao cliente
+      summary: Add a fact to a customer (no organization in the path)
+      description: |
+        Adds a fact to what is kept about the customer. Kept from before 1.33.0, with its body and
+        its answer as they were. Repeating the request with the same `Idempotency-Key` answers what
+        the first one answered and adds nothing again.
+        Who may call: a Bevox login with the organization role `operator` or above and the
+        `customers` module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+        `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+        key and an embed access token are not taken here: 401. No organization is in the path: it is
+        the `organization_id` claim of the login's token, where the login must have an active
+        membership (403 without the claim).
       security:
         - clerkBearer: []
       parameters:
@@ -11236,15 +11247,37 @@ paths:
               $ref: "#/components/schemas/GenericResource"
       responses:
         "201":
-          description: Fato adicionado
+          description: The fact added
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/GenericResource"
-        "400": { $ref: "#/components/responses/BadRequest" }
+        "400":
+          description: |
+            `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, or a body out of its
+            format
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "404": { $ref: "#/components/responses/NotFound" }
+        "403":
+          description: |
+            The login's role is below `operator` (`details.required_role`), or it does not have the
+            `customers` module (`details.module`), or its token names no organization, or it has no
+            active membership there (`FORBIDDEN`); or the organization is disabled
+            (`ORGANIZATION_DISABLED`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            The customer is not the organization's (`NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /api/v1/customers/{id}/export:
     get:
       tags: [customers]

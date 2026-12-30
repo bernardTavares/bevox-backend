@@ -6,6 +6,8 @@
  * A second, small table (`CUSTOMER_LOGIN_READS`) holds the three older reads
  * without an organization in the path, mounted under `/api/v1/customers` for a
  * Bevox login only. They ask the same module, and the export asks `admin`.
+ * The one older write beside them, of a fact, has a table of its own
+ * (`CUSTOMER_LOGIN_WRITES`), mounted the same way.
  *
  * | Method and path          | Minimum  | Answer                               |
  * |--------------------------|----------|--------------------------------------|
@@ -21,6 +23,7 @@
  * | GET    /:id/profile                   | operator | 200 card and facts |
  * | GET    /:id/facts                     | operator | 200 the facts      |
  * | GET    /:id/export                    | admin    | 200 everything     |
+ * | POST   /:id/facts                     | operator | 201 the fact       |
  *
  * Every route belongs to the module `customers`: a Bevox login and a
  * partner's person reach it only with that module in their effective access
@@ -48,14 +51,17 @@ import {
   customerListQuerySchema,
   customerPatchSchema,
   customerSearchSchema,
+  factCreateSchema,
   toCustomerAppointmentPage,
   toCustomerCard,
   toCustomerExport,
+  toCustomerFact,
   toCustomerFactList,
   toCustomerPage,
   toCustomerProfile,
 } from "./schemas.js";
 import {
+  addFact,
   createCustomer,
   exportData,
   facts,
@@ -204,6 +210,27 @@ export const CUSTOMER_LOGIN_READS: readonly CustomerRoute[] = Object.freeze([
     write: false,
     async handle({ organizationId, params, caller }) {
       return ok(toCustomerExport(await exportData(organizationId, customerIdOf(params), caller)));
+    },
+  },
+]);
+
+/**
+ * The one older write, without an organization in the path: a fact about a
+ * customer, kept with what is known of that customer. It asks what the reads
+ * beside it ask, and the mount puts the idempotency guard on it. Its body and
+ * its answer are as they were.
+ */
+export const CUSTOMER_LOGIN_WRITES: readonly CustomerRoute[] = Object.freeze([
+  {
+    method: "POST",
+    path: "/:id/facts",
+    minimum: CUSTOMERS_MINIMUM.add_fact,
+    write: true,
+    async handle({ organizationId, params, body, caller }) {
+      const customerId = customerIdOf(params);
+      const input = factCreateSchema.parse(body);
+      const fact = await addFact(organizationId, customerId, input, caller);
+      return { status: 201, body: toCustomerFact(fact) };
     },
   },
 ]);

@@ -30,7 +30,7 @@
  * value: not a name, a phone, an e-mail or a note.
  *
  * The three older reads and the one older write at the end of the file serve
- * the routes without an organization in the path. The reads ask the rules as
+ * the routes without an organization in the path. All four ask the rules as
  * the others do.
  *
  * A customer's appointments are read in `appointments.ts`.
@@ -260,7 +260,18 @@ export async function facts(
   return listFacts(orgId, id);
 }
 
-export async function addFact(orgId: string, id: string, input: FactCreate): Promise<FactRow> {
+/**
+ * POST /api/v1/customers/:id/facts — a fact about a customer of the
+ * organization. One of another organization, and a deleted one, are the same
+ * 404 as one that does not exist, and nothing is written.
+ */
+export async function addFact(
+  orgId: string,
+  id: string,
+  input: FactCreate,
+  caller: CustomersCaller,
+): Promise<FactRow> {
+  requireCustomersMinimum(caller, "add_fact");
   const customer = await findCustomer(getDb(), orgId, id);
   if (!customer) throw errors.notFound("Customer", id);
   return createFact(orgId, id, input);

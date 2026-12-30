@@ -9,8 +9,8 @@
  *    role guard with its minimum and the module `customers`, in that order,
  *    every write behind the idempotency guard after them, and every route
  *    logged without its query string; the caller of each kind of actor; the
- *    three older reads behind the same guards for a login only, and the older
- *    write as it was;
+ *    three older reads and the older write of a fact behind the same guards
+ *    for a login only, the write with the idempotency guard after them;
  *  - what each `handle` does with its params, query and body: parsed with the
  *    module's schemas (a bad one throws the Zod error the error handler turns
  *    into a 400, before the service runs), the service called with the
@@ -50,6 +50,7 @@ import {
 import type { CustomerRow, CustomerSummaryRow, FactRow } from "@/modules/customers/repository.js";
 import {
   CUSTOMER_LOGIN_READS,
+  CUSTOMER_LOGIN_WRITES,
   CUSTOMER_ROUTES,
   type CustomerRoute,
   type CustomerRouteContext,
@@ -113,7 +114,9 @@ const LINE: CustomerSummaryRow = { id: CUSTOMER, full_name: NAME, phone_tail: "7
 
 const label = (r: CustomerRoute) => `${r.method} ${r.path}`;
 const route = (name: string) => {
-  const found = [...CUSTOMER_ROUTES, ...CUSTOMER_LOGIN_READS].find((r) => label(r) === name);
+  const found = [...CUSTOMER_ROUTES, ...CUSTOMER_LOGIN_READS, ...CUSTOMER_LOGIN_WRITES].find(
+    (r) => label(r) === name,
+  );
   if (!found) throw new Error(`no route ${name}`);
   return found;
 };
@@ -148,6 +151,12 @@ describe("the table", () => {
       ["GET", "/:id/export", "admin", false],
     ]);
     expect(Object.isFrozen(CUSTOMER_LOGIN_READS)).toBe(true);
+    // The one older write beside them: a fact, by the front desk's role.
+    expect(CUSTOMER_LOGIN_WRITES.map((r) => [r.method, r.path, r.minimum, r.write])).toEqual([
+      ["POST", "/:id/facts", "operator", true],
+    ]);
+    expect(Object.isFrozen(CUSTOMER_LOGIN_WRITES)).toBe(true);
+    expect(route("POST /:id/facts").minimum).toBe(CUSTOMERS_MINIMUM.add_fact);
     expect(CUSTOMERS_MINIMUM.export).toBe("admin");
     expect(route("GET /:id/appointments").minimum).toBe(CUSTOMERS_MINIMUM.appointments);
     expect(Object.isFrozen(CUSTOMER_ROUTES)).toBe(true);
@@ -200,9 +209,13 @@ describe("the mount", () => {
     await customersRoutes(app as unknown as FastifyInstance, {});
     return {
       app,
-      // The routes of the table, then the older reads.
+      // The routes of the table, then the older reads, then the older write.
       mounted: mounted.slice(0, CUSTOMER_ROUTES.length),
-      reads: mounted.slice(CUSTOMER_ROUTES.length),
+      reads: mounted.slice(
+        CUSTOMER_ROUTES.length,
+        CUSTOMER_ROUTES.length + CUSTOMER_LOGIN_READS.length,
+      ),
+      writes: mounted.slice(CUSTOMER_ROUTES.length + CUSTOMER_LOGIN_READS.length),
       older,
       actorGuard,
       loginGuard,
@@ -238,8 +251,8 @@ describe("the mount", () => {
   });
 
   it("logs no route of the table with its query string", async () => {
-    const { mounted, reads } = await mount();
-    for (const m of [...mounted, ...reads])
+    const { mounted, reads, writes } = await mount();
+    for (const m of [...mounted, ...reads, ...writes])
       expect(m.logSerializers?.req, m.url).toBe(requestWithoutQuery);
     const logged = requestWithoutQuery({
       method: "GET",
@@ -268,14 +281,29 @@ describe("the mount", () => {
     );
   });
 
-  it("leaves the older write of a fact as it was: a login, the scope and the idempotency", async () => {
-    const { older, olderGuard, scopeGuard, idempotencyGuard } = await mount();
-    expect(older).toEqual([
+  it("puts the older write of a fact behind a login, the scope, the role with the module, then the idempotency", async () => {
+    const { app, writes, older, loginGuard, scopeGuard, idempotencyGuard } = await mount();
+    expect(
+      writes.map((m) => ({ route: `${m.method} ${m.url}`, preHandler: m.preHandler })),
+    ).toEqual([
       {
-        url: "/api/v1/customers/:id/facts",
-        preHandler: [olderGuard, scopeGuard, idempotencyGuard],
+        route: "POST /api/v1/customers/:id/facts",
+        preHandler: [
+          loginGuard,
+          scopeGuard,
+          { role: { minimum: "operator", module: "customers" } },
+          // Last: a caller its role refuses never gets a stored answer.
+          idempotencyGuard,
+        ],
       },
     ]);
+    // Nothing is mounted beside the tables, and the guard that takes any
+    // active member, whatever its role, is asked for by no route.
+    expect(older).toEqual([]);
+    expect(app.requireClerkAuth).not.toHaveBeenCalled();
+    expect(app.requireOrganizationRole).toHaveBeenCalledTimes(
+      CUSTOMER_ROUTES.length + CUSTOMER_LOGIN_READS.length + CUSTOMER_LOGIN_WRITES.length,
+    );
   });
 
   it("builds the caller of a login from the role the guard read", () => {
@@ -544,6 +572,53 @@ describe("what each route does", () => {
     for (const read of [svc.profile, svc.facts, svc.exportData]) {
       expect(read).toHaveBeenCalledWith(ORG, CUSTOMER, CALLER);
     }
+  });
+
+  it("the older write parses the id and the fact, asks the service with the caller and answers the fact", async () => {
+    const stored: FactRow = {
+      id: ORG,
+      organization_id: ORG,
+      customer_id: CUSTOMER,
+      fact_key: "preferred_time",
+      fact_value: "morning",
+      category: null,
+      confidence: null,
+      source_type: "manual",
+      is_private: false,
+    };
+    svc.addFact.mockResolvedValue({ ...stored, superseded_by: null, created_at: "x" } as FactRow);
+    const answer = await route("POST /:id/facts").handle(
+      ctx({
+        params: { id: CUSTOMER },
+        body: { fact_key: "preferred_time", fact_value: "morning" },
+      }),
+    );
+    // Field by field: what the row holds beside its declared fields does not leave.
+    expect(answer).toEqual({ status: 201, body: stored });
+    expect(svc.addFact).toHaveBeenCalledExactlyOnceWith(
+      ORG,
+      CUSTOMER,
+      { fact_key: "preferred_time", fact_value: "morning", source_type: "manual" },
+      CALLER,
+    );
+  });
+
+  it("the older write refuses a bad id or a bad body before the service runs", async () => {
+    const write = route("POST /:id/facts");
+    for (const [params, body] of [
+      [{ id: "not-a-uuid" }, { fact_key: "k", fact_value: "v" }],
+      [{ id: CUSTOMER }, undefined],
+      [{ id: CUSTOMER }, { fact_key: "k" }],
+      [{ id: CUSTOMER }, { fact_key: "", fact_value: "v" }],
+      [{ id: CUSTOMER }, { fact_key: "k", fact_value: "v", organization_id: ORG }],
+      [{ id: CUSTOMER }, { fact_key: "k", fact_value: "v", source_type: "harness" }],
+    ] as const) {
+      await expect(
+        write.handle(ctx({ params, body })),
+        JSON.stringify([params, body]),
+      ).rejects.toBeInstanceOf(ZodError);
+    }
+    expect(svc.addFact).not.toHaveBeenCalled();
   });
 
   it("refuses a path id that is no UUID before the service runs", async () => {

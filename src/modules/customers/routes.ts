@@ -44,7 +44,9 @@
  *    they have the guards of the others: the actor guard with
  *    `{ loginOnly: true }`, the scope and the role with the module, `admin`
  *    for the export;
- *  - the one write (`POST /facts`) is as it was, and asks no role.
+ *  - the one write (`POST /facts`, the table `CUSTOMER_LOGIN_WRITES`) adds
+ *    to what is kept as true of a customer, so it has the same guards, with
+ *    the role `operator`, and the idempotency guard after them.
  */
 import type {
   FastifyInstance,
@@ -58,9 +60,12 @@ import { type OrganizationRole, roleAtLeast } from "@/plugins/organization-role.
 import { errors } from "@/shared/errors.js";
 
 import { CUSTOMERS_MODULE, type CustomersCaller } from "./policy.js";
-import { CUSTOMER_LOGIN_READS, CUSTOMER_ROUTES, type CustomerRoute } from "./route-table.js";
-import { customerIdParamSchema, factCreateSchema } from "./schemas.js";
-import { addFact } from "./service.js";
+import {
+  CUSTOMER_LOGIN_READS,
+  CUSTOMER_LOGIN_WRITES,
+  CUSTOMER_ROUTES,
+  type CustomerRoute,
+} from "./route-table.js";
 
 export const CUSTOMERS_ORGANIZATION_PREFIX = "/api/v1/organizations/:organization_id/customers";
 /** The older routes: the organization is the login's, not the path's. */
@@ -157,23 +162,9 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
 
   mount(CUSTOMERS_ORGANIZATION_PREFIX, CUSTOMER_ROUTES, app.requireOrganizationActor());
   // A partner key and an embed access token are not even tried here.
-  mount(
-    CUSTOMERS_LOGIN_PREFIX,
-    CUSTOMER_LOGIN_READS,
-    app.requireOrganizationActor({ loginOnly: true }),
-  );
-
-  // The one older write, as it was: a login with an active membership in its
-  // token's organization, whatever its role.
-  app.post(
-    `${CUSTOMERS_LOGIN_PREFIX}/:id/facts`,
-    { preHandler: [app.requireClerkAuth(), scope, idempotency] },
-    async (req, reply) => {
-      const { id } = customerIdParamSchema.parse(req.params);
-      const body = factCreateSchema.parse(req.body);
-      return reply.status(201).send(await addFact(organizationIdOf(req), id, body));
-    },
-  );
+  const login = app.requireOrganizationActor({ loginOnly: true });
+  mount(CUSTOMERS_LOGIN_PREFIX, CUSTOMER_LOGIN_READS, login);
+  mount(CUSTOMERS_LOGIN_PREFIX, CUSTOMER_LOGIN_WRITES, login);
 };
 
 export const customersRoutes = plugin;
