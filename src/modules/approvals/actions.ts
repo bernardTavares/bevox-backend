@@ -27,8 +27,9 @@
  * the customer. A reply, a charge and a refund are no action of the agenda
  * and have no entry.
  *
- * The waiting list is described by its type and by whether its parameters
- * are in the form its seam takes; nothing more of it is read here.
+ * The waiting list is described by its type and by whether its seam can make
+ * it, by the seam's own reading (`waitlistAddProblem`); nothing more of it is
+ * answered here.
  *
  * What holds an approval (`approvalHold`). Every action that was not made,
  * but a reply: the answer is not sent, and the execution keeps waiting. The
@@ -45,7 +46,7 @@ import {
   type AgendaProfessionalRead,
   type AgendaServiceRead,
 } from "@/modules/calendar/seam-context.js";
-import { waitlistParamsUnderstood } from "@/modules/calendar/waitlist/seam-tool.js";
+import { waitlistAddProblem } from "@/modules/calendar/waitlist/seam-tool.js";
 import { proposalActionKind } from "@/modules/executions/complete-service.js";
 import type { ProposalExecutionResult } from "@/modules/executions/seams.js";
 import { storedPriceCents } from "@/modules/services/policy.js";
@@ -63,8 +64,8 @@ export function approvalActionType(action: string): ApprovalActionType | null {
 
 /**
  * Why an action cannot be made: the problems of the agenda's reading, and
- * `not_understood` for a waiting-list action whose parameters are not in the
- * form its seam takes.
+ * `not_understood` for what the waiting list's seam cannot make of its
+ * parameters.
  */
 export const APPROVAL_ACTION_PROBLEMS = [...AGENDA_PROBLEMS, "not_understood"] as const;
 export type ApprovalActionProblem = (typeof APPROVAL_ACTION_PROBLEMS)[number];
@@ -199,14 +200,14 @@ export async function readAnswerActions(
     const type = approvalActionType(proposal.action);
     if (type === null) continue;
     if (type === "waitlist") {
-      const understood = waitlistParamsUnderstood(proposal.params);
+      const problem = await waitlistAddProblem(
+        input.organizationId,
+        proposal.params,
+        proposal.idempotency_key,
+        input.conversationId,
+      );
       read.push({
-        words: {
-          type,
-          runnable: understood,
-          problem: understood ? null : "not_understood",
-          ...NOTHING,
-        },
+        words: { type, runnable: problem === null, problem, ...NOTHING },
         made: null,
         key: proposal.idempotency_key,
       });

@@ -10,7 +10,10 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ readAgendaAction: vi.fn() }));
+const mocks = vi.hoisted(() => ({ readAgendaAction: vi.fn(), waitlistAddProblem: vi.fn() }));
+vi.mock("@/modules/calendar/waitlist/seam-tool.js", () => ({
+  waitlistAddProblem: mocks.waitlistAddProblem,
+}));
 vi.mock("@/modules/calendar/seam-context.js", async () => {
   const actual = await vi.importActual<typeof SeamContext>("@/modules/calendar/seam-context.js");
   return { ...actual, readAgendaAction: mocks.readAgendaAction };
@@ -307,7 +310,10 @@ describe("the actions of an answer, in words", () => {
     expect(mocks.readAgendaAction).not.toHaveBeenCalled();
   });
 
-  it("the waiting list: only whether its parameters are understood, with no database", async () => {
+  it("the waiting list: only whether its seam can make it, and the seam's own word for why not", async () => {
+    mocks.waitlistAddProblem
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce("professional_unknown");
     const understood = await describeAgendaActions({
       organizationId: ORG,
       conversationId: CONVERSATION,
@@ -322,8 +328,14 @@ describe("the actions of an answer, in words", () => {
     });
     expect(understood.map((words) => [words.type, words.runnable, words.problem])).toEqual([
       ["waitlist", true, null],
-      ["waitlist", false, "not_understood"],
+      ["waitlist", false, "professional_unknown"],
     ]);
+    expect(mocks.waitlistAddProblem).toHaveBeenCalledWith(
+      ORG,
+      { calendar_id: "main" },
+      "k2",
+      CONVERSATION,
+    );
     expect(mocks.readAgendaAction).not.toHaveBeenCalled();
   });
 });

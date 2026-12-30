@@ -34,7 +34,7 @@ export function inDoubtForMs(
   const over = one.end !== null && !(one.end.kind === "not_sent" && one.end.code === "UNKNOWN");
   const until = sendInDoubtUntil({
     lastAttempt: { id: one.id, at: one.at },
-    note: over ? { attempt_id: one.id, in_doubt: false } : null,
+    note: over ? { attempt_id: one.id, in_doubt: false, unconfirmed: false } : null,
     gatewayTimeoutMs,
   });
   if (until === null) return 0;

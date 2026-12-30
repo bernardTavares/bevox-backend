@@ -197,9 +197,14 @@ tags:
       The refusals of a decision, all 409 unless said, each with what a screen
       may do next. `details` holds ids and codes only.
 
-      - `APPROVAL_BEING_DECIDED` (`details.approval_id`): another request is
-        deciding this answer at this instant. Nothing was done for this one.
-        Next: read the answer again in a moment; it says what happened.
+      - `APPROVAL_BEING_DECIDED` (`details.approval_id`, and
+        `details.retry_after_seconds` in the second case): another request is
+        deciding this answer at this instant; or an earlier try at sending it
+        ended with no word from the channel's gateway, and may still be
+        running there. Nothing was done for this one.
+        Next: read the answer again in a moment; it says what happened. With
+        `details.retry_after_seconds`, no decision is taken before that time,
+        and the read says it too (`being_sent` in `can`).
       - `APPROVAL_NOT_WAITING` (`details.approval_id`, `details.state`): the
         answer was already sent, rejected, expired, not delivered or
         cancelled. Next: read it again and show what happened, with no button
@@ -225,19 +230,38 @@ tags:
         is not connected: try again once it is. `empty_text`, there is no
         text to send: edit.
       - `APPROVAL_ACTION_FAILED` (`details.approval_id`, `details.action`,
-        `details.reason`): an action of the agenda was not done, so nothing
-        was sent and the answer keeps waiting. `slot_taken`: the slot is no
+        `details.reason`, `details.partial`): an action of the answer was not
+        done, so nothing was sent and the answer keeps waiting.
+        `details.action` is a word, never the name the AI gave: `book`,
+        `move`, `cancel`, `waitlist`, `charge`, `refund`, or `unknown` for an
+        action this server does not know. `details.partial` is true when
+        another action of the same answer had already been done: it stays
+        done, and is not done again. `slot_taken`: the slot is no
         longer free. `not_possible`: the action cannot be done as the AI
         asked it (it is not `runnable`, or the agenda refuses it: a slot it
         does not offer, an appointment that can no longer be moved). Next:
         send without the action (`actions: "skip"`, after the person reads the
         text again), or reject.
-      - 502 `UPSTREAM_UNAVAILABLE`: the channel's gateway did not answer, after
-        the server's own retries. No message is recorded as sent and the
-        answer keeps waiting. Next: send the same request again, with the same
-        `Idempotency-Key` or another. Every try names the message to the
-        gateway by the answer's id, so that the gateway can refuse to deliver
-        it twice.
+      - 502 `UPSTREAM_UNAVAILABLE` (`details.send_unconfirmed` and
+        `details.retry_after_seconds`, each only when it applies): the
+        channel's gateway did not confirm the message. No message is recorded
+        as sent and the answer keeps waiting. With `details.send_unconfirmed`
+        true the customer may have received the message all the same, and it
+        is not known: no word came from the gateway, or it could not tell
+        whether the channel took the message. Without it, the gateway said
+        that it did not send it. `details.retry_after_seconds` is there when
+        the request may still be running at the gateway. The server does not
+        try again by itself; it does only when the gateway asks for a pause.
+        Next: tell the person, when it is so, that the message may have left;
+        send the same request again, with the same `Idempotency-Key` or
+        another, after `details.retry_after_seconds` when it is there (before
+        that it is `APPROVAL_BEING_DECIDED`). Every try names the message to
+        the gateway by the answer's id, so that the gateway can refuse to
+        deliver it twice.
+      - 429 `RATE_LIMITED` (`details.scope` `approval_sends`,
+        `details.retry_after_seconds`): the server already holds as many
+        sendings as it takes at once. Nothing was done. Next: send the same
+        request again after that time.
       - 403 `FORBIDDEN` with `details.required_role` `admin`: an answer of
         kind `money` is decided by an admin. With `details.module`
         `conversations`: `then: "take"` asks that module too.
@@ -251,7 +275,9 @@ tags:
       each is said in the route. Their three decisions go through the same
       rules as the ones above, with the same codes, except that they carry no
       `last_seen_message_id` and so are never refused with
-      `APPROVAL_CONVERSATION_MOVED`. Their list still answers each execution
+      `APPROVAL_CONVERSATION_MOVED`. An execution that never waited for a
+      person is their `APPROVAL_NOT_WAITING` with `details.state` null, where
+      the routes above answer 404. Their list still answers each execution
       as the AI left it, text and proposals included, in any status asked:
       a screen uses the routes under `/approvals`.
   - name: conversations
@@ -7408,9 +7434,11 @@ components:
           description: |
             What approving does besides sending the text. `reply`: nothing.
             `agenda`: it books, moves or cancels an appointment, or puts the
-            customer on the waiting list. `money`: it charges or refunds; such
-            an answer is decided by an admin, and wins over `agenda` when an
-            answer has both.
+            customer on the waiting list, or it asks for something this server
+            does not know (such an action is not among `actions`, and
+            `run_actions` is then not allowed). `money`: it charges or
+            refunds; such an answer is decided by an admin, and wins over
+            `agenda` when an answer has both.
         customer:
           $ref: "#/components/schemas/ConversationCustomer"
         conversation_id: { type: string, format: uuid }
@@ -7650,7 +7678,8 @@ components:
             started. `appointment_unknown`: no appointment of this customer to
             move or cancel. `appointment_closed`: that appointment is
             cancelled or over. `not_understood`: anything else the server
-            cannot read in what the AI asked.
+            cannot read in what the AI asked or, for the waiting list, cannot
+            do with it (a service that takes no waiting list).
         outcome:
           type: [string, "null"]
           enum: [done, skipped, null]
@@ -7705,6 +7734,8 @@ components:
             - needs_admin
             - action_not_runnable
             - module_missing
+            - being_sent
+            - not_built
             - null
           description: |
             Null when `allowed`. `not_waiting`: the answer is decided (see
@@ -7713,9 +7744,13 @@ components:
             `channel_not_connected`, `empty_text`: the message cannot go, as
             the reasons of `MESSAGE_CANNOT_BE_SENT`. `needs_admin`: an answer
             of kind `money`, and a caller below `admin`.
-            `action_not_runnable`: an action of the agenda is not `runnable`.
+            `action_not_runnable`: an action of the agenda is not `runnable`,
+            or the server does not know one the answer asks for.
             `module_missing`: the caller does not have the `conversations`
-            module.
+            module. `being_sent`: an earlier try at sending the answer ended
+            with no word from the gateway and may still be running there; read
+            the answer again in a moment. `not_built`: this server does not do
+            it yet (only of `take`).
     ApprovalCan:
       type: object
       description: |
@@ -7795,6 +7830,7 @@ components:
         - reply_until_time
         - customer_wrote_after
         - text
+        - send_unconfirmed
         - actions
         - decided_at
         - decided_day
@@ -7869,6 +7905,15 @@ components:
           description: |
             The text the AI prepared; for an answer sent after an edit, the
             text that was sent. Null when the AI prepared none.
+        send_unconfirmed:
+          type: boolean
+          description: |
+            True when a try at sending this answer was not confirmed by the
+            channel's gateway and nothing has cleared it up since: the
+            customer may have received the message, although the answer is not
+            `sent`. It stays true on an answer that is then rejected or
+            expires. A person should know it before sending again, rejecting
+            or writing to the customer.
         actions:
           type: array
           description: |
@@ -8559,6 +8604,19 @@ components:
             $ref: "#/components/schemas/Error"
     TooManyRequests:
       description: Rate limit exceeded (`RATE_LIMITED`); `Retry-After` says when to try again
+      headers:
+        Retry-After:
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    TooManySendings:
+      description: |
+        Nothing was sent (`RATE_LIMITED`). With `details.scope` `approval_sends`, the server already
+        holds as many sendings of approved answers as it takes at once; or the caller is over its
+        own limit of requests. `Retry-After`, and `details.retry_after_seconds`, say when to try
+        again
       headers:
         Retry-After:
           schema: { type: integer, minimum: 1 }
@@ -13015,10 +13073,13 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManySendings" }
         "502":
           description: |
-            UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
-            sent and the execution keeps waiting: the same request may be sent again
+            UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message. No message is
+            recorded as sent and the execution keeps waiting: the same request may be sent again, after
+            `details.retry_after_seconds` when it is there. `details.send_unconfirmed` is true when
+            the customer may have received the message all the same
           content:
             application/json:
               schema:
@@ -13076,10 +13137,13 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/TooManySendings" }
         "502":
           description: |
-            UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
-            sent and the execution keeps waiting: the same request may be sent again
+            UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message. No message is
+            recorded as sent and the execution keeps waiting: the same request may be sent again, after
+            `details.retry_after_seconds` when it is there. `details.send_unconfirmed` is true when
+            the customer may have received the message all the same
           content:
             application/json:
               schema:
@@ -13342,9 +13406,9 @@ paths:
         text says was not done.
         The answer says what happened. `sent`: the message was delivered to the channel.
         `not_delivered`: the channel refused it; the answer is over, the customer received nothing
-        and the conversation passes to the team. When the channel's gateway does not answer, after
-        the server's own retries, it is 502 `UPSTREAM_UNAVAILABLE`: no message is recorded as sent
-        and the answer keeps waiting. An action that was done stays done in all three cases, shows
+        and the conversation passes to the team. When the channel's gateway does not confirm the
+        message it is 502 `UPSTREAM_UNAVAILABLE`: no message is recorded as sent and the answer
+        keeps waiting. An action that was done stays done in all three cases, shows
         as `done` when the answer is read, and is not done again by another try.
         Repeating the request with the same `Idempotency-Key` answers what the first one answered
         and sends nothing; a refusal is not kept, so the same key may be sent again after one. The
@@ -13422,17 +13486,20 @@ paths:
             new messages and ask the person again. MESSAGE_CANNOT_BE_SENT: the message cannot go
             (`details.reason`: `window_closed`, `no_recipient`, `channel_not_connected` or
             `empty_text`), and nothing was booked. APPROVAL_ACTION_FAILED: an action of the agenda
-            was not done (`details.action`, and `details.reason`: `slot_taken` or `not_possible`);
+            was not done (`details.action`, and `details.reason`: `slot_taken` or `not_possible`;
+            `details.partial` when another one of the answer had been done);
             the answer keeps waiting and can be sent without the action, or rejected
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
-        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "429": { $ref: "#/components/responses/TooManySendings" }
         "502":
           description: |
-            UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
-            sent and the answer keeps waiting: the same request may be sent again
+            UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message. No message is
+            recorded as sent and the answer keeps waiting: the same request may be sent again, after
+            `details.retry_after_seconds` when it is there. `details.send_unconfirmed` is true when
+            the customer may have received the message all the same
           content:
             application/json:
               schema:
@@ -13530,11 +13597,13 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
-        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "429": { $ref: "#/components/responses/TooManySendings" }
         "502":
           description: |
-            UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
-            sent and the answer keeps waiting: the same request may be sent again
+            UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message. No message is
+            recorded as sent and the answer keeps waiting: the same request may be sent again, after
+            `details.retry_after_seconds` when it is there. `details.send_unconfirmed` is true when
+            the customer may have received the message all the same
           content:
             application/json:
               schema:
@@ -13632,6 +13701,14 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "429": { $ref: "#/components/responses/TooManyRequests" }
+        "501":
+          description: |
+            The body asks `then` `take`, which this server does not do yet (`NOT_IMPLEMENTED`):
+            nothing was rejected and the answer keeps waiting
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /api/v1/organizations/{organization_id}/conversations/waiting:
     get:
       tags: [conversations]

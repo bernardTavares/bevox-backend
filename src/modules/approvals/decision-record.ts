@@ -26,19 +26,11 @@
  * them, also when the message then did not go and the answer keeps waiting:
  * what was made stays made, and `madeActions` finds it again.
  *
+ * The state of an answer is not judged here: it has one place, for a read
+ * and for a decision alike (`approvalState`, `policy.ts`).
+ *
  * This file holds no SQL and logs nothing.
  */
-
-/** The states of an answer, as the contract names them. */
-export const APPROVAL_STATES = [
-  "waiting",
-  "sent",
-  "rejected",
-  "expired",
-  "not_delivered",
-  "cancelled",
-] as const;
-export type ApprovalState = (typeof APPROVAL_STATES)[number];
 
 export type DecisionAction = "approved" | "edited" | "rejected";
 export type DecisionOutcome = "sent" | "not_delivered" | "rejected";
@@ -158,49 +150,6 @@ export function readDecision(resultPayload: unknown): DecisionMark | null {
     ...(typeof reasonCode === "string" ? { reason_code: reasonCode } : {}),
     ...(raw["recovered"] === true ? { recovered: true as const } : {}),
   };
-}
-
-/** Whether the decision was this caller's own: the same kind of author and the same id. */
-export function decidedBy(mark: DecisionMark | null, author: DecidingAuthor): boolean {
-  if (!mark || mark.by === null) return false;
-  const caller = decisionAuthorOf(author);
-  return caller !== null && caller.kind === mark.by.kind && caller.id === mark.by.id;
-}
-
-/**
- * The state of an answer, or null for an execution that never waited for a
- * person (an id of such an execution answers as one that does not exist).
- *
- * `expiredByClock` is whether its hour has passed: from that instant on a
- * waiting answer is `expired`, whether or not the periodic sweep has written
- * it yet. `completedAt` is the instant it came to wait, which a decision
- * leaves as it is.
- */
-export function approvalStateOf(input: {
-  status: string;
-  completedAt: Date | string | null;
-  resultPayload: unknown;
-  expiredByClock: boolean;
-}): ApprovalState | null {
-  const mark = readDecision(input.resultPayload);
-  switch (input.status) {
-    case "waiting_approval":
-      return input.expiredByClock ? "expired" : "waiting";
-    case "done":
-      return mark?.outcome === "sent" ? "sent" : null;
-    case "error":
-      return mark?.outcome === "not_delivered" ? "not_delivered" : null;
-    case "rejected":
-      return "rejected";
-    case "expired":
-      return "expired";
-    case "cancelled":
-      // Cancelled by the Bevox staff. Only an execution that had ended its
-      // run could be waiting when it was cancelled.
-      return input.completedAt === null ? null : "cancelled";
-    default:
-      return null;
-  }
 }
 
 /**

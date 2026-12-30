@@ -6631,9 +6631,12 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
+                429: components["responses"]["TooManySendings"];
                 /**
-                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
-                 *     sent and the execution keeps waiting: the same request may be sent again
+                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message. No message is
+                 *     recorded as sent and the execution keeps waiting: the same request may be sent again, after
+                 *     `details.retry_after_seconds` when it is there. `details.send_unconfirmed` is true when
+                 *     the customer may have received the message all the same
                  */
                 502: {
                     headers: {
@@ -6725,9 +6728,12 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
+                429: components["responses"]["TooManySendings"];
                 /**
-                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
-                 *     sent and the execution keeps waiting: the same request may be sent again
+                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message. No message is
+                 *     recorded as sent and the execution keeps waiting: the same request may be sent again, after
+                 *     `details.retry_after_seconds` when it is there. `details.send_unconfirmed` is true when
+                 *     the customer may have received the message all the same
                  */
                 502: {
                     headers: {
@@ -7128,9 +7134,9 @@ export interface paths {
          *     text says was not done.
          *     The answer says what happened. `sent`: the message was delivered to the channel.
          *     `not_delivered`: the channel refused it; the answer is over, the customer received nothing
-         *     and the conversation passes to the team. When the channel's gateway does not answer, after
-         *     the server's own retries, it is 502 `UPSTREAM_UNAVAILABLE`: no message is recorded as sent
-         *     and the answer keeps waiting. An action that was done stays done in all three cases, shows
+         *     and the conversation passes to the team. When the channel's gateway does not confirm the
+         *     message it is 502 `UPSTREAM_UNAVAILABLE`: no message is recorded as sent and the answer
+         *     keeps waiting. An action that was done stays done in all three cases, shows
          *     as `done` when the answer is read, and is not done again by another try.
          *     Repeating the request with the same `Idempotency-Key` answers what the first one answered
          *     and sends nothing; a refusal is not kept, so the same key may be sent again after one. The
@@ -7228,7 +7234,8 @@ export interface paths {
                  *     new messages and ask the person again. MESSAGE_CANNOT_BE_SENT: the message cannot go
                  *     (`details.reason`: `window_closed`, `no_recipient`, `channel_not_connected` or
                  *     `empty_text`), and nothing was booked. APPROVAL_ACTION_FAILED: an action of the agenda
-                 *     was not done (`details.action`, and `details.reason`: `slot_taken` or `not_possible`);
+                 *     was not done (`details.action`, and `details.reason`: `slot_taken` or `not_possible`;
+                 *     `details.partial` when another one of the answer had been done);
                  *     the answer keeps waiting and can be sent without the action, or rejected
                  */
                 409: {
@@ -7239,10 +7246,12 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                429: components["responses"]["TooManyRequests"];
+                429: components["responses"]["TooManySendings"];
                 /**
-                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
-                 *     sent and the answer keeps waiting: the same request may be sent again
+                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message. No message is
+                 *     recorded as sent and the answer keeps waiting: the same request may be sent again, after
+                 *     `details.retry_after_seconds` when it is there. `details.send_unconfirmed` is true when
+                 *     the customer may have received the message all the same
                  */
                 502: {
                     headers: {
@@ -7384,10 +7393,12 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                429: components["responses"]["TooManyRequests"];
+                429: components["responses"]["TooManySendings"];
                 /**
-                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
-                 *     sent and the answer keeps waiting: the same request may be sent again
+                 * @description UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message. No message is
+                 *     recorded as sent and the answer keeps waiting: the same request may be sent again, after
+                 *     `details.retry_after_seconds` when it is there. `details.send_unconfirmed` is true when
+                 *     the customer may have received the message all the same
                  */
                 502: {
                     headers: {
@@ -7529,6 +7540,18 @@ export interface paths {
                     };
                 };
                 429: components["responses"]["TooManyRequests"];
+                /**
+                 * @description The body asks `then` `take`, which this server does not do yet (`NOT_IMPLEMENTED`):
+                 *     nothing was rejected and the answer keeps waiting
+                 */
+                501: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -27125,9 +27148,11 @@ export interface components {
             /**
              * @description What approving does besides sending the text. `reply`: nothing.
              *     `agenda`: it books, moves or cancels an appointment, or puts the
-             *     customer on the waiting list. `money`: it charges or refunds; such
-             *     an answer is decided by an admin, and wins over `agenda` when an
-             *     answer has both.
+             *     customer on the waiting list, or it asks for something this server
+             *     does not know (such an action is not among `actions`, and
+             *     `run_actions` is then not allowed). `money`: it charges or
+             *     refunds; such an answer is decided by an admin, and wins over
+             *     `agenda` when an answer has both.
              * @enum {string}
              */
             kind: "reply" | "agenda" | "money";
@@ -27310,7 +27335,8 @@ export interface components {
              *     started. `appointment_unknown`: no appointment of this customer to
              *     move or cancel. `appointment_closed`: that appointment is
              *     cancelled or over. `not_understood`: anything else the server
-             *     cannot read in what the AI asked.
+             *     cannot read in what the AI asked or, for the waiting list, cannot
+             *     do with it (a service that takes no waiting list).
              * @enum {string|null}
              */
             problem: "conversation_unknown" | "service_unknown" | "professional_unknown" | "time_unknown" | "time_past" | "appointment_unknown" | "appointment_closed" | "not_understood" | null;
@@ -27343,12 +27369,16 @@ export interface components {
              *     `channel_not_connected`, `empty_text`: the message cannot go, as
              *     the reasons of `MESSAGE_CANNOT_BE_SENT`. `needs_admin`: an answer
              *     of kind `money`, and a caller below `admin`.
-             *     `action_not_runnable`: an action of the agenda is not `runnable`.
+             *     `action_not_runnable`: an action of the agenda is not `runnable`,
+             *     or the server does not know one the answer asks for.
              *     `module_missing`: the caller does not have the `conversations`
-             *     module.
+             *     module. `being_sent`: an earlier try at sending the answer ended
+             *     with no word from the gateway and may still be running there; read
+             *     the answer again in a moment. `not_built`: this server does not do
+             *     it yet (only of `take`).
              * @enum {string|null}
              */
-            because: "not_waiting" | "conversation_with_people" | "window_closed" | "no_recipient" | "channel_not_connected" | "empty_text" | "needs_admin" | "action_not_runnable" | "module_missing" | null;
+            because: "not_waiting" | "conversation_with_people" | "window_closed" | "no_recipient" | "channel_not_connected" | "empty_text" | "needs_admin" | "action_not_runnable" | "module_missing" | "being_sent" | "not_built" | null;
         };
         /**
          * @description What the caller may do with the answer now. `approve`: send the AI's
@@ -27459,6 +27489,15 @@ export interface components {
              *     text that was sent. Null when the AI prepared none.
              */
             text: string | null;
+            /**
+             * @description True when a try at sending this answer was not confirmed by the
+             *     channel's gateway and nothing has cleared it up since: the
+             *     customer may have received the message, although the answer is not
+             *     `sent`. It stays true on an answer that is then rejected or
+             *     expires. A person should know it before sending again, rejecting
+             *     or writing to the customer.
+             */
+            send_unconfirmed: boolean;
             /**
              * @description What approving does in the agenda, in the order it is done; empty
              *     for an answer that only replies.
@@ -28027,6 +28066,21 @@ export interface components {
         };
         /** @description Rate limit exceeded (`RATE_LIMITED`); `Retry-After` says when to try again */
         TooManyRequests: {
+            headers: {
+                "Retry-After"?: number;
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /**
+         * @description Nothing was sent (`RATE_LIMITED`). With `details.scope` `approval_sends`, the server already
+         *     holds as many sendings of approved answers as it takes at once; or the caller is over its
+         *     own limit of requests. `Retry-After`, and `details.retry_after_seconds`, say when to try
+         *     again
+         */
+        TooManySendings: {
             headers: {
                 "Retry-After"?: number;
                 [name: string]: unknown;

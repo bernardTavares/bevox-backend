@@ -15,9 +15,9 @@
  *     the conversation's connection: the oldest one with a number;
  *  3. the phone on the customer's card.
  *
- * The delivery of a message (`findConversationDeliveryContext`) finds the
- * channels by the fragments below and puts them in this same order: whoever
- * changes one changes the other.
+ * The delivery of a message reads its number with these same fragments
+ * (`findConversationDeliveryContext`), so that the end of the phone a person
+ * reads is always the one of the number that receives.
  *
  * How a statement uses it: it joins the conversation's own channel
  * (`ownChannel`) and the primary channels of its customers
@@ -35,7 +35,7 @@ import { sql, type SQL } from "drizzle-orm";
  * `own` is the alias of `customer_channels`, `conversation` the alias of a
  * row with `customer_channel_id` and `customer_id`.
  */
-export function ownChannel(own: SQL, conversation: SQL, organizationId: string): SQL {
+export function ownChannel(own: SQL, conversation: SQL, organizationId: string | SQL): SQL {
   return sql`${own}.id = ${conversation}.customer_channel_id
              AND ${own}.customer_id = ${conversation}.customer_id
              AND ${own}.organization_id = ${organizationId}`;
@@ -47,7 +47,7 @@ export function ownChannel(own: SQL, conversation: SQL, organizationId: string):
  * ` AND customer_id IN (...)`), so that only those of a page are kept.
  * Columns: `customer_id`, `provider`, `phone_number`.
  */
-export function primaryChannelPhones(organizationId: string, which: SQL = sql``): SQL {
+export function primaryChannelPhones(organizationId: string | SQL, which: SQL = sql``): SQL {
   return sql`SELECT DISTINCT ON (customer_id, provider) customer_id, provider, phone_number
                FROM customer_channels
               WHERE organization_id = ${organizationId} AND is_primary

@@ -25,6 +25,11 @@
  * the execution's own payload (`decision`) and, for an answer decided before
  * that mark existed, from the decision's event in the audit trail.
  *
+ * Where one answer stands (its state, who has its conversation, whether a
+ * message can go, what is known of the tries at sending it) is read by
+ * `readAnswerStanding`, the reading a decision is judged by as well: what
+ * this read says may be done is what a decision then does or refuses.
+ *
  * Every read writes nothing, and logs nothing.
  */
 import { env } from "@/config/env.js";
@@ -34,7 +39,7 @@ import {
   type MetaApiChannel,
 } from "@/modules/channels/metaapi/provider-vocabulary.js";
 import { clockAt } from "@/modules/conversations/clock.js";
-import { channelCanSend, replyWindow } from "@/modules/conversations/reply-window.js";
+import { replyWindow } from "@/modules/conversations/reply-window.js";
 import { membershipOf } from "@/modules/conversations/repository.js";
 import {
   lastCustomerMessages,
@@ -43,32 +48,25 @@ import {
   type LastCustomerMessage,
   type ThreadMessage,
 } from "@/modules/conversations/thread.js";
-import { conversationOwner, countWaitingPerson } from "@/modules/conversations/waiting.js";
+import { countWaitingPerson } from "@/modules/conversations/waiting.js";
 import { localDayTime, localDayTimeOrNull } from "@/shared/business-clock.js";
 import { errors } from "@/shared/errors.js";
 
 import { readAnswerActions, type AnswerAction } from "./actions.js";
+import { decisionAuthorOf } from "./decision-record.js";
+import { readAnswerStanding, type AnswerStanding } from "./standing.js";
 import {
   actionsKnown,
   approvalCan,
   approvalExpiresAt,
   approvalKind,
-  approvalState,
   decidedBy,
   markedBy,
   requireApprovalsMinimum,
-  waitedForPerson,
-  WAITING_STATUS,
   type ApprovalsCaller,
   type ApprovalState,
 } from "./policy.js";
-import {
-  countWaiting,
-  findApproval,
-  listWaiting,
-  type ApprovalRow,
-  type StoredActionResult,
-} from "./repository.js";
+import { countWaiting, listWaiting, type StoredActionResult } from "./repository.js";
 import {
   toApprovalCounts,
   toApprovalDetail,
@@ -181,25 +179,25 @@ export async function countApprovals(
   );
 }
 
-/** Since when an answer waits, or waited. */
-function waitingSinceOf(row: ApprovalRow): Date {
-  // While it waits, the instant its line in the queue is ordered by. Once
-  // decided, a decision may have written that column again: what was
-  // recorded when it started to wait says it.
-  if (row.status === WAITING_STATUS) return row.completed_at ?? row.created_at;
-  return row.marked_waiting_at ?? row.completed_at ?? row.created_at;
-}
-
 /** When an answer left the wait; null while it waits. */
-function decidedAtOf(row: ApprovalRow, state: ApprovalState, expiresAt: Date): Date | null {
+function decidedAtOf(standing: AnswerStanding): Date | null {
+  const { row, state } = standing;
   if (state === "waiting") return null;
-  if (state === "expired") return expiresAt;
+  if (state === "expired") return standing.expiresAt;
+  // Sent by a request that did not live to record it: when the message left.
+  if (standing.sentUnrecorded) return standing.sentUnrecorded.sentAt;
   // The decision's own mark first, then its audit event, then the last write.
-  return row.mark?.at ?? row.decision?.at ?? row.updated_at;
+  return row.mark ? new Date(row.mark.at) : (row.decision?.at ?? row.updated_at);
 }
 
 /** Whether the caller is who decided the answer, by the mark or by the audit trail. */
-function decidedByCaller(row: ApprovalRow, caller: ApprovalsCaller): boolean {
+function decidedByCaller(standing: AnswerStanding, caller: ApprovalsCaller): boolean {
+  const { row } = standing;
+  if (standing.sentUnrecorded) {
+    // Who asked for the try that left.
+    const by = standing.attempts[0]?.author ?? null;
+    return by !== null && markedBy(decisionAuthorOf(by), caller.author);
+  }
   if (row.mark !== null) return markedBy(row.mark.by, caller.author);
   return row.decision !== null && decidedBy(row.decision, caller.author);
 }
@@ -264,25 +262,13 @@ export async function readApproval(
 ): Promise<ApprovalDetail> {
   requireApprovalsMinimum(caller, "read");
   const db = getDb();
-  const row = await findApproval(db, organizationId, id);
-  if (
-    !row ||
-    !waitedForPerson({
-      status: row.status,
-      ranToTheEnd: row.completed_at !== null,
-      markedWaiting: row.marked_waiting_at !== null,
-      decided: row.decision !== null || row.mark !== null,
-    })
-  ) {
-    throw errors.notFound("Approval", id);
-  }
+  const standing = await readAnswerStanding(db, organizationId, id, now);
+  if (standing === null) throw errors.notFound("Approval", id);
+  const { row, state, owner, text, channel } = standing;
 
   const clock = await clockAt(organizationId, now);
   const thread = await readThread(db, { organizationId, conversationId: row.conversation_id });
   const reader = await membershipOf(db, organizationId, caller.author);
-  const lastOfCustomer = (
-    await lastCustomerMessages(db, organizationId, [row.conversation_id])
-  ).get(row.conversation_id);
   const actions = await readAnswerActions({
     organizationId,
     conversationId: row.conversation_id,
@@ -290,8 +276,6 @@ export async function readApproval(
   });
 
   const names = row.proposals.map((proposal) => proposal.action);
-  const channel = toMetaApiChannel(row.channel_provider);
-  const waitingSince = waitingSinceOf(row);
   const summary = summaryOf(
     {
       id: row.id,
@@ -299,25 +283,16 @@ export async function readApproval(
       customer_id: row.customer_id,
       customer_name: row.customer_name,
       phone_tail: row.phone_tail,
-      waiting_since: waitingSince,
+      waiting_since: standing.waitingSince,
       dispatched_at: row.dispatched_at,
       actions: names,
     },
     channel,
-    lastOfCustomer,
+    standing.lastOfCustomer,
     clock.timezone,
   );
-  const expiresAt = approvalExpiresAt(waitingSince, env().AI_SUGGESTION_TTL_HOURS);
-  const state = approvalState({
-    status: row.status,
-    deliveryStatus: row.delivery_status,
-    expiresAt,
-    now,
-  });
-  const decidedAt = decidedAtOf(row, state, expiresAt);
+  const decidedAt = decidedAtOf(standing);
   const decided = localDayTimeOrNull(decidedAt, clock.timezone);
-  const text = row.text !== null && row.text.trim().length > 0 ? row.text : null;
-  const owner = conversationOwner(row.conversation_owner);
 
   return toApprovalDetail(
     {
@@ -325,13 +300,14 @@ export async function readApproval(
       state,
       channel,
       text,
+      send_unconfirmed: standing.sendUnconfirmed,
       actions: actions.map((action) => actionView(action, row.action_results, state)),
       decided_at: decidedAt?.toISOString() ?? null,
       decided_day: decided.day,
       decided_time: decided.time,
       decided_by_me:
         (state === "sent" || state === "not_delivered" || state === "rejected") &&
-        decidedByCaller(row, caller),
+        decidedByCaller(standing, caller),
       conversation: {
         id: row.conversation_id,
         owner,
@@ -342,19 +318,13 @@ export async function readApproval(
         prepared_through_message_id: preparedThrough(thread.messages, row.dispatched_at),
       },
       can: approvalCan({
+        ...standing.delivery,
         state,
-        kind: summary.kind,
+        kind: standing.kind,
         owner,
         text,
-        hasRecipient: row.has_recipient,
-        channelConnected: channelCanSend({
-          channel,
-          connectionStatus: row.channel_status,
-          hasGatewayAccount: row.has_gateway_account,
-        }),
-        window: replyWindow(channel, lastOfCustomer?.at ?? null),
-        now,
         actionsRunnable: actionsKnown(names) && actions.every((action) => action.words.runnable),
+        sendInDoubt: standing.sendInDoubtUntil !== null,
         caller,
       }),
     },

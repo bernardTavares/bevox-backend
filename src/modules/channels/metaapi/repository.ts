@@ -6,13 +6,16 @@
  * signing_secret cifrado em rest via src/lib/aead.ts.
  */
 
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
 import { encrypt, decrypt } from "@/lib/aead.js";
+import {
+  ownChannel,
+  primaryChannelPhones,
+  recipientPhone,
+} from "@/modules/conversations/recipient.js";
 import { uuidv7 } from "@/shared/uuid.js";
-
-import { ownChannel, primaryChannelPhones } from "@/modules/conversations/recipient.js";
 
 import { toMetaApiChannel, type MetaApiChannel } from "./provider-vocabulary.js";
 
@@ -95,8 +98,11 @@ export interface TenantMapping {
   metaApiTenantId: string;
 }
 
-export async function findMetaApiTenant(organizationId: string): Promise<string | null> {
-  const res = await getDb().execute(
+export async function findMetaApiTenant(
+  organizationId: string,
+  db: DbOrTx = getDb(),
+): Promise<string | null> {
+  const res = await db.execute(
     sql`SELECT meta_api_tenant_id FROM organization_meta_api_tenant
          WHERE organization_id = ${organizationId}
          LIMIT 1`,
@@ -151,63 +157,56 @@ export interface DeliveryContext {
   conversationKey: string | null;
 }
 
-/** A number that is there: null for none and for one that is blank. */
-function filled(value: string | null | undefined): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value : null;
-}
-
 interface DeliveryContextRow {
   channel_connection_id: string | null;
   provider: string | null;
   external_account_id: string | null;
   customer_id: string | null;
-  primary_phone: string | null;
-  wrote_from: string | null;
-  channel_phone: string | null;
+  recipient: string | null;
   conversation_key: string | null;
 }
 
 /**
  * Where a message of a conversation goes, whoever wrote it.
  *
- * It goes to the number the customer wrote from: the number of the
- * conversation's own channel (`conversations.customer_channel_id`). When the
- * conversation has none, the number of the customer's primary channel of the
- * same provider; only when there is neither, the phone typed on the
- * customer's card. A number the team typed never wins over the one the
- * messages came from. The order is the one a screen shows the end of the
- * number by (`recipientPhone`, `src/modules/conversations/recipient.ts`), and
- * the channels are found by the same fragments: what is shown is where the
- * message goes.
+ * It goes to the number the customer wrote from: a number the team typed
+ * never wins over the one the messages came from. Which number that is has
+ * one owner (`src/modules/conversations/recipient.ts`), the same for whoever
+ * shows the end of it beside the conversation.
  *
- * Null when the conversation is not found in the organization.
+ * `organization` and `conversation` are ids, or statements that find them. A
+ * channel or a customer of another organization is none. Null when the
+ * conversation is not found in the organization.
  */
-export async function findConversationDeliveryContext(
-  organizationId: string,
-  conversationId: string,
-  db: DbOrTx = getDb(),
+async function readDeliveryContext(
+  organization: SQL,
+  conversation: SQL,
+  db: DbOrTx,
 ): Promise<DeliveryContext | null> {
+  const recipient = recipientPhone({
+    own: sql`own.phone_number`,
+    primary: sql`main.phone_number`,
+    card: sql`cu.primary_phone`,
+  });
   const res = await db.execute(
     sql`SELECT
           cc.id AS channel_connection_id,
           cc.provider AS provider,
           cc.external_account_id AS external_account_id,
           cu.id AS customer_id,
-          cu.primary_phone AS primary_phone,
-          own.phone_number AS wrote_from,
-          main.phone_number AS channel_phone,
+          ${recipient} AS recipient,
           cps.conversation_key AS conversation_key
         FROM conversations co
         LEFT JOIN channel_connections cc ON cc.id = co.channel_connection_id
         LEFT JOIN customers cu ON cu.id = co.customer_id
-        LEFT JOIN customer_channels own ON ${ownChannel(sql`own`, sql`co`, organizationId)}
+        LEFT JOIN customer_channels own ON ${ownChannel(sql`own`, sql`co`, organization)}
         LEFT JOIN (${primaryChannelPhones(
-          organizationId,
+          organization,
           sql` AND customer_id IN (SELECT c2.customer_id FROM conversations c2
-                                    WHERE c2.id = ${conversationId})`,
+                                    WHERE c2.id = ${conversation})`,
         )}) main ON main.customer_id = cu.id AND main.provider = cc.provider
         LEFT JOIN conversation_pipeline_state cps ON cps.conversation_id = co.id
-        WHERE co.id = ${conversationId} AND co.organization_id = ${organizationId}
+        WHERE co.id = ${conversation} AND co.organization_id = ${organization}
         LIMIT 1`,
   );
   const r = (res.rows as unknown as DeliveryContextRow[])[0];
@@ -218,15 +217,22 @@ export async function findConversationDeliveryContext(
     provider: toMetaApiChannel(r.provider),
     externalAccountId: r.external_account_id,
     customerId: r.customer_id,
-    // The number written from first; the card's phone only when there is none.
-    customerPhone: filled(r.wrote_from) ?? filled(r.channel_phone) ?? filled(r.primary_phone),
+    customerPhone: r.recipient,
     conversationKey: r.conversation_key,
   };
 }
 
+/** Where a message a person writes in a conversation of the organization goes. */
+export async function findConversationDeliveryContext(
+  organizationId: string,
+  conversationId: string,
+  db: DbOrTx = getDb(),
+): Promise<DeliveryContext | null> {
+  return readDeliveryContext(sql`${organizationId}`, sql`${conversationId}`, db);
+}
+
 /**
- * Where the answer of an execution goes: the delivery context of its
- * conversation (`findConversationDeliveryContext`).
+ * Where the answer of an execution goes.
  *
  * Parallels findExecutionContext (harness-callbacks.repository.ts:144) which
  * returns subset {conversation_id, channel_connection_id}; this lookup is
@@ -238,11 +244,9 @@ export async function findExecutionDeliveryContext(
   executionId: string,
   db: DbOrTx = getDb(),
 ): Promise<DeliveryContext | null> {
-  const res = await db.execute(
-    sql`SELECT organization_id, conversation_id FROM executions WHERE id = ${executionId} LIMIT 1`,
-  );
-  const row = res.rows[0] as { organization_id: string; conversation_id: string } | undefined;
-  return row ? findConversationDeliveryContext(row.organization_id, row.conversation_id, db) : null;
+  const of = (column: SQL) =>
+    sql`(SELECT x.${column} FROM executions x WHERE x.id = ${executionId})`;
+  return readDeliveryContext(of(sql`organization_id`), of(sql`conversation_id`), db);
 }
 
 export interface MessageAuditInput {

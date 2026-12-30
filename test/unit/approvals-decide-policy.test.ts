@@ -3,9 +3,7 @@
  * (src/modules/approvals/decide-policy.ts) and the bodies of the three
  * decisions (src/modules/approvals/decide.schemas.ts).
  *
- * What must hold: a message that cannot go is known before anything is
- * booked; the channel's 24 hours are refused from one minute before they
- * end; a sending with no known end holds the answer for as long as the
+ * What must hold: a sending with no known end holds the answer for as long as the
  * gateway may still be running it, also when the request that made it died;
  * what a decision keeps of a delivery is codes, never the gateway's
  * sentence; every decision names the message the person saw.
@@ -14,18 +12,14 @@ import { describe, expect, it } from "vitest";
 
 import {
   MAX_SENDS_IN_FLIGHT,
-  REPLY_WINDOW_MARGIN_SECONDS,
   SEND_DOUBT_MARGIN_SECONDS,
   actionOutcomes,
   actionWord,
-  answerKind,
   deliveryCodes,
-  ownerWord,
   readSendingNote,
-  replyUntil,
   sendInDoubtUntil,
-  whyNotSendable,
-  type SendFacts,
+  sendUnconfirmed,
+  unconfirmedEnd,
 } from "@/modules/approvals/decide-policy.js";
 import {
   approveBodySchema,
@@ -37,75 +31,6 @@ import {
 const NOW = new Date("2027-01-05T17:44:00.000Z");
 const ago = (seconds: number) => new Date(NOW.getTime() - seconds * 1000);
 const SEEN = "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f21";
-
-const facts = (over: Partial<SendFacts> = {}): SendFacts => ({
-  text: "an answer",
-  channel: "whatsapp",
-  channelConnected: true,
-  hasRecipient: true,
-  lastCustomerMessageAt: ago(600),
-  ...over,
-});
-
-describe("whether a message can go", () => {
-  it("goes with a text, a number, the channel connected and its window open", () => {
-    expect(whyNotSendable(facts(), NOW)).toBeNull();
-  });
-
-  it.each([
-    ["no text", { text: "" }, "empty_text"],
-    ["a text of only spaces", { text: " \n\t " }, "empty_text"],
-    ["no channel on the conversation", { channel: null }, "channel_not_connected"],
-    ["the business not connected", { channelConnected: false }, "channel_not_connected"],
-    ["no number", { hasRecipient: false }, "no_recipient"],
-  ] as const)("%s: %s", (_name, over, reason) => {
-    expect(whyNotSendable(facts(over), NOW)).toBe(reason);
-  });
-
-  it("says the first thing that is wrong, in a fixed order: text, number, channel, window", () => {
-    const all = facts({
-      text: "",
-      channel: null,
-      hasRecipient: false,
-      lastCustomerMessageAt: ago(90_000),
-    });
-    expect(whyNotSendable(all, NOW)).toBe("empty_text");
-    expect(whyNotSendable({ ...all, text: "x" }, NOW)).toBe("no_recipient");
-    expect(whyNotSendable({ ...all, text: "x", hasRecipient: true }, NOW)).toBe(
-      "channel_not_connected",
-    );
-    expect(
-      whyNotSendable({ ...all, text: "x", hasRecipient: true, channel: "whatsapp" }, NOW),
-    ).toBe("window_closed");
-  });
-
-  it("the 24 hours of WhatsApp close one minute early for the server", () => {
-    const day = 24 * 3600;
-    expect(whyNotSendable(facts({ lastCustomerMessageAt: ago(day - 61) }), NOW)).toBeNull();
-    expect(REPLY_WINDOW_MARGIN_SECONDS).toBe(60);
-    for (const seconds of [day - 60, day - 1, day, day + 3600]) {
-      expect(whyNotSendable(facts({ lastCustomerMessageAt: ago(seconds) }), NOW)).toBe(
-        "window_closed",
-      );
-    }
-  });
-
-  it("on WhatsApp, with no message of the customer recorded there is nothing to count from: closed", () => {
-    expect(replyUntil("whatsapp", null)).toBeNull();
-    expect(whyNotSendable(facts({ lastCustomerMessageAt: null }), NOW)).toBe("window_closed");
-    expect(replyUntil("whatsapp", ago(0))).toEqual(new Date(NOW.getTime() + 24 * 3600_000));
-  });
-
-  it("a channel with no such rule has no window", () => {
-    expect(replyUntil("instagram", ago(90_000))).toBeNull();
-    expect(replyUntil(null, ago(10))).toBeNull();
-    for (const lastCustomerMessageAt of [null, ago(90_000)]) {
-      expect(
-        whyNotSendable(facts({ channel: "instagram", lastCustomerMessageAt }), NOW),
-      ).toBeNull();
-    }
-  });
-});
 
 describe("a sending with no known end", () => {
   const attempt = { id: "attempt-2", at: ago(5) };
@@ -122,7 +47,7 @@ describe("a sending with no known end", () => {
     expect(
       sendInDoubtUntil({
         lastAttempt: attempt,
-        note: { attempt_id: "attempt-2", in_doubt: false },
+        note: { attempt_id: "attempt-2", in_doubt: false, unconfirmed: true },
         gatewayTimeoutMs: timeout,
       }),
     ).toBeNull();
@@ -132,7 +57,7 @@ describe("a sending with no known end", () => {
     expect(
       sendInDoubtUntil({
         lastAttempt: attempt,
-        note: { attempt_id: "attempt-2", in_doubt: true },
+        note: { attempt_id: "attempt-2", in_doubt: true, unconfirmed: true },
         gatewayTimeoutMs: timeout,
       }),
     ).toEqual(until);
@@ -146,16 +71,43 @@ describe("a sending with no known end", () => {
     expect(
       sendInDoubtUntil({
         lastAttempt: attempt,
-        note: { attempt_id: "attempt-1", in_doubt: false },
+        note: { attempt_id: "attempt-1", in_doubt: false, unconfirmed: false },
         gatewayTimeoutMs: timeout,
       }),
     ).toEqual(until);
   });
 
+  it("may have reached the customer unless the gateway said that it did not send it", () => {
+    expect(unconfirmedEnd("RATE_LIMITED")).toEqual({ in_doubt: false, unconfirmed: false });
+    for (const code of ["META_UNAVAILABLE", "INTERNAL"]) {
+      expect(unconfirmedEnd(code), code).toEqual({ in_doubt: false, unconfirmed: true });
+    }
+    expect(unconfirmedEnd("UNKNOWN")).toEqual({ in_doubt: true, unconfirmed: true });
+  });
+
+  it("is told as unconfirmed by its own note, and with none", () => {
+    expect(sendUnconfirmed({ lastAttempt: null, note: null })).toBe(false);
+    expect(sendUnconfirmed({ lastAttempt: attempt, note: null })).toBe(true);
+    for (const unconfirmed of [true, false]) {
+      const note = { in_doubt: false, unconfirmed };
+      expect(
+        sendUnconfirmed({ lastAttempt: attempt, note: { attempt_id: "attempt-2", ...note } }),
+      ).toBe(unconfirmed);
+      // The note of an earlier try says nothing of this one.
+      expect(
+        sendUnconfirmed({ lastAttempt: attempt, note: { attempt_id: "attempt-1", ...note } }),
+      ).toBe(true);
+    }
+  });
+
   it("the note is read from the payload, and anything else is no note", () => {
-    expect(readSendingNote({ sending: { attempt_id: "a", in_doubt: true } })).toEqual({
+    const note = { attempt_id: "a", in_doubt: true, unconfirmed: true };
+    expect(readSendingNote({ sending: note })).toEqual(note);
+    // One that does not say whether the message may have left: it may.
+    expect(readSendingNote({ sending: { attempt_id: "a", in_doubt: false } })).toEqual({
       attempt_id: "a",
-      in_doubt: true,
+      in_doubt: false,
+      unconfirmed: true,
     });
     for (const payload of [{}, { sending: null }, { sending: "x" }, { sending: { in_doubt: 1 } }]) {
       expect(readSendingNote(payload)).toBeNull();
@@ -223,20 +175,6 @@ describe("what a decision keeps and says", () => {
         "anything-else",
       ].map(actionWord),
     ).toEqual(["book", "move", "cancel", "waitlist", "charge", "refund", "unknown"]);
-  });
-
-  it("money wins over the agenda, and an action nobody knows is held like the agenda's", () => {
-    expect(answerKind([])).toBe("reply");
-    expect(answerKind([{ action: "send-message" }])).toBe("reply");
-    expect(answerKind([{ action: "send-message" }, { action: "waitlist-add" }])).toBe("agenda");
-    expect(answerKind([{ action: "create-appointment" }, { action: "create-refund" }])).toBe(
-      "money",
-    );
-    expect(answerKind([{ action: "anything-else" }])).toBe("agenda");
-  });
-
-  it("who has a conversation, in the contract's words", () => {
-    expect(["ai", "queue", "user"].map(ownerWord)).toEqual(["ai", "queue", "person"]);
   });
 
   it("an action that was made is done whichever request made it; one left out is skipped", () => {
