@@ -291,7 +291,8 @@ const sentAlone = {
   owner: "ai",
   held: false,
   told: [ALONE],
-  inTheTrail: 1,
+  // The try, recorded before the message leaves, and how the run ended.
+  inTheTrail: 2,
 };
 const waits = (mode: Mode) => ({
   execution_mode: mode,
