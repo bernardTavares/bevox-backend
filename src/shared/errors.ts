@@ -40,6 +40,7 @@ export const ERROR_CODES = [
   "SERVICE_VERSION_CONFLICT",
   "APPOINTMENT_INVALID_STATE",
   "CUSTOMER_VERSION_CONFLICT",
+  "AUTONOMY_VERSION_CONFLICT",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -78,6 +79,7 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   SERVICE_VERSION_CONFLICT: 409,
   APPOINTMENT_INVALID_STATE: 409,
   CUSTOMER_VERSION_CONFLICT: 409,
+  AUTONOMY_VERSION_CONFLICT: 409,
 };
 
 export interface AppErrorOptions {

@@ -171,8 +171,13 @@ describe("fetchOrgAutonomyPolicies (POC seam)", () => {
     const patchRes = await app.inject({
       method: "PATCH",
       url: `/api/v1/organizations/${orgWithGranularPolicies}/autonomy`,
-      headers: authHeaders(orgWithGranularPolicies),
+      headers: {
+        ...authHeaders(orgWithGranularPolicies),
+        "idempotency-key": "test-autonomy-policies-1",
+      },
       payload: {
+        // The revision of a profile that was never read: it is made at 1.
+        base_revision: 1,
         allowed_actions_json: allowed,
         required_approvals_json: required,
         confidence_thresholds_json: thresholds,

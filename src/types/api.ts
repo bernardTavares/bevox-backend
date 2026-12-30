@@ -7843,7 +7843,8 @@ export interface paths {
          *     nothing and answers the profile as it is. Repeating the request with the same
          *     `Idempotency-Key` answers what the first one answered and changes nothing again. The three
          *     `*_json` objects are still taken and stored, for callers from before 1.33.0, and applied by
-         *     nothing. Answers the profile.
+         *     nothing. A change of a stored object is recorded as `autonomy.updated`, with the names of
+         *     the fields changed, never their values. Answers the profile.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `admin` or above, each only with the `autonomy` module in its effective
          *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
