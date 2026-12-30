@@ -157,8 +157,8 @@ describe("openapi contract — agenda reads", () => {
     expect(contractPath(AGENDA_ORGANIZATION_PREFIX)).toBe(PREFIX);
   });
 
-  it("is contract 1.33.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.33\.0$/m);
+  it("is contract 1.34.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.34\.0$/m);
   });
 
   it("declares every route of the table with its method", () => {
