@@ -277,6 +277,7 @@ describe("openapi contract — the agenda beyond its reads", () => {
     expect(text(answerBlock(book, "409"))).toContain(
       "CONFLICT with `details.reason` `slot_conflict`",
     );
+    expect(text(answerBlock(book, "409"))).toContain("or with `details.reason` `slot_not_offered`");
     expect(text(answerBlock(book, "409"))).toContain("Nothing is written");
     expect(answerBlock(book, "409")).not.toContain("APPOINTMENT_INVALID_STATE");
 
@@ -294,6 +295,7 @@ describe("openapi contract — the agenda beyond its reads", () => {
       answerBlock(operationBlock(`${PREFIX}/appointments/{id}/reschedule`, "POST") ?? "", "409"),
     );
     expect(reschedule).toContain("`details.reason` `slot_conflict`");
+    expect(reschedule).toContain("`details.reason` `slot_not_offered`");
     expect(reschedule).toContain("`details.reason` `reschedule_notice`");
     expect(reschedule).toContain("also when another reschedule got there first");
   });

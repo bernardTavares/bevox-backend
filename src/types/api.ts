@@ -7173,10 +7173,14 @@ export interface paths {
                     };
                 };
                 /**
-                 * @description CONFLICT with `details.reason` `slot_conflict`: the slot is not free (somebody booked it
-                 *     first, it is not a slot of the service on that day, it is sooner than the service's booking
-                 *     notice allows, or the professional asked for is not free in it, is not bookable, or is no
-                 *     professional of the organization). Nothing is written: read the free slots again
+                 * @description CONFLICT with `details.reason` `slot_conflict`: somebody booked the slot first (the
+                 *     professional asked for has no place left in it or, with no professional asked for, none of
+                 *     those who offer it has); or with `details.reason` `slot_not_offered`: nobody took it and
+                 *     nobody offers it (it is not a slot of the service on that day, it is in the hour a clock
+                 *     change skips, it is sooner than the service's booking notice allows, or the professional
+                 *     asked for does not work then, is off that day, does not attend the service, is not
+                 *     bookable, or is no professional of the organization). The message is `slot_conflict` in
+                 *     both. Nothing is written: read the free slots again
                  */
                 409: {
                     headers: {
@@ -7915,7 +7919,8 @@ export interface paths {
                  * @description APPOINTMENT_INVALID_STATE: the appointment's status does not allow this (`details.status` is
                  *     the current one, with `details.appointment_id` and `details.action`): it is `cancelled`
                  *     (also when another reschedule got there first), `completed` or `no_show`. CONFLICT with
-                 *     `details.reason` `slot_conflict`: the new slot is not free, as in a booking; or with
+                 *     `details.reason` `slot_conflict`: somebody has the new slot, as in a booking; or with
+                 *     `details.reason` `slot_not_offered`: nobody offers it, as in a booking; or with
                  *     `details.reason` `reschedule_notice`: the service's notice to reschedule has passed (no
                  *     route sets such a notice today)
                  */
@@ -8497,7 +8502,11 @@ export interface paths {
                     };
                 };
                 404: components["responses"]["NotFound"];
-                /** @description CONFLICT, with the message `slot_conflict`: the slot is not free. Nothing is written */
+                /**
+                 * @description CONFLICT, with the message `slot_conflict`: the slot cannot be booked. `details.reason` is
+                 *     `slot_conflict` when somebody took it and `slot_not_offered` when nobody offers it (the
+                 *     professional, the working hours, the services or a day off). Nothing is written
+                 */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -8604,8 +8613,10 @@ export interface paths {
                 404: components["responses"]["NotFound"];
                 /**
                  * @description APPOINTMENT_INVALID_STATE: the appointment is `cancelled`, `completed` or `no_show`
-                 *     (`details.status`). CONFLICT, with the message `slot_conflict`: the new slot is not free; or
-                 *     the service's notice to reschedule has passed. Nothing is written
+                 *     (`details.status`). CONFLICT, with the message `slot_conflict`: the new slot cannot be
+                 *     booked, and `details.reason` is `slot_conflict` when somebody has it and `slot_not_offered`
+                 *     when nobody offers it; or the service's notice to reschedule has passed
+                 *     (`details.reason` `reschedule_notice`). Nothing is written
                  */
                 409: {
                     headers: {

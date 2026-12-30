@@ -211,7 +211,9 @@ tags:
 
       A slot goes to whoever books it first: the other request is 409
       `CONFLICT` with `details.reason` `slot_conflict`, and reads the free
-      slots again. Every write is recorded in the audit trail with ids only
+      slots again. A slot nobody took and that still cannot be booked (the
+      professional, the working hours, the services or a day off do not offer
+      it) is the same 409 with `details.reason` `slot_not_offered`. Every write is recorded in the audit trail with ids only
       (`appointment.created`).
   - name: autonomy
     description: |
@@ -11902,10 +11904,14 @@ paths:
                 $ref: "#/components/schemas/Error"
         "409":
           description: |
-            CONFLICT with `details.reason` `slot_conflict`: the slot is not free (somebody booked it
-            first, it is not a slot of the service on that day, it is sooner than the service's booking
-            notice allows, or the professional asked for is not free in it, is not bookable, or is no
-            professional of the organization). Nothing is written: read the free slots again
+            CONFLICT with `details.reason` `slot_conflict`: somebody booked the slot first (the
+            professional asked for has no place left in it or, with no professional asked for, none of
+            those who offer it has); or with `details.reason` `slot_not_offered`: nobody took it and
+            nobody offers it (it is not a slot of the service on that day, it is in the hour a clock
+            change skips, it is sooner than the service's booking notice allows, or the professional
+            asked for does not work then, is off that day, does not attend the service, is not
+            bookable, or is no professional of the organization). The message is `slot_conflict` in
+            both. Nothing is written: read the free slots again
           content:
             application/json:
               schema:
@@ -12410,7 +12416,8 @@ paths:
             APPOINTMENT_INVALID_STATE: the appointment's status does not allow this (`details.status` is
             the current one, with `details.appointment_id` and `details.action`): it is `cancelled`
             (also when another reschedule got there first), `completed` or `no_show`. CONFLICT with
-            `details.reason` `slot_conflict`: the new slot is not free, as in a booking; or with
+            `details.reason` `slot_conflict`: somebody has the new slot, as in a booking; or with
+            `details.reason` `slot_not_offered`: nobody offers it, as in a booking; or with
             `details.reason` `reschedule_notice`: the service's notice to reschedule has passed (no
             route sets such a notice today)
           content:
@@ -12818,7 +12825,9 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: |
-            CONFLICT, with the message `slot_conflict`: the slot is not free. Nothing is written
+            CONFLICT, with the message `slot_conflict`: the slot cannot be booked. `details.reason` is
+            `slot_conflict` when somebody took it and `slot_not_offered` when nobody offers it (the
+            professional, the working hours, the services or a day off). Nothing is written
           content:
             application/json:
               schema:
@@ -12886,8 +12895,10 @@ paths:
         "409":
           description: |
             APPOINTMENT_INVALID_STATE: the appointment is `cancelled`, `completed` or `no_show`
-            (`details.status`). CONFLICT, with the message `slot_conflict`: the new slot is not free; or
-            the service's notice to reschedule has passed. Nothing is written
+            (`details.status`). CONFLICT, with the message `slot_conflict`: the new slot cannot be
+            booked, and `details.reason` is `slot_conflict` when somebody has it and `slot_not_offered`
+            when nobody offers it; or the service's notice to reschedule has passed
+            (`details.reason` `reschedule_notice`). Nothing is written
           content:
             application/json:
               schema:

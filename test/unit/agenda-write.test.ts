@@ -436,6 +436,21 @@ describe("a booking", () => {
     expect(repo.findAppointmentRow).not.toHaveBeenCalled();
   });
 
+  it("the refusal says which of the two it is: taken by somebody, or offered by nobody", async () => {
+    for (const reason of ["slot_conflict", "slot_not_offered"] as const) {
+      booking.createAppointment.mockResolvedValue({ status: "slot_conflict", reason });
+      const err = await refusal(() =>
+        bookAppointment(ORG, { ...BOOKING, customer_id: CUSTOMER }, KEY, WHOLE),
+      );
+      expect(err, reason).toMatchObject({
+        code: "CONFLICT",
+        httpStatus: 409,
+        message: "slot_conflict",
+        details: { reason },
+      });
+    }
+  });
+
   it("the booking's own refusal passes as it came", async () => {
     const notFound = errors.notFound("Customer", CUSTOMER);
     booking.createAppointment.mockRejectedValue(notFound);

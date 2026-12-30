@@ -1394,9 +1394,10 @@ describe("an id of another organization answers as one that does not exist", () 
       });
     const unknown = await bookWith(unknownId);
     expect(unknown.statusCode, unknown.body).toBe(409);
+    // Nobody took the slot: a professional nobody has offers nothing.
     expect(errorOf(unknown)).toMatchObject({
       code: "CONFLICT",
-      details: { reason: "slot_conflict" },
+      details: { reason: "slot_not_offered" },
     });
     expect(shapeOf(await bookWith(theirs.one), theirs.one)).toBe(shapeOf(unknown, unknownId));
 
@@ -1410,7 +1411,7 @@ describe("an id of another organization answers as one that does not exist", () 
     expect(unknownMove.statusCode, unknownMove.body).toBe(409);
     expect(errorOf(unknownMove)).toMatchObject({
       code: "CONFLICT",
-      details: { reason: "slot_conflict", appointment_id: id },
+      details: { reason: "slot_not_offered", appointment_id: id },
     });
     expect(shapeOf(await moveTo(theirs.one), theirs.one)).toBe(shapeOf(unknownMove, unknownId));
     expect(await written()).toBe(before);
@@ -1828,7 +1829,7 @@ describe("a booking", () => {
     });
   });
 
-  it("a slot that is not free is 409 with the reason slot_conflict, and nothing is written", async () => {
+  it("a slot that cannot be booked is 409 with its reason, taken or not offered, and nothing is written", async () => {
     const w = await seedWorld();
     await seedLogin(w.org, "operator");
     const headers = asRole(w.org, "operator");
@@ -1838,22 +1839,24 @@ describe("a booking", () => {
     const before = await written();
 
     const base = { service_id: w.service, date: TUE, customer_id: w.customer };
-    for (const payload of [
+    for (const [reason, payload] of [
       // The professional asked for is taken.
-      { ...base, professional_id: w.one, start_time: "09:00" },
+      ["slot_conflict", { ...base, professional_id: w.one, start_time: "09:00" }],
       // Nobody is free.
-      { ...base, start_time: "10:00" },
+      ["slot_conflict", { ...base, start_time: "10:00" }],
       // Not a slot of the service: it steps by the hour from 08:00.
-      { ...base, start_time: "09:30" },
+      ["slot_not_offered", { ...base, start_time: "09:30" }],
       // Outside the working day.
-      { ...base, start_time: "23:00" },
-    ]) {
+      ["slot_not_offered", { ...base, start_time: "23:00" }],
+    ] as const) {
       const res = await book(w.org, headers, payload);
       expect(res.statusCode, `${JSON.stringify(payload)}: ${res.body}`).toBe(409);
-      expect(errorOf(res)).toMatchObject({
+      expect(errorOf(res), JSON.stringify(payload)).toMatchObject({
         code: "CONFLICT",
-        details: { reason: "slot_conflict" },
+        message: "slot_conflict",
+        details: { reason },
       });
+      expect(errorOf(res).details, JSON.stringify(payload)).toEqual({ reason });
     }
     expect(await written()).toBe(before);
   });
@@ -2145,7 +2148,7 @@ describe("the calendar of a booking", () => {
       customer_id: w.customer,
     });
     expect(res.statusCode, res.body).toBe(409);
-    expect(errorOf(res).details).toEqual({ reason: "slot_conflict" });
+    expect(errorOf(res).details).toEqual({ reason: "slot_not_offered" });
     expect(
       (
         await pool.query(`SELECT count(*)::int AS n FROM calendars WHERE organization_id = $1`, [
@@ -2746,16 +2749,18 @@ describe("a reschedule", () => {
     const id = await seedOne(w);
     await seedOne(w, { startAt: sp(WED, "10:00") });
     const before = await written();
-    for (const slot of [
-      { date: WED, start_time: "10:00" },
-      { date: WED, start_time: "10:30" },
-      { date: WED, start_time: "23:00" },
-    ]) {
+    for (const [reason, slot] of [
+      // Somebody has it.
+      ["slot_conflict", { date: WED, start_time: "10:00" }],
+      // Nobody offers it: off the service's grid, and outside the working day.
+      ["slot_not_offered", { date: WED, start_time: "10:30" }],
+      ["slot_not_offered", { date: WED, start_time: "23:00" }],
+    ] as const) {
       const res = await act(w.org, headers, id, "reschedule", slot);
       expect(res.statusCode, JSON.stringify(slot)).toBe(409);
-      expect(errorOf(res)).toMatchObject({
+      expect(errorOf(res), JSON.stringify(slot)).toMatchObject({
         code: "CONFLICT",
-        details: { reason: "slot_conflict", appointment_id: id },
+        details: { reason, appointment_id: id },
       });
     }
     expect(await written()).toBe(before);

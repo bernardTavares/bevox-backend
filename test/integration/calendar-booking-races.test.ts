@@ -349,7 +349,8 @@ describe("a booking whose professional changed after the free slots were read", 
           await untilSomebodyWaitsFor("row");
           await holder.query("COMMIT");
         });
-        expect((await pending.book)?.status).toBe("slot_conflict");
+        // Nobody took the slot: the professional does not offer it any more.
+        expect(await pending.book).toEqual({ status: "slot_conflict", reason: "slot_not_offered" });
       } finally {
         await pending.book?.catch(() => undefined);
       }
@@ -377,7 +378,7 @@ describe("a booking whose professional changed after the free slots were read", 
         );
         await holder.query("COMMIT");
       });
-      expect((await pending.book)?.status).toBe("slot_conflict");
+      expect(await pending.book).toEqual({ status: "slot_conflict", reason: "slot_not_offered" });
     } finally {
       await pending.book?.catch(() => undefined);
     }
@@ -408,7 +409,7 @@ describe("a booking whose professional changed after the free slots were read", 
         await untilSomebodyWaitsFor("row");
         await holder.query("COMMIT");
       });
-      expect((await pending.move)?.status).toBe("slot_conflict");
+      expect(await pending.move).toEqual({ status: "slot_conflict", reason: "slot_not_offered" });
     } finally {
       await pending.move?.catch(() => undefined);
     }
@@ -885,7 +886,8 @@ describe("a booking for anyone available", () => {
         await take(w, second!, date);
         await holder.query("COMMIT");
       });
-      expect((await pending.book)?.status).toBe("slot_conflict");
+      // Somebody took it: both of them were taken.
+      expect(await pending.book).toEqual({ status: "slot_conflict", reason: "slot_conflict" });
     } finally {
       await pending.book?.catch(() => undefined);
     }
@@ -899,7 +901,7 @@ describe("a booking for anyone available", () => {
     const [first] = await freeIn(w, date, "10:00");
     await take(w, first!, date);
     const answer = await booking.createAppointment(request(w, date, "10:00", first!));
-    expect(answer.status).toBe("slot_conflict");
+    expect(answer).toEqual({ status: "slot_conflict", reason: "slot_conflict" });
     expect(await bookedWith(w.orgId, date)).toEqual([first]);
   });
 
@@ -910,7 +912,7 @@ describe("a booking for anyone available", () => {
       Array.from({ length: 12 }, () => booking.createAppointment(request(w, date, "10:00", null))),
     );
     expect(answers.filter((answer) => answer.status === "booked")).toHaveLength(4);
-    expect(answers.filter((answer) => answer.status === "slot_conflict")).toHaveLength(8);
+    expect(answers.filter((answer) => answer.reason === "slot_conflict")).toHaveLength(8);
     expect(new Set(await bookedWith(w.orgId, date)).size).toBe(4);
   });
 
@@ -922,5 +924,87 @@ describe("a booking for anyone available", () => {
     expect(new Set(answers.map((answer) => answer.appointment_id)).size).toBe(1);
     expect(answers.map((answer) => answer.status)).toEqual(["booked", "booked", "booked"]);
     expect(await bookedWith(w.orgId, date)).toHaveLength(1);
+  });
+});
+
+// ----- Why a slot is refused -----
+
+describe("the refusal of a slot says why", () => {
+  const book = (w: World, date: string, startTime: string, professionalId: string | null) =>
+    booking.createAppointment(request(w, date, startTime, professionalId));
+  const TAKEN = { status: "slot_conflict", reason: "slot_conflict" };
+  const NOT_OFFERED = { status: "slot_conflict", reason: "slot_not_offered" };
+
+  it("somebody took it: `slot_conflict`, for the professional asked for and for anyone", async () => {
+    const w = await newWorld();
+    const date = day(3);
+    expect((await book(w, date, "10:00", w.professionalId)).status).toBe("booked");
+    expect(await book(w, date, "10:00", w.professionalId)).toEqual(TAKEN);
+    expect(await book(w, date, "10:00", null)).toEqual(TAKEN);
+  });
+
+  it("nobody offers it: `slot_not_offered`, whatever the cause", async () => {
+    const w = await newWorld();
+    const other = await newWorld();
+    const date = day(3);
+    // Off the service's grid, outside the working hours, a professional nobody has, another organization's.
+    expect(await book(w, date, "10:30", w.professionalId)).toEqual(NOT_OFFERED);
+    expect(await book(w, date, "10:30", null)).toEqual(NOT_OFFERED);
+    expect(await book(w, date, "23:00", null)).toEqual(NOT_OFFERED);
+    expect(await book(w, date, "10:00", newId())).toEqual(NOT_OFFERED);
+    expect(await book(w, date, "10:00", other.professionalId)).toEqual(NOT_OFFERED);
+
+    // A day off, then a professional that no longer receives appointments.
+    await pool.query(
+      `INSERT INTO professional_schedule_overrides (id, organization_id, professional_id, date, type)
+       VALUES ($1,$2,$3,$4,'holiday')`,
+      [newId(), w.orgId, w.professionalId, date],
+    );
+    expect(await book(w, date, "10:00", w.professionalId)).toEqual(NOT_OFFERED);
+    expect(await book(w, date, "10:00", null)).toEqual(NOT_OFFERED);
+    await pool.query(`UPDATE professionals SET is_bookable = false WHERE id = $1`, [
+      w.professionalId,
+    ]);
+    expect(await book(w, day(4), "10:00", w.professionalId)).toEqual(NOT_OFFERED);
+    expect(await written(w.orgId)).toEqual(NOTHING);
+  });
+
+  it("a slot sooner than the service's booking notice is not offered", async () => {
+    const w = await newWorld();
+    await pool.query(
+      `INSERT INTO service_policies (service_id, booking_notice_minutes) VALUES ($1,$2)`,
+      [w.serviceId, 60 * 24 * 30],
+    );
+    expect(await book(w, day(3), "10:00", w.professionalId)).toEqual(NOT_OFFERED);
+  });
+
+  it("one professional taken and another on a day off: asked for anyone, it was taken", async () => {
+    const w = await newWorld();
+    const date = day(3);
+    const colleague = await seedProfessional(w.orgId, w.serviceId, "Test Professional 2");
+    expect((await book(w, date, "10:00", w.professionalId)).status).toBe("booked");
+    await pool.query(
+      `INSERT INTO professional_schedule_overrides (id, organization_id, professional_id, date, type)
+       VALUES ($1,$2,$3,$4,'holiday')`,
+      [newId(), w.orgId, colleague, date],
+    );
+    expect(await book(w, date, "10:00", null)).toEqual(TAKEN);
+    expect(await book(w, date, "10:00", colleague)).toEqual(NOT_OFFERED);
+  });
+
+  it("a reschedule says the same two things, and leaves the appointment where it was", async () => {
+    const w = await newWorld();
+    const first = await book(w, day(3), "10:00", w.professionalId);
+    const second = await book(w, day(3), "11:00", w.professionalId);
+    const id = first.appointment_id!;
+    const before = await written(w.orgId);
+    expect(
+      await booking.rescheduleAppointment(w.orgId, id, { date: day(3), start_time: "11:00" }),
+    ).toEqual(TAKEN);
+    expect(
+      await booking.rescheduleAppointment(w.orgId, id, { date: day(3), start_time: "23:00" }),
+    ).toEqual(NOT_OFFERED);
+    expect(second.status).toBe("booked");
+    expect(await written(w.orgId)).toEqual(before);
   });
 });

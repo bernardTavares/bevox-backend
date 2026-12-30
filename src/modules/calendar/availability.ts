@@ -15,7 +15,10 @@
  *  - `judgeSlot` answers, for one professional and one slot, whether it is
  *    free, taken, or not offered at all. It is what a booking asks again
  *    under its locks, on the booking's own transaction, so that what was
- *    offered a moment ago is judged as it is now.
+ *    offered a moment ago is judged as it is now;
+ *  - `readSlotOffers` answers one slot as each professional offers it, taken
+ *    or not: what a booking plans with, and how it knows whether a slot it
+ *    cannot book was taken by somebody or is offered by nobody.
  *
  * Every function takes the handle it reads with, a transaction included.
  *
@@ -122,12 +125,12 @@ export interface ServiceDayInput {
 }
 
 /**
- * Narrows the laying of a day to one professional and one start: the same
- * rules, and only the reads that slot needs. Who attends the service is
- * still decided among all the professionals.
+ * Narrows the laying of a day to one start and, when given, one
+ * professional: the same rules, and only the reads that slot needs. Who
+ * attends the service is still decided among all the professionals.
  */
 interface Narrow {
-  professionalId: string;
+  professionalId?: string;
   startTime: string;
 }
 
@@ -239,11 +242,41 @@ export async function judgeSlot(
   return slot.remaining > 0 ? "free" : "taken";
 }
 
+/** One professional's offer of a slot: where the slot ends, and the places left in it. */
+export interface SlotOffer {
+  professional_id: string;
+  end_time: string;
+  /** Zero or less when every place is taken. */
+  remaining: number;
+}
+
+/**
+ * One slot of a service's day as each professional that attends the service
+ * offers it, taken or not, in the order the free slots name them. Empty when
+ * nobody offers a slot that starts then: no professional works then, or the
+ * service's slots do not start there.
+ */
+export async function readSlotOffers(
+  db: AvailabilityDbOrTx,
+  input: ServiceDayInput & { startTime: string },
+): Promise<SlotOffer[]> {
+  const day = await layServiceDay(db, input, { startTime: input.startTime });
+  return day.members.flatMap((member) =>
+    member.slots
+      .filter((slot) => slot.start_time === input.startTime)
+      .map((slot) => ({
+        professional_id: member.professional_id,
+        end_time: slot.end_time,
+        remaining: slot.remaining,
+      })),
+  );
+}
+
 /**
  * Lays one day of a service: who attends it, and for each of them the slots
- * the day offers, each with the places left. With `narrow`, only that
- * professional (when it attends the service) and only the slot that starts
- * then are laid.
+ * the day offers, each with the places left. With `narrow`, only the slot
+ * that starts then is laid, and only for that professional when one is
+ * named (and attends the service).
  */
 async function layServiceDay(
   db: AvailabilityDbOrTx,
@@ -280,7 +313,9 @@ async function layServiceDay(
   }
   // Narrowed only now: whether the service is everybody's or only of those
   // linked to it is a fact about all the professionals.
-  if (narrow) members = members.filter((member) => member.id === narrow.professionalId);
+  if (narrow?.professionalId !== undefined) {
+    members = members.filter((member) => member.id === narrow.professionalId);
+  }
   if (members.length === 0) return { service, members: [] };
 
   const [, mo, d] = date.split("-").map(Number) as [number, number, number];

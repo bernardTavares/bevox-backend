@@ -365,6 +365,20 @@ describe("what each route does with its request", () => {
     });
   });
 
+  it("a slot nobody offers keeps the old message, and says so in the reason", async () => {
+    booking.createAppointment.mockResolvedValue({
+      status: "slot_conflict",
+      reason: "slot_not_offered",
+    });
+    const res = await inject("POST /calendars/:id/appointments");
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error).toMatchObject({
+      code: "CONFLICT",
+      message: "slot_conflict",
+      details: { reason: "slot_not_offered" },
+    });
+  });
+
   it("reschedules with the author, and answers the new appointment", async () => {
     const res = await inject("PATCH /appointments/:id");
     expect(res.statusCode).toBe(200);
