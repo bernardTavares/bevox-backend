@@ -237,11 +237,59 @@ describe("redeemGrant — the effective access", () => {
 
   it("modules the catalog does not know, from a grant made before they were dropped: not signed", async () => {
     arrange({
-      asked: { role: "admin", modules: ["agenda", "faq"] },
+      asked: { role: "admin", modules: ["billing", "faq"] },
       stored: { profile: profileOf("admin") },
     });
     const answer = await redeem();
     expect(answer.modules).toEqual(["faq"]);
+  });
+
+  it("an area of a business is signed only when the partner asks for it and the stored access has it", async () => {
+    // Asked and stored: reception has the agenda and the customers.
+    arrange({
+      asked: { role: "operator", modules: ["agenda", "customers", "faq"] },
+      stored: { profile: profileOf("reception") },
+    });
+    expect((await redeem()).modules).toEqual(["agenda", "customers", "faq"]);
+
+    // Stored and not asked: a partner that names only what it knew gets only that.
+    arrange({
+      asked: { role: "owner", modules: ["diagnostic", "faq", "team"] },
+      stored: { profile: profileOf("owner") },
+    });
+    expect((await redeem()).modules).toEqual(["diagnostic", "faq", "team"]);
+
+    // Asked and not stored: reception has no autonomy, a professional only the agenda.
+    arrange({
+      asked: { role: "owner", modules: ["autonomy", "agenda"] },
+      stored: { profile: profileOf("reception") },
+    });
+    expect((await redeem()).modules).toEqual(["agenda"]);
+    arrange({
+      asked: { role: "owner", modules: ["services", "professionals", "customers", "autonomy"] },
+      stored: { profile: profileOf("professional") },
+    });
+    expect((await redeem()).modules).toEqual([]);
+  });
+
+  it("an area the asked role does not reach is not signed, whatever is stored", async () => {
+    // The owner's stored access has the five; the partner asks a professional's role.
+    arrange({
+      asked: {
+        role: "professional_viewer",
+        modules: ["services", "professionals", "customers", "agenda", "autonomy"],
+      },
+      stored: { profile: profileOf("owner") },
+    });
+    const answer = await redeem();
+    expect(answer.person.role).toBe("professional_viewer");
+    expect(answer.modules).toEqual(["agenda"]);
+
+    arrange({
+      asked: { role: "operator", modules: ["autonomy", "customers"] },
+      stored: { profile: profileOf("owner") },
+    });
+    expect((await redeem()).modules).toEqual(["customers"]);
   });
 
   it("the token carries no name and no e-mail", async () => {

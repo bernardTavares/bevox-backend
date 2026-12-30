@@ -4,6 +4,11 @@
  * Professional, Service, ProfessionalService, ServicePolicy. Toda tabela
  * é tenant-scoped por `organization_id` (ADR-021). A professional may be a
  * person of the team: `professionals.membership_id`.
+ *
+ * `professionals.revision` and `services.revision` start at 1 and go up by
+ * one on every write to the row, the concurrency token, as
+ * `access_profiles.revision` (migration 0045). A professional's revision
+ * also goes up when its weekly hours or the services it attends change.
  */
 
 import { sql } from "drizzle-orm";
@@ -50,6 +55,8 @@ export const professionals = pgTable(
     isBookable: boolean("is_bookable").notNull().default(true),
     canTakeHandoffs: boolean("can_take_handoffs").notNull().default(false),
     isActive: boolean("is_active").notNull().default(true),
+    // Goes up by one on every write to the professional: the concurrency token.
+    revision: integer("revision").notNull().default(1),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -82,6 +89,8 @@ export const services = pgTable("services", {
   requiresPrepayment: boolean("requires_prepayment").notNull().default(false),
   requiresHumanApproval: boolean("requires_human_approval").notNull().default(false),
   isActive: boolean("is_active").notNull().default(true),
+  // Goes up by one on every write to the service: the concurrency token.
+  revision: integer("revision").notNull().default(1),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 });

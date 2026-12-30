@@ -213,7 +213,7 @@ function body(over: Record<string, unknown> = {}): Record<string, unknown> {
       email: "person@example.com",
       role: "admin",
     },
-    modules: ["diagnostic", "agenda"],
+    modules: ["diagnostic", "billing"],
     ...over,
   };
 }
@@ -336,7 +336,7 @@ describe("POST /api/v1/partner/embed-grants — grant", () => {
     expect(grants).toHaveLength(1);
     expect(grants[0]!.code_hash).toBe(sha256(grant.code));
     expect(grants[0]!.delivery).toBe("frame");
-    // `agenda` is not in the catalog: dropped, not refused.
+    // `billing` is not in the catalog: dropped, not refused.
     expect(grants[0]!.modules).toEqual(["diagnostic"]);
     expect(grants[0]!.redeemed_at).toBeNull();
     expect(grants[0]!.redeemed_origin).toBeNull();

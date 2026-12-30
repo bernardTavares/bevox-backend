@@ -64,6 +64,11 @@ function databaseUrl(database: string): string {
   )}/${database}`;
 }
 
+/** The modules migration 0037 wrote in the platform profiles. */
+const WRITTEN_BY_0037: readonly string[] = ["diagnostic", "faq"];
+/** Those and the one migration 0042 added to owner and admin. */
+const WRITTEN_BY_0042: readonly string[] = ["diagnostic", "faq", "team"];
+
 /** A copy of the migrations folder whose journal stops before `tag`. */
 function migrationsBefore(tag: string): string {
   const dir = mkdtempSync(join(tmpdir(), "bevox-migrations-"));
@@ -6726,9 +6731,9 @@ describe("0037 moves users and partner people into people and memberships", () =
       // own block covers that.
       await migrate(drizzle(movePool), { migrationsFolder: through });
 
-      // The four platform profiles, as the code names them, without the
-      // module team: 0042 gives it to owner and admin, and its own block
-      // covers that.
+      // The four platform profiles, as the code names them, with only the
+      // modules 0037 wrote: 0042 gives the team to owner and admin, 0046 the
+      // areas of a business, and each has its own block.
       const { rows: profiles } = await movePool.query(
         `SELECT id, key, name, role, modules, organization_id FROM access_profiles ORDER BY key`,
       );
@@ -6740,7 +6745,7 @@ describe("0037 moves users and partner people into people and memberships", () =
             key: p.key,
             name: p.name,
             role: p.role,
-            modules: p.modules.filter((m) => m.module !== "team"),
+            modules: p.modules.filter((m) => WRITTEN_BY_0037.includes(m.module)),
             organization_id: null,
           })),
       );
@@ -7182,6 +7187,9 @@ describe("0042 gives the platform profiles owner and admin the module team", () 
     await pool.query(`CREATE DATABASE ${TEAM_MODULE_DB}`);
     const modulePool = new pg.Pool({ connectionString: databaseUrl(TEAM_MODULE_DB), max: 2 });
     const before = migrationsBefore(TEAM_MODULE_TAG);
+    // Through 0042 only: 0046 writes the same profiles again, and its own
+    // block covers that.
+    const through = migrationsBefore("0043_people_language");
     try {
       await migrate(drizzle(modulePool), { migrationsFolder: before });
       const profilesNow = async () =>
@@ -7226,14 +7234,14 @@ describe("0042 gives the platform profiles owner and admin the module team", () 
           .sort((a, b) => (a.id < b.id ? -1 : 1))
           .map((p) => ({
             key: p.key,
-            modules: p.modules.filter((m) => m.module !== "team"),
+            modules: p.modules.filter((m) => WRITTEN_BY_0037.includes(m.module)),
             rev: 1,
           })),
       );
       const membershipsBefore = await membershipsNow();
 
       // 0042 through the migrator.
-      await migrate(drizzle(modulePool), { migrationsFolder: "./db/migrations" });
+      await migrate(drizzle(modulePool), { migrationsFolder: through });
       const profilesAfter = await profilesNow();
       const byKey = (rows: Array<Record<string, unknown>>, key: string) =>
         rows.find((r) => r["key"] === key)!;
@@ -7241,7 +7249,9 @@ describe("0042 gives the platform profiles owner and admin the module team", () 
         const after = byKey(profilesAfter, key);
         const was = byKey(profilesBefore, key);
         expect(after["modules"], key).toEqual(
-          PLATFORM_PROFILES.find((p) => p.key === key)!.modules,
+          PLATFORM_PROFILES.find((p) => p.key === key)!.modules.filter((m) =>
+            WRITTEN_BY_0042.includes(m.module),
+          ),
         );
         expect(after["modules"], key).toEqual([
           { module: "diagnostic", hidden: [] },
@@ -7277,6 +7287,7 @@ describe("0042 gives the platform profiles owner and admin the module team", () 
       expect(await membershipsNow()).toEqual(membershipsBefore);
     } finally {
       rmSync(before, { recursive: true, force: true });
+      rmSync(through, { recursive: true, force: true });
       await modulePool.end();
     }
   });
@@ -7538,6 +7549,556 @@ describe("0044 a deleted account, and an organization disabled for its owner's",
     } finally {
       rmSync(before, { recursive: true, force: true });
       await deletionPool.end();
+    }
+  });
+});
+
+describe("0045 a revision for services, professionals, customers and the autonomy profile, and two indexes", () => {
+  const AREAS_SCHEMA_TAG = "0045_areas_revision_and_indexes";
+  const AREAS_SCHEMA_DB = "bevox_areas_schema_test";
+  const REVISED_TABLES = ["autonomy_profiles", "customers", "professionals", "services"];
+
+  it("each of the four tables has revision, an integer, not null, 1 by default", async () => {
+    const { rows } = await pool.query(
+      `SELECT table_name, data_type, is_nullable, column_default
+         FROM information_schema.columns
+        WHERE column_name = 'revision' AND table_name = ANY($1)
+        ORDER BY table_name`,
+      [REVISED_TABLES],
+    );
+    expect(rows).toEqual(
+      REVISED_TABLES.map((table_name) => ({
+        table_name,
+        data_type: "integer",
+        is_nullable: "NO",
+        column_default: "1",
+      })),
+    );
+  });
+
+  it("the customers of an organization are indexed by name, and the appointments of a customer by time", async () => {
+    const { rows } = await pool.query<{
+      indexname: string;
+      indexdef: string;
+      indisunique: boolean;
+      partial: boolean;
+    }>(
+      `SELECT i.indexname, i.indexdef, x.indisunique, x.indpred IS NOT NULL AS partial
+         FROM pg_indexes i
+         JOIN pg_class c ON c.relname = i.indexname
+         JOIN pg_index x ON x.indexrelid = c.oid
+        WHERE i.indexname IN ('customers_org_full_name_idx', 'appointments_customer_start_idx')
+        ORDER BY i.indexname`,
+    );
+    expect(rows.map((r) => r.indexname)).toEqual([
+      "appointments_customer_start_idx",
+      "customers_org_full_name_idx",
+    ]);
+    expect(rows[0]!.indexdef).toMatch(
+      /ON public\.appointments USING btree \(customer_id, start_at\)$/,
+    );
+    expect(rows[1]!.indexdef).toMatch(
+      /ON public\.customers USING btree \(organization_id, full_name\)$/,
+    );
+    for (const row of rows) {
+      expect(row.indisunique, row.indexname).toBe(false);
+      expect(row.partial, row.indexname).toBe(false);
+    }
+  });
+
+  it("the migration only adds: four columns and two indexes, nothing dropped or changed", () => {
+    const statements = readFileSync(`./db/migrations/${AREAS_SCHEMA_TAG}.sql`, "utf8")
+      .split("--> statement-breakpoint")
+      .map((statement) => statement.trim())
+      .filter((statement) => statement.length > 0);
+    expect(statements).toHaveLength(6);
+    expect(
+      statements.filter((s) => /^ALTER TABLE "\w+" ADD COLUMN "revision" /.test(s)),
+    ).toHaveLength(4);
+    expect(statements.filter((s) => /^CREATE INDEX "\w+" ON /.test(s))).toHaveLength(2);
+    for (const statement of statements) {
+      expect(statement).not.toMatch(/\b(DROP|DELETE|UPDATE|TRUNCATE|RENAME|INSERT)\b/);
+    }
+  });
+
+  it("applies on a database that already holds rows, keeps each as it was and gives it the revision 1", async () => {
+    await pool.query(`CREATE DATABASE ${AREAS_SCHEMA_DB}`);
+    const areasPool = new pg.Pool({ connectionString: databaseUrl(AREAS_SCHEMA_DB), max: 2 });
+    const before = migrationsBefore(AREAS_SCHEMA_TAG);
+    try {
+      await migrate(drizzle(areasPool), { migrationsFolder: before });
+      const ids = (
+        await areasPool.query<
+          Record<
+            | "org"
+            | "service"
+            | "pro"
+            | "customer"
+            | "other"
+            | "autonomy"
+            | "calendar"
+            | "first"
+            | "second"
+            | "walkIn",
+            string
+          >
+        >(
+          `SELECT uuid_generate_v7() AS org, uuid_generate_v7() AS service,
+                  uuid_generate_v7() AS pro, uuid_generate_v7() AS customer,
+                  uuid_generate_v7() AS other, uuid_generate_v7() AS autonomy,
+                  uuid_generate_v7() AS calendar, uuid_generate_v7() AS first,
+                  uuid_generate_v7() AS second, uuid_generate_v7() AS "walkIn"`,
+        )
+      ).rows[0]!;
+      await areasPool.query(
+        `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+         VALUES ($1,'Org Areas','Org Areas','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+        [ids.org],
+      );
+      await areasPool.query(
+        `INSERT INTO services (id, organization_id, name, duration_minutes, price_amount, currency)
+         VALUES ($1, $2, 'Example Service', 45, 90.50, 'BRL')`,
+        [ids.service, ids.org],
+      );
+      await areasPool.query(
+        `INSERT INTO professionals (id, organization_id, name, role_type)
+         VALUES ($1, $2, 'Example Professional', 'provider')`,
+        [ids.pro, ids.org],
+      );
+      await areasPool.query(
+        `INSERT INTO customers (id, organization_id, full_name, primary_phone, notes_internal)
+         VALUES ($1, $3, 'Bruno Example', '+00 0000 0002', 'a note'),
+                ($2, $3, 'Ana Example', NULL, NULL)`,
+        [ids.customer, ids.other, ids.org],
+      );
+      await areasPool.query(
+        `INSERT INTO autonomy_profiles (id, organization_id, current_mode)
+         VALUES ($1, $2, 'copilot')`,
+        [ids.autonomy, ids.org],
+      );
+      await areasPool.query(
+        `INSERT INTO calendars (id, organization_id, name) VALUES ($1, $2, 'Example Calendar')`,
+        [ids.calendar, ids.org],
+      );
+      await areasPool.query(
+        `INSERT INTO appointments
+           (id, organization_id, calendar_id, service_id, professional_id, customer_id,
+            customer_name, start_at, end_at, status)
+         VALUES ($1, $4, $5, $6, $7, $8, NULL, '2026-03-02T12:00:00Z', '2026-03-02T12:45:00Z', 'scheduled'),
+                ($2, $4, $5, $6, $7, $8, NULL, '2026-03-09T12:00:00Z', '2026-03-09T12:45:00Z', 'cancelled'),
+                ($3, $4, $5, $6, $7, NULL, 'Walk In Example', '2026-03-03T12:00:00Z',
+                 '2026-03-03T12:45:00Z', 'scheduled')`,
+        [
+          ids.first,
+          ids.second,
+          ids.walkIn,
+          ids.org,
+          ids.calendar,
+          ids.service,
+          ids.pro,
+          ids.customer,
+        ],
+      );
+
+      const tables = [...REVISED_TABLES, "appointments"];
+      const rowsOf = async (table: string) =>
+        (await areasPool.query<Record<string, unknown>>(`SELECT * FROM ${table} ORDER BY id`)).rows;
+      const was: Record<string, Array<Record<string, unknown>>> = {};
+      for (const table of tables) {
+        was[table] = await rowsOf(table);
+        expect(was[table]!.length, table).toBeGreaterThan(0);
+        expect(
+          was[table]!.every((row) => !("revision" in row)),
+          table,
+        ).toBe(true);
+      }
+
+      // 0045 (and what follows it) through the migrator.
+      await migrate(drizzle(areasPool), { migrationsFolder: "./db/migrations" });
+
+      for (const table of REVISED_TABLES) {
+        const now = await rowsOf(table);
+        expect(
+          now.map((row) => row["revision"]),
+          table,
+        ).toEqual(was[table]!.map(() => 1));
+        expect(
+          now.map(({ revision: _revision, ...rest }) => rest),
+          table,
+        ).toEqual(was[table]);
+      }
+      // The appointments gained an index and nothing else.
+      expect(await rowsOf("appointments")).toEqual(was["appointments"]);
+
+      // A new row starts at 1 too, and the revision goes up as a write asks.
+      const { rows: created } = await areasPool.query<{ revision: number }>(
+        `INSERT INTO customers (id, organization_id, full_name)
+         VALUES (uuid_generate_v7(), $1, 'Carla Example') RETURNING revision`,
+        [ids.org],
+      );
+      expect(created[0]!.revision).toBe(1);
+      for (const table of REVISED_TABLES) {
+        const { rows: bumped } = await areasPool.query<{ revision: number }>(
+          `UPDATE ${table} SET revision = revision + 1 WHERE organization_id = $1 RETURNING revision`,
+          [ids.org],
+        );
+        expect(bumped.length, table).toBeGreaterThan(0);
+        expect(
+          bumped.every((row) => row.revision === 2),
+          table,
+        ).toBe(true);
+        await expect(
+          areasPool.query(`UPDATE ${table} SET revision = NULL WHERE organization_id = $1`, [
+            ids.org,
+          ]),
+          table,
+        ).rejects.toMatchObject({ code: "23502" });
+      }
+
+      // The two reads the indexes are for give the rows in their order.
+      const { rows: byName } = await areasPool.query<{ full_name: string }>(
+        `SELECT full_name FROM customers WHERE organization_id = $1 ORDER BY full_name`,
+        [ids.org],
+      );
+      expect(byName.map((r) => r.full_name)).toEqual([
+        "Ana Example",
+        "Bruno Example",
+        "Carla Example",
+      ]);
+      const { rows: history } = await areasPool.query<{ id: string }>(
+        `SELECT id FROM appointments WHERE customer_id = $1 ORDER BY start_at DESC`,
+        [ids.customer],
+      );
+      expect(history.map((r) => r.id)).toEqual([ids.second, ids.first]);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await areasPool.end();
+    }
+  });
+});
+
+describe("0046 gives each platform profile the areas of a business its role reaches", () => {
+  const AREAS_TAG = "0046_areas_in_profiles";
+  const AREAS_DB = "bevox_areas_in_profiles_test";
+  const AREAS_SQL = `./db/migrations/${AREAS_TAG}.sql`;
+  const AREAS = ["services", "professionals", "customers", "agenda", "autonomy"];
+  /** The areas each platform profile gets, in the order they are appended. */
+  const AREAS_OF: Record<string, string[]> = {
+    owner: AREAS,
+    admin: AREAS,
+    reception: ["services", "professionals", "customers", "agenda"],
+    professional: ["agenda"],
+  };
+  const MINIMUM_ROLE: Record<string, string> = {
+    services: "operator",
+    professionals: "operator",
+    customers: "operator",
+    agenda: "professional_viewer",
+    autonomy: "admin",
+  };
+  const ROLE_ORDER = ["professional_viewer", "operator", "admin", "owner"];
+
+  const idOf = (key: string) => PLATFORM_PROFILES.find((p) => p.key === key)!.id;
+  const statementsOf = () =>
+    readFileSync(AREAS_SQL, "utf8")
+      .split("--> statement-breakpoint")
+      .map((statement) => statement.trim())
+      .filter((statement) => statement.length > 0);
+
+  /** The four platform profiles as every migration from zero leaves them: the code's. */
+  const fromZero = () =>
+    [...PLATFORM_PROFILES]
+      .sort((a, b) => a.key.localeCompare(b.key))
+      .map((p) => ({
+        id: p.id,
+        key: p.key,
+        name: p.name,
+        role: p.role,
+        modules: p.modules,
+        organization_id: null,
+        // 0037 wrote 1; 0042 bumped owner and admin; 0046 bumped the four.
+        revision: p.key === "owner" || p.key === "admin" ? 3 : 2,
+      }));
+  // The database of this file holds other profiles, made by the blocks above:
+  // the four are read by their fixed ids.
+  const FOUR_IDS = PLATFORM_PROFILES.map((p) => p.id);
+
+  it("from zero: the four platform profiles are the code's", async () => {
+    const { rows } = await pool.query(
+      `SELECT id, key, name, role, modules, organization_id, revision
+         FROM access_profiles
+        WHERE id = ANY($1)
+        ORDER BY key`,
+      [FOUR_IDS],
+    );
+    expect(rows).toEqual(fromZero());
+  });
+
+  it("no stored platform profile holds an area its role does not reach", async () => {
+    const { rows } = await pool.query<{ key: string; role: string; modules: unknown }>(
+      `SELECT key, role, modules FROM access_profiles WHERE id = ANY($1) ORDER BY key`,
+      [FOUR_IDS],
+    );
+    expect(rows).toHaveLength(4);
+    for (const row of rows) {
+      const modules = row.modules as Array<{ module: string; hidden: string[] }>;
+      const names = modules.map((m) => m.module);
+      expect(new Set(names).size, row.key).toBe(names.length);
+      const areas = names.filter((name) => AREAS.includes(name));
+      expect(areas, row.key).toEqual(AREAS_OF[row.key]);
+      for (const area of areas) {
+        expect(
+          ROLE_ORDER.indexOf(row.role) >= ROLE_ORDER.indexOf(MINIMUM_ROLE[area]!),
+          `${row.key}: ${area}`,
+        ).toBe(true);
+        expect(modules.find((m) => m.module === area)!.hidden, `${row.key}: ${area}`).toEqual([]);
+      }
+    }
+    const holders = (area: string) =>
+      rows
+        .filter((r) => (r.modules as Array<{ module: string }>).some((m) => m.module === area))
+        .map((r) => r.key);
+    expect(holders("autonomy")).toEqual(["admin", "owner"]);
+    expect(holders("customers")).toEqual(["admin", "owner", "reception"]);
+    expect(holders("agenda")).toEqual(["admin", "owner", "professional", "reception"]);
+  });
+
+  it("adds the areas once, bumps each profile it changes by one, touches no profile of an organization, and runs twice without a change", async () => {
+    await pool.query(`CREATE DATABASE ${AREAS_DB}`);
+    const areasPool = new pg.Pool({ connectionString: databaseUrl(AREAS_DB), max: 2 });
+    const before = migrationsBefore("0045_areas_revision_and_indexes");
+    try {
+      await migrate(drizzle(areasPool), { migrationsFolder: before });
+      const profilesNow = async () =>
+        (
+          await areasPool.query<Record<string, unknown>>(
+            `SELECT * FROM access_profiles ORDER BY id`,
+          )
+        ).rows;
+      const membershipsNow = async () =>
+        (await areasPool.query(`SELECT * FROM memberships ORDER BY id`)).rows;
+      const byKey = (rows: Array<Record<string, unknown>>, key: string) =>
+        rows.find((r) => r["key"] === key)!;
+      const ofOrganizations = (rows: Array<Record<string, unknown>>) =>
+        rows.filter((r) => r["organization_id"] !== null);
+
+      const ids = (
+        await areasPool.query<
+          Record<
+            | "orgA"
+            | "orgB"
+            | "ana"
+            | "bruno"
+            | "carla"
+            | "anaM"
+            | "brunoM"
+            | "carlaM"
+            | "desk"
+            | "namesake"
+            | "empty"
+            | "manager",
+            string
+          >
+        >(
+          `SELECT uuid_generate_v7() AS "orgA", uuid_generate_v7() AS "orgB",
+                  uuid_generate_v7() AS ana, uuid_generate_v7() AS bruno,
+                  uuid_generate_v7() AS carla, uuid_generate_v7() AS "anaM",
+                  uuid_generate_v7() AS "brunoM", uuid_generate_v7() AS "carlaM",
+                  uuid_generate_v7() AS desk, uuid_generate_v7() AS namesake,
+                  uuid_generate_v7() AS empty, uuid_generate_v7() AS manager`,
+        )
+      ).rows[0]!;
+      await areasPool.query(
+        `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+         VALUES ($1,'Org Areas A','Org Areas A','clinic','America/Sao_Paulo','BRL','pt-BR'),
+                ($2,'Org Areas B','Org Areas B','clinic','America/Sao_Paulo','BRL','pt-BR')`,
+        [ids.orgA, ids.orgB],
+      );
+      // Profiles two organizations made for themselves: one with the name and
+      // the modules of a platform profile, one with no module, one that
+      // already lists a module, and one of a manager.
+      await areasPool.query(
+        `INSERT INTO access_profiles (id, organization_id, name, role, modules, revision)
+         VALUES ($1, $5, 'Front desk', 'operator',
+                 '[{"module": "faq", "hidden": ["faq.import"]}]'::jsonb, 4),
+                ($2, $5, 'Recepção', 'operator',
+                 '[{"module": "diagnostic", "hidden": []}, {"module": "faq", "hidden": ["faq.import", "faq.evaluation", "faq.audit", "faq.audit.chat", "faq.starter"]}]'::jsonb, 1),
+                ($3, $6, 'Empty', 'professional_viewer', '[]'::jsonb, 1),
+                ($4, $6, 'Manager', 'owner',
+                 '[{"module": "diagnostic", "hidden": []}, {"module": "faq", "hidden": []}, {"module": "team", "hidden": []}]'::jsonb, 2)`,
+        [ids.desk, ids.namesake, ids.empty, ids.manager, ids.orgA, ids.orgB],
+      );
+      await areasPool.query(
+        `INSERT INTO people (id, name) VALUES ($1, 'Ana Example'), ($2, 'Bruno Example'),
+                                              ($3, 'Carla Example')`,
+        [ids.ana, ids.bruno, ids.carla],
+      );
+      // A membership of a platform profile with its own adjustments, one of an
+      // organization's profile, and one of the platform's reception.
+      await areasPool.query(
+        `INSERT INTO memberships
+           (id, person_id, organization_id, profile_id, adjustments, role, status)
+         VALUES ($1, $2, $7, $8, '{"remove_modules": ["faq"]}'::jsonb, 'owner', 'active'),
+                ($3, $4, $7, $9, '{}'::jsonb, 'operator', 'active'),
+                ($5, $6, $10, $11, '{}'::jsonb, 'operator', 'invited')`,
+        [
+          ids.anaM,
+          ids.ana,
+          ids.brunoM,
+          ids.bruno,
+          ids.carlaM,
+          ids.carla,
+          ids.orgA,
+          idOf("owner"),
+          ids.desk,
+          ids.orgB,
+          idOf("reception"),
+        ],
+      );
+      // The revision goes up by one from whatever it is, not to a fixed number.
+      await areasPool.query(`UPDATE access_profiles SET revision = 7 WHERE id = $1`, [
+        idOf("reception"),
+      ]);
+
+      // Before 0046: the platform profiles as 0037 and 0042 left them.
+      const profilesBefore = await profilesNow();
+      expect(profilesBefore).toHaveLength(8);
+      for (const p of PLATFORM_PROFILES) {
+        expect(byKey(profilesBefore, p.key)["modules"], p.key).toEqual(
+          p.modules.filter((m) => WRITTEN_BY_0042.includes(m.module)),
+        );
+      }
+      const membershipsBefore = await membershipsNow();
+      expect(membershipsBefore).toHaveLength(3);
+
+      // 0045 and 0046 through the migrator.
+      await migrate(drizzle(areasPool), { migrationsFolder: "./db/migrations" });
+      const profilesAfter = await profilesNow();
+      expect(profilesAfter).toHaveLength(8);
+
+      for (const p of PLATFORM_PROFILES) {
+        const after = byKey(profilesAfter, p.key);
+        const was = byKey(profilesBefore, p.key);
+        // The stored list is the code's: what was there, then the areas.
+        expect(after["modules"], p.key).toEqual(p.modules);
+        expect(after["modules"], p.key).toEqual([
+          ...(was["modules"] as unknown[]),
+          ...AREAS_OF[p.key]!.map((module) => ({ module, hidden: [] })),
+        ]);
+        expect(after["revision"], p.key).toBe((was["revision"] as number) + 1);
+        expect((after["updated_at"] as Date).getTime(), p.key).toBeGreaterThanOrEqual(
+          (was["updated_at"] as Date).getTime(),
+        );
+        const { modules: _m, revision: _r, updated_at: _u, ...rest } = after;
+        const { modules: _wm, revision: _wr, updated_at: _wu, ...wasRest } = was;
+        expect(rest, p.key).toEqual(wasRest);
+      }
+      expect(byKey(profilesAfter, "reception")["revision"]).toBe(8);
+      expect(byKey(profilesAfter, "owner")["revision"]).toBe(3);
+      expect(byKey(profilesAfter, "professional")["revision"]).toBe(2);
+
+      // The profiles of the two organizations are as they were, row for row:
+      // none gained an area, not even the one named and filled as reception.
+      expect(ofOrganizations(profilesAfter)).toHaveLength(4);
+      expect(ofOrganizations(profilesAfter)).toEqual(ofOrganizations(profilesBefore));
+      // The memberships need nothing: same rows, same roles, same adjustments.
+      expect(await membershipsNow()).toEqual(membershipsBefore);
+
+      // Run the migration's SQL a second time: nothing changes.
+      const statements = statementsOf();
+      expect(statements).toHaveLength(1);
+      for (const statement of statements) {
+        const result = await areasPool.query(statement);
+        expect(result.rowCount).toBe(0);
+      }
+      expect(await profilesNow()).toEqual(profilesAfter);
+      expect(await membershipsNow()).toEqual(membershipsBefore);
+    } finally {
+      rmSync(before, { recursive: true, force: true });
+      await areasPool.end();
+    }
+  });
+
+  it("gives a profile only the areas it lacks, whatever it already holds, and writes only a profile of the platform", async () => {
+    const PARTIAL_DB = "bevox_areas_in_profiles_partial_test";
+    await pool.query(`CREATE DATABASE ${PARTIAL_DB}`);
+    const partialPool = new pg.Pool({ connectionString: databaseUrl(PARTIAL_DB), max: 2 });
+    try {
+      await migrate(drizzle(partialPool), { migrationsFolder: "./db/migrations" });
+      const profilesNow = async () =>
+        (
+          await partialPool.query<Record<string, unknown>>(
+            `SELECT * FROM access_profiles ORDER BY id`,
+          )
+        ).rows;
+      const byId = (rows: Array<Record<string, unknown>>, id: string) =>
+        rows.find((r) => r["id"] === id)!;
+      const namesOf = (row: Record<string, unknown>) =>
+        (row["modules"] as Array<{ module: string }>).map((m) => m.module);
+      const [statement] = statementsOf();
+
+      // A database migrated from zero, with nothing else in it: the four
+      // platform profiles are the code's, and there is no other profile.
+      const { rows: fresh } = await partialPool.query(
+        `SELECT id, key, name, role, modules, organization_id, revision
+           FROM access_profiles
+          ORDER BY key`,
+      );
+      expect(fresh).toEqual(fromZero());
+
+      // Reception lost two of its areas (and its FAQ): only the two it lacks
+      // come back, once, after what it holds.
+      await partialPool.query(
+        `UPDATE access_profiles
+            SET modules = '[{"module": "diagnostic", "hidden": []}, {"module": "services", "hidden": []}, {"module": "agenda", "hidden": []}]'::jsonb
+          WHERE id = $1`,
+        [idOf("reception")],
+      );
+      const wasPartial = await profilesNow();
+      const first = await partialPool.query(statement!);
+      expect(first.rowCount).toBe(1);
+      const afterPartial = await profilesNow();
+      const reception = byId(afterPartial, idOf("reception"));
+      expect(namesOf(reception)).toEqual([
+        "diagnostic",
+        "services",
+        "agenda",
+        "professionals",
+        "customers",
+      ]);
+      expect(reception["revision"]).toBe(
+        (byId(wasPartial, idOf("reception"))["revision"] as number) + 1,
+      );
+      for (const key of ["owner", "admin", "professional"]) {
+        expect(byId(afterPartial, idOf(key)), key).toEqual(byId(wasPartial, idOf(key)));
+      }
+      expect((await partialPool.query(statement!)).rowCount).toBe(0);
+      expect(await profilesNow()).toEqual(afterPartial);
+
+      // A row with the id of a platform profile that belongs to an
+      // organization is not a platform profile: it is left alone, lacking
+      // every area. (No such row exists outside this test.)
+      const org = (
+        await partialPool.query<{ id: string }>(
+          `INSERT INTO organizations (id, name, business_name, niche, timezone, currency, locale)
+           VALUES (uuid_generate_v7(),'Org Areas C','Org Areas C','clinic','America/Sao_Paulo',
+                   'BRL','pt-BR')
+           RETURNING id`,
+        )
+      ).rows[0]!.id;
+      await partialPool.query(
+        `UPDATE access_profiles
+            SET organization_id = $2, key = NULL,
+                modules = '[{"module": "diagnostic", "hidden": []}]'::jsonb
+          WHERE id = $1`,
+        [idOf("professional"), org],
+      );
+      const wasOwned = await profilesNow();
+      expect((await partialPool.query(statement!)).rowCount).toBe(0);
+      expect(await profilesNow()).toEqual(wasOwned);
+      expect(namesOf(byId(wasOwned, idOf("professional")))).toEqual(["diagnostic"]);
+    } finally {
+      await partialPool.end();
     }
   });
 });

@@ -157,7 +157,12 @@ describe("getMe", () => {
     expect(view.memberships[0]!.access).toEqual({
       role: "owner",
       modules: [
+        { module: "agenda", hidden: [] },
+        { module: "autonomy", hidden: [] },
+        { module: "customers", hidden: [] },
         { module: "faq", hidden: ["faq.import"] },
+        { module: "professionals", hidden: [] },
+        { module: "services", hidden: [] },
         { module: "team", hidden: [] },
       ],
     });
@@ -179,10 +184,14 @@ describe("getMe", () => {
     });
     readMock.mockResolvedValue([lowered]);
     const [only] = (await getMe(PERSON)).memberships;
-    // `faq` needs operator: a professional viewer keeps only `diagnostic`.
+    // `faq`, the services, the professionals and the customers need operator:
+    // a professional viewer keeps only the agenda and `diagnostic`.
     expect(only!.access).toEqual({
       role: "professional_viewer",
-      modules: [{ module: "diagnostic", hidden: [] }],
+      modules: [
+        { module: "agenda", hidden: [] },
+        { module: "diagnostic", hidden: [] },
+      ],
     });
   });
 
