@@ -3,15 +3,18 @@
  * under `/api/v1/organizations/:organization_id/approvals`, which adds the
  * guards and builds the caller.
  *
- * | Method and path | Minimum  | Answer                                  |
- * |-----------------|----------|-----------------------------------------|
- * | GET (none)      | operator | 200 a page of the answers that wait     |
- * | GET /summary    | operator | 200 the counts                          |
- * | GET /:id        | operator | 200 one answer, with its conversation   |
+ * | Method and path   | Minimum  | Answer                                  |
+ * |-------------------|----------|-----------------------------------------|
+ * | GET (none)        | operator | 200 a page of the answers that wait     |
+ * | GET /summary      | operator | 200 the counts                          |
+ * | GET /:id          | operator | 200 one answer, with its conversation   |
+ * | POST /:id/approve | operator | 200 what the approval did               |
+ * | POST /:id/edit    | operator | 200 what the edit did                   |
+ * | POST /:id/reject  | operator | 200 what the rejection did              |
  *
- * The table is two lists, joined at the end: the reads above and the
- * decisions (approve, edit, reject). A route enters the list of what it
- * does, never a mount.
+ * The table is two lists, joined at the end: the reads, written here, and
+ * the decisions (`DECISION_ROUTES`, `decide.route-lines.ts`). A route enters
+ * the list of what it does, never a mount.
  *
  * Every route belongs to the module `approvals`: a Bevox login and a
  * partner's person reach it only with that module in their effective access
@@ -27,6 +30,7 @@
  * `INVALID_INPUT` before anything is read), calls its service and answers
  * with a function that builds the answer field by field.
  */
+import { DECISION_ROUTES } from "./decide.route-lines.js";
 import { APPROVALS_MINIMUM, type ApprovalsCaller } from "./policy.js";
 import { countApprovals, listApprovals, readApproval } from "./queue.js";
 import { approvalListQuerySchema, approvalParamsSchema } from "./schemas.js";
@@ -83,7 +87,7 @@ const READS: readonly ApprovalRoute[] = [
   },
 ];
 
-/** Approve, edit and reject. */
-const DECISIONS: readonly ApprovalRoute[] = [];
+/** Approve, edit and reject: each writes, and is decided under the answer's lock. */
+const DECISIONS: readonly ApprovalRoute[] = DECISION_ROUTES;
 
 export const APPROVAL_ROUTES: readonly ApprovalRoute[] = Object.freeze([...READS, ...DECISIONS]);

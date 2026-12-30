@@ -11,7 +11,10 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ readAgendaAction: vi.fn() }));
+const mocks = vi.hoisted(() => ({ readAgendaAction: vi.fn(), waitlistAddProblem: vi.fn() }));
+vi.mock("@/modules/calendar/waitlist/seam-tool.js", () => ({
+  waitlistAddProblem: mocks.waitlistAddProblem,
+}));
 vi.mock("@/modules/calendar/seam-context.js", async () => {
   const actual = await vi.importActual<typeof SeamContext>("@/modules/calendar/seam-context.js");
   return { ...actual, readAgendaAction: mocks.readAgendaAction };
@@ -125,7 +128,8 @@ describe("what is already true of an action", () => {
     expect(action!.words).toMatchObject({ runnable: false, problem: "appointment_unknown" });
   });
 
-  it("the waiting list is read with no database, and is never told as made", async () => {
+  it("the waiting list is read by its own seam, and is never told as made", async () => {
+    mocks.waitlistAddProblem.mockResolvedValueOnce(null);
     const [action] = await read([proposal("waitlist-add", "key-list")]);
     expect(mocks.readAgendaAction).not.toHaveBeenCalled();
     expect(action).toMatchObject({ made: null, key: "key-list", words: { type: "waitlist" } });

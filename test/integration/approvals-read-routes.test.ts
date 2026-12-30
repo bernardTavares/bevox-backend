@@ -238,6 +238,7 @@ const DETAIL_KEYS = [
   "decided_day",
   "decided_time",
   "now",
+  "send_unconfirmed",
   "state",
   "text",
   "timezone",
@@ -1393,7 +1394,7 @@ describe("one answer, with its conversation", () => {
       run_actions: { allowed: true, because: null },
       reject: { allowed: true, because: null },
       // Nothing takes a conversation yet.
-      take: { allowed: false, because: "module_missing" },
+      take: { allowed: false, because: "not_built" },
     });
     // The whole phone is in no answer, the one of an answer included.
     const body = JSON.stringify(detail);

@@ -783,6 +783,8 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "needs_admin",
       "action_not_runnable",
       "module_missing",
+      "being_sent",
+      "not_built",
     ]) {
       expect(because, reason).toMatch(new RegExp(`^ {12}- ${reason}$`, "m"));
     }
@@ -920,6 +922,49 @@ describe("openapi contract — approvals and the conversations that wait for a p
     ]) {
       expect(conversations, code).toMatch(new RegExp(`\`${code}\`[^-]*?Next: `));
     }
+  });
+
+  it("says what a refusal carries beside its code, as the server answers it", () => {
+    const approvals = text(tagBlock("approvals"));
+    // Until when a sending may still be running, and whether the message may have left.
+    expect(approvals).toMatch(/`APPROVAL_BEING_DECIDED`[^-]*`details\.retry_after_seconds`/);
+    expect(approvals).toMatch(/`UPSTREAM_UNAVAILABLE`[^-]*`details\.send_unconfirmed`/);
+    // An action by its word, never by the name a model gave a tool; and what was made before it.
+    expect(approvals).toMatch(/`APPROVAL_ACTION_FAILED`[^-]*`details\.partial`/);
+    for (const word of ["book", "move", "cancel", "waitlist", "charge", "refund", "unknown"]) {
+      expect(approvals, word).toContain(`\`${word}\``);
+    }
+    for (const path of [`${ORG}/approvals/{id}`, `${ORG}/executions/{id}`]) {
+      for (const verb of ["approve", "edit"]) {
+        const operation = operationBlock(`${path}/${verb}`, "POST") ?? "";
+        const name = `${path} ${verb}`;
+        // The sendings one process holds at once are limited.
+        expect(operation, name).toContain(
+          '"429": { $ref: "#/components/responses/TooManySendings" }',
+        );
+        expect(text(answerBlock(operation, "502")), name).toContain("`details.send_unconfirmed`");
+      }
+    }
+    const limited = text(yaml.slice(yaml.indexOf("    TooManySendings:"))).slice(0, 600);
+    expect(limited).toContain("`RATE_LIMITED`");
+    expect(limited).toContain("`approval_sends`");
+    expect(limited).toContain("Retry-After:");
+  });
+
+  it("says that the message of an answer may have left without anybody knowing", () => {
+    expect(componentBlock("ApprovalDetail")).toMatch(
+      /^ {8}send_unconfirmed:\n {10}type: boolean$/m,
+    );
+    expect(requiredOf("ApprovalDetail")).toContain("send_unconfirmed");
+    // Of one answer only: a line of the queue is the same as before.
+    expect(propertiesOf("ApprovalSummary")).not.toContain("send_unconfirmed");
+  });
+
+  it("says that taking the conversation is not served yet, and that nothing is rejected then", () => {
+    const reject = operationOf({ method: "POST", path: `${ORG}/approvals/{id}/reject` });
+    const refused = text(answerBlock(reject, "501"));
+    expect(refused).toContain("`NOT_IMPLEMENTED`");
+    expect(refused).toContain("nothing was rejected");
   });
 
   it("lists the error codes of the two areas", () => {

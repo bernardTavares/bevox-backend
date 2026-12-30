@@ -306,8 +306,10 @@ describe("the kind of an answer", () => {
     expect(approvalKind(["create-refund", "cancel-appointment", "send-message"])).toBe("money");
   });
 
-  it("an action this server does not know changes no kind, and cannot be run", () => {
-    expect(approvalKind(["do-something"])).toBe("reply");
+  it("an action this server does not know is never told as a reply, and cannot be run", () => {
+    expect(approvalKind(["do-something"])).toBe("agenda");
+    expect(approvalKind(["send-message", "do-something"])).toBe("agenda");
+    expect(approvalKind(["do-something", "create-refund"])).toBe("money");
     expect(approvalKind(["do-something", "create-appointment"])).toBe("agenda");
     expect(actionsKnown(["do-something", "create-appointment"])).toBe(false);
     expect(actionsKnown(["send-message", "create-appointment", "create-charge"])).toBe(true);
@@ -479,6 +481,7 @@ describe("what may be done with an answer now", () => {
     window: replyWindow("whatsapp", WROTE),
     now: WROTE,
     actionsRunnable: true,
+    sendInDoubt: false,
     caller: operator,
     ...over,
   });
@@ -491,8 +494,25 @@ describe("what may be done with an answer now", () => {
       edit: allowed,
       run_actions: allowed,
       reject: allowed,
-      take: no("module_missing"),
+      take: no("not_built"),
     });
+  });
+
+  it("nothing at all, while a try at sending it may still be running at the gateway", () => {
+    const can = approvalCan(facts({ sendInDoubt: true, takingIsBuilt: true }));
+    expect(can).toMatchObject({
+      approve: no("being_sent"),
+      edit: no("being_sent"),
+      reject: no("being_sent"),
+      take: no("being_sent"),
+    });
+    // In the order a decision asks: the role first, and the doubt before the conversation's owner.
+    expect(approvalCan(facts({ sendInDoubt: true, kind: "money" })).approve).toEqual(
+      no("needs_admin"),
+    );
+    expect(approvalCan(facts({ sendInDoubt: true, owner: "queue" })).approve).toEqual(
+      no("being_sent"),
+    );
   });
 
   it("nothing, once it no longer waits", () => {
@@ -568,7 +588,9 @@ describe("what may be done with an answer now", () => {
 
   it("nobody is told a conversation can be taken while nothing takes one", () => {
     expect(TAKING_IS_BUILT).toBe(false);
-    expect(approvalCan(facts({ caller: admin })).take).toEqual(no("module_missing"));
+    expect(approvalCan(facts({ caller: admin })).take).toEqual(no("not_built"));
+    const without = { atLeast: () => true, hasModule: () => false };
+    expect(approvalCan(facts({ caller: without })).take).toEqual(no("module_missing"));
   });
 
   it("once it is built, taking asks the conversations module of the caller", () => {

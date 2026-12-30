@@ -1,35 +1,30 @@
 /**
- * The rules of deciding an answer that need no database: who decides, what
- * stops a message from going, how long a sending stays in doubt, and what a
+ * The rules of deciding an answer that need no database and are the
+ * decision's own: who decides, how long a sending stays in doubt, and what a
  * decision's answer says of each action.
  *
  * Deciding is approving (the AI's text is sent as it is), editing (another
  * text is sent in its place) or rejecting (nothing is sent). The service
  * (`decide.ts`) applies these rules under the answer's lock.
  *
+ * What an answer is, where it stands and what stops a message are not here:
+ * they are the same for a read and for a decision, and each has one place
+ * (`policy.ts`, `standing.ts`, `src/modules/conversations/reply-window.ts`).
+ *
  * This file holds no SQL and logs nothing.
  */
-import { proposalActionKind } from "@/modules/executions/complete-service.js";
 import type { DeliveryResult } from "@/modules/executions/seams.js";
 
 import { approvalActionType, type ApprovalActionType } from "./actions.js";
-import { madeActions, type DecidingAuthor } from "./decision-record.js";
-
-/** The module of the conversations, which taking a conversation asks as well. */
-export const CONVERSATIONS_MODULE = "conversations";
+import { madeActions } from "./decision-record.js";
+import type { ApprovalsCaller } from "./policy.js";
 
 /**
  * Who calls a decision, as the mount builds it from the guards: a login's
  * membership or a partner's person. Never a partner key: an answer is decided
  * by a person.
  */
-export interface DecisionCaller {
-  /** The author the audit trail records and the mark names. */
-  author: DecidingAuthor;
-  /** Whether the caller reaches a minimum role. */
-  atLeast(minimum: "operator" | "admin"): boolean;
-  /** Whether the caller's effective access has the module. */
-  hasModule(module: string): boolean;
+export interface DecisionCaller extends ApprovalsCaller {
   /**
    * The login's id at the identity provider, only on the older routes: the
    * refund of an approved answer still names its approver by it. Never
@@ -42,17 +37,6 @@ export interface DecisionCaller {
 // The answer
 // ---------------------------------------------------------------------------
 
-export type AnswerKind = "reply" | "agenda" | "money";
-
-/** What approving does besides sending the text. Money wins over the agenda. */
-export function answerKind(proposals: ReadonlyArray<{ action: string }>): AnswerKind {
-  const kinds = proposals.map((p) => proposalActionKind(p.action));
-  if (kinds.includes("money")) return "money";
-  // An action this server does not know is held like one of the agenda.
-  if (kinds.some((kind) => kind === "agenda" || kind === null)) return "agenda";
-  return "reply";
-}
-
 /** The proposals of an execution's payload, as stored; none when it has no list. */
 export function proposalsOf(
   resultPayload: Record<string, unknown>,
@@ -60,87 +44,6 @@ export function proposalsOf(
   const raw = resultPayload["proposals"];
   if (!Array.isArray(raw)) return [];
   return raw as Array<{ action: string; params: Record<string, unknown>; idempotency_key: string }>;
-}
-
-/** The AI's text of an execution's payload; empty when it prepared none. */
-export function preparedTextOf(resultPayload: Record<string, unknown>): string {
-  const text = resultPayload["response_text"];
-  return typeof text === "string" ? text : "";
-}
-
-export type ConversationOwnerWord = "ai" | "queue" | "person";
-
-/** Who has a conversation, in the contract's words. */
-export function ownerWord(ownerType: string): ConversationOwnerWord {
-  if (ownerType === "ai") return "ai";
-  return ownerType === "queue" ? "queue" : "person";
-}
-
-// ---------------------------------------------------------------------------
-// Whether the message can go
-// ---------------------------------------------------------------------------
-
-/** For how long after the customer's last message WhatsApp takes a free message. */
-export const REPLY_WINDOW_HOURS = 24;
-/** The server refuses from this long before the window closes. */
-export const REPLY_WINDOW_MARGIN_SECONDS = 60;
-
-/**
- * Until when the channel takes a free message. Null for a channel with no
- * such rule, and also for WhatsApp when no message of the customer is
- * recorded: there is then nothing to count from, and the window is closed.
- */
-export function replyUntil(
-  channel: "whatsapp" | "instagram" | null,
-  lastCustomerMessageAt: Date | null,
-): Date | null {
-  if (channel !== "whatsapp" || lastCustomerMessageAt === null) return null;
-  return new Date(lastCustomerMessageAt.getTime() + REPLY_WINDOW_HOURS * 3_600_000);
-}
-
-export type NotSendableReason =
-  | "empty_text"
-  | "no_recipient"
-  | "channel_not_connected"
-  | "window_closed";
-
-export interface SendFacts {
-  /** The text that would be sent. */
-  text: string;
-  /** The conversation's channel, as the gateway names it; null when it has none any more. */
-  channel: "whatsapp" | "instagram" | null;
-  /**
-   * Whether the business's channel can send: the conversation's connection
-   * stands and the business has its account at the gateway.
-   */
-  channelConnected: boolean;
-  /** Whether there is a number to send to. */
-  hasRecipient: boolean;
-  /** When the customer last wrote; null when no message of the customer is recorded. */
-  lastCustomerMessageAt: Date | null;
-}
-
-/**
- * Why the message cannot go, the first that applies, or null when it can: no
- * text, no number, the channel not connected, the channel's window closed.
- * Asked before anything is booked: nothing is made when it is already known
- * that the text cannot be sent.
- *
- * The same rules, in the same order, as whoever tells a screen what may be
- * done with an answer: a screen never offers what this refuses.
- */
-export function whyNotSendable(facts: SendFacts, now: Date): NotSendableReason | null {
-  if (facts.text.trim().length === 0) return "empty_text";
-  if (!facts.hasRecipient) return "no_recipient";
-  if (facts.channel === null || !facts.channelConnected) return "channel_not_connected";
-  if (facts.channel === "whatsapp") {
-    const until = replyUntil(facts.channel, facts.lastCustomerMessageAt);
-    if (until === null) return "window_closed";
-    if (now.getTime() >= until.getTime() - REPLY_WINDOW_MARGIN_SECONDS * 1000) {
-      return "window_closed";
-    }
-  }
-  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -165,6 +68,13 @@ export interface SendingNote {
    * request may still be running there.
    */
   in_doubt: boolean;
+  /**
+   * Whether the customer may have received the message all the same, by this
+   * try or by one before it that nothing cleared up: every end but the
+   * gateway's word that it did not send. A gateway that says that the
+   * channel did not answer it, or that it failed, may have sent it.
+   */
+  unconfirmed: boolean;
 }
 
 export const SENDING_KEY = "sending";
@@ -174,17 +84,49 @@ export function readSendingNote(resultPayload: Record<string, unknown>): Sending
   if (typeof raw !== "object" || raw === null) return null;
   const note = raw as Record<string, unknown>;
   if (typeof note["attempt_id"] !== "string" || typeof note["in_doubt"] !== "boolean") return null;
-  return { attempt_id: note["attempt_id"], in_doubt: note["in_doubt"] };
+  const unconfirmed = note["unconfirmed"];
+  return {
+    attempt_id: note["attempt_id"],
+    in_doubt: note["in_doubt"],
+    // A note that does not say it leaves the worse of the two to be believed.
+    unconfirmed: typeof unconfirmed === "boolean" ? unconfirmed : true,
+  };
+}
+
+/**
+ * How a try that the gateway did not confirm ended, by its code. Only its
+ * own rate limit says that nothing was sent. `UNKNOWN` is no word at all: the
+ * request may still be running there. Anything else is the gateway's word
+ * that it could not tell, or that it failed: it is over there, and the
+ * channel may have taken the message.
+ */
+export function unconfirmedEnd(errorCode: string): Omit<SendingNote, "attempt_id"> {
+  return { in_doubt: errorCode === "UNKNOWN", unconfirmed: errorCode !== "RATE_LIMITED" };
+}
+
+/**
+ * Whether the customer may have received the message of an answer that is not
+ * recorded as sent.
+ *
+ * A try is recorded before the gateway is called. Its end is noted in the
+ * payload only when the request that made it lived to write it. So the note
+ * says it, and a try with no note is unconfirmed too: the request that made
+ * it died on the way.
+ */
+export function sendUnconfirmed(input: {
+  lastAttempt: { id: string } | null;
+  note: SendingNote | null;
+}): boolean {
+  const { lastAttempt, note } = input;
+  if (lastAttempt === null) return false;
+  return note === null || note.attempt_id !== lastAttempt.id || note.unconfirmed;
 }
 
 /**
  * Until when the last try at sending this answer may still be running at the
- * gateway, or null when it is known to have ended there.
- *
- * A try is recorded before the gateway is called. Its end is noted in the
- * payload only when the request that made it lived to write it. So a try is
- * in doubt when its note says so, and also when it has no note: the request
- * that made it died on the way.
+ * gateway, or null when it is known to have ended there. While it may, every
+ * decision of the answer is held: the gateway keeps the key of a message only
+ * when the request ends.
  */
 export function sendInDoubtUntil(input: {
   lastAttempt: { id: string; at: Date } | null;
@@ -193,8 +135,8 @@ export function sendInDoubtUntil(input: {
 }): Date | null {
   const { lastAttempt, note } = input;
   if (lastAttempt === null) return null;
-  const ended = note !== null && note.attempt_id === lastAttempt.id && !note.in_doubt;
-  if (ended) return null;
+  // Its own note says that it is over there. One of an earlier try says nothing of it.
+  if (note !== null && note.attempt_id === lastAttempt.id && !note.in_doubt) return null;
   return new Date(
     lastAttempt.at.getTime() + input.gatewayTimeoutMs + SEND_DOUBT_MARGIN_SECONDS * 1000,
   );

@@ -22,12 +22,14 @@
  * **The phone is the number the answer goes to** (`recipientPhone`,
  * `src/modules/conversations/recipient.ts`): the number the customer wrote
  * from first, the phone on the card only when the conversation has none. The
- * end of it is what a line shows, and whether there is one is what says that
- * an answer has somewhere to go.
+ * end of it is what a line shows, and the delivery sends to it by the same
+ * fragments.
  *
  * One answer reads the AI's text and its proposals, for the route that
  * answers one. The proposals are handed to the reader that puts them in
- * words and go no further.
+ * words and go no further. Whether a message can go to its customer is not
+ * read here: the delivery's own reader says where it would go
+ * (`standing.ts`).
  *
  * Instants leave the database as milliseconds since the epoch, so that no
  * read depends on how the driver spells a timestamp.
@@ -45,6 +47,8 @@ import {
 } from "@/modules/conversations/recipient.js";
 import { phoneTail } from "@/modules/customers/repository.js";
 
+import { DECISION_KEY, readDecision, type DecisionMark } from "./decision-record.js";
+
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type ApprovalsDbOrTx = Db | Tx;
@@ -53,6 +57,9 @@ type Raw = Record<string, unknown>;
 
 const textOrNull = (value: unknown): string | null =>
   value === null || value === undefined ? null : String(value);
+
+const filledOrNull = (value: unknown): string | null =>
+  typeof value === "string" && value !== "" ? value : null;
 
 const dateOrNull = (value: unknown): Date | null =>
   value === null || value === undefined ? null : new Date(Number(value));
@@ -218,17 +225,6 @@ export interface RecordedDecision {
   partner_person_id: string | null;
 }
 
-/**
- * The mark a decision leaves in the execution's own payload, under
- * `decision`, as far as a read needs it: when, who (a login's membership or
- * a partner's person, by its id) and whether the actions were left out.
- */
-export interface DecisionMark {
-  at: Date;
-  by: { kind: string; id: string } | null;
-  actions: "run" | "skip" | null;
-}
-
 /** One execution of the organization, with what tells whether and how it waited. */
 export interface ApprovalRow {
   id: string;
@@ -239,12 +235,10 @@ export interface ApprovalRow {
   customer_id: string;
   customer_name: string;
   phone_tail: string | null;
-  /** Whether the answer has a number to go to: the one written from, or the card's. */
-  has_recipient: boolean;
-  channel_provider: string | null;
+  /** The key the conversation's messages are kept under; null for one that never received any. */
+  conversation_key: string | null;
+  /** The status of the conversation's channel connection; null when it has none any more. */
   channel_status: string | null;
-  /** Whether the business has an account at the gateway. */
-  has_gateway_account: boolean;
   completed_at: Date | null;
   created_at: Date;
   updated_at: Date;
@@ -258,6 +252,8 @@ export interface ApprovalRow {
   /** The AI's text or, after an edit, the text sent. */
   text: string | null;
   delivery_status: string | null;
+  /** What a decision noted of its last try at sending, as stored; null without one. */
+  sending_note: unknown;
   proposals: StoredProposal[];
   action_results: StoredActionResult[];
 }
@@ -294,36 +290,6 @@ function resultsOf(value: unknown): StoredActionResult[] {
   return results;
 }
 
-/**
- * The mark of a decision, or null. Anything that is not a whole mark reads
- * as none: a payload is never taken for somebody's decision.
- */
-function markOf(value: unknown): DecisionMark | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  const raw = value as Raw;
-  const at = typeof raw["at"] === "string" ? Date.parse(raw["at"]) : Number.NaN;
-  if (Number.isNaN(at)) return null;
-  let by: DecisionMark["by"] = null;
-  if (raw["by"] !== null && raw["by"] !== undefined) {
-    const author = raw["by"] as Raw;
-    if (
-      typeof author !== "object" ||
-      typeof author["kind"] !== "string" ||
-      typeof author["id"] !== "string" ||
-      author["id"] === ""
-    ) {
-      return null;
-    }
-    by = { kind: author["kind"], id: author["id"] };
-  }
-  const actions = raw["actions"];
-  return {
-    at: new Date(at),
-    by,
-    actions: actions === "run" || actions === "skip" ? actions : null,
-  };
-}
-
 /** The actions an execution's audit trail records a person's decision under. */
 const DECISIONS = sql`'execution.approved', 'execution.edited', 'execution.rejected'`;
 
@@ -346,14 +312,13 @@ export async function findApproval(
                e.result_payload->'proposals' AS proposals,
                e.result_payload->'delivery'->>'status' AS delivery_status,
                e.result_payload->'decision' AS decision_mark,
+               e.result_payload->'sending' AS sending_note,
                e.result_payload->'proposal_execution'->'results' AS action_results,
                co.current_owner_type AS conversation_owner,
                cu.id AS customer_id, cu.full_name AS customer_name,
                ${phoneTail(RECIPIENT)} AS phone_tail,
-               (${RECIPIENT} IS NOT NULL) AS has_recipient,
-               cc.provider AS channel_provider, cc.status AS channel_status,
-               EXISTS (SELECT 1 FROM organization_meta_api_tenant gateway
-                        WHERE gateway.organization_id = e.organization_id) AS has_gateway_account,
+               cps.conversation_key AS conversation_key,
+               cc.status AS channel_status,
                (SELECT ${ms(sql`min(a.created_at)`)}
                   FROM audit_events a
                  WHERE a.organization_id = e.organization_id
@@ -369,6 +334,8 @@ export async function findApproval(
             ON cu.id = co.customer_id AND cu.organization_id = e.organization_id
           LEFT JOIN channel_connections cc
             ON cc.id = co.channel_connection_id AND cc.organization_id = e.organization_id
+          LEFT JOIN conversation_pipeline_state cps
+            ON cps.conversation_id = co.id AND cps.organization_id = e.organization_id
           LEFT JOIN customer_channels own ON ${ownChannel(sql`own`, sql`co`, organizationId)}
           LEFT JOIN (${primaryChannelPhones(
             organizationId,
@@ -402,10 +369,8 @@ export async function findApproval(
     customer_id: String(raw["customer_id"]),
     customer_name: String(raw["customer_name"]),
     phone_tail: textOrNull(raw["phone_tail"]),
-    has_recipient: raw["has_recipient"] === true,
-    channel_provider: textOrNull(raw["channel_provider"]),
+    conversation_key: filledOrNull(raw["conversation_key"]),
     channel_status: textOrNull(raw["channel_status"]),
-    has_gateway_account: raw["has_gateway_account"] === true,
     completed_at: dateOrNull(raw["completed_ms"]),
     created_at: new Date(Number(raw["created_ms"])),
     updated_at: new Date(Number(raw["updated_ms"])),
@@ -420,9 +385,10 @@ export async function findApproval(
             actor_id: textOrNull(raw["decision_actor_id"]),
             partner_person_id: textOrNull(raw["decision_partner_person_id"]),
           },
-    mark: markOf(raw["decision_mark"]),
+    mark: readDecision({ [DECISION_KEY]: raw["decision_mark"] }),
     text: textOrNull(raw["response_text"]),
     delivery_status: textOrNull(raw["delivery_status"]),
+    sending_note: raw["sending_note"] ?? null,
     proposals: proposalsOf(raw["proposals"]),
     action_results: resultsOf(raw["action_results"]),
   };
