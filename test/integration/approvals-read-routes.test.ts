@@ -458,6 +458,27 @@ async function seedTalk(
   return { organizationId, conversationId, customerId, key };
 }
 
+/** Another channel of the conversation's customer: by default a primary one. */
+async function seedChannel(
+  talk: Talk,
+  channel: { provider: "wa" | "ig"; phone: string | null; primary?: boolean },
+): Promise<void> {
+  await pool.query(
+    `INSERT INTO customer_channels
+       (id, organization_id, customer_id, provider, external_user_id, phone_number, is_primary)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+    [
+      newId(),
+      talk.organizationId,
+      talk.customerId,
+      channel.provider,
+      `contact_${newId()}`,
+      channel.phone,
+      channel.primary ?? true,
+    ],
+  );
+}
+
 /** A message of the conversation, recorded `msAgo` ago; returns its id. */
 async function say(
   talk: Talk,
@@ -1075,8 +1096,9 @@ describe("the queue", () => {
       id,
       kind: "agenda",
       conversation_id: talk.conversationId,
-      // The card's phone, as the customers' list shows it: its last four digits.
-      customer: { id: talk.customerId, name: CUSTOMER_NAME, phone_tail: "0042" },
+      // The end of the number the customer wrote from, which is where the answer goes: not
+      // the end of the phone somebody typed on the card.
+      customer: { id: talk.customerId, name: CUSTOMER_NAME, phone_tail: "1234" },
       customer_wrote_after: false,
     });
     expect(sorted(line!.customer)).toEqual(["id", "name", "phone_tail"]);
@@ -1103,22 +1125,60 @@ describe("the queue", () => {
     expect([line!.reply_until_day, line!.reply_until_time]).toEqual(tokyo(line!.reply_until!));
   });
 
-  it("shows the channel's phone when the card has none, and none for fewer than four digits", async () => {
+  it("shows the end of the number the answer goes to: written from first, the card's last", async () => {
     const org = await seedOrganization();
     await seedLogin(org, "operator");
-    const channel = await seedWaiting(org, {
-      talk: { cardPhone: null },
-      answer: { waitingMsAgo: 30 * MINUTE },
-    });
-    const short = await seedWaiting(org, {
-      talk: { cardPhone: "12", wroteFrom: null },
-      answer: { waitingMsAgo: 20 * MINUTE },
-    });
+    let waitingMsAgo = 60 * MINUTE;
+    const waiting = async (talk: Parameters<typeof seedTalk>[1]) =>
+      seedWaiting(org, { talk, answer: { waitingMsAgo: (waitingMsAgo -= MINUTE) } });
+
+    // The card has a phone and the customer wrote from another number.
+    const wroteFrom = await waiting({});
+    // The conversation's own channel has no number: the customer's primary channel of the
+    // same provider has, and one of another provider does not count.
+    const primary = await waiting({ wroteFrom: null });
+    await seedChannel(primary.talk, { provider: "ig", phone: "5511900009999" });
+    await seedChannel(primary.talk, { provider: "wa", phone: "5511900007788" });
+    await seedChannel(primary.talk, { provider: "wa", phone: "5511900006666", primary: false });
+    // No number on any channel: the card's.
+    const card = await waiting({ wroteFrom: " " });
+    await seedChannel(card.talk, { provider: "ig", phone: "5511900009999" });
+    // A blank card and a number written from.
+    const blankCard = await waiting({ cardPhone: "  " });
+    // Fewer than four digits, and no number at all.
+    const short = await waiting({ cardPhone: "12", wroteFrom: null });
+    const none = await waiting({ cardPhone: null, wroteFrom: null });
+    // A row that should not exist: the conversation names another customer's channel.
+    const crossed = await waiting({});
+    const stranger = await seedTalk(org, { name: "Another Synthetic Customer" });
+    await pool.query(
+      `UPDATE conversations
+          SET customer_channel_id = (SELECT customer_channel_id FROM conversations WHERE id = $2)
+        WHERE id = $1`,
+      [crossed.talk.conversationId, stranger.conversationId],
+    );
+    await pool.query(
+      `UPDATE customer_channels SET phone_number = '5511900005511'
+        WHERE id = (SELECT customer_channel_id FROM conversations WHERE id = $1)`,
+      [stranger.conversationId],
+    );
+
     const page = bodyOf<Page>(await get(queueUrl(org), asRole(org, "operator")));
-    expect(page.data.map((line) => [line.id, line.customer.phone_tail])).toEqual([
-      [channel.id, "1234"],
+    const tails = page.data.map((line) => [line.id, line.customer.phone_tail]);
+    expect(tails).toEqual([
+      [wroteFrom.id, "1234"],
+      [primary.id, "7788"],
+      [card.id, "0042"],
+      [blankCard.id, "1234"],
       [short.id, null],
+      [none.id, null],
+      // Its own customer's other channel: never the stranger's number.
+      [crossed.id, "1234"],
     ]);
+    // One answer says the same of each as its line.
+    for (const [id, tail] of tails) {
+      expect((await detailOf(org, id!)).customer.phone_tail, id!).toBe(tail);
+    }
   });
 
   it("says the kind of each answer, money first", async () => {
@@ -1284,7 +1344,7 @@ describe("one answer, with its conversation", () => {
       id,
       kind: "reply",
       state: "waiting",
-      customer: { id: talk.customerId, name: CUSTOMER_NAME, phone_tail: "0042" },
+      customer: { id: talk.customerId, name: CUSTOMER_NAME, phone_tail: "1234" },
       channel: "whatsapp",
       conversation_id: talk.conversationId,
       customer_wrote_after: false,
@@ -1627,6 +1687,11 @@ describe("one answer, with its conversation", () => {
     expect((await canOf({ talk: { cardPhone: " ", wroteFrom: "" } })).edit).toEqual(
       no("no_recipient"),
     );
+    // A number on the card alone, or on the customer's primary channel alone, is one to send to.
+    expect((await canOf({ talk: { wroteFrom: null } })).approve).toEqual(allowed);
+    const onChannel = await seedWaiting(org, { talk: { cardPhone: null, wroteFrom: null } });
+    await seedChannel(onChannel.talk, { provider: "wa", phone: "5511900007788" });
+    expect((await detailOf(org, onChannel.id)).can.approve).toEqual(allowed);
     expect((await canOf({ talk: { connection: "revoked" } })).approve).toEqual(
       no("channel_not_connected"),
     );

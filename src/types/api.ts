@@ -26950,8 +26950,9 @@ export interface components {
         };
         /**
          * @description The customer of a conversation, as a list and a conversation show it:
-         *     the name on its card and the end of its phone. Never the whole phone,
-         *     an e-mail or the team's notes: those are only in the customer's card
+         *     the name on its card and the end of the number a message of the
+         *     conversation goes to. Never a whole phone, an e-mail or the team's
+         *     notes: those are only in the customer's card
          *     (`GET …/customers/{id}`, under the `customers` module).
          * @example {
          *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e03",
@@ -26965,8 +26966,11 @@ export interface components {
             /** @description The name on the customer's card, the one the customers' list answers as `full_name`. */
             name: string;
             /**
-             * @description The last four digits of the customer's phone, as the customers'
-             *     list answers them; null when there is none, or one with fewer than
+             * @description The last four digits of the number a message of this conversation
+             *     goes to: the number the customer wrote from and, only when the
+             *     conversation has none, the phone on the customer's card. So it
+             *     may differ from the `phone_tail` of the customers' list, which is
+             *     the card's. Null when there is no number, or one with fewer than
              *     four digits.
              */
             phone_tail: string | null;
