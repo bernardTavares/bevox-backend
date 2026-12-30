@@ -4016,10 +4016,28 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Listar profissionais */
+        /**
+         * List the professionals
+         * @description The organization's professionals, by name (ignoring case), each with whether it receives
+         *     appointments and is active, its `revision`, and `hours_summary`: the seven days of the week
+         *     with the period worked in each, in the business's time zone, for the line of a list. Never a
+         *     professional's e-mail or phone. `active` keeps only the active ones, or only the inactive
+         *     ones. No page: an organization has few professionals. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `professionals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description With `true`, only the active ones; with `false`, only the inactive ones. Absent: all. */
+                    active?: "true" | "false";
+                };
                 header?: never;
                 path: {
                     /** @description ID da organization (UUIDv7, ADR-021). */
@@ -4029,21 +4047,69 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Lista de profissionais */
+                /** @description The organization's professionals, by name */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["ResourceList"];
+                        "application/json": components["schemas"]["ProfessionalList"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID, or `active` that is neither `true` nor `false` */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `professionals` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         put?: never;
-        /** Criar profissional */
+        /**
+         * Create a professional
+         * @description Creates a professional, active, at revision 1, with no working hours yet (the agenda offers
+         *     no slot with it until it has some) and linked to no service. Only the name is asked:
+         *     `is_bookable` is true when absent and `role_type` is `provider`. `email` and `phone` are
+         *     still taken and stored, and no answer of these routes carries them. Repeating the request
+         *     with the same `Idempotency-Key` answers what the first one answered and creates nothing.
+         *     Recorded in the audit trail with the id only. Answers the card.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, each only with the `professionals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         post: {
             parameters: {
                 query?: never;
@@ -4059,22 +4125,56 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["GenericResource"];
+                    "application/json": components["schemas"]["ProfessionalCreate"];
                 };
             };
             responses: {
-                /** @description Profissional criado */
+                /** @description The professional's card */
                 201: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["GenericResource"];
+                        "application/json": components["schemas"]["ProfessionalCard"];
                     };
                 };
-                400: components["responses"]["BadRequest"];
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, or a body out of its
+                 *     format (a field missing, out of its bounds, or unknown)
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `professionals` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         delete?: never;
@@ -4090,7 +4190,20 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Obter profissional */
+        /**
+         * Read a professional's card
+         * @description A professional's card: its fields and `revision`, the business's time zone (`timezone`), its
+         *     working hours (the days stored; a day with no entry is a day off) and the services it is
+         *     linked to. Never its e-mail or phone. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `professionals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         get: {
             parameters: {
                 query?: never;
@@ -4104,30 +4217,76 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Profissional */
+                /** @description The professional's card */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["GenericResource"];
+                        "application/json": components["schemas"]["ProfessionalCard"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-                404: components["responses"]["NotFound"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `professionals` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The professional is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         put?: never;
         post?: never;
-        /** Remover profissional (soft-delete) */
+        /**
+         * Deactivate a professional
+         * @description Deactivates the professional (`is_active: false`): nothing is deleted, and the appointments
+         *     already made stay. It takes no body and no `base_revision`. `revision` goes up by one when
+         *     the professional was active; on one already inactive nothing is written. Answers `{ ok: true
+         *     }`. Kept from before 1.33.0: a screen deactivates with `is_active` in a change, which
+         *     carries the revision.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, each only with the `professionals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         delete: {
             parameters: {
                 query?: never;
-                header: {
-                    /** @description Chave de idempotência obrigatória em toda mutação. */
-                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                };
+                header?: never;
                 path: {
                     /** @description ID da organization (UUIDv7, ADR-021). */
                     organization_id: components["parameters"]["OrganizationId"];
@@ -4137,23 +4296,73 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Profissional removido */
+                /** @description The professional was deactivated */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["GenericResource"];
+                        "application/json": components["schemas"]["ProfessionalDeactivated"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-                404: components["responses"]["NotFound"];
+                /**
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `professionals` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The professional is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         options?: never;
         head?: never;
-        /** Atualizar profissional */
+        /**
+         * Change a professional
+         * @description Writes the fields sent, with the professional's revision the caller read (`base_revision`):
+         *     the name, whether it receives appointments (`is_bookable`) and whether it is active.
+         *     `revision` goes up by one. A change that changes nothing writes nothing and answers the card
+         *     as it is. Repeating the request with the same `Idempotency-Key` answers what the first one
+         *     answered and writes nothing again. Recorded in the audit trail with the names of the fields
+         *     changed, never their values. Answers the card.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, each only with the `professionals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         patch: {
             parameters: {
                 query?: never;
@@ -4170,25 +4379,584 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["GenericResource"];
+                    "application/json": components["schemas"]["ProfessionalPatch"];
                 };
             };
             responses: {
-                /** @description Profissional atualizado */
+                /** @description The professional's card as it is now */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["GenericResource"];
+                        "application/json": components["schemas"]["ProfessionalCard"];
                     };
                 };
-                400: components["responses"]["BadRequest"];
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its format
+                 *     (a field missing, out of its bounds, or unknown), or no field besides `base_revision`
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-                404: components["responses"]["NotFound"];
+                /**
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `professionals` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The professional is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description PROFESSIONAL_VERSION_CONFLICT: `base_revision` is not the professional's revision
+                 *     (`details.current_revision`, with `details.professional_id`): somebody else changed the
+                 *     professional, its hours or its services
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/professionals/{id}/hours": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Replace a professional's working week
+         * @description Replaces the professional's working hours, the whole week in one transaction: the days sent
+         *     are the week, and a day that is not sent is a day off. Each day has one period and at most
+         *     one break. At most one entry for each `day_of_week` (0 is Sunday, 6 is Saturday). Times are
+         *     `HH:MM` in the business's time zone, in steps of five minutes; `start_time` is before
+         *     `end_time`; a break has both ends or none and lies inside the period. Appointments already
+         *     made do not change. It takes the professional's revision the caller read (`base_revision`),
+         *     and `revision` goes up by one; the week sent as it is stored writes nothing. No
+         *     `Idempotency-Key`: the revision is what keeps a repeat from writing twice. Recorded as
+         *     `professional.hours_changed`. Answers the card.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, each only with the `professionals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ProfessionalHoursPut"];
+                };
+            };
+            responses: {
+                /** @description The professional's card as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProfessionalCard"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, a body out of its format (a field missing, out
+                 *     of its bounds, or unknown), a `day_of_week` twice, a time that is not in a step of five
+                 *     minutes, `start_time` not before `end_time`, a break with only one end, or a break outside
+                 *     the period. Nothing is written
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `professionals` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The professional is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description PROFESSIONAL_VERSION_CONFLICT: `base_revision` is not the professional's revision
+                 *     (`details.current_revision`, with `details.professional_id`): somebody else changed the
+                 *     professional, its hours or its services
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/professionals/{id}/services": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Replace the services a professional is linked to
+         * @description Replaces the set of services the professional is linked to, in one transaction. Every id
+         *     must be a service of the organization, active or not, and none comes twice; an empty list
+         *     links it to none. How the agenda reads the links: a service that no bookable professional is
+         *     linked to is offered with every bookable professional; once somebody is linked to it, only
+         *     with those linked. It takes the professional's revision the caller read (`base_revision`),
+         *     and `revision` goes up by one; the set sent as it is stored writes nothing. No
+         *     `Idempotency-Key`: the revision is what keeps a repeat from writing twice. Recorded as
+         *     `professional.services_changed`. Answers the card.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, each only with the `professionals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ProfessionalServicesPut"];
+                };
+            };
+            responses: {
+                /** @description The professional's card as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProfessionalCard"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, a body out of its format (a field missing, out
+                 *     of its bounds, or unknown), an id twice, or an id that is no service of the organization.
+                 *     Nothing is written
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `professionals` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The professional is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description PROFESSIONAL_VERSION_CONFLICT: `base_revision` is not the professional's revision
+                 *     (`details.current_revision`, with `details.professional_id`): somebody else changed the
+                 *     professional, its hours or its services
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/professionals/{id}/time-off": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List a professional's days off and blocked periods
+         * @description The professional's days off and blocked periods from `from` on (today in the business's time
+         *     zone when absent), by date and then by start time: a whole day (`all_day: true`, the times
+         *     null) or a period of a day (`all_day: false`, with `start_time` and `end_time`). Dates and
+         *     times are in the business's time zone. The agenda offers no slot of the professional in
+         *     them. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `professionals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description The first date listed, in the business's time zone. Today there, when absent. */
+                    from?: string;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The professional's days off and blocked periods */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProfessionalTimeOffList"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID, or `from` that is no date */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `professionals` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The professional is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        /**
+         * Add a day off or a blocked period to a professional
+         * @description Adds a whole day off (`all_day: true`, no time) or a blocked period of a day (`start_time`
+         *     and `end_time`, the first before the second), in the business's time zone, with an optional
+         *     reason. From then on the agenda offers no slot of the professional in it. The appointments
+         *     already made in the period stay as they are: `appointments_in_period` says how many, not
+         *     cancelled, there are, for the screen to tell the person. The professional's `revision` does
+         *     not move. Repeating the request with the same `Idempotency-Key` answers what the first one
+         *     answered and adds nothing. Recorded in the audit trail with ids only.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, each only with the `professionals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ProfessionalTimeOffCreate"];
+                };
+            };
+            responses: {
+                /** @description The day off or blocked period created */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProfessionalTimeOffCreated"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its format
+                 *     (a field missing, out of its bounds, or unknown), neither `all_day: true` nor both times,
+                 *     only one time, `all_day: true` with a time, or `start_time` not before `end_time`
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `professionals` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The professional is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/professionals/{id}/time-off/{time_off_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete a day off or a blocked period of a professional
+         * @description Deletes one day off or blocked period of the professional: the agenda offers its slots
+         *     again. It takes no body. The professional's `revision` does not move. Deleting it again is a
+         *     404. Recorded in the audit trail with ids only. Answers `{ deleted: true }`.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, each only with the `professionals` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                    /** @description The id of a day off or a blocked period of a professional (UUID). */
+                    time_off_id: components["parameters"]["ProfessionalTimeOffId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The day off or blocked period was deleted */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProfessionalTimeOffDeleted"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `professionals` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The professional is not the organization's, or the day off or blocked period is not the
+                 *     professional's, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/organizations/{organization_id}/services": {
@@ -4198,10 +4966,27 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Listar serviços */
+        /**
+         * List the services
+         * @description The organization's services, by name (ignoring case), each with its duration, its price in
+         *     cents (`price_cents`, null for a service with no price), its currency, whether it is active
+         *     and its `revision`. `active` keeps only the active ones, or only the inactive ones. No page:
+         *     an organization has few services. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `services` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description With `true`, only the active ones; with `false`, only the inactive ones. Absent: all. */
+                    active?: "true" | "false";
+                };
                 header?: never;
                 path: {
                     /** @description ID da organization (UUIDv7, ADR-021). */
@@ -4211,21 +4996,69 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Lista de serviços */
+                /** @description The organization's services, by name */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["ResourceList"];
+                        "application/json": components["schemas"]["ServiceList"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID, or `active` that is neither `true` nor `false` */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `services` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         put?: never;
-        /** Criar serviço */
+        /**
+         * Create a service
+         * @description Creates a service, active, at revision 1. Its currency is the organization's: it is not
+         *     asked. `price_cents` is the price in cents, an integer; without it the service has no price.
+         *     `price_amount` and `currency` are still taken, for callers from before 1.33.0:
+         *     `price_amount` together with `price_cents` is a 400, and so is a `currency` that is not the
+         *     organization's. Repeating the request with the same `Idempotency-Key` answers what the first
+         *     one answered and creates nothing. Recorded as `service.created`. Answers the service.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, each only with the `services` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         post: {
             parameters: {
                 query?: never;
@@ -4241,22 +5074,58 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["GenericResource"];
+                    "application/json": components["schemas"]["ServiceCreate"];
                 };
             };
             responses: {
-                /** @description Serviço criado */
+                /** @description The service created */
                 201: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["GenericResource"];
+                        "application/json": components["schemas"]["Service"];
                     };
                 };
-                400: components["responses"]["BadRequest"];
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its format
+                 *     (a field missing, out of its bounds, or unknown), `price_amount` together with
+                 *     `price_cents`, `price_amount` with more than two decimal places, or a `currency` that is not
+                 *     the organization's
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `services` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         delete?: never;
@@ -4272,7 +5141,18 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Obter serviço */
+        /**
+         * Read a service
+         * @description One service of the organization, active or not, with its `revision`. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `services` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         get: {
             parameters: {
                 query?: never;
@@ -4286,30 +5166,76 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Serviço */
+                /** @description The service */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["GenericResource"];
+                        "application/json": components["schemas"]["Service"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-                404: components["responses"]["NotFound"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `services` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The service is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         put?: never;
         post?: never;
-        /** Remover serviço (soft-delete) */
+        /**
+         * Deactivate a service
+         * @description Deactivates the service (`is_active: false`): nothing is deleted, and the appointments
+         *     already made stay. It takes no body and no `base_revision`. `revision` goes up by one when
+         *     the service was active; on one already inactive nothing is written. Recorded as
+         *     `service.updated`. Answers `{ ok: true }`. Kept from before 1.33.0: a screen deactivates
+         *     with `is_active` in a change, which carries the revision.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, each only with the `services` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         delete: {
             parameters: {
                 query?: never;
-                header: {
-                    /** @description Chave de idempotência obrigatória em toda mutação. */
-                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                };
+                header?: never;
                 path: {
                     /** @description ID da organization (UUIDv7, ADR-021). */
                     organization_id: components["parameters"]["OrganizationId"];
@@ -4319,23 +5245,74 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Serviço removido */
+                /** @description The service was deactivated */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["GenericResource"];
+                        "application/json": components["schemas"]["ServiceDeactivated"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-                404: components["responses"]["NotFound"];
+                /**
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `services` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The service is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         options?: never;
         head?: never;
-        /** Atualizar serviço */
+        /**
+         * Change a service
+         * @description Writes the fields sent, with the service's revision the caller read (`base_revision`).
+         *     `price_cents: null` takes the price away; `is_active: false` deactivates the service, which
+         *     takes it out of new bookings and leaves the appointments already made. `revision` goes up by
+         *     one. A change that changes nothing writes nothing and answers the service as it is.
+         *     Repeating the request with the same `Idempotency-Key` answers what the first one answered
+         *     and writes nothing again. Recorded as `service.updated`, with the names of the fields
+         *     changed, never their values. Answers the service.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, each only with the `services` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         patch: {
             parameters: {
                 query?: never;
@@ -4352,23 +5329,73 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["GenericResource"];
+                    "application/json": components["schemas"]["ServicePatch"];
                 };
             };
             responses: {
-                /** @description Serviço atualizado */
+                /** @description The service as it is now */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["GenericResource"];
+                        "application/json": components["schemas"]["Service"];
                     };
                 };
-                400: components["responses"]["BadRequest"];
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its format
+                 *     (a field missing, out of its bounds, or unknown), no field besides `base_revision`,
+                 *     `price_amount` together with `price_cents`, `price_amount` with more than two decimal
+                 *     places, or a `currency` that is not the organization's
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-                404: components["responses"]["NotFound"];
+                /**
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `services` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The service is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description SERVICE_VERSION_CONFLICT: `base_revision` is not the service's revision
+                 *     (`details.current_revision`, with `details.service_id`): somebody else changed it
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         trace?: never;
@@ -4380,7 +5407,21 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Listar profissionais habilitados a um serviço */
+        /**
+         * List the professionals linked to a service
+         * @description The professionals linked to the service, in the order they were linked, each with its id,
+         *     its name and whether it is the service's primary one. Never a professional's e-mail or
+         *     phone. A service nobody is linked to answers an empty list: the agenda then offers it with
+         *     every bookable professional. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `services` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         get: {
             parameters: {
                 query?: never;
@@ -4394,18 +5435,52 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Profissionais do serviço */
+                /** @description The professionals linked to the service */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["ResourceList"];
+                        "application/json": components["schemas"]["ServiceProfessionalList"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-                404: components["responses"]["NotFound"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `services` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The service is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         put?: never;
@@ -4423,10 +5498,28 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Listar clientes finais */
+        /**
+         * List the customers (paginated)
+         * @description A page of the organization's customers, by name (ignoring case), 25 a page unless `per_page`
+         *     says otherwise. A line has the customer's id, its name and `phone_tail`, the last four
+         *     digits of its phone: never the whole phone, the e-mail or the notes, which only the card
+         *     has. A deleted customer is not listed. It takes no search term: what a person types goes in
+         *     the body of `POST …/customers/search`. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `customers` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    page?: number;
+                    per_page?: number;
+                };
                 header?: never;
                 path: {
                     /** @description ID da organization (UUIDv7, ADR-021). */
@@ -4436,21 +5529,68 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Lista de clientes */
+                /** @description A page of customers */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["ResourceList"];
+                        "application/json": components["schemas"]["CustomerPage"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `customers` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         put?: never;
-        /** Criar cliente final */
+        /**
+         * Create a customer
+         * @description Creates a customer, at revision 1. Only the name is asked. Two customers may have the same
+         *     phone (a family shares one): the server refuses nothing for it, and a screen that wants to
+         *     warn searches the phone first. Repeating the request with the same `Idempotency-Key` answers
+         *     what the first one answered and creates nothing. Recorded as `customer.created`, with the id
+         *     only. Answers the card.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `customers` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         post: {
             parameters: {
                 query?: never;
@@ -4466,22 +5606,152 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["GenericResource"];
+                    "application/json": components["schemas"]["CustomerCreate"];
                 };
             };
             responses: {
-                /** @description Cliente criado */
+                /** @description The customer's card */
                 201: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["GenericResource"];
+                        "application/json": components["schemas"]["CustomerCard"];
                     };
                 };
-                400: components["responses"]["BadRequest"];
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, or a body out of its
+                 *     format (a field missing, out of its bounds, or unknown)
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `customers` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/customers/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Search the customers by name or phone (paginated)
+         * @description The same page as the list, of the customers that match `q`. It is a POST so that what the
+         *     person typed travels in the body: a name or a phone never goes in an address. `q` (2 to 80
+         *     characters, trimmed) matches a customer whose name contains it, ignoring case (accents
+         *     count), or, when it has three digits or more, whose phone's digits contain its digits. A
+         *     customer of another organization is never found. It is a read: it writes nothing, takes no
+         *     `Idempotency-Key`, and its term is written to no log line, audit event or error.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `customers` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["CustomerSearch"];
+                };
+            };
+            responses: {
+                /** @description A page of the customers that match */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CustomerPage"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, or a body out of its format (a field missing,
+                 *     out of its bounds, or unknown). The answer does not repeat `q`
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `customers` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         delete?: never;
@@ -4497,7 +5767,20 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Obter cliente final */
+        /**
+         * Read a customer's card
+         * @description A customer's card: the name, the whole phone, the e-mail and the team's notes, with
+         *     `revision`. A customer of another organization, a deleted one and one that does not exist
+         *     answer the same 404. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `customers` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         get: {
             parameters: {
                 query?: never;
@@ -4511,18 +5794,52 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Cliente */
+                /** @description The customer's card */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["GenericResource"];
+                        "application/json": components["schemas"]["CustomerCard"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-                404: components["responses"]["NotFound"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `customers` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The customer is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
         put?: never;
@@ -4530,7 +5847,23 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Atualizar cliente final */
+        /**
+         * Change a customer
+         * @description Writes the fields sent, with the customer's revision the caller read (`base_revision`): the
+         *     name, the phone, the e-mail and the team's notes; null clears a phone, an e-mail or the
+         *     notes. `revision` goes up by one. A change that changes nothing writes nothing and answers
+         *     the card as it is. Repeating the request with the same `Idempotency-Key` answers what the
+         *     first one answered and writes nothing again. Recorded as `customer.updated`, with the names
+         *     of the fields changed, never their values. Answers the card.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `customers` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
         patch: {
             parameters: {
                 query?: never;
@@ -4547,25 +5880,167 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["GenericResource"];
+                    "application/json": components["schemas"]["CustomerPatch"];
                 };
             };
             responses: {
-                /** @description Cliente atualizado */
+                /** @description The customer's card as it is now */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["GenericResource"];
+                        "application/json": components["schemas"]["CustomerCard"];
                     };
                 };
-                400: components["responses"]["BadRequest"];
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its format
+                 *     (a field missing, out of its bounds, or unknown), or no field besides `base_revision`
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-                404: components["responses"]["NotFound"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `customers` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The customer is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description CUSTOMER_VERSION_CONFLICT: `base_revision` is not the customer's revision
+                 *     (`details.current_revision`, with `details.customer_id`): somebody else changed it
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
             };
         };
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/customers/{id}/appointments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List a customer's appointments (paginated)
+         * @description A page of the appointments of the customer's card, the newest first (by start), 10 a page
+         *     unless `per_page` says otherwise, the cancelled ones included. Each with its date and start
+         *     time in the business's time zone, the names of the service and of the professional, and its
+         *     status. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `customers` module in its
+         *     effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
+         *     checked first, 403 `FORBIDDEN` with `details.required_role`); and the partner with its key,
+         *     which reaches every route of the module. With the partner key, the organization must be one
+         *     of the partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    page?: number;
+                    per_page?: number;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A page of the customer's appointments */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CustomerAppointmentPage"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `customers` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The customer is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/customers/{id}/profile": {
@@ -4575,7 +6050,17 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Perfil consolidado do cliente (escopo via principal autenticado) */
+        /**
+         * Read a customer's card and facts (no organization in the path)
+         * @description The customer's card (the whole phone, the e-mail and the team's notes) and its facts in
+         *     force, the private ones included. Kept from before 1.33.0. Writes nothing.
+         *     Who may call: a Bevox login with the organization role `operator` or above and the
+         *     `customers` module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401. No organization is in the path: it is
+         *     the `organization_id` claim of the login's token, where the login must have an active
+         *     membership (403 without the claim).
+         */
         get: {
             parameters: {
                 query?: never;
@@ -4587,18 +6072,48 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Perfil do cliente */
+                /** @description The customer's card and facts */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["GenericResource"];
+                        "application/json": components["schemas"]["CustomerProfile"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-                404: components["responses"]["NotFound"];
+                /**
+                 * @description The login's role is below `operator` (`details.required_role`), or it does not have the
+                 *     `customers` module (`details.module`), or its token names no organization, or it has no
+                 *     active membership there (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The customer is not the organization's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         put?: never;
@@ -4616,7 +6131,17 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Listar fatos do cliente */
+        /**
+         * List a customer's facts (no organization in the path)
+         * @description The customer's facts in force, the oldest first, the private ones included. Kept from before
+         *     1.33.0. Writes nothing.
+         *     Who may call: a Bevox login with the organization role `operator` or above and the
+         *     `customers` module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401. No organization is in the path: it is
+         *     the `organization_id` claim of the login's token, where the login must have an active
+         *     membership (403 without the claim).
+         */
         get: {
             parameters: {
                 query?: never;
@@ -4628,18 +6153,48 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Fatos do cliente */
+                /** @description The customer's facts */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["ResourceList"];
+                        "application/json": components["schemas"]["CustomerFactList"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-                404: components["responses"]["NotFound"];
+                /**
+                 * @description The login's role is below `operator` (`details.required_role`), or it does not have the
+                 *     `customers` module (`details.module`), or its token names no organization, or it has no
+                 *     active membership there (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The customer is not the organization's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         put?: never;
@@ -4677,6 +6232,89 @@ export interface paths {
                 404: components["responses"]["NotFound"];
             };
         };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/customers/{id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export everything kept about a customer (no organization in the path)
+         * @description Everything kept about one customer, for the customer's own request of its data: the card
+         *     (the whole phone, the e-mail and the team's notes) and the facts in force. `messages` and
+         *     `audit_events` are always empty for now. Not signed, and no file is attached. Writes
+         *     nothing.
+         *     Who may call: a Bevox login with the organization role `admin` or above and the `customers`
+         *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401. No organization is in the path: it is
+         *     the `organization_id` claim of the login's token, where the login must have an active
+         *     membership (403 without the claim).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The customer's data */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CustomerExport"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The login's role is below `admin` (`details.required_role`), or it does not have the
+                 *     `customers` module (`details.module`), or its token names no organization, or it has no
+                 *     active membership there (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The customer is not the organization's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -5157,6 +6795,1144 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/organizations/{organization_id}/agenda/appointments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the appointments of a period
+         * @description The organization's appointments that start in the period, by start: from the beginning of
+         *     `from` to the end of `to`, both days counted in the business's time zone, at most seven
+         *     days. Cancelled appointments are left out. `date`, `start_time`, `end_time` and `today` are
+         *     in the business's time zone, which `timezone` names. No page: the period is short. Writes
+         *     nothing.
+         *     A caller with the role `professional_viewer` gets only the appointments of the professional
+         *     its membership is linked to, whatever `professional_id` says, each with `customer.phone` and
+         *     `cancellation_reason` null; while its membership is linked to no professional, `linked` is
+         *     false and nothing else comes: never another professional's agenda.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with any
+         *     organization role (`professional_viewer` or above), each only with the `agenda` module in
+         *     its effective access (403 `FORBIDDEN` with `details.module` without it); and the partner
+         *     with its key, which reaches every route of the module. With the partner key, the
+         *     organization must be one of the partner's and not deleted (404 otherwise, the same for
+         *     another partner's, one with no partner and one that does not exist), and the request counts
+         *     against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query: {
+                    /** @description The first day of the period, in the business's time zone. */
+                    from: string;
+                    /**
+                     * @description The last day of the period, in the business's time zone: not before `from`, and at
+                     *     most seven days counting both.
+                     */
+                    to: string;
+                    /**
+                     * @description Only this professional's appointments. An id that is no professional of the
+                     *     organization matches nothing. Ignored for a caller with the role
+                     *     `professional_viewer`, which only ever gets its own.
+                     */
+                    professional_id?: string;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The appointments of the period */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgendaAppointmentList"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, `from` or `to` missing or no date, `to` before
+                 *     `from`, or more than seven days
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description A Bevox login or a partner's person does not have the `agenda` module (`details.module`), or
+                 *     has no active membership in the organization, or another organization is in the path
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        /**
+         * Book an appointment
+         * @description Books an appointment in a free slot of the service, as `scheduled`, with `source` `manual`.
+         *     `date` and `start_time` are in the business's time zone; the slot must be free by the
+         *     calculation of `GET …/agenda/availability` (which does not list a slot that has already
+         *     started; this route does not refuse one). The customer is a card of the organization
+         *     (`customer_id`) or, without a card, a name typed (`customer_name`, with `customer_phone`
+         *     when there is one): exactly one of the two, and no card is created. Without
+         *     `professional_id` the server picks a professional that is free in the slot. Of two requests
+         *     for the last place of a slot, one books and the other is refused (409). Repeating the
+         *     request with the same `Idempotency-Key` answers the first appointment and books nothing.
+         *     Recorded as `appointment.created`, with ids only. Answers the appointment.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `agenda` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["AgendaAppointmentCreate"];
+                };
+            };
+            responses: {
+                /** @description The appointment booked */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgendaAppointment"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its format
+                 *     (a field missing, out of its bounds, or unknown), both or neither of `customer_id` and
+                 *     `customer_name`, or `customer_phone` without `customer_name`
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `agenda` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The service is not an active service of the organization, or the customer is not the
+                 *     organization's, or (partner key) the organization is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description CONFLICT with `details.reason` `slot_conflict`: the slot is not free (somebody booked it
+                 *     first, it is not a slot of the service on that day, it is sooner than the service's booking
+                 *     notice allows, or the professional asked for is not free in it, is not bookable, or is no
+                 *     professional of the organization). Nothing is written: read the free slots again
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/agenda/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Count the appointments of each day of a period
+         * @description How many appointments start on each day of the period, for a month's grid: from the
+         *     beginning of `from` to the end of `to`, both days counted in the business's time zone, at
+         *     most forty-two days. Cancelled appointments are not counted, and only the days that have
+         *     some are answered. Writes nothing.
+         *     A caller with the role `professional_viewer` gets only the count of the appointments of the
+         *     professional its membership is linked to, whatever `professional_id` says; while its
+         *     membership is linked to no professional, `linked` is false and `days` is empty.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with any
+         *     organization role (`professional_viewer` or above), each only with the `agenda` module in
+         *     its effective access (403 `FORBIDDEN` with `details.module` without it); and the partner
+         *     with its key, which reaches every route of the module. With the partner key, the
+         *     organization must be one of the partner's and not deleted (404 otherwise, the same for
+         *     another partner's, one with no partner and one that does not exist), and the request counts
+         *     against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query: {
+                    /** @description The first day of the period, in the business's time zone. */
+                    from: string;
+                    /**
+                     * @description The last day of the period, in the business's time zone: not before `from`, and at
+                     *     most forty-two days counting both.
+                     */
+                    to: string;
+                    /**
+                     * @description Only this professional's appointments. An id that is no professional of the
+                     *     organization matches nothing. Ignored for a caller with the role
+                     *     `professional_viewer`, which only ever gets its own.
+                     */
+                    professional_id?: string;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The days of the period that have appointments */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgendaSummary"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, `from` or `to` missing or no date, `to` before
+                 *     `from`, or more than forty-two days
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description A Bevox login or a partner's person does not have the `agenda` module (`details.module`), or
+                 *     has no active membership in the organization, or another organization is in the path
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/agenda/appointments/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read an appointment
+         * @description One appointment of the organization, cancelled or not, with its service, its professional
+         *     and its customer. `date`, `start_time` and `end_time` are in the business's time zone.
+         *     Writes nothing.
+         *     A caller with the role `professional_viewer` reads only an appointment of the professional
+         *     its membership is linked to, with `customer.phone` and `cancellation_reason` null. Another
+         *     professional's appointment, and any appointment while its membership is linked to no
+         *     professional, answer 404, exactly as one that does not exist.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with any
+         *     organization role (`professional_viewer` or above), each only with the `agenda` module in
+         *     its effective access (403 `FORBIDDEN` with `details.module` without it); and the partner
+         *     with its key, which reaches every route of the module. With the partner key, the
+         *     organization must be one of the partner's and not deleted (404 otherwise, the same for
+         *     another partner's, one with no partner and one that does not exist), and the request counts
+         *     against the per-key limit (429).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The appointment */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgendaAppointment"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description A Bevox login or a partner's person does not have the `agenda` module (`details.module`), or
+                 *     has no active membership in the organization, or another organization is in the path
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The appointment is not the organization's, or (role `professional_viewer`) it is not of the
+                 *     professional the caller's membership is linked to, or (partner key) the organization is not
+                 *     the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/agenda/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read what the form of a new appointment offers
+         * @description The active services, each with its duration and price, and the professionals that are active
+         *     and receive appointments, both by name, with the business's time zone and its today: what
+         *     the form of a new appointment needs, without asking for the `services` and `professionals`
+         *     modules. Never a professional's e-mail or phone. Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `agenda` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The services and the professionals to choose from */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgendaOptions"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `agenda` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/agenda/availability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the free slots of a service
+         * @description The free slots of a service, day by day, from `from` to `to` (at most seven days), in the
+         *     business's time zone: one entry for each day, with an empty `slots` on a day that has none.
+         *     A slot comes with the professionals free in it. Slots step by the service's duration from
+         *     the start of each professional's working period, outside its break. A professional's day
+         *     off, a blocked period, and the appointments it already has there (not cancelled, as many as
+         *     the service takes at the same time) take it out of a slot; on a national holiday the
+         *     platform has registered nobody has a slot. A slot that has already started is not listed.
+         *     Writes nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `agenda` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        get: {
+            parameters: {
+                query: {
+                    /** @description The service to book. */
+                    service_id: string;
+                    /** @description The first day, in the business's time zone. */
+                    from: string;
+                    /**
+                     * @description The last day, in the business's time zone: not before `from`, and at most seven days
+                     *     counting both.
+                     */
+                    to: string;
+                };
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The free slots of each day */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgendaAvailability"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, `service_id`, `from` or `to` missing or out of
+                 *     its format, `to` before `from`, or more than seven days
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `agenda` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The service is not an active service of the organization, or (partner key) the organization
+                 *     is not the partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/agenda/appointments/{id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm an appointment
+         * @description Takes an appointment from `scheduled` to `confirmed`. On one already `confirmed` it answers
+         *     200 and changes nothing, so a repeat is safe. In any other status it is refused (409) with
+         *     the current status: somebody else cancelled it, for example. The body has no field. Recorded
+         *     in the audit trail with ids only. Answers the appointment.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `agenda` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["AgendaNoFieldRequest"];
+                };
+            };
+            responses: {
+                /** @description The appointment as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgendaAppointment"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, or a body with a field */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `agenda` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The appointment is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description APPOINTMENT_INVALID_STATE: the appointment's status does not allow this (`details.status` is
+                 *     the current one, with `details.appointment_id` and `details.action`): it is `cancelled`,
+                 *     `completed` or `no_show`
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/agenda/appointments/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel an appointment
+         * @description Takes an appointment from `scheduled` or `confirmed` to `cancelled`, with the reason when
+         *     one is given; its slot is free again. On one already `cancelled` it answers 200 and changes
+         *     nothing (the reason stored stays), so a repeat is safe. A `completed` or `no_show` one is
+         *     refused (409) with the current status. Recorded in the audit trail with ids only, never the
+         *     reason. Answers the appointment.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `agenda` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["AgendaCancelRequest"];
+                };
+            };
+            responses: {
+                /** @description The appointment as it is now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgendaAppointment"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, or a body out of its
+                 *     format (a field missing, out of its bounds, or unknown)
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `agenda` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The appointment is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description APPOINTMENT_INVALID_STATE: the appointment's status does not allow this (`details.status` is
+                 *     the current one, with `details.appointment_id` and `details.action`): it is `completed` or
+                 *     `no_show`
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/agenda/appointments/{id}/reschedule": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reschedule an appointment
+         * @description Moves an appointment to another slot of the same service. The server books a new appointment
+         *     (the same service and customer; the professional sent, or the same one) and cancels the old
+         *     one with the reason `rescheduled`, as one operation under a lock on the old appointment.
+         *     `date` and `start_time`, both required, are in the business's time zone. Answers the new
+         *     appointment, `scheduled`, with the old one's id in `replaces`. Only an appointment that is
+         *     `scheduled` or `confirmed` is rescheduled. When the new slot is not free, nothing changes
+         *     and the old appointment stays as it was. Of two reschedules of one appointment at the same
+         *     time, one answers 200 and the other 409. Repeating the request with the same
+         *     `Idempotency-Key` answers the same new appointment and books nothing again. Recorded in the
+         *     audit trail with ids only.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `operator` or above, each only with the `agenda` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                    id: components["parameters"]["ResourceId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["AgendaRescheduleRequest"];
+                };
+            };
+            responses: {
+                /** @description The new appointment, with the one it replaces */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgendaAppointment"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, or a body out of its
+                 *     format (a field missing, out of its bounds, or unknown)
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `operator` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `agenda` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description The appointment is not the organization's, or (partner key) the organization is not the
+                 *     partner's (`NOT_FOUND`)
+                 */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description APPOINTMENT_INVALID_STATE: the appointment's status does not allow this (`details.status` is
+                 *     the current one, with `details.appointment_id` and `details.action`): it is `cancelled`
+                 *     (also when another reschedule got there first), `completed` or `no_show`. CONFLICT with
+                 *     `details.reason` `slot_conflict`: the new slot is not free, as in a booking; or with
+                 *     `details.reason` `reschedule_notice`: the service's notice to reschedule has passed (no
+                 *     route sets such a notice today)
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/{organization_id}/autonomy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read how the AI works
+         * @description The organization's mode (`current_mode`), its `revision`, and the channels that have a mode
+         *     of their own (`channel_overrides`: on such a channel its own mode wins; read only here). The
+         *     profile is made at the first read, as `manual_assisted`, at revision 1; nothing else is
+         *     written. The three `*_json` objects and `readiness_score` are stored and applied by nothing.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, each only with the `autonomy` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description How the organization's AI works */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Autonomy"];
+                    };
+                };
+                /** @description `INVALID_INPUT`: a path id that is no UUID */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `autonomy` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Change how the AI works
+         * @description Changes the organization's mode, with the profile's revision the caller read
+         *     (`base_revision`). `reason` is required when the mode changes; the mode and its audit event
+         *     (`autonomy.mode_changed`, with the author, the reason and the mode before and after) are
+         *     written in one transaction. `revision` goes up by one. A change that changes nothing writes
+         *     nothing and answers the profile as it is. Repeating the request with the same
+         *     `Idempotency-Key` answers what the first one answered and changes nothing again. The three
+         *     `*_json` objects are still taken and stored, for callers from before 1.33.0, and applied by
+         *     nothing. Answers the profile.
+         *     Who may call: a Bevox login and a partner's person (embed access token) with the
+         *     organization role `admin` or above, each only with the `autonomy` module in its effective
+         *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,
+         *     403 `FORBIDDEN` with `details.required_role`); and the partner with its key, which reaches
+         *     every route of the module. With the partner key, the organization must be one of the
+         *     partner's and not deleted (404 otherwise, the same for another partner's, one with no
+         *     partner and one that does not exist), and the request counts against the per-key limit
+         *     (429).
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header: {
+                    /** @description Chave de idempotência obrigatória em toda mutação. */
+                    "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                };
+                path: {
+                    /** @description ID da organization (UUIDv7, ADR-021). */
+                    organization_id: components["parameters"]["OrganizationId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["AutonomyPatch"];
+                };
+            };
+            responses: {
+                /** @description How the organization's AI works now */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Autonomy"];
+                    };
+                };
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its format
+                 *     (a field missing, out of its bounds, or unknown), no field to change, or a change of
+                 *     `current_mode` without a `reason`
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /**
+                 * @description The caller's role is below `admin` (`details.required_role`), or a Bevox login or a
+                 *     partner's person does not have the `autonomy` module (`details.module`), or another
+                 *     organization is in the path (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description (partner key) The organization is not the partner's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /**
+                 * @description AUTONOMY_VERSION_CONFLICT: `base_revision` is not the profile's revision
+                 *     (`details.current_revision`): somebody else changed it
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                429: components["responses"]["TooManyRequests"];
+            };
+        };
+        trace?: never;
+    };
     "/api/v1/organizations/{organization_id}/calendars": {
         parameters: {
             query?: never;
@@ -5164,7 +7940,15 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Listar calendars da organization */
+        /**
+         * Listar calendars da organization
+         * @description The organization's calendars, the newest first. Kept from before 1.33.0: the routes of the
+         *     `agenda` tag take no calendar id, the server chooses the calendar.
+         *     Who may call: a Bevox login with the organization role `operator` or above and the `agenda`
+         *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401.
+         */
         get: {
             parameters: {
                 query?: never;
@@ -5191,11 +7975,31 @@ export interface paths {
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The login's role is below `operator` (`details.required_role`), or it does not have the
+                 *     `agenda` module (`details.module`), or it has no active membership in the organization
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         put?: never;
-        /** Criar calendar */
+        /**
+         * Criar calendar
+         * @description Creates a calendar. Kept from before 1.33.0: an organization with no calendar gets one by
+         *     itself, with the organization's time zone, the first time the agenda needs it.
+         *     Who may call: a Bevox login with the organization role `admin` or above and the `agenda`
+         *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -5234,7 +8038,19 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The login's role is below `admin` (`details.required_role`), or it does not have the
+                 *     `agenda` module (`details.module`), or it has no active membership in the organization
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 409: components["responses"]["Conflict"];
             };
         };
@@ -5253,7 +8069,17 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Criar professional schedule override (block/extra/holiday) */
+        /**
+         * Criar professional schedule override (block/extra/holiday)
+         * @description Adds a schedule override of a professional: a blocked period (`block`), an extra period
+         *     (`extra`) or a whole day off (`holiday`), in the business's time zone. Kept from before
+         *     1.33.0: the screens write days off and blocked periods at `…/professionals/{id}/time-off`.
+         *     Under the `agenda` module, though the path is the professionals'.
+         *     Who may call: a Bevox login with the organization role `admin` or above and the `agenda`
+         *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -5299,7 +8125,19 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The login's role is below `admin` (`details.required_role`), or it does not have the
+                 *     `agenda` module (`details.module`), or it has no active membership in the organization
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 404: components["responses"]["NotFound"];
                 409: components["responses"]["Conflict"];
             };
@@ -5317,7 +8155,15 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Slots disponíveis por intervalo de datas */
+        /**
+         * Slots disponíveis por intervalo de datas
+         * @description The free slots of a service in one calendar, day by day. Kept from before 1.33.0: see `GET
+         *     …/agenda/availability`.
+         *     Who may call: a Bevox login with the organization role `operator` or above and the `agenda`
+         *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401.
+         */
         get: {
             parameters: {
                 query: {
@@ -5350,7 +8196,19 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The login's role is below `operator` (`details.required_role`), or it does not have the
+                 *     `agenda` module (`details.module`), or it has no active membership in the organization
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 404: components["responses"]["NotFound"];
             };
         };
@@ -5371,7 +8229,15 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Criar appointment (slot_conflict ⇒ 409) */
+        /**
+         * Criar appointment (slot_conflict ⇒ 409)
+         * @description Books an appointment in one calendar, and answers its id. Kept from before 1.33.0: see `POST
+         *     …/agenda/appointments`.
+         *     Who may call: a Bevox login with the organization role `operator` or above and the `agenda`
+         *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -5422,9 +8288,29 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The login's role is below `operator` (`details.required_role`), or it does not have the
+                 *     `agenda` module (`details.module`), or it has no active membership in the organization
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 404: components["responses"]["NotFound"];
-                409: components["responses"]["Conflict"];
+                /** @description CONFLICT, with the message `slot_conflict`: the slot is not free. Nothing is written */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -5446,7 +8332,17 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Reagendar appointment (start_time obrigatório; slot_conflict ⇒ 409) */
+        /**
+         * Reagendar appointment (start_time obrigatório; slot_conflict ⇒ 409)
+         * @description Reschedules an appointment: books a new one and cancels this one, under a lock on this one;
+         *     answers the new one's id. `date` and `start_time` are both required. Only an appointment
+         *     that is `scheduled` or `confirmed` is rescheduled. Kept from before 1.33.0: see `POST
+         *     …/agenda/appointments/{id}/reschedule`.
+         *     Who may call: a Bevox login with the organization role `operator` or above and the `agenda`
+         *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401.
+         */
         patch: {
             parameters: {
                 query?: never;
@@ -5464,8 +8360,8 @@ export interface paths {
             requestBody: {
                 content: {
                     "application/json": {
-                        date?: string;
-                        start_time?: string;
+                        date: string;
+                        start_time: string;
                         /** Format: uuid */
                         professional_id?: string;
                     };
@@ -5485,9 +8381,8 @@ export interface paths {
                     };
                 };
                 /**
-                 * @description Input inválido — inclui ausência de `start_time`
-                 *     (INVALID_INPUT / HTTP 400: um novo `start_time` é
-                 *     obrigatório para reagendar).
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, or a body
+                 *     out of its format: `date` and `start_time` are both required to reschedule
                  */
                 400: {
                     headers: {
@@ -5498,9 +8393,33 @@ export interface paths {
                     };
                 };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The login's role is below `operator` (`details.required_role`), or it does not have the
+                 *     `agenda` module (`details.module`), or it has no active membership in the organization
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 404: components["responses"]["NotFound"];
-                409: components["responses"]["Conflict"];
+                /**
+                 * @description APPOINTMENT_INVALID_STATE: the appointment is `cancelled`, `completed` or `no_show`
+                 *     (`details.status`). CONFLICT, with the message `slot_conflict`: the new slot is not free; or
+                 *     the service's notice to reschedule has passed. Nothing is written
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         trace?: never;
@@ -5514,7 +8433,16 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Cancelar appointment */
+        /**
+         * Cancelar appointment
+         * @description Takes an appointment from `scheduled` or `confirmed` to `cancelled`; on one already
+         *     `cancelled`, answers 200 and changes nothing. Kept from before 1.33.0: see `POST
+         *     …/agenda/appointments/{id}/cancel`.
+         *     Who may call: a Bevox login with the organization role `operator` or above and the `agenda`
+         *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -5550,8 +8478,29 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The login's role is below `operator` (`details.required_role`), or it does not have the
+                 *     `agenda` module (`details.module`), or it has no active membership in the organization
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 404: components["responses"]["NotFound"];
+                /** @description APPOINTMENT_INVALID_STATE: the appointment is `completed` or `no_show` (`details.status`) */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -5569,7 +8518,16 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Confirmar appointment */
+        /**
+         * Confirmar appointment
+         * @description Takes an appointment from `scheduled` to `confirmed`; on one already `confirmed`, answers
+         *     200 and changes nothing. Kept from before 1.33.0: see `POST
+         *     …/agenda/appointments/{id}/confirm`.
+         *     Who may call: a Bevox login with the organization role `operator` or above and the `agenda`
+         *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -5597,9 +8555,34 @@ export interface paths {
                         };
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The login's role is below `operator` (`details.required_role`), or it does not have the
+                 *     `agenda` module (`details.module`), or it has no active membership in the organization
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 404: components["responses"]["NotFound"];
+                /**
+                 * @description APPOINTMENT_INVALID_STATE: the appointment is `cancelled`, `completed` or `no_show`
+                 *     (`details.status`)
+                 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -5617,7 +8600,16 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Concluir appointment */
+        /**
+         * Concluir appointment
+         * @description Takes an appointment from `scheduled` or `confirmed` to `completed`; on one already
+         *     `completed`, answers 200 and changes nothing. Kept from before 1.33.0; no screen uses it
+         *     yet.
+         *     Who may call: a Bevox login with the organization role `operator` or above and the `agenda`
+         *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -5645,9 +8637,31 @@ export interface paths {
                         };
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The login's role is below `operator` (`details.required_role`), or it does not have the
+                 *     `agenda` module (`details.module`), or it has no active membership in the organization
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 404: components["responses"]["NotFound"];
+                /** @description APPOINTMENT_INVALID_STATE: the appointment is `cancelled` or `no_show` (`details.status`) */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -5665,7 +8679,15 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Marcar appointment como no-show */
+        /**
+         * Marcar appointment como no-show
+         * @description Takes an appointment from `scheduled` or `confirmed` to `no_show`; on one already `no_show`,
+         *     answers 200 and changes nothing. Kept from before 1.33.0; no screen uses it yet.
+         *     Who may call: a Bevox login with the organization role `operator` or above and the `agenda`
+         *     module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -5693,9 +8715,31 @@ export interface paths {
                         };
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
+                /**
+                 * @description The login's role is below `operator` (`details.required_role`), or it does not have the
+                 *     `agenda` module (`details.module`), or it has no active membership in the organization
+                 *     (`FORBIDDEN`); or the organization is disabled (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 404: components["responses"]["NotFound"];
+                /** @description APPOINTMENT_INVALID_STATE: the appointment is `cancelled` or `completed` (`details.status`) */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -17567,6 +20611,11 @@ export interface components {
                  * @example FAQ_EVALUATION_CONFIRMATION_REQUIRED
                  * @example TEAM_INVALID_STATE
                  * @example TEAM_VERSION_CONFLICT
+                 * @example SERVICE_VERSION_CONFLICT
+                 * @example PROFESSIONAL_VERSION_CONFLICT
+                 * @example CUSTOMER_VERSION_CONFLICT
+                 * @example AUTONOMY_VERSION_CONFLICT
+                 * @example APPOINTMENT_INVALID_STATE
                  */
                 code: string;
                 message: string;
@@ -20610,8 +23659,8 @@ export interface components {
         TeamAdjustments: {
             /** @enum {string} */
             role?: "owner" | "admin" | "operator" | "professional_viewer";
-            add_modules?: ("diagnostic" | "faq" | "team")[];
-            remove_modules?: ("diagnostic" | "faq" | "team")[];
+            add_modules?: ("diagnostic" | "faq" | "team" | "services" | "professionals" | "customers" | "agenda" | "autonomy")[];
+            remove_modules?: ("diagnostic" | "faq" | "team" | "services" | "professionals" | "customers" | "agenda" | "autonomy")[];
             /** @description Parts to hide, by name (`faq.import`). */
             hide?: string[];
             /** @description Parts to show again, by name. */
@@ -20798,7 +23847,7 @@ export interface components {
         /** @description A module of a profile and the parts of it hidden, by name (`team.profiles`). */
         TeamProfileModule: {
             /** @enum {string} */
-            module: "diagnostic" | "faq" | "team";
+            module: "diagnostic" | "faq" | "team" | "services" | "professionals" | "customers" | "agenda" | "autonomy";
             hidden: string[];
         };
         /**
@@ -21087,6 +24136,922 @@ export interface components {
             /** Format: uuid */
             membership_id: string;
         };
+        /**
+         * @description A service of the organization: what a customer books. `price_cents`
+         *     is its price in cents of the organization's currency, null when it
+         *     has no price. `revision` goes up by one on every change; a change
+         *     sends it back as `base_revision`.
+         * @example {
+         *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e01",
+         *       "organization_id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e00",
+         *       "name": "Corte de cabelo",
+         *       "category": null,
+         *       "description": null,
+         *       "duration_minutes": 45,
+         *       "price_cents": 9000,
+         *       "price_amount": "90.00",
+         *       "currency": "BRL",
+         *       "max_concurrent": 1,
+         *       "requires_prepayment": false,
+         *       "requires_human_approval": false,
+         *       "is_active": true,
+         *       "revision": 3
+         *     }
+         */
+        Service: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            organization_id: string;
+            name: string;
+            category: string | null;
+            description: string | null;
+            /** @description In minutes. The free slots of the service step by it. */
+            duration_minutes: number;
+            /** @description The price in cents, an integer; null when the service has no price. */
+            price_cents: number | null;
+            /**
+             * @deprecated
+             * @description The same price as a decimal text in currency units (`"90.00"`),
+             *     as before 1.33.0; null when the service has no price. Read
+             *     `price_cents`.
+             */
+            price_amount: string | null;
+            /**
+             * @description The currency of the price (ISO 4217): the organization's, for every
+             *     service written from 1.33.0 on.
+             */
+            currency: string;
+            /** @description How many appointments of the service one professional takes at the same time. */
+            max_concurrent: number;
+            requires_prepayment: boolean;
+            requires_human_approval: boolean;
+            /** @description False takes the service out of new bookings; the appointments already made stay. */
+            is_active: boolean;
+            revision: number;
+        };
+        ServiceList: {
+            /** @description By name, ignoring case. */
+            items: components["schemas"]["Service"][];
+        };
+        /**
+         * @description A new service: its name and its duration, and its price when it has
+         *     one. The currency is the organization's and is not asked. The
+         *     fields after `price_cents` are kept for callers from before 1.33.0;
+         *     the screens do not send them.
+         * @example {
+         *       "name": "Corte de cabelo",
+         *       "duration_minutes": 45,
+         *       "price_cents": 9000
+         *     }
+         */
+        ServiceCreate: {
+            name: string;
+            /** @description In minutes, 1 to 1440. */
+            duration_minutes: number;
+            /** @description The price in cents. Absent, the service has no price. */
+            price_cents?: number;
+            /**
+             * @deprecated
+             * @description The price as a decimal in currency units, at most two decimal
+             *     places, as before 1.33.0. Never together with `price_cents`
+             *     (400).
+             */
+            price_amount?: number;
+            /**
+             * @deprecated
+             * @description Not asked any more. When sent, it must be the organization's
+             *     currency (400 otherwise).
+             */
+            currency?: string;
+            category?: string;
+            description?: string;
+            /** @description 1 when absent. */
+            max_concurrent?: number;
+            requires_prepayment?: boolean;
+            requires_human_approval?: boolean;
+        };
+        /**
+         * @description A change of a service: the service's revision the caller read and at
+         *     least one field. Only the fields sent are written. `price_cents:
+         *     null` takes the price away. The fields after `is_active` are kept
+         *     for callers from before 1.33.0.
+         * @example {
+         *       "base_revision": 3,
+         *       "price_cents": 9500
+         *     }
+         */
+        ServicePatch: {
+            base_revision: number;
+            name?: string;
+            duration_minutes?: number;
+            /** @description The price in cents; null takes the price away. */
+            price_cents?: number | null;
+            is_active?: boolean;
+            /**
+             * @deprecated
+             * @description The price as a decimal in currency units, at most two decimal
+             *     places, as before 1.33.0; null takes the price away. Never
+             *     together with `price_cents` (400).
+             */
+            price_amount?: number | null;
+            /**
+             * @deprecated
+             * @description Not asked any more. When sent, it must be the organization's
+             *     currency (400 otherwise).
+             */
+            currency?: string;
+            category?: string | null;
+            description?: string | null;
+            max_concurrent?: number;
+            requires_prepayment?: boolean;
+            requires_human_approval?: boolean;
+        };
+        /** @description The answer of a deactivation. */
+        ServiceDeactivated: {
+            /** @enum {boolean} */
+            ok: true;
+        };
+        /** @description A professional linked to a service. Never its e-mail or phone. */
+        ServiceProfessional: {
+            /** Format: uuid */
+            professional_id: string;
+            name: string;
+            is_primary: boolean;
+        };
+        ServiceProfessionalList: {
+            /** @description In the order they were linked. */
+            items: components["schemas"]["ServiceProfessional"][];
+        };
+        /**
+         * @description The working hours of one day of the week, in the business's time
+         *     zone: one period and, inside it, at most one break (`break_start`
+         *     and `break_end` are both set or both null).
+         */
+        ProfessionalHoursDay: {
+            /** @description 0 is Sunday, 6 is Saturday. */
+            day_of_week: number;
+            start_time: string;
+            end_time: string;
+            break_start: string | null;
+            break_end: string | null;
+        };
+        /**
+         * @description One day of the week in the line of a list: the period worked, without
+         *     the break. `start_time` and `end_time` are both null on a day off.
+         */
+        ProfessionalHoursSummaryDay: {
+            /** @description 0 is Sunday, 6 is Saturday. */
+            day_of_week: number;
+            start_time: string | null;
+            end_time: string | null;
+        };
+        /** @description A service a professional is linked to. It may be inactive. */
+        ProfessionalServiceRef: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            is_active: boolean;
+        };
+        /**
+         * @description A professional in the list: never its e-mail or phone.
+         *     `hours_summary` has the seven days of the week, from Sunday (0) to
+         *     Saturday (6), for the line of the list.
+         */
+        ProfessionalSummary: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            organization_id: string;
+            name: string;
+            /** @enum {string} */
+            role_type: "provider" | "operator" | "provider_operator";
+            bio: string | null;
+            /** @description Whether the professional receives appointments. */
+            is_bookable: boolean;
+            can_take_handoffs: boolean;
+            is_active: boolean;
+            revision: number;
+            hours_summary: components["schemas"]["ProfessionalHoursSummaryDay"][];
+        };
+        ProfessionalList: {
+            /** @description By name, ignoring case. */
+            items: components["schemas"]["ProfessionalSummary"][];
+        };
+        /**
+         * @description A professional's card: its fields, the business's time zone, its
+         *     working hours and the services it is linked to. Never its e-mail or
+         *     phone. `revision` is one for the professional, its hours and its
+         *     services: it goes up by one on every change of any of them, and a
+         *     change sends it back as `base_revision`.
+         * @example {
+         *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e02",
+         *       "organization_id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e00",
+         *       "name": "Caio Mendes",
+         *       "role_type": "provider",
+         *       "bio": null,
+         *       "is_bookable": true,
+         *       "can_take_handoffs": false,
+         *       "is_active": true,
+         *       "revision": 4,
+         *       "timezone": "America/Sao_Paulo",
+         *       "hours": [
+         *         {
+         *           "day_of_week": 1,
+         *           "start_time": "09:00",
+         *           "end_time": "18:00",
+         *           "break_start": "12:00",
+         *           "break_end": "13:00"
+         *         },
+         *         {
+         *           "day_of_week": 2,
+         *           "start_time": "09:00",
+         *           "end_time": "18:00",
+         *           "break_start": null,
+         *           "break_end": null
+         *         }
+         *       ],
+         *       "services": [
+         *         {
+         *           "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e01",
+         *           "name": "Corte de cabelo",
+         *           "is_active": true
+         *         }
+         *       ]
+         *     }
+         */
+        ProfessionalCard: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            organization_id: string;
+            name: string;
+            /** @enum {string} */
+            role_type: "provider" | "operator" | "provider_operator";
+            bio: string | null;
+            /** @description Whether the professional receives appointments. */
+            is_bookable: boolean;
+            can_take_handoffs: boolean;
+            is_active: boolean;
+            revision: number;
+            /**
+             * @description The business's time zone (an IANA name), in which the hours are
+             *     read: the one of the organization's oldest active calendar, or
+             *     the organization's own while it has no calendar.
+             */
+            timezone: string;
+            /**
+             * @description The days stored, by `day_of_week`, at most one entry a day. A day
+             *     with no entry is a day off.
+             */
+            hours: components["schemas"]["ProfessionalHoursDay"][];
+            /** @description The services the professional is linked to, by name. */
+            services: components["schemas"]["ProfessionalServiceRef"][];
+        };
+        /**
+         * @description A new professional: its name. `is_bookable` is true when absent and
+         *     `role_type` is `provider`. The fields after `is_bookable` are kept
+         *     for callers from before 1.33.0; `email` and `phone` are stored and
+         *     no answer of the professionals' routes carries them.
+         * @example {
+         *       "name": "Caio Mendes"
+         *     }
+         */
+        ProfessionalCreate: {
+            name: string;
+            is_bookable?: boolean;
+            /** @enum {string} */
+            role_type?: "provider" | "operator" | "provider_operator";
+            /** Format: email */
+            email?: string;
+            phone?: string;
+            bio?: string;
+            can_take_handoffs?: boolean;
+        };
+        /**
+         * @description A change of a professional: the professional's revision the caller
+         *     read and at least one field. Only the fields sent are written. The
+         *     fields after `is_active` are kept for callers from before 1.33.0;
+         *     `email` and `phone` are stored (null clears them) and no answer of
+         *     the professionals' routes carries them.
+         */
+        ProfessionalPatch: {
+            base_revision: number;
+            name?: string;
+            is_bookable?: boolean;
+            is_active?: boolean;
+            /** @enum {string} */
+            role_type?: "provider" | "operator" | "provider_operator";
+            /** Format: email */
+            email?: string | null;
+            phone?: string | null;
+            bio?: string | null;
+            can_take_handoffs?: boolean;
+        };
+        /** @description The answer of a deactivation. */
+        ProfessionalDeactivated: {
+            /** @enum {boolean} */
+            ok: true;
+        };
+        /**
+         * @description One working day of the week being written. Times are `HH:MM` in the
+         *     business's time zone, in steps of five minutes. `start_time` is
+         *     before `end_time`. A break has both ends or none (absent or null),
+         *     `break_start` before `break_end`, and lies inside the period: not
+         *     before `start_time`, not after `end_time`.
+         */
+        ProfessionalHoursDayInput: {
+            /** @description 0 is Sunday, 6 is Saturday. */
+            day_of_week: number;
+            start_time: string;
+            end_time: string;
+            break_start?: string | null;
+            break_end?: string | null;
+        };
+        /**
+         * @description A professional's whole working week: the revision the caller read
+         *     and the days worked, at most one entry for each day of the week. A
+         *     day that is not sent is a day off; an empty list is a week with no
+         *     working day.
+         * @example {
+         *       "base_revision": 4,
+         *       "days": [
+         *         {
+         *           "day_of_week": 1,
+         *           "start_time": "09:00",
+         *           "end_time": "18:00",
+         *           "break_start": "12:00",
+         *           "break_end": "13:00"
+         *         },
+         *         {
+         *           "day_of_week": 2,
+         *           "start_time": "09:00",
+         *           "end_time": "18:00"
+         *         }
+         *       ]
+         *     }
+         */
+        ProfessionalHoursPut: {
+            base_revision: number;
+            days: components["schemas"]["ProfessionalHoursDayInput"][];
+        };
+        /**
+         * @description The whole set of services a professional is linked to: the revision
+         *     the caller read and the services' ids, none twice. Each must be a
+         *     service of the organization, active or not. An empty list links it
+         *     to none.
+         */
+        ProfessionalServicesPut: {
+            base_revision: number;
+            service_ids: string[];
+        };
+        /**
+         * @description A day off or a blocked period of a professional, in the business's
+         *     time zone: the whole day (`all_day: true`, both times null) or a
+         *     period of the day (`all_day: false`, both times set).
+         */
+        ProfessionalTimeOff: {
+            /** Format: uuid */
+            id: string;
+            date: string;
+            all_day: boolean;
+            start_time: string | null;
+            end_time: string | null;
+            reason: string | null;
+        };
+        ProfessionalTimeOffList: {
+            /** @description By date, then by start time, the whole days first. */
+            items: components["schemas"]["ProfessionalTimeOff"][];
+        };
+        /**
+         * @description A day off (`all_day: true` and no time) or a blocked period of a day
+         *     (`start_time` and `end_time`, the first before the second, with
+         *     `all_day` absent or false). Anything else is a 400: neither, only
+         *     one time, or `all_day: true` with a time. `date` and the times are
+         *     in the business's time zone.
+         * @example {
+         *       "date": "2027-01-15",
+         *       "all_day": true,
+         *       "reason": "Folga"
+         *     }
+         * @example {
+         *       "date": "2027-01-18",
+         *       "start_time": "14:00",
+         *       "end_time": "18:00"
+         *     }
+         */
+        ProfessionalTimeOffCreate: {
+            date: string;
+            all_day?: boolean;
+            start_time?: string;
+            end_time?: string;
+            reason?: string;
+        };
+        /**
+         * @description The day off or blocked period created, with how many appointments of
+         *     the professional, not cancelled, are already in its period: they stay
+         *     as they are, and the screen tells the person.
+         */
+        ProfessionalTimeOffCreated: {
+            /** Format: uuid */
+            id: string;
+            date: string;
+            all_day: boolean;
+            start_time: string | null;
+            end_time: string | null;
+            reason: string | null;
+            appointments_in_period: number;
+        };
+        ProfessionalTimeOffDeleted: {
+            /** @enum {boolean} */
+            deleted: true;
+        };
+        /**
+         * @description A customer in a list: its name and the end of its phone. Never the
+         *     whole phone, the e-mail or the notes: those are only in the card.
+         * @example {
+         *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e03",
+         *       "full_name": "Marina Duarte",
+         *       "phone_tail": "0042"
+         *     }
+         */
+        CustomerSummary: {
+            /** Format: uuid */
+            id: string;
+            full_name: string;
+            /**
+             * @description The last four digits of the customer's phone; null when it has
+             *     no phone, or one with fewer than four digits.
+             */
+            phone_tail: string | null;
+        };
+        CustomerPage: {
+            /** @description By name, ignoring case. */
+            data: components["schemas"]["CustomerSummary"][];
+            pagination: {
+                page: number;
+                per_page: number;
+                total: number;
+                total_pages: number;
+            };
+        };
+        /**
+         * @description A search of the organization's customers. `q` is what the person
+         *     typed, trimmed: it matches a customer whose name contains it,
+         *     ignoring case (accents count), or, when it has three digits or more,
+         *     whose phone's digits contain its digits. It travels in the body so
+         *     that it is in no address, and it is written to no log line, audit
+         *     event or error.
+         * @example {
+         *       "q": "marina"
+         *     }
+         */
+        CustomerSearch: {
+            q: string;
+            /** @default 1 */
+            page: number;
+            /** @default 25 */
+            per_page: number;
+        };
+        /**
+         * @description A customer's card: the contact and the team's notes, which no list
+         *     carries. `revision` goes up by one on every change; a change sends
+         *     it back as `base_revision`.
+         * @example {
+         *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e03",
+         *       "organization_id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e00",
+         *       "full_name": "Marina Duarte",
+         *       "preferred_name": null,
+         *       "primary_phone": "+5511900000042",
+         *       "primary_email": "marina.duarte@example.com",
+         *       "notes_internal": null,
+         *       "ai_opt_out": false,
+         *       "status": "active",
+         *       "revision": 2
+         *     }
+         */
+        CustomerCard: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            organization_id: string;
+            full_name: string;
+            preferred_name: string | null;
+            primary_phone: string | null;
+            primary_email: string | null;
+            /** @description The team's notes about the customer. */
+            notes_internal: string | null;
+            /** @description Stored; no decision of the AI reads it today. */
+            ai_opt_out: boolean;
+            /** @enum {string} */
+            status: "active" | "archived" | "blocked";
+            revision: number;
+        };
+        /**
+         * @description A new customer: its name, and its phone, e-mail and notes when there
+         *     are any. `preferred_name` is kept for callers from before 1.33.0.
+         * @example {
+         *       "full_name": "Marina Duarte",
+         *       "primary_phone": "+5511900000042"
+         *     }
+         */
+        CustomerCreate: {
+            full_name: string;
+            primary_phone?: string;
+            /** Format: email */
+            primary_email?: string;
+            notes_internal?: string;
+            preferred_name?: string;
+        };
+        /**
+         * @description A change of a customer: the customer's revision the caller read and
+         *     at least one field. Only the fields sent are written; null clears a
+         *     phone, an e-mail or the notes. `preferred_name` and `ai_opt_out` are
+         *     kept for callers from before 1.33.0.
+         */
+        CustomerPatch: {
+            base_revision: number;
+            full_name?: string;
+            primary_phone?: string | null;
+            /** Format: email */
+            primary_email?: string | null;
+            notes_internal?: string | null;
+            preferred_name?: string | null;
+            ai_opt_out?: boolean;
+        };
+        /**
+         * @description An appointment in a customer's history. `date` and `start_time` are
+         *     in the business's time zone.
+         */
+        CustomerAppointment: {
+            /** Format: uuid */
+            id: string;
+            date: string;
+            start_time: string;
+            service_name: string;
+            professional_name: string;
+            /** @enum {string} */
+            status: "scheduled" | "confirmed" | "cancelled" | "completed" | "no_show";
+        };
+        CustomerAppointmentPage: {
+            /** @description The newest first, by start. */
+            data: components["schemas"]["CustomerAppointment"][];
+            pagination: {
+                page: number;
+                per_page: number;
+                total: number;
+                total_pages: number;
+            };
+        };
+        /** @description A fact kept about a customer, in force (not replaced by a newer one). */
+        CustomerFact: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            organization_id: string;
+            /** Format: uuid */
+            customer_id: string;
+            fact_key: string;
+            fact_value: string;
+            category: string | null;
+            /** @description A decimal text from 0 to 1 (`"0.900"`), or null. */
+            confidence: string | null;
+            /** @enum {string} */
+            source_type: "ai_extracted" | "manual" | "imported";
+            is_private: boolean;
+        };
+        CustomerFactList: {
+            /** @description The oldest first. */
+            items: components["schemas"]["CustomerFact"][];
+        };
+        /** @description A customer's card and its facts in force, the private ones included. */
+        CustomerProfile: {
+            customer: components["schemas"]["CustomerCard"];
+            facts: components["schemas"]["CustomerFact"][];
+        };
+        /**
+         * @description Everything kept about one customer, for the customer's own request of
+         *     its data: the card and the facts in force. `messages` and
+         *     `audit_events` are always empty for now.
+         */
+        CustomerExport: {
+            /** @enum {string} */
+            schema_version: "1.0.0-poc";
+            /** Format: date-time */
+            generated_at: string;
+            /** Format: uuid */
+            organization_id: string;
+            customer: components["schemas"]["CustomerCard"];
+            facts: components["schemas"]["CustomerFact"][];
+            /** @description Always empty for now. */
+            messages: unknown[];
+            /** @description Always empty for now. */
+            audit_events: unknown[];
+        };
+        /** @description A service as the agenda shows it, with its duration and its price as they are now. */
+        AgendaService: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            duration_minutes: number;
+            /** @description The price in cents; null when the service has no price. */
+            price_cents: number | null;
+            currency: string;
+        };
+        /** @description A professional as the agenda shows it. Never its e-mail or phone. */
+        AgendaProfessional: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
+        /**
+         * @description The customer of an appointment: its card when the appointment points
+         *     at one (`id`, with the card's name and phone), otherwise the name and
+         *     the phone typed when it was booked (`id` null). Never an e-mail or
+         *     the team's notes. For a caller with the role `professional_viewer`
+         *     the server always answers `phone: null`: that role gets the
+         *     customer's name and no contact.
+         */
+        AgendaCustomer: {
+            /**
+             * Format: uuid
+             * @description The customer card's id; null for a customer with no card.
+             */
+            id: string | null;
+            /** @description Null only for an appointment that has neither a card nor a name. */
+            name: string | null;
+            /**
+             * @description The customer's phone. Always null for a caller with the role
+             *     `professional_viewer`.
+             */
+            phone: string | null;
+        };
+        /**
+         * @description An appointment. `date`, `start_time` and `end_time` are in the
+         *     business's time zone (the `timezone` of the agenda's answers);
+         *     `start_at` and `end_at` are the same two instants in UTC. A caller
+         *     with the role `professional_viewer` only ever gets an appointment of
+         *     the professional its membership is linked to, with `customer.phone`
+         *     and `cancellation_reason` null.
+         * @example {
+         *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e10",
+         *       "date": "2027-01-12",
+         *       "start_time": "21:30",
+         *       "end_time": "22:15",
+         *       "start_at": "2027-01-13T00:30:00.000Z",
+         *       "end_at": "2027-01-13T01:15:00.000Z",
+         *       "status": "scheduled",
+         *       "source": "manual",
+         *       "service": {
+         *         "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e01",
+         *         "name": "Corte de cabelo",
+         *         "duration_minutes": 45,
+         *         "price_cents": 9000,
+         *         "currency": "BRL"
+         *       },
+         *       "professional": {
+         *         "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e02",
+         *         "name": "Caio Mendes"
+         *       },
+         *       "customer": {
+         *         "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e03",
+         *         "name": "Marina Duarte",
+         *         "phone": "+5511900000042"
+         *       },
+         *       "cancellation_reason": null,
+         *       "replaces": null
+         *     }
+         */
+        AgendaAppointment: {
+            /** Format: uuid */
+            id: string;
+            /** @description The day it starts, in the business's time zone. */
+            date: string;
+            /** @description In the business's time zone. */
+            start_time: string;
+            /** @description In the business's time zone. */
+            end_time: string;
+            /** Format: date-time */
+            start_at: string;
+            /** Format: date-time */
+            end_at: string;
+            /** @enum {string} */
+            status: "scheduled" | "confirmed" | "cancelled" | "completed" | "no_show";
+            /**
+             * @description Who booked it. The team (`manual`), the AI (`ai`), a calendar
+             *     synchronized from outside (`external_sync`) or the waiting list
+             *     (`waitlist`).
+             * @enum {string}
+             */
+            source: "ai" | "manual" | "external_sync" | "waitlist";
+            service: components["schemas"]["AgendaService"];
+            professional: components["schemas"]["AgendaProfessional"];
+            customer: components["schemas"]["AgendaCustomer"];
+            /**
+             * @description Why it was cancelled, when a reason was given (`rescheduled` for
+             *     one a reschedule replaced). Always null for a caller with the
+             *     role `professional_viewer`.
+             */
+            cancellation_reason: string | null;
+            /**
+             * Format: uuid
+             * @description In the answer of a reschedule, the id of the appointment this one
+             *     took the place of. Null in every other answer.
+             */
+            replaces: string | null;
+        };
+        /**
+         * @description The appointments of a period, with the business's time zone and its
+         *     today. `linked` is false only for a caller with the role
+         *     `professional_viewer` whose membership is linked to no professional:
+         *     `items` is then empty.
+         */
+        AgendaAppointmentList: {
+            /** @description The business's time zone, an IANA name. */
+            timezone: string;
+            /** @description Today's date in the business's time zone. */
+            today: string;
+            linked: boolean;
+            /** @description By start, the earliest first. No cancelled appointment. */
+            items: components["schemas"]["AgendaAppointment"][];
+        };
+        /**
+         * @description How many appointments each day of a period has, the cancelled ones
+         *     left out. Only the days that have some. `linked` as in the list.
+         */
+        AgendaSummary: {
+            /** @description The business's time zone, an IANA name. */
+            timezone: string;
+            /** @description Today's date in the business's time zone. */
+            today: string;
+            linked: boolean;
+            /** @description By date. */
+            days: {
+                date: string;
+                total: number;
+            }[];
+        };
+        /**
+         * @description What the form of a new appointment offers: the active services and
+         *     the professionals that are active and receive appointments, both by
+         *     name, with the business's time zone and its today.
+         */
+        AgendaOptions: {
+            /** @description The business's time zone, an IANA name. */
+            timezone: string;
+            /** @description Today's date in the business's time zone. */
+            today: string;
+            services: components["schemas"]["AgendaService"][];
+            professionals: components["schemas"]["AgendaProfessional"][];
+        };
+        /** @description A free slot of a day, in the business's time zone, with the professionals free in it. */
+        AgendaSlot: {
+            start_time: string;
+            end_time: string;
+            professionals: components["schemas"]["AgendaProfessional"][];
+        };
+        /**
+         * @description The free slots of a service: one entry for each day of the period,
+         *     in order, with an empty `slots` on a day that has none.
+         */
+        AgendaAvailability: {
+            days: {
+                date: string;
+                /** @description By start time. */
+                slots: components["schemas"]["AgendaSlot"][];
+            }[];
+        };
+        /**
+         * @description A new appointment: the service, the day and the start time (in the
+         *     business's time zone), and the customer. The customer is a card of
+         *     the organization (`customer_id`) or, without a card, a name typed
+         *     (`customer_name`, with `customer_phone` when there is one): exactly
+         *     one of `customer_id` and `customer_name`, and `customer_phone` only
+         *     with `customer_name` (400 otherwise). Without `professional_id` the
+         *     server picks a professional that is free in the slot.
+         * @example {
+         *       "service_id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e01",
+         *       "date": "2027-01-12",
+         *       "start_time": "09:45",
+         *       "customer_id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e03"
+         *     }
+         * @example {
+         *       "service_id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e01",
+         *       "professional_id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e02",
+         *       "date": "2027-01-12",
+         *       "start_time": "10:30",
+         *       "customer_name": "Lívia Prado"
+         *     }
+         */
+        AgendaAppointmentCreate: {
+            /** Format: uuid */
+            service_id: string;
+            /** Format: uuid */
+            professional_id?: string;
+            date: string;
+            start_time: string;
+            /** Format: uuid */
+            customer_id?: string;
+            customer_name?: string;
+            customer_phone?: string;
+        };
+        /** @description The body of a confirmation. No field; it may be absent. */
+        AgendaNoFieldRequest: Record<string, never>;
+        /** @description The body of a cancellation. It may be absent. */
+        AgendaCancelRequest: {
+            /** @description Why, when the person says. Kept with the appointment. */
+            reason?: string;
+        };
+        /**
+         * @description The new day and start time of an appointment, in the business's time
+         *     zone, both required. With `professional_id` the new appointment is
+         *     that professional's; without it, the same professional's.
+         */
+        AgendaRescheduleRequest: {
+            date: string;
+            start_time: string;
+            /** Format: uuid */
+            professional_id?: string;
+        };
+        /** @description A channel of the organization that has a mode of its own, which wins on that channel. */
+        AutonomyChannelOverride: {
+            /** Format: uuid */
+            channel_connection_id: string;
+            /** @enum {string} */
+            mode: "manual_assisted" | "copilot" | "autonomous_supervised";
+        };
+        /**
+         * @description How the organization's AI works. `current_mode` is the organization's
+         *     mode; `revision` goes up by one on every change, and a change sends
+         *     it back as `base_revision`. `channel_overrides` is read only. The
+         *     three `*_json` objects and `readiness_score` are stored and applied
+         *     by nothing: no decision of the AI reads them.
+         * @example {
+         *       "id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e20",
+         *       "organization_id": "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e00",
+         *       "current_mode": "copilot",
+         *       "revision": 2,
+         *       "channel_overrides": [],
+         *       "allowed_actions_json": null,
+         *       "required_approvals_json": null,
+         *       "confidence_thresholds_json": null,
+         *       "readiness_score": null
+         *     }
+         */
+        Autonomy: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            organization_id: string;
+            /** @enum {string} */
+            current_mode: "manual_assisted" | "copilot" | "autonomous_supervised";
+            revision: number;
+            channel_overrides: components["schemas"]["AutonomyChannelOverride"][];
+            /** @description Stored, not applied. */
+            allowed_actions_json: {
+                [key: string]: unknown;
+            } | null;
+            /** @description Stored, not applied. */
+            required_approvals_json: {
+                [key: string]: unknown;
+            } | null;
+            /** @description Stored, not applied. */
+            confidence_thresholds_json: {
+                [key: string]: unknown;
+            } | null;
+            /** @description Stored, not applied. A decimal text, or null. */
+            readiness_score: string | null;
+        };
+        /**
+         * @description A change of how the AI works: the profile's revision the caller read
+         *     and at least one of `current_mode` and the three stored objects.
+         *     `reason` is required when `current_mode` changes (trimmed; blank is
+         *     refused) and is recorded with the change. The three `*_json` objects
+         *     are kept for callers from before 1.33.0: stored, applied by nothing.
+         * @example {
+         *       "base_revision": 2,
+         *       "current_mode": "autonomous_supervised",
+         *       "reason": "The owner asked for it"
+         *     }
+         */
+        AutonomyPatch: {
+            base_revision: number;
+            /** @enum {string} */
+            current_mode?: "manual_assisted" | "copilot" | "autonomous_supervised";
+            reason?: string;
+            /** @description Stored, not applied. */
+            allowed_actions_json?: {
+                [key: string]: unknown;
+            };
+            /** @description Stored, not applied. */
+            required_approvals_json?: {
+                [key: string]: unknown;
+            };
+            /** @description Stored, not applied. */
+            confidence_thresholds_json?: {
+                [key: string]: unknown;
+            };
+        };
     };
     responses: {
         /** @description Input inválido */
@@ -21193,6 +25158,8 @@ export interface components {
         TeamMembershipId: string;
         /** @description The id of an access profile (UUID). */
         TeamProfileId: string;
+        /** @description The id of a day off or a blocked period of a professional (UUID). */
+        ProfessionalTimeOffId: string;
     };
     requestBodies: never;
     headers: never;
