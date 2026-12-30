@@ -1137,6 +1137,131 @@ describe("one answer, from the queue to the customer", () => {
   });
 });
 
+describe("the number a person reads is the number that receives", () => {
+  interface Known {
+    /** The conversation's own channel: whose it is, and its number. */
+    own?: { phone: string | null; of?: "another customer" };
+    /** The customer's other channels, the oldest first. */
+    others?: Array<{ provider: "whatsapp" | "instagram"; phone: string | null; primary: boolean }>;
+    card: string | null;
+  }
+  const CASES: Array<[name: string, known: Known, receives: string | null]> = [
+    [
+      "the one written from, whatever the card says",
+      { own: { phone: "+5500000001111" }, card: "+5500000009999" },
+      "+5500000001111",
+    ],
+    [
+      "a blank one is none: the primary channel's",
+      {
+        own: { phone: "  " },
+        others: [{ provider: "whatsapp", phone: "+5500000002222", primary: true }],
+        card: "+5500000009999",
+      },
+      "+5500000002222",
+    ],
+    [
+      "of several primary ones, the oldest with a number",
+      {
+        others: [
+          { provider: "whatsapp", phone: null, primary: true },
+          { provider: "whatsapp", phone: "+5500000003333", primary: true },
+          { provider: "whatsapp", phone: "+5500000004444", primary: true },
+        ],
+        card: "+5500000009999",
+      },
+      "+5500000003333",
+    ],
+    [
+      "never another provider's, nor one that is not primary: the card's",
+      {
+        others: [
+          { provider: "instagram", phone: "+5500000005555", primary: true },
+          { provider: "whatsapp", phone: "+5500000006666", primary: false },
+        ],
+        card: "+5500000009999",
+      },
+      "+5500000009999",
+    ],
+    [
+      "never another customer's, though the conversation names it",
+      { own: { phone: "+5500000007777", of: "another customer" }, card: "+5500000009999" },
+      "+5500000009999",
+    ],
+    ["none at all", { card: " " }, null],
+  ];
+
+  it.each(CASES)("%s", async (_name, known, receives) => {
+    const w = await newWorld();
+    const reception = await seedPerson(w);
+    const { id, talk, seen } = await seedCase({ world: w, number: "none" });
+    await pool.query(`UPDATE customers SET primary_phone = $2 WHERE id = $1`, [
+      talk.customerId,
+      known.card,
+    ]);
+    const addChannel = async (
+      customerId: string,
+      provider: string,
+      phone: string | null,
+      primary: boolean,
+      age: number,
+    ) => {
+      const channelId = newId();
+      await pool.query(
+        `INSERT INTO customer_channels
+           (id, organization_id, customer_id, provider, external_user_id, phone_number, is_primary,
+            created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7, now() - make_interval(hours => $8))`,
+        [channelId, w.orgId, customerId, provider, `contact_${channelId}`, phone, primary, age],
+      );
+      return channelId;
+    };
+    for (const [n, other] of (known.others ?? []).entries()) {
+      await addChannel(talk.customerId, other.provider, other.phone, other.primary, 100 - n);
+    }
+    if (known.own) {
+      const whose = known.own.of
+        ? (await seedTalk(w, { number: "none" })).customerId
+        : talk.customerId;
+      const own = await addChannel(whose, "whatsapp", known.own.phone, false, 1);
+      await pool.query(`UPDATE conversations SET customer_channel_id = $2 WHERE id = $1`, [
+        talk.conversationId,
+        own,
+      ]);
+    }
+
+    const tail = receives === null ? null : receives.slice(-4);
+    const line = (
+      (await readQueue(w.orgId, reception.caller)).body["data"] as Array<{
+        customer: { phone_tail: string | null };
+      }>
+    )[0]!;
+    const answer = await readAnswer(w.orgId, id, reception.caller);
+    const conversation = await ask(
+      "GET",
+      `/api/v1/organizations/${w.orgId}/conversations/${talk.conversationId}`,
+      reception.caller,
+    );
+    expect(conversation.status, conversation.text).toBe(200);
+    expect(line.customer.phone_tail).toBe(tail);
+    for (const read of [answer, conversation]) {
+      expect((read.body["customer"] as { phone_tail: string | null }).phone_tail).toBe(tail);
+    }
+
+    const res = await decide(w.orgId, id, "approve", reception.caller, {
+      last_seen_message_id: seen,
+    });
+    if (receives === null) {
+      expect(refusalOf(res).details).toMatchObject({ reason: "no_recipient" });
+      expect((answer.body as unknown as Detail).can.approve.because).toBe("no_recipient");
+      expect(gateway.calls).toEqual([]);
+    } else {
+      expect(res.status, res.text).toBe(200);
+      expect(gateway.delivered.map((m) => m.to)).toEqual([receives]);
+    }
+  });
+});
+
 describe("two people, and the same press twice", () => {
   it("two approvals at the same instant on the new lines are one decision: one message, one 409", async () => {
     const { w, id, seen } = await seedCase();
