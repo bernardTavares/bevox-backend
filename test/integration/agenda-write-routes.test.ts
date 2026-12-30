@@ -2133,6 +2133,34 @@ describe("the calendar of a booking", () => {
     }
     expect(await written()).toBe(before);
   });
+
+  it("a first booking refused for its slot leaves the calendar it made, and nothing else", async () => {
+    const w = await seedWorld({ calendar: false });
+    await seedLogin(w.org, "operator");
+    // Whether a slot is free is the booking's to say, and the booking needs the calendar.
+    const res = await book(w.org, asRole(w.org, "operator"), {
+      service_id: w.service,
+      date: TUE,
+      start_time: "23:00",
+      customer_id: w.customer,
+    });
+    expect(res.statusCode, res.body).toBe(409);
+    expect(errorOf(res).details).toEqual({ reason: "slot_conflict" });
+    expect(
+      (
+        await pool.query(`SELECT count(*)::int AS n FROM calendars WHERE organization_id = $1`, [
+          w.org,
+        ])
+      ).rows[0],
+    ).toEqual({ n: 1 });
+    expect(await storedOf(w.org)).toEqual([]);
+    expect(await auditOf(w.org)).toEqual([]);
+    for (const table of ["google_sync_outbox", "waitlist_match_outbox"]) {
+      expect((await pool.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0], table).toEqual({
+        n: 0,
+      });
+    }
+  });
 });
 
 // ----- Two people never get the same slot -----

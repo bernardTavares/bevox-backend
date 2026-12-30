@@ -20,9 +20,12 @@
  * one, made by the first booking when the organization has none
  * (`ensureBusinessCalendar`, `calendar.ts`). What is known to refuse a
  * booking before that (a service or a customer that is not the
- * organization's) is asked first, so that a refused request does not leave a
- * calendar behind. The free slots are read without a calendar: in the
- * business's time zone, which is the calendar's once there is one.
+ * organization's) is asked first, so that such a request does not leave a
+ * calendar behind. Whether a slot is free only the booking can say, and it
+ * needs the calendar: a first booking refused for its slot leaves the
+ * calendar made, and nothing else. The free slots are read without a
+ * calendar: in the business's time zone, which is the calendar's once there
+ * is one.
  *
  * A customer's card is taken only when it is the organization's and not
  * deleted; anything else is the 404 of a customer that does not exist.
