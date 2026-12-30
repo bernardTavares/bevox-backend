@@ -52,9 +52,8 @@
  * No log line, audit event, error or answer of a write carries a text, a
  * name or a phone.
  */
-import { getDb } from "@/db/client.js";
 import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
-import { readBusinessFrame } from "@/modules/agenda/repository.js";
+import { clockAt } from "@/modules/conversations/clock.js";
 import { sendProblem } from "@/modules/conversations/reply-window.js";
 import { recordedAfter } from "@/modules/conversations/thread.js";
 import type { ConversationOwner } from "@/modules/conversations/waiting.js";
@@ -343,8 +342,7 @@ export async function sendAnswer(input: SendDecisionInput): Promise<SendDecision
   // The day and the time a read of the same answer shows: the business's
   // own zone, by the one conversion every answer of these routes uses.
   const decidedAt = new Date(finish.answer.decided_at);
-  const frame = await readBusinessFrame(getDb(), organizationId, decidedAt);
-  const local = localDayTime(decidedAt, frame.timezone);
+  const local = localDayTime(decidedAt, (await clockAt(organizationId, decidedAt)).timezone);
   return { ...finish.answer, decided_day: local.day, decided_time: local.time };
 }
 

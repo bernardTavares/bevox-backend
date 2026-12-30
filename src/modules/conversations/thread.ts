@@ -177,8 +177,11 @@ function toMessage(raw: Raw): ThreadMessage {
   };
 }
 
-/** The first names of the members given, inside the organization. */
-async function readPersonNames(
+/**
+ * The first names of the members given, inside the organization: a member of
+ * another organization, or an id that is no member, has no entry.
+ */
+export async function readPersonNames(
   db: ThreadDbOrTx,
   organizationId: string,
   membershipIds: readonly string[],
