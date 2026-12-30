@@ -12,7 +12,11 @@
  *    what is stored AND asked;
  *  - the professional's role reaches no minimum of the module;
  *  - the author is the login's membership or the partner's person, never a
- *    login id.
+ *    login id;
+ *  - what an answer is: its kind, whether it ever waited for a person, and
+ *    its state, which the clock decides at its limit;
+ *  - whose decision a recorded one is;
+ *  - what may be done with an answer now, each refusal with its own reason.
  *
  * No server, no database: the request is a plain object with what the guards
  * leave on one.
@@ -24,10 +28,20 @@ import {
   APPROVALS_MINIMUM,
   APPROVALS_MODULE,
   CONVERSATIONS_MODULE,
+  TAKING_IS_BUILT,
+  actionsKnown,
+  approvalCan,
+  approvalExpiresAt,
+  approvalKind,
+  approvalState,
+  decidedBy,
   requireApprovalsMinimum,
   requirePerson,
+  waitedForPerson,
+  type ApprovalFacts,
   type ApprovalsCaller,
 } from "@/modules/approvals/policy.js";
+import { replyWindow } from "@/modules/conversations/reply-window.js";
 import { organizationApprovalsCaller } from "@/modules/approvals/routes.js";
 import { AppError } from "@/shared/errors.js";
 
@@ -265,5 +279,281 @@ describe("the minimum, asked again by the service", () => {
     expect(() => requireApprovalsMinimum(callerOf("operator"), "read")).not.toThrow();
     expect(() => requireApprovalsMinimum(callerOf("operator"), "decide")).not.toThrow();
     expect(() => requireApprovalsMinimum(callerOf("admin"), "decide_money")).not.toThrow();
+  });
+});
+
+describe("the kind of an answer", () => {
+  it("only replies when it proposes nothing, or only says something", () => {
+    expect(approvalKind([])).toBe("reply");
+    expect(approvalKind(["send-message"])).toBe("reply");
+  });
+
+  it("the agenda's, for whatever books, moves, cancels or lists a customer", () => {
+    for (const action of [
+      "create-appointment",
+      "reschedule-appointment",
+      "cancel-appointment",
+      "waitlist-add",
+    ]) {
+      expect(approvalKind(["send-message", action])).toBe("agenda");
+    }
+  });
+
+  it("money's, wherever a charge or a refund is among the actions", () => {
+    expect(approvalKind(["create-charge"])).toBe("money");
+    expect(approvalKind(["create-appointment", "create-refund"])).toBe("money");
+    expect(approvalKind(["create-refund", "cancel-appointment", "send-message"])).toBe("money");
+  });
+
+  it("an action this server does not know changes no kind, and cannot be run", () => {
+    expect(approvalKind(["do-something"])).toBe("reply");
+    expect(approvalKind(["do-something", "create-appointment"])).toBe("agenda");
+    expect(actionsKnown(["do-something", "create-appointment"])).toBe(false);
+    expect(actionsKnown(["send-message", "create-appointment", "create-charge"])).toBe(true);
+    expect(actionsKnown([])).toBe(true);
+  });
+});
+
+describe("whether an execution ever waited for a person", () => {
+  const unmarked = { markedWaiting: false, decided: false };
+
+  it("its status says so while it waits, and after a rejection or an expiry", () => {
+    for (const status of ["waiting_approval", "rejected", "expired"]) {
+      expect(waitedForPerson({ status, ...unmarked }), status).toBe(true);
+    }
+  });
+
+  it("no other status says so by itself: the AI may have finished it alone", () => {
+    for (const status of [
+      "done",
+      "error",
+      "cancelled",
+      "dead_letter",
+      "timeout",
+      "processing",
+      "dispatching",
+      "completing",
+      "pending",
+      "waiting_input",
+      "",
+    ]) {
+      expect(waitedForPerson({ status, ...unmarked }), status).toBe(false);
+    }
+  });
+
+  it("what was recorded when it started to wait, or when a person decided it, says so", () => {
+    expect(waitedForPerson({ status: "done", markedWaiting: true, decided: false })).toBe(true);
+    expect(waitedForPerson({ status: "done", markedWaiting: false, decided: true })).toBe(true);
+    expect(waitedForPerson({ status: "cancelled", markedWaiting: true, decided: false })).toBe(
+      true,
+    );
+  });
+});
+
+describe("the state of an answer", () => {
+  const SINCE = new Date("2027-01-05T17:31:20.000Z");
+  const EXPIRES = new Date("2027-01-06T17:31:20.000Z");
+  const stateOf = (status: string, now: Date, deliveryStatus: string | null = null) =>
+    approvalState({ status, deliveryStatus, expiresAt: EXPIRES, now });
+
+  it("expires so many hours after it started to wait", () => {
+    expect(approvalExpiresAt(SINCE, 24)).toEqual(EXPIRES);
+    expect(approvalExpiresAt(SINCE, 1)).toEqual(new Date("2027-01-05T18:31:20.000Z"));
+  });
+
+  it("waits until its limit, and is expired from that instant on, whatever is stored", () => {
+    expect(stateOf("waiting_approval", SINCE)).toBe("waiting");
+    expect(stateOf("waiting_approval", new Date(EXPIRES.getTime() - 1))).toBe("waiting");
+    expect(stateOf("waiting_approval", EXPIRES)).toBe("expired");
+    expect(stateOf("waiting_approval", new Date(EXPIRES.getTime() + 1))).toBe("expired");
+    expect(stateOf("expired", SINCE)).toBe("expired");
+  });
+
+  it("was sent when approved and delivered, and not delivered when the channel refused", () => {
+    expect(stateOf("done", SINCE, "sent")).toBe("sent");
+    expect(stateOf("done", SINCE)).toBe("sent");
+    expect(stateOf("error", SINCE, "failed_rejected")).toBe("not_delivered");
+    expect(stateOf("error", SINCE)).toBe("not_delivered");
+  });
+
+  it("was not delivered when it was recorded as done although nothing left", () => {
+    for (const skipped of [
+      "skipped_empty_text",
+      "skipped_missing_recipient",
+      "skipped_missing_tenant",
+      "skipped_organization_disabled",
+    ]) {
+      expect(stateOf("done", SINCE, skipped), skipped).toBe("not_delivered");
+    }
+  });
+
+  it("is rejected, or cancelled for whatever else ended it", () => {
+    expect(stateOf("rejected", SINCE)).toBe("rejected");
+    for (const status of ["cancelled", "dead_letter", "timeout", "processing"]) {
+      expect(stateOf(status, SINCE), status).toBe("cancelled");
+    }
+  });
+
+  it("a decided answer does not expire afterwards", () => {
+    const later = new Date(EXPIRES.getTime() + 1);
+    expect(stateOf("done", later, "sent")).toBe("sent");
+    expect(stateOf("rejected", later)).toBe("rejected");
+  });
+});
+
+describe("whose decision a recorded one is", () => {
+  const login = { kind: "user", userId: MEMBERSHIP } as const;
+  const person = { kind: "partner_person", partnerId: PARTNER, personId: PERSON } as const;
+  const byLogin = { actor_type: "user", actor_id: MEMBERSHIP, partner_person_id: null };
+  const byPerson = { actor_type: "partner", actor_id: PARTNER, partner_person_id: PERSON };
+
+  it("a login's by its membership", () => {
+    expect(decidedBy(byLogin, login)).toBe(true);
+    expect(decidedBy({ ...byLogin, actor_id: PERSON }, login)).toBe(false);
+  });
+
+  it("a partner's person's by the partner and the person", () => {
+    expect(decidedBy(byPerson, person)).toBe(true);
+    expect(decidedBy({ ...byPerson, partner_person_id: MEMBERSHIP }, person)).toBe(false);
+    expect(decidedBy({ ...byPerson, actor_id: ORG }, person)).toBe(false);
+  });
+
+  it("never across the two kinds, even with the same id", () => {
+    expect(decidedBy({ ...byLogin, actor_type: "partner" }, login)).toBe(false);
+    expect(
+      decidedBy({ actor_type: "user", actor_id: PARTNER, partner_person_id: PERSON }, person),
+    ).toBe(false);
+    // The partner's own key recorded it: no person's decision.
+    expect(
+      decidedBy({ actor_type: "partner", actor_id: PARTNER, partner_person_id: null }, person),
+    ).toBe(false);
+  });
+
+  it("a decision recorded with no author is nobody's", () => {
+    const nobody = { actor_type: "user", actor_id: null, partner_person_id: null };
+    expect(decidedBy(nobody, login)).toBe(false);
+    expect(decidedBy(nobody, { kind: "user", userId: null })).toBe(false);
+    expect(decidedBy({ ...nobody, actor_type: "system" }, login)).toBe(false);
+  });
+});
+
+describe("what may be done with an answer now", () => {
+  const WROTE = new Date("2027-01-05T17:31:00.000Z");
+  const operator = { atLeast: (minimum: string) => minimum === "operator", hasModule: () => true };
+  const admin = { atLeast: () => true, hasModule: () => true };
+  const facts = (over: Partial<ApprovalFacts> = {}): ApprovalFacts => ({
+    state: "waiting",
+    kind: "reply",
+    owner: "ai",
+    text: "a text",
+    hasRecipient: true,
+    channelConnected: true,
+    window: replyWindow("whatsapp", WROTE),
+    now: WROTE,
+    actionsRunnable: true,
+    caller: operator,
+    ...over,
+  });
+  const allowed = { allowed: true, because: null };
+  const no = (because: string) => ({ allowed: false, because });
+
+  it("everything but taking it, for an answer that waits and can go", () => {
+    expect(approvalCan(facts())).toEqual({
+      approve: allowed,
+      edit: allowed,
+      run_actions: allowed,
+      reject: allowed,
+      take: no("module_missing"),
+    });
+  });
+
+  it("nothing, once it no longer waits", () => {
+    for (const state of ["sent", "rejected", "expired", "not_delivered", "cancelled"] as const) {
+      const can = approvalCan(facts({ state, takingIsBuilt: true }));
+      for (const permission of Object.values(can)) {
+        expect(permission, state).toEqual(no("not_waiting"));
+      }
+    }
+  });
+
+  it("only a rejection, when the conversation is in the team's hands", () => {
+    for (const owner of ["queue", "person"] as const) {
+      const can = approvalCan(facts({ owner }));
+      expect(can.approve).toEqual(no("conversation_with_people"));
+      expect(can.edit).toEqual(no("conversation_with_people"));
+      expect(can.reject).toEqual(allowed);
+    }
+  });
+
+  it("no sending when the message cannot go, each with its reason, and still a rejection", () => {
+    const closed = new Date(WROTE.getTime() + 24 * 60 * 60 * 1000);
+    const cases: Array<[Partial<ApprovalFacts>, string]> = [
+      [{ hasRecipient: false }, "no_recipient"],
+      [{ channelConnected: false }, "channel_not_connected"],
+      [{ now: closed }, "window_closed"],
+    ];
+    for (const [over, because] of cases) {
+      const can = approvalCan(facts(over));
+      expect(can.approve, because).toEqual(no(because));
+      expect(can.edit, because).toEqual(no(because));
+      expect(can.reject, because).toEqual(allowed);
+    }
+  });
+
+  it("an empty text of the AI stops approving it as it is, never an edit", () => {
+    for (const text of [null, "", "   "]) {
+      const can = approvalCan(facts({ text }));
+      expect(can.approve).toEqual(no("empty_text"));
+      expect(can.edit).toEqual(allowed);
+    }
+    // With no text and no recipient either, the edit says the reason that is its own.
+    expect(approvalCan(facts({ text: null, hasRecipient: false })).edit).toEqual(
+      no("no_recipient"),
+    );
+  });
+
+  it("an answer that charges or refunds is sent by an admin, and rejected by an operator", () => {
+    const below = approvalCan(facts({ kind: "money" }));
+    expect(below.approve).toEqual(no("needs_admin"));
+    expect(below.edit).toEqual(no("needs_admin"));
+    expect(below.reject).toEqual(allowed);
+    const above = approvalCan(facts({ kind: "money", caller: admin }));
+    expect(above.approve).toEqual(allowed);
+    expect(above.edit).toEqual(allowed);
+    // The role comes first: a caller who may not send is not told why nobody could.
+    expect(approvalCan(facts({ kind: "money", owner: "queue" })).approve).toEqual(
+      no("needs_admin"),
+    );
+  });
+
+  it("the agenda's and a reply's ask no admin", () => {
+    expect(approvalCan(facts({ kind: "agenda" })).approve).toEqual(allowed);
+    expect(approvalCan(facts({ kind: "reply" })).approve).toEqual(allowed);
+  });
+
+  it("the actions run only when each can be made; the text can still be sent without them", () => {
+    const can = approvalCan(facts({ kind: "agenda", actionsRunnable: false }));
+    expect(can.run_actions).toEqual(no("action_not_runnable"));
+    expect(can.approve).toEqual(allowed);
+    expect(can.edit).toEqual(allowed);
+  });
+
+  it("nobody is told a conversation can be taken while nothing takes one", () => {
+    expect(TAKING_IS_BUILT).toBe(false);
+    expect(approvalCan(facts({ caller: admin })).take).toEqual(no("module_missing"));
+  });
+
+  it("once it is built, taking asks the conversations module of the caller", () => {
+    const without = { atLeast: () => true, hasModule: (module: string) => module === "approvals" };
+    const asked: string[] = [];
+    const recording = {
+      atLeast: () => true,
+      hasModule: (module: string) => (asked.push(module), true),
+    };
+    expect(approvalCan(facts({ caller: recording, takingIsBuilt: true })).take).toEqual(allowed);
+    expect(asked).toEqual(["conversations"]);
+    expect(approvalCan(facts({ caller: without, takingIsBuilt: true })).take).toEqual(
+      no("module_missing"),
+    );
   });
 });

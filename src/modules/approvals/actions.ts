@@ -150,6 +150,34 @@ function toApprovalAction(action: AgendaAction): ApprovalAction {
   };
 }
 
+/**
+ * What is already true of an action that can be made: the appointment this
+ * same proposal made before (a booking, or the new one of a move), or, for a
+ * cancel, that the appointment is cancelled already. Making it again writes
+ * nothing. Null for an action not made yet, and for the waiting list.
+ */
+export interface ActionMade {
+  /** The appointment the proposal made; null for a cancel. */
+  appointmentId: string | null;
+}
+
+/** An action in words, and whether it was made already. */
+export interface AnswerAction {
+  words: ApprovalAction;
+  made: ActionMade | null;
+  /** The key of its proposal, to find what a decision recorded of it. Never answered. */
+  key: string;
+}
+
+function madeOf(action: AgendaAction): ActionMade | null {
+  if (!action.runnable) return null;
+  if (action.repeatOf !== null) return { appointmentId: action.repeatOf };
+  if (action.type === "cancel" && action.appointment?.status === "cancelled") {
+    return { appointmentId: null };
+  }
+  return null;
+}
+
 export interface DescribeAgendaActionsInput {
   organizationId: string;
   /** The conversation of the execution: the customer of every booking is its customer. */
@@ -159,37 +187,53 @@ export interface DescribeAgendaActionsInput {
 }
 
 /**
+ * The actions of the agenda an answer proposes, each in words and with
+ * whether it was made already, in the order proposed. Reads only; writes
+ * nothing.
+ */
+export async function readAnswerActions(
+  input: DescribeAgendaActionsInput,
+): Promise<AnswerAction[]> {
+  const read: AnswerAction[] = [];
+  for (const proposal of input.proposals) {
+    const type = approvalActionType(proposal.action);
+    if (type === null) continue;
+    if (type === "waitlist") {
+      const understood = waitlistParamsUnderstood(proposal.params);
+      read.push({
+        words: {
+          type,
+          runnable: understood,
+          problem: understood ? null : "not_understood",
+          ...NOTHING,
+        },
+        made: null,
+        key: proposal.idempotency_key,
+      });
+      continue;
+    }
+    const action = await readAgendaAction({
+      organizationId: input.organizationId,
+      conversationId: input.conversationId,
+      proposal,
+    });
+    read.push({
+      words: toApprovalAction(action),
+      made: madeOf(action),
+      key: proposal.idempotency_key,
+    });
+  }
+  return read;
+}
+
+/**
  * The actions of the agenda an answer proposes, each in words, in the order
  * proposed. Reads only; writes nothing.
  */
 export async function describeAgendaActions(
   input: DescribeAgendaActionsInput,
 ): Promise<ApprovalAction[]> {
-  const described: ApprovalAction[] = [];
-  for (const proposal of input.proposals) {
-    const type = approvalActionType(proposal.action);
-    if (type === null) continue;
-    if (type === "waitlist") {
-      const understood = waitlistParamsUnderstood(proposal.params);
-      described.push({
-        type,
-        runnable: understood,
-        problem: understood ? null : "not_understood",
-        ...NOTHING,
-      });
-      continue;
-    }
-    described.push(
-      toApprovalAction(
-        await readAgendaAction({
-          organizationId: input.organizationId,
-          conversationId: input.conversationId,
-          proposal,
-        }),
-      ),
-    );
-  }
-  return described;
+  return (await readAnswerActions(input)).map((action) => action.words);
 }
 
 // ---------------------------------------------------------------------------

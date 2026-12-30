@@ -3,9 +3,15 @@
  * under `/api/v1/organizations/:organization_id/approvals`, which adds the
  * guards and builds the caller.
  *
- * The table is two lists, joined at the end: the reads (the queue, its count
- * and one answer with its conversation) and the decisions (approve, edit,
- * reject). A route enters the list of what it does, never a mount.
+ * | Method and path | Minimum  | Answer                                  |
+ * |-----------------|----------|-----------------------------------------|
+ * | GET (none)      | operator | 200 a page of the answers that wait     |
+ * | GET /summary    | operator | 200 the counts                          |
+ * | GET /:id        | operator | 200 one answer, with its conversation   |
+ *
+ * The table is two lists, joined at the end: the reads above and the
+ * decisions (approve, edit, reject). A route enters the list of what it
+ * does, never a mount.
  *
  * Every route belongs to the module `approvals`: a Bevox login and a
  * partner's person reach it only with that module in their effective access
@@ -21,7 +27,9 @@
  * `INVALID_INPUT` before anything is read), calls its service and answers
  * with a function that builds the answer field by field.
  */
-import type { APPROVALS_MINIMUM, ApprovalsCaller } from "./policy.js";
+import { APPROVALS_MINIMUM, type ApprovalsCaller } from "./policy.js";
+import { countApprovals, listApprovals, readApproval } from "./queue.js";
+import { approvalListQuerySchema, approvalParamsSchema } from "./schemas.js";
 
 export interface ApprovalRouteContext {
   /** The organization of the path, as the scope guard set it. */
@@ -43,7 +51,37 @@ export interface ApprovalRoute {
 }
 
 /** The queue, its count and one answer: they write nothing. */
-const READS: readonly ApprovalRoute[] = [];
+const READS: readonly ApprovalRoute[] = [
+  {
+    method: "GET",
+    path: "",
+    minimum: APPROVALS_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, query, caller }) {
+      const page = approvalListQuerySchema.parse(query);
+      return { status: 200, body: await listApprovals(organizationId, page, caller) };
+    },
+  },
+  {
+    method: "GET",
+    path: "/summary",
+    minimum: APPROVALS_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, caller }) {
+      return { status: 200, body: await countApprovals(organizationId, caller) };
+    },
+  },
+  {
+    method: "GET",
+    path: "/:id",
+    minimum: APPROVALS_MINIMUM.read,
+    write: false,
+    async handle({ organizationId, params, caller }) {
+      const { id } = approvalParamsSchema.parse(params);
+      return { status: 200, body: await readApproval(organizationId, id, caller) };
+    },
+  },
+];
 
 /** Approve, edit and reject. */
 const DECISIONS: readonly ApprovalRoute[] = [];
