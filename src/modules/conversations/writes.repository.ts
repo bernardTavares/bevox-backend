@@ -27,12 +27,13 @@
  */
 import { sql } from "drizzle-orm";
 
-import type { getDb } from "@/db/client.js";
+import { getDb } from "@/db/client.js";
 import type { AuditAuthor } from "@/shared/audit-trail.js";
 import { toAuditRow } from "@/shared/audit-trail.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 import type { PersonAuthor } from "./person-routes.js";
+import { RETURNED_TO_AI } from "./policy.js";
 
 type Db = ReturnType<typeof getDb>;
 /** The transaction that holds a conversation's lock. */
@@ -356,6 +357,50 @@ export async function conversationKeyOf(
          LIMIT 1`,
   );
   return textOrNull((res.rows[0] as Raw | undefined)?.["conversation_key"]);
+}
+
+/**
+ * The replies recorded in a conversation the team has whose sending was tried
+ * at least `afterSeconds` ago, in the last day, and that the trail does not
+ * say were sent. Not one from before the conversation was last given to the
+ * AI: who has it since is not decided by an old message.
+ */
+export async function findLeftReplies(
+  afterSeconds: number,
+  limit: number,
+): Promise<Array<{ organizationId: string; conversationId: string; clientMessageId: string }>> {
+  const res = await getDb().execute(
+    sql`SELECT DISTINCT a.organization_id, a.entity_id AS conversation_id,
+               a.after_json->>'client_message_id' AS name
+          FROM conversations c
+          JOIN audit_events a
+            ON a.entity_type = 'conversation' AND a.entity_id = c.id
+           AND a.organization_id = c.organization_id AND a.action = ${SEND_ATTEMPTED}
+           AND a.created_at < now() - make_interval(secs => ${afterSeconds}::int)
+           AND a.created_at > now() - ${TRIES_KEPT}
+          JOIN conversation_pipeline_state cps
+            ON cps.conversation_id = c.id AND cps.organization_id = c.organization_id
+         WHERE c.status IN ('waiting_human', 'waiting_customer') AND c.current_owner_type <> 'ai'
+           AND NOT EXISTS (
+                 SELECT 1 FROM audit_events later
+                  WHERE later.entity_type = 'conversation' AND later.entity_id = c.id
+                    AND ((later.action = ${PERSON_REPLIED}
+                          AND later.after_json->>'client_message_id'
+                              = a.after_json->>'client_message_id')
+                      OR (later.action = ${RETURNED_TO_AI} AND later.created_at > a.created_at)))
+           AND EXISTS (
+                 SELECT 1 FROM message_records m
+                  WHERE m.conversation_key = cps.conversation_key AND m.direction = 'outgoing'
+                    AND m.sender_snapshot_json->>'actor' = 'person'
+                    AND m.sender_snapshot_json->>'client_message_id'
+                        = a.after_json->>'client_message_id')
+         LIMIT ${limit}`,
+  );
+  return (res.rows as Raw[]).map((row) => ({
+    organizationId: String(row["organization_id"]),
+    conversationId: String(row["conversation_id"]),
+    clientMessageId: String(row["name"]),
+  }));
 }
 
 /** Whether the trail already says that this message was sent. */

@@ -1152,6 +1152,75 @@ describe("sent, and the request dies before its record", () => {
     ]);
   });
 
+  describe("and nobody sends it again", () => {
+    const sweep = async () =>
+      (await import("@/modules/orchestration/timeout.js")).handleTimeoutScan();
+    /** A message with the customer and in the conversation, whose last step was not done. */
+    async function left(over: TalkSeed = {}): Promise<Case> {
+      const c = await seedCase(over);
+      script(deliveredThenWithout("conversations"));
+      const broken = await reply(c, messageOf(c));
+      await bringBack("conversations");
+      expect(broken.statusCode).toBe(500);
+      return c;
+    }
+
+    it("the sweep puts the conversation in the name of who sent it, once, and sends nothing", async () => {
+      const c = await left();
+      // A request that is still at it is left alone.
+      await sweep();
+      expect(await ownerOf(c.id)).toMatchObject({ owner: "queue" });
+      await ageTheTries(c.id);
+      await sweep();
+      await sweep();
+      expect(await ownerOf(c.id)).toEqual({
+        owner: "user",
+        owner_id: c.helena.membershipId,
+        status: "waiting_human",
+      });
+      const [message] = await outgoingOf(c.talk);
+      expect(await auditOf(c.org, "conversation.person_replied")).toMatchObject([
+        {
+          actor_type: "user",
+          actor_id: c.helena.membershipId,
+          after_json: { message_id: message!.id },
+        },
+      ]);
+      expect(await auditOf(c.org, "conversation.taken_by_person")).toHaveLength(1);
+      expect(gateway.state.calls).toHaveLength(1);
+      expect((await detailOf(c)).with).toEqual({ person_name: "Helena" });
+    });
+
+    it("one a colleague has by then stays with the colleague, and the reply is recorded", async () => {
+      const c = await left();
+      const rui = await seedPerson(c.org, "operator", RUI);
+      const last = (await outgoingOf(c.talk)).at(-1)!.id;
+      sentOf(await reply(c, messageOf(c, { last_seen_message_id: last }), rui.headers));
+      await ageTheTries(c.id);
+      await sweep();
+      expect(await ownerOf(c.id)).toMatchObject({ owner_id: rui.membershipId });
+      const replied = await auditOf(c.org, "conversation.person_replied");
+      expect(replied.map((e) => e.actor_id).sort()).toEqual(
+        [rui.membershipId, c.helena.membershipId].sort(),
+      );
+    });
+
+    it("one given back to the AI since is not taken from it, nor from the queue it came to after", async () => {
+      const c = await left();
+      const last = (await outgoingOf(c.talk)).at(-1)!.id;
+      await ageTheTries(c.id);
+      expect((await giveBack(c, last)).statusCode).toBe(200);
+      await sweep();
+      expect((await ownerOf(c.id)).owner).toBe("ai");
+      await pool.query(
+        `UPDATE conversations SET status = 'waiting_human', current_owner_type = 'queue' WHERE id = $1`,
+        [c.id],
+      );
+      await sweep();
+      expect((await ownerOf(c.id)).owner).toBe("queue");
+    });
+  });
+
   it("the message itself was not recorded: the retry records it and sends nothing", async () => {
     const c = await seedCase();
     const body = messageOf(c);

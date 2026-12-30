@@ -41,7 +41,9 @@
  * | after step 3                      | yes              | the message is found and answered               |
  *
  * A request that finds a message sent by an earlier one completes its record
- * in the name of who sent it, never of who asks now.
+ * in the name of who sent it, never of who asks now. When nobody asks again,
+ * since the conversation shows the message, the sweep does it
+ * (`completeLeftReplies`).
  *
  * No log line, audit event, error or answer carries a text, a name or a phone.
  */
@@ -51,7 +53,9 @@ import { gatewayTimeoutMs } from "@/modules/approvals/standing.js";
 import { insertMessageRecord } from "@/modules/channels/metaapi/repository.js";
 import { deliverPersonMessage, type DeliveryResult } from "@/modules/executions/seams.js";
 import { localDayTime } from "@/shared/business-clock.js";
+import { errorForLog } from "@/shared/error-log.js";
 import { errors, type AppError } from "@/shared/errors.js";
+import { logger } from "@/shared/logger.js";
 
 import { clockAt } from "./clock.js";
 import { requireMembership, takeConversation } from "./owner.js";
@@ -65,6 +69,7 @@ import { conversationOwner, type ConversationOwner } from "./waiting.js";
 import { patiently, requireSeen, type Look } from "./writing.js";
 import {
   conversationKeyOf,
+  findLeftReplies,
   findPersonMessage,
   insertConversationEvent,
   lockConversation,
@@ -104,8 +109,15 @@ type Opened =
       unsure: boolean;
     };
 
+/** A message a person sent, by the name its screen gave it. */
+type MessageName = Pick<
+  PersonMessageInput,
+  "organizationId" | "conversationId" | "clientMessageId"
+>;
+
 /** What a message the gateway took is recorded from, when the conversation does not have it. */
 interface Accepted {
+  text: string;
   providerMessageId: string;
   at: Date;
   membershipId: string;
@@ -143,6 +155,7 @@ export async function sendPersonMessage(
       author: caller.author,
       triedAt: tried.at,
       accepted: {
+        text: input.text,
         providerMessageId: delivery.provider_message_id,
         at: new Date(),
         membershipId,
@@ -247,6 +260,7 @@ async function sentBefore(
     accepted:
       end?.kind === "sent" && end.providerMessageId !== null
         ? {
+            text: input.text,
             providerMessageId: end.providerMessageId,
             at: end.at,
             membershipId: by?.author
@@ -264,7 +278,7 @@ async function sentBefore(
  */
 async function record(
   tx: WriteTx,
-  input: PersonMessageInput,
+  input: MessageName,
   sent: { author: PersonAuthor; triedAt: Date; accepted: Accepted | null },
 ): Promise<Done> {
   const { organizationId, conversationId, clientMessageId } = input;
@@ -282,7 +296,7 @@ async function record(
           conversationKey,
           externalMessageId: sent.accepted.providerMessageId,
           direction: "outgoing",
-          contentText: input.text,
+          contentText: sent.accepted.text,
           messageCreatedAt: sent.accepted.at.toISOString(),
           senderSnapshotJson: personMessageSender(sent.accepted.membershipId, clientMessageId),
         },
@@ -314,6 +328,40 @@ async function record(
     after: { message_id: message.id, client_message_id: clientMessageId },
   });
   return { message, owner };
+}
+
+/**
+ * How long a reply may stay without its record before whoever sent it is
+ * taken as gone: a live request writes it right after the gateway answers.
+ */
+const LEFT_AFTER_SECONDS = 120;
+const LEFT_PER_SWEEP = 100;
+
+/**
+ * Completes the replies that reached the customer, are in their conversation
+ * and whose step 3 was never done, in the name of who sent each: the
+ * conversation shows the message, so nobody would send it again. For the
+ * periodic sweep; it sends nothing. One that fails does not stop the others.
+ */
+export async function completeLeftReplies(): Promise<void> {
+  for (const left of await findLeftReplies(LEFT_AFTER_SECONDS, LEFT_PER_SWEEP)) {
+    try {
+      await getDb().transaction(async (tx) => {
+        const own = (await readSendTries(tx, left.organizationId, left.conversationId)).filter(
+          (one) => one.clientMessageId === left.clientMessageId,
+        );
+        // Who asked for the try that was accepted; the oldest one, when none says so.
+        const by = own.find((one) => one.end?.kind === "sent") ?? own.at(-1);
+        if (!by?.author) return;
+        await record(tx, left, { author: by.author, triedAt: by.at, accepted: null });
+      });
+    } catch (err) {
+      logger().error(
+        { err: errorForLog(err), conversation_id: left.conversationId },
+        "conversations: a reply left without its record could not be completed",
+      );
+    }
+  }
 }
 
 /**

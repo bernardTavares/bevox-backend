@@ -1959,7 +1959,8 @@ conversa muda só em `owner.ts`, e nas ações de staff.
   texto não: ele não é guardado em lugar nenhum antes de o gateway aceitar.
 - **Enviada e não gravada:** a próxima tentativa da mesma mensagem acha a
   mensagem, ou o fim da tentativa, e completa o registro em nome de quem a
-  enviou. Nada é enviado de novo.
+  enviou. Nada é enviado de novo. A que está na conversa e ninguém repete é
+  completada pela varredura dos tempos esgotados (`completeLeftReplies`).
 - **Quem tem a conversa.** A primeira mensagem de uma pessoa põe a conversa
   no nome dela (`current_owner_id` é o vínculo); um colega pode escrever, e a
   conversa continua com a primeira. **Dono e estado são gravados no mesmo
