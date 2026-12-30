@@ -104,7 +104,10 @@ describe("why a conversation waits", () => {
   });
 
   it("has a word for every change of hands the AI's own history knows", () => {
-    expect([...LEFT_OR_RETURNED_ACTIONS].sort()).toEqual([...OWNER_EVENT_ACTIONS].sort());
+    // The AI is told of a person taking the conversation too, which is not why it waits.
+    expect([...LEFT_OR_RETURNED_ACTIONS, TAKEN_BY_PERSON].sort()).toEqual(
+      [...OWNER_EVENT_ACTIONS].sort(),
+    );
     expect([...HANDOFF_ACTIONS, RETURNED_TO_AI].sort()).toEqual(
       [...LEFT_OR_RETURNED_ACTIONS].sort(),
     );

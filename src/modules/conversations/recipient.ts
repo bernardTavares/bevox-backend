@@ -15,8 +15,8 @@
  *     the conversation's connection: the oldest one with a number;
  *  3. the phone on the customer's card.
  *
- * The delivery of an answer reads its number with these same fragments
- * (`findExecutionDeliveryContext`), so that the end of the phone a person
+ * The delivery of a message reads its number with these same fragments
+ * (`findConversationDeliveryContext`), so that the end of the phone a person
  * reads is always the one of the number that receives.
  *
  * How a statement uses it: it joins the conversation's own channel

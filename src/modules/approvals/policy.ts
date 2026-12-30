@@ -249,7 +249,6 @@ export const PERMISSION_REASONS = [
   "action_not_runnable",
   "module_missing",
   "being_sent",
-  "not_built",
 ] as const;
 export type PermissionReason = (typeof PERMISSION_REASONS)[number];
 
@@ -267,14 +266,6 @@ export interface ApprovalCan {
   take: ApprovalPermission;
 }
 
-/**
- * Whether a rejection can also put the conversation in the caller's name.
- * Nothing does that yet: until the conversations take it, no caller is told
- * that it may, and a caller that has the module is told why not in its own
- * word (`not_built`), which is also what asking for it answers (501).
- */
-export const TAKING_IS_BUILT = false;
-
 export interface ApprovalFacts extends DeliveryFacts {
   state: ApprovalState;
   kind: ApprovalKind;
@@ -290,8 +281,6 @@ export interface ApprovalFacts extends DeliveryFacts {
    */
   sendInDoubt: boolean;
   caller: Pick<ApprovalsCaller, "atLeast" | "hasModule">;
-  /** Default `TAKING_IS_BUILT`. */
-  takingIsBuilt?: boolean;
 }
 
 const ALLOWED: ApprovalPermission = Object.freeze({ allowed: true, because: null });
@@ -310,8 +299,8 @@ const no = (because: PermissionReason): ApprovalPermission => ({ allowed: false,
  * must be able to go, where only the AI's own text can be empty. The actions
  * run only when each can be made. A rejection is left whenever no try may
  * still be running: it is how an answer that can no longer be sent leaves
- * the queue. Taking the conversation asks the `conversations` module, and is
- * not built yet.
+ * the queue. Taking the conversation with it, to answer in the AI's place,
+ * asks the `conversations` module besides.
  */
 export function approvalCan(facts: ApprovalFacts): ApprovalCan {
   if (facts.state !== "waiting") {
@@ -329,7 +318,6 @@ export function approvalCan(facts: ApprovalFacts): ApprovalCan {
   };
   const taking = (): ApprovalPermission => {
     if (!facts.caller.hasModule(CONVERSATIONS_MODULE)) return no("module_missing");
-    if (!(facts.takingIsBuilt ?? TAKING_IS_BUILT)) return no("not_built");
     return held ?? ALLOWED;
   };
   return {

@@ -40,6 +40,7 @@ import { sql, type SQL } from "drizzle-orm";
 import type { getDb } from "@/db/client.js";
 import { phoneTail } from "@/modules/customers/repository.js";
 
+import type { PersonAuthor } from "./person-routes.js";
 import {
   DELIVERY_FAILED_REASON,
   LEFT_OR_RETURNED_ACTIONS,
@@ -461,4 +462,23 @@ export async function findPendingApproval(
          LIMIT 1`,
   );
   return textOrNull((res.rows[0] as Raw | undefined)?.["id"]);
+}
+
+/**
+ * The membership a person writes and reads under: a login's own, or the one a partner's
+ * person has in the organization. Null for one that has none.
+ */
+export async function membershipOf(
+  db: Pick<Db, "execute">,
+  organizationId: string,
+  author: PersonAuthor,
+): Promise<string | null> {
+  if (author.kind === "user") return author.userId;
+  const res = await db.execute(
+    sql`SELECT membership_id FROM partner_people
+         WHERE id = ${author.personId} AND organization_id = ${organizationId}
+           AND partner_id = ${author.partnerId}
+         LIMIT 1`,
+  );
+  return textOrNull((res.rows[0] as Raw | undefined)?.["membership_id"]);
 }

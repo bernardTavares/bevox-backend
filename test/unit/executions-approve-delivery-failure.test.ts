@@ -27,7 +27,11 @@ const mocks = vi.hoisted(() => ({
   deliverToChannel: vi.fn<() => Promise<DeliveryResult>>(async () => ({
     status: "skipped_empty_text",
   })),
-  findExecutionContext: vi.fn(async () => ({ conversation_id: "conv-1" })),
+  findExecutionContext: vi.fn(
+    async (): Promise<{ conversation_id: string; conversation_owner?: string }> => ({
+      conversation_id: "conv-1",
+    }),
+  ),
   handoffConversationToQueue: vi.fn(async () => undefined),
   handoffAiConversationToQueue: vi.fn(async () => true),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(async () => "active"),
@@ -366,5 +370,54 @@ describe("an answer of an organization that is not active is not sent", () => {
 
     expect(outcome.finalStatus).toBe("waiting_approval");
     expect(mocks.handoffAiConversationToQueue).not.toHaveBeenCalled();
+  });
+});
+
+describe("an answer the AI finished by itself, by who has the conversation then", () => {
+  const finish = () =>
+    resolveComplete({
+      organizationId: "org-1",
+      executionId: "ex-1",
+      executionMode: "autonomous_supervised",
+      strategy: "react",
+      responseText: "hello",
+      proposals: [],
+    });
+
+  it.each(["user", "queue"])(
+    "the team has it (%s): nothing runs, nothing is sent",
+    async (owner) => {
+      mocks.findExecutionContext.mockResolvedValue({
+        conversation_id: "conv-1",
+        conversation_owner: owner,
+      });
+      const outcome = await finish();
+      expect(mocks.deliverToChannel).not.toHaveBeenCalled();
+      // It stays with whoever has it, and the conversation is freed.
+      expect(mocks.handoffAiConversationToQueue).not.toHaveBeenCalled();
+      expect(outcome).toMatchObject({
+        finalStatus: "error",
+        releaseConversationGuard: true,
+        resultPayloadExtra: {
+          escalated: "skipped_owner",
+          failure_reason: "conversation_with_people",
+        },
+      });
+    },
+  );
+
+  it("the AI has it: sent as always", async () => {
+    mocks.findExecutionContext.mockResolvedValue({
+      conversation_id: "conv-1",
+      conversation_owner: "ai",
+    });
+    mocks.deliverToChannel.mockResolvedValueOnce({
+      status: "sent",
+      channel: "whatsapp",
+      message_id: "m-1",
+      provider_message_id: "wamid.1",
+      attempt_count: 1,
+    });
+    expect((await finish()).finalStatus).toBe("done");
   });
 });

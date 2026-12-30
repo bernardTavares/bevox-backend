@@ -7,7 +7,14 @@
  * reads the old request next to the new question and asks for a person again.
  * In the harness contract a `system` message is a conversation event written
  * by the backend, one sentence the model reads as a fact.
+ *
+ * Who wrote a reply. The contract has one role for every reply sent to the
+ * customer, `assistant`, and the model takes those as its own. A message a
+ * person of the team wrote is therefore announced by an event right before
+ * it: it is an answer already given, and not by the AI.
  */
+
+import { DISPATCH_MESSAGES_MAX } from "./constants.js";
 
 /** A text message of the conversation and when the backend recorded it. */
 export interface RecordedMessage {
@@ -15,6 +22,8 @@ export interface RecordedMessage {
   content: string;
   message_id: string;
   recordedAtMs: number;
+  /** Whether a person of the team wrote it; only of a reply. */
+  byPerson?: boolean;
 }
 
 /** A change of who holds the conversation, read from the audit trail. */
@@ -34,12 +43,18 @@ const RETURNED_TO_AI = "The human team returned the conversation to the AI assis
 // The organization was suspended or disabled: the AI did not take part.
 const TO_TEAM = "The conversation was handed to the human team.";
 
+const TAKEN_BY_PERSON = "A person of the human team took the conversation.";
+/** Said before each reply a person wrote. */
+export const WRITTEN_BY_PERSON =
+  "The next message was written by a person of the human team, not by the AI assistant.";
+
 const OWNER_EVENT_TEXT: Record<string, string> = {
   "conversation.handoff_request_human": HANDED_TO_TEAM,
   "conversation.handoff_execution_failed": COULD_NOT_ANSWER,
   "conversation.handoff_dispatch_failed": COULD_NOT_ANSWER,
   "conversation.handoff_timeout": COULD_NOT_ANSWER,
   "conversation.handoff_organization_suspended": TO_TEAM,
+  "conversation.taken_by_person": TAKEN_BY_PERSON,
   "conversation.returned_to_ai": RETURNED_TO_AI,
 };
 
@@ -55,10 +70,16 @@ export function ownerEventText(action: string): string | null {
  * kept; each event goes after the last message recorded before it, so an
  * event comes before a message recorded at the same instant. An event older
  * than the oldest message is outside the dispatched window and is dropped.
+ *
+ * At most `max` entries: the harness refuses a dispatch with more, and the
+ * customer would get no answer. The oldest messages go first, each with what
+ * is said around it, so that a person's reply is never left without the
+ * sentence that says so.
  */
 export function withOwnerEvents(
   messages: readonly RecordedMessage[],
   events: readonly OwnerEvent[],
+  max: number = DISPATCH_MESSAGES_MAX,
 ): DispatchHistoryMessage[] {
   // eventsAfter[i]: the sentences that follow messages[i].
   const eventsAfter = new Map<number, string[]>();
@@ -73,12 +94,13 @@ export function withOwnerEvents(
     eventsAfter.set(last, [...(eventsAfter.get(last) ?? []), text]);
   }
 
-  const history: DispatchHistoryMessage[] = [];
-  messages.forEach((message, index) => {
-    history.push({ role: message.role, content: message.content, message_id: message.message_id });
-    for (const content of eventsAfter.get(index) ?? []) {
-      history.push({ role: "system", content });
-    }
-  });
-  return history;
+  const history: DispatchHistoryMessage[][] = messages.map((message, index) => [
+    ...(message.byPerson ? [{ role: "system" as const, content: WRITTEN_BY_PERSON }] : []),
+    { role: message.role, content: message.content, message_id: message.message_id },
+    ...(eventsAfter.get(index) ?? []).map((content) => ({ role: "system" as const, content })),
+  ]);
+  let size = history.reduce((sum, entries) => sum + entries.length, 0);
+  // The newest message is always sent, whatever happened after it.
+  while (size > max && history.length > 1) size -= history.shift()!.length;
+  return history.flat();
 }

@@ -784,7 +784,6 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "action_not_runnable",
       "module_missing",
       "being_sent",
-      "not_built",
     ]) {
       expect(because, reason).toMatch(new RegExp(`^ {12}- ${reason}$`, "m"));
     }
@@ -877,6 +876,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "id",
       "from",
       "person_name",
+      "by_me",
       "text",
       "media",
       "at",
@@ -960,11 +960,12 @@ describe("openapi contract — approvals and the conversations that wait for a p
     expect(propertiesOf("ApprovalSummary")).not.toContain("send_unconfirmed");
   });
 
-  it("says that taking the conversation is not served yet, and that nothing is rejected then", () => {
+  it("says that a rejection may take the conversation, and what it asks for that", () => {
     const reject = operationOf({ method: "POST", path: `${ORG}/approvals/{id}/reject` });
-    const refused = text(answerBlock(reject, "501"));
-    expect(refused).toContain("`NOT_IMPLEMENTED`");
-    expect(refused).toContain("nothing was rejected");
+    expect(text(reject)).toContain("put in the caller's name instead");
+    expect(text(reject)).toContain("asks the `conversations` module");
+    expect(reject).not.toMatch(/^ {8}"501":/m);
+    expect(componentBlock("ApprovalPermission")).not.toContain("not_built");
   });
 
   it("lists the error codes of the two areas", () => {
@@ -1101,7 +1102,7 @@ export type ApprovalsContractAssertions = [
   Expect<Without<Api["ApprovalDecision"], "text" | "customer" | "now" | "today" | "timezone">>,
   Expect<Without<Api["ApprovalRejection"], "text" | "reason_text" | "now" | "today" | "timezone">>,
   Expect<Equal<keyof SendAnswer["message"], "id" | "at" | "day" | "time">>,
-  Expect<Equal<SendAnswer["owner"], "person">>,
+  Expect<Equal<SendAnswer["owner"], "ai" | "queue" | "person">>,
   Expect<Equal<Api["ConversationReturned"]["owner"], "ai">>,
   // Every write says which last message the person saw.
   Expect<Equal<Api["ApprovalApproveRequest"]["last_seen_message_id"], string>>,

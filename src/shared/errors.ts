@@ -47,6 +47,9 @@ export const ERROR_CODES = [
   "APPROVAL_CONVERSATION_MOVED",
   "APPROVAL_ACTION_FAILED",
   "MESSAGE_CANNOT_BE_SENT",
+  "CONVERSATION_NOT_WITH_PEOPLE",
+  "CONVERSATION_MOVED",
+  "MESSAGE_REFUSED_BY_CHANNEL",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -92,6 +95,9 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   APPROVAL_CONVERSATION_MOVED: 409,
   APPROVAL_ACTION_FAILED: 409,
   MESSAGE_CANNOT_BE_SENT: 409,
+  CONVERSATION_NOT_WITH_PEOPLE: 409,
+  CONVERSATION_MOVED: 409,
+  MESSAGE_REFUSED_BY_CHANNEL: 409,
 };
 
 export interface AppErrorOptions {
@@ -637,6 +643,30 @@ export const errors = {
       code: "MESSAGE_CANNOT_BE_SENT",
       message: "The message cannot be sent",
       details: { reason, conversation_id: conversationId },
+    }),
+
+  /** The conversation is not the team's: no person writes in it or gives it back. */
+  conversationNotWithPeople: (conversationId: string, owner: "ai") =>
+    new AppError({
+      code: "CONVERSATION_NOT_WITH_PEOPLE",
+      message: "The conversation is with the AI",
+      details: { conversation_id: conversationId, owner },
+    }),
+
+  /** A message arrived after the last one the person had seen. A count, never a text. */
+  conversationMoved: (conversationId: string, newerMessages: number) =>
+    new AppError({
+      code: "CONVERSATION_MOVED",
+      message: "A message arrived after the last one seen",
+      details: { conversation_id: conversationId, newer_messages: newerMessages },
+    }),
+
+  /** The channel refused the message a person wrote: nothing reached the customer. */
+  messageRefusedByChannel: (conversationId: string) =>
+    new AppError({
+      code: "MESSAGE_REFUSED_BY_CHANNEL",
+      message: "The channel refused the message",
+      details: { conversation_id: conversationId },
     }),
 };
 

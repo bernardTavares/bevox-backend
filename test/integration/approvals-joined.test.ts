@@ -1958,20 +1958,11 @@ describe("who reads and decides nothing", () => {
     expect((await detailOf(w.orgId, id, withArea.caller)).decided_by_me).toBe(true);
   });
 
-  it("taking the conversation is not built: the read says so, and asking for it rejects nothing", async () => {
+  it("taking the conversation asks the conversations: the read says so, and asking without them rejects nothing", async () => {
     const { w, id, seen } = await seedCase();
     const reception = await seedPerson(w);
     const shown = await detailOf(w.orgId, id, reception.caller);
-    expect(shown.can.take).toEqual({ allowed: false, because: "not_built" });
-
-    const res = await decide(w.orgId, id, "reject", reception.caller, {
-      last_seen_message_id: seen,
-      reason_code: "answer_myself",
-      then: "take",
-    });
-    expect(res.status, res.text).toBe(501);
-    expect(refusalOf(res).code).toBe("NOT_IMPLEMENTED");
-    expect(await statusOf(id)).toBe("waiting_approval");
+    expect(shown.can.take).toEqual({ allowed: true, because: null });
 
     // Without the conversations among the person's areas, the read says that instead.
     await setMemberAdjustments(pool, reception.membershipId, {
@@ -1981,6 +1972,13 @@ describe("who reads and decides nothing", () => {
       allowed: false,
       because: "module_missing",
     });
+    const res = await decide(w.orgId, id, "reject", reception.caller, {
+      last_seen_message_id: seen,
+      reason_code: "answer_myself",
+      then: "take",
+    });
+    expect(res.status, res.text).toBe(403);
+    expect(await statusOf(id)).toBe("waiting_approval");
   });
 });
 
@@ -2089,7 +2087,14 @@ function generate(): Generated[] {
   return specs;
 }
 
-const DECISIONS = ["approve_run", "approve_skip", "edit_run", "edit_skip", "reject"] as const;
+const DECISIONS = [
+  "approve_run",
+  "approve_skip",
+  "edit_run",
+  "edit_skip",
+  "reject",
+  "take",
+] as const;
 
 /** What a decision answers when the server refuses it for the reason the read gave. */
 function refusalFor(because: string | null): { status: number; code: string; details: object } {
@@ -2322,7 +2327,11 @@ describe("a screen is never offered what the server then refuses for a reason it
           const { id } = await seedGenerated(spec, person);
           const read = await readAnswer(w.orgId, id, person.caller);
           const what: What =
-            decision === "reject" ? "reject" : decision.startsWith("edit") ? "edit" : "approve";
+            decision === "reject" || decision === "take"
+              ? "reject"
+              : decision.startsWith("edit")
+                ? "edit"
+                : "approve";
           const runs = decision.endsWith("_run");
           const last = (
             await pool.query<{ id: string }>(
@@ -2336,6 +2345,7 @@ describe("a screen is never offered what the server then refuses for a reason it
           const body = {
             last_seen_message_id: last,
             ...(what === "reject" ? { reason_code: "other" } : { actions: runs ? "run" : "skip" }),
+            ...(decision === "take" ? { then: "take" } : {}),
             ...(what === "edit" ? { text: EDITED } : {}),
           };
           const pressed = await decide(w.orgId, id, what, person.caller, body);
@@ -2358,7 +2368,6 @@ describe("a screen is never offered what the server then refuses for a reason it
           for (const permission of Object.values(can)) {
             if (permission.because !== null) seenReasons.add(permission.because);
           }
-          if (can.take.allowed) disagreements.push(`${where}: taking is offered`);
           // What a person reads before pressing: an answer that asks for more than its text says so.
           if (detail.kind !== kindNamed(spec.kind)) {
             disagreements.push(`${where}: its kind reads ${detail.kind}`);
@@ -2370,7 +2379,13 @@ describe("a screen is never offered what the server then refuses for a reason it
           }
 
           const permission =
-            what === "reject" ? can.reject : what === "edit" ? can.edit : can.approve;
+            decision === "take"
+              ? can.take
+              : what === "reject"
+                ? can.reject
+                : what === "edit"
+                  ? can.edit
+                  : can.approve;
           const got = `${pressed.status} ${refusalOf(pressed).code} ${JSON.stringify(refusalOf(pressed).details)}`;
           if (!permission.allowed) {
             // Not offered: the server refuses it, and for the reason the read gave.
@@ -2433,7 +2448,6 @@ describe("a screen is never offered what the server then refuses for a reason it
         "channel_not_connected",
         "empty_text",
         "action_not_runnable",
-        "not_built",
       ]) {
         expect([...seenReasons], reason).toContain(reason);
       }

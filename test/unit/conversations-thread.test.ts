@@ -103,10 +103,11 @@ describe("a message, as a route answers it", () => {
   });
 
   it("has exactly the fields of the contract, with the business's day and time", () => {
-    expect(toConversationMessage(message({}), "America/Sao_Paulo", names)).toEqual({
+    expect(toConversationMessage(message({}), "America/Sao_Paulo", names, MEMBERSHIP)).toEqual({
       id: "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f21",
       from: "customer",
       person_name: null,
+      by_me: false,
       text: "a synthetic sentence",
       media: null,
       at: "2027-01-05T17:31:00.000Z",
@@ -115,9 +116,22 @@ describe("a message, as a route answers it", () => {
     });
   });
 
+  it("says which messages are the reader's own, and never by an id", () => {
+    const mine = (over: Partial<ThreadMessage>, reader: string | null = MEMBERSHIP) =>
+      toConversationMessage(message(over), "UTC", names, reader);
+    const written = { from: "person", membershipId: MEMBERSHIP } as const;
+    expect(mine(written).by_me).toBe(true);
+    expect(JSON.stringify(mine(written))).not.toContain(MEMBERSHIP);
+    // A colleague's, one read by somebody with no membership, the customer's and the AI's.
+    expect(mine(written, "0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4e09").by_me).toBe(false);
+    expect(mine(written, null).by_me).toBe(false);
+    expect(mine({ from: "customer" }, null).by_me).toBe(false);
+    expect(mine({ from: "ai", membershipId: MEMBERSHIP }).by_me).toBe(false);
+  });
+
   it("names a person, and nobody else", () => {
     const view = (over: Partial<ThreadMessage>) =>
-      toConversationMessage(message(over), "UTC", names).person_name;
+      toConversationMessage(message(over), "UTC", names, null).person_name;
     expect(view({ from: "person", membershipId: MEMBERSHIP })).toBe("Helena");
     // A membership whose name was not read (another organization's, a deleted account).
     expect(

@@ -28,7 +28,6 @@ import {
   APPROVALS_MINIMUM,
   APPROVALS_MODULE,
   CONVERSATIONS_MODULE,
-  TAKING_IS_BUILT,
   actionsKnown,
   approvalCan,
   approvalExpiresAt,
@@ -494,12 +493,12 @@ describe("what may be done with an answer now", () => {
       edit: allowed,
       run_actions: allowed,
       reject: allowed,
-      take: no("not_built"),
+      take: allowed,
     });
   });
 
   it("nothing at all, while a try at sending it may still be running at the gateway", () => {
-    const can = approvalCan(facts({ sendInDoubt: true, takingIsBuilt: true }));
+    const can = approvalCan(facts({ sendInDoubt: true }));
     expect(can).toMatchObject({
       approve: no("being_sent"),
       edit: no("being_sent"),
@@ -517,7 +516,7 @@ describe("what may be done with an answer now", () => {
 
   it("nothing, once it no longer waits", () => {
     for (const state of ["sent", "rejected", "expired", "not_delivered", "cancelled"] as const) {
-      const can = approvalCan(facts({ state, takingIsBuilt: true }));
+      const can = approvalCan(facts({ state }));
       for (const permission of Object.values(can)) {
         expect(permission, state).toEqual(no("not_waiting"));
       }
@@ -586,24 +585,15 @@ describe("what may be done with an answer now", () => {
     expect(can.edit).toEqual(allowed);
   });
 
-  it("nobody is told a conversation can be taken while nothing takes one", () => {
-    expect(TAKING_IS_BUILT).toBe(false);
-    expect(approvalCan(facts({ caller: admin })).take).toEqual(no("not_built"));
-    const without = { atLeast: () => true, hasModule: () => false };
-    expect(approvalCan(facts({ caller: without })).take).toEqual(no("module_missing"));
-  });
-
-  it("once it is built, taking asks the conversations module of the caller", () => {
+  it("taking the conversation asks the conversations module of the caller", () => {
     const without = { atLeast: () => true, hasModule: (module: string) => module === "approvals" };
     const asked: string[] = [];
     const recording = {
       atLeast: () => true,
       hasModule: (module: string) => (asked.push(module), true),
     };
-    expect(approvalCan(facts({ caller: recording, takingIsBuilt: true })).take).toEqual(allowed);
+    expect(approvalCan(facts({ caller: recording })).take).toEqual(allowed);
     expect(asked).toEqual(["conversations"]);
-    expect(approvalCan(facts({ caller: without, takingIsBuilt: true })).take).toEqual(
-      no("module_missing"),
-    );
+    expect(approvalCan(facts({ caller: without })).take).toEqual(no("module_missing"));
   });
 });

@@ -6,7 +6,7 @@
  * signing_secret cifrado em rest via src/lib/aead.ts.
  */
 
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
 import { encrypt, decrypt } from "@/lib/aead.js";
@@ -167,29 +167,22 @@ interface DeliveryContextRow {
 }
 
 /**
- * Resolve outbound delivery context for an execution.
+ * Where a message of a conversation goes, whoever wrote it.
  *
- * Joins: executions → conversations → channel_connections + customers
- *      → customer_channels.
+ * It goes to the number the customer wrote from: a number the team typed
+ * never wins over the one the messages came from. Which number that is has
+ * one owner (`src/modules/conversations/recipient.ts`), the same for whoever
+ * shows the end of it beside the conversation.
  *
- * The answer goes to the number the customer wrote from: a number the team
- * typed never wins over the one the messages came from. Which number that is
- * has one owner (`src/modules/conversations/recipient.ts`), the same for
- * whoever shows the end of it beside the conversation.
- *
- * Parallels findExecutionContext (harness-callbacks.repository.ts:144) which
- * returns subset {conversation_id, channel_connection_id}; this lookup is
- * broader. Co-located em metaapi/ porque joins touch metaapi-outbound concerns.
- *
- * Returns null if execution row missing (orphan reference).
+ * `organization` and `conversation` are ids, or statements that find them. A
+ * channel or a customer of another organization is none. Null when the
+ * conversation is not found in the organization.
  */
-export async function findExecutionDeliveryContext(
-  executionId: string,
-  db: DbOrTx = getDb(),
+async function readDeliveryContext(
+  organization: SQL,
+  conversation: SQL,
+  db: DbOrTx,
 ): Promise<DeliveryContext | null> {
-  // The organization is the execution's own: a channel or a customer of
-  // another one is none.
-  const organization = sql`(SELECT x.organization_id FROM executions x WHERE x.id = ${executionId})`;
   const recipient = recipientPhone({
     own: sql`own.phone_number`,
     primary: sql`main.phone_number`,
@@ -203,25 +196,21 @@ export async function findExecutionDeliveryContext(
           cu.id AS customer_id,
           ${recipient} AS recipient,
           cps.conversation_key AS conversation_key
-        FROM executions e
-        JOIN conversations co ON co.id = e.conversation_id
+        FROM conversations co
         LEFT JOIN channel_connections cc ON cc.id = co.channel_connection_id
         LEFT JOIN customers cu ON cu.id = co.customer_id
         LEFT JOIN customer_channels own ON ${ownChannel(sql`own`, sql`co`, organization)}
         LEFT JOIN (${primaryChannelPhones(
           organization,
-          sql` AND customer_id IN (SELECT c2.customer_id
-                                     FROM executions e2
-                                     JOIN conversations c2 ON c2.id = e2.conversation_id
-                                    WHERE e2.id = ${executionId})`,
+          sql` AND customer_id IN (SELECT c2.customer_id FROM conversations c2
+                                    WHERE c2.id = ${conversation})`,
         )}) main ON main.customer_id = cu.id AND main.provider = cc.provider
         LEFT JOIN conversation_pipeline_state cps ON cps.conversation_id = co.id
-        WHERE e.id = ${executionId}
+        WHERE co.id = ${conversation} AND co.organization_id = ${organization}
         LIMIT 1`,
   );
-  const rows = res.rows as unknown as DeliveryContextRow[];
-  if (rows.length === 0) return null;
-  const r = rows[0]!;
+  const r = (res.rows as unknown as DeliveryContextRow[])[0];
+  if (!r) return null;
   return {
     channelConnectionId: r.channel_connection_id,
     // Stored "wa"/"ig" → meta-api "whatsapp"/"instagram" (single boundary).
@@ -233,8 +222,36 @@ export async function findExecutionDeliveryContext(
   };
 }
 
+/** Where a message a person writes in a conversation of the organization goes. */
+export async function findConversationDeliveryContext(
+  organizationId: string,
+  conversationId: string,
+  db: DbOrTx = getDb(),
+): Promise<DeliveryContext | null> {
+  return readDeliveryContext(sql`${organizationId}`, sql`${conversationId}`, db);
+}
+
+/**
+ * Where the answer of an execution goes.
+ *
+ * Parallels findExecutionContext (harness-callbacks.repository.ts:144) which
+ * returns subset {conversation_id, channel_connection_id}; this lookup is
+ * broader. Co-located em metaapi/ porque joins touch metaapi-outbound concerns.
+ *
+ * Returns null if execution row missing (orphan reference).
+ */
+export async function findExecutionDeliveryContext(
+  executionId: string,
+  db: DbOrTx = getDb(),
+): Promise<DeliveryContext | null> {
+  const of = (column: SQL) =>
+    sql`(SELECT x.${column} FROM executions x WHERE x.id = ${executionId})`;
+  return readDeliveryContext(of(sql`organization_id`), of(sql`conversation_id`), db);
+}
+
 export interface MessageAuditInput {
   organizationId: string;
+  /** What was being sent: an execution's answer, or a try at a person's message by its own id. */
   executionId: string;
   conversationId: string;
   action: "metaapi.send.success" | "metaapi.send.error" | "metaapi.send.skipped";
@@ -253,7 +270,10 @@ export interface MessageAuditInput {
  * P1 inbound audit (channels/metaapi/routes.ts:215). Conventions:
  *  - entity_type='metaapi_send' (mirror P1 'metaapi_event' pair)
  *  - actor_type='system' (autonomous backend operation)
- *  - entity_id = executionId always (uniform chain queryable)
+ *  - entity_id = executionId always (uniform chain queryable); of a person's
+ *    message, the id of its try (`conversation.send_attempted`), which the
+ *    server makes: never the name a screen gave the text, which could be the
+ *    id of an execution
  *  - messageId em after_json (not entity_id)
  */
 export async function insertMessageAudit(input: MessageAuditInput): Promise<void> {
@@ -309,8 +329,12 @@ export interface MessageRecordInsert {
  *
  * Marco 4 P4 / Marco 5 P3c.
  */
-export async function insertMessageRecord(input: MessageRecordInsert): Promise<void> {
-  await getDb().execute(
+export async function insertMessageRecord(
+  input: MessageRecordInsert,
+  // The caller's transaction, when the record belongs to a write of its own.
+  db: DbOrTx = getDb(),
+): Promise<void> {
+  await db.execute(
     sql`INSERT INTO message_records
           (id, received_event_id, conversation_key, external_message_id,
            direction, content_text, message_created_at, sender_snapshot_json,

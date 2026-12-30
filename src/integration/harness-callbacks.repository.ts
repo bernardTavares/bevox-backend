@@ -330,21 +330,24 @@ export async function storeTraceBatch(
   });
 }
 
-/** conversation_id + channel_connection_id da execução (para os seams). */
-export async function findExecutionContext(
-  id: string,
-): Promise<{ conversation_id: string; channel_connection_id: string | null } | null> {
+/** An execution's conversation, its channel connection and who has it now. */
+export interface ExecutionContext {
+  conversation_id: string;
+  channel_connection_id: string | null;
+  /** The stored owner: `ai`, `queue` or `user`; null when the conversation is gone. */
+  conversation_owner: string | null;
+}
+
+/** The conversation of an execution, for the seams. */
+export async function findExecutionContext(id: string): Promise<ExecutionContext | null> {
   const res = await getDb().execute(
-    sql`SELECT e.conversation_id,
-               (SELECT c.channel_connection_id FROM conversations c
-                 WHERE c.id = e.conversation_id) AS channel_connection_id
-          FROM executions e WHERE e.id = ${id} LIMIT 1`,
+    sql`SELECT e.conversation_id, c.channel_connection_id,
+               c.current_owner_type AS conversation_owner
+          FROM executions e
+          LEFT JOIN conversations c ON c.id = e.conversation_id
+         WHERE e.id = ${id} LIMIT 1`,
   );
-  return (
-    (res.rows[0] as
-      | { conversation_id: string; channel_connection_id: string | null }
-      | undefined) ?? null
-  );
+  return (res.rows[0] as ExecutionContext | undefined) ?? null;
 }
 
 export type QueueHandoffAction =

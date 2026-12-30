@@ -1902,7 +1902,64 @@ continuam com os corpos e as respostas de sempre.
   o telefone digitado na ficha. Vale também para a IA respondendo
   sozinha.
 - **`then: "take"`** (a pessoa responde no lugar da IA) pede também o
-  módulo `conversations` e ainda não é feito: responde 501
-  `NOT_IMPLEMENTED` e nada é rejeitado.
+  módulo `conversations`. A rejeição e a conversa no nome de quem rejeitou
+  são a mesma transação (`takeConversation`, seção 18): nunca uma sem a
+  outra. O que o cliente escreveu nesse meio tempo fica para a pessoa, e a
+  IA não é chamada. Conversa que já está no nome de outra pessoa continua
+  com ela.
 - **Texto:** nenhuma resposta de escrita, evento, erro ou linha de log
   leva texto de mensagem, nome ou telefone.
+
+## 18. Conversas: escrever como pessoa e devolver para a IA
+
+Duas escritas de uma conversa que está com a equipe, em
+`src/modules/conversations/`: a mensagem que uma pessoa escreve ao cliente
+(`reply.ts`, `POST …/conversations/:id/messages`) e a conversa que volta para
+a IA (`owner.ts`, `POST …/conversations/:id/return-to-ai`). Quem tem a
+conversa muda só em `owner.ts`, e nas ações de staff.
+
+- **Uma mensagem digitada uma vez chega uma vez, ou a pessoa ouve que
+  ninguém sabe.** A tela dá um nome a cada texto (`client_message_id`) e o
+  repete em toda tentativa. A chave no gateway é esse nome dentro da
+  conversa (`buildPersonMessageKey`), com prefixo próprio: um nome escolhido
+  por uma tela nunca é a chave de uma resposta da IA. **Mensagem já gravada
+  com esse nome é a resposta, antes de qualquer outra conferência:** senão a
+  repetição de uma mensagem que chegou seria recusada como "chegou mensagem"
+  por ela mesma.
+- **O envio é o mesmo das aprovações** (`src/modules/executions/seams.ts`:
+  `deliverToChannel` para uma resposta, `deliverPersonMessage` para uma
+  pessoa), com uma tentativa por toque. A tentativa é gravada antes de sair
+  (`conversation.send_attempted`), e o fim dela é o que a entrega grava
+  (`metaapi_send`, com o id da tentativa, nunca o nome que a tela deu). O
+  tempo em dúvida é o de `sendInDoubtUntil`. Do que o gateway responde a uma
+  mensagem de pessoa só o código é guardado.
+- **Nenhuma trava fica aberta durante o envio.** A trava é da linha da
+  conversa (`lockConversation`), por milissegundos: uma transação julga e
+  grava a tentativa, o envio acontece sem conexão presa, outra transação
+  grava quem ficou com a conversa. O que segura uma segunda escrita é a
+  tentativa sem fim gravado: ela espera até `PATIENCE_MS` e depois recebe
+  429 (`conversation_writes`), ou 502 quando é a mesma mensagem.
+- **Enviada e não gravada:** a próxima tentativa da mesma mensagem acha a
+  mensagem, ou o fim da tentativa, e completa o registro em nome de quem a
+  enviou. Nada é enviado de novo.
+- **Quem tem a conversa.** A primeira mensagem de uma pessoa põe a conversa
+  no nome dela (`current_owner_id` é o vínculo); um colega pode escrever, e a
+  conversa continua com a primeira. **Dono e estado são gravados no mesmo
+  comando, sempre:** a lista e a contagem acham uma conversa da equipe pelos
+  dois. Se o staff deu a conversa à IA enquanto a mensagem saía, ela fica com
+  a IA, e a resposta diz.
+- **Devolver** não chama ninguém. O evento `conversation.returned_to_ai`
+  guarda a última mensagem que a pessoa viu (`last_seen_message_id`), e o
+  corte não despacha uma janela em que o cliente não escreveu nada depois
+  dela (`nothingNewSinceReturn`; janela `skipped_returned`). A devolução feita
+  pelo staff não guarda mensagem nenhuma e continua como era.
+- **A IA nunca fala numa conversa que está com uma pessoa.** O corte não
+  despacha, e a resposta autônoma que termina depois de a equipe assumir não
+  é enviada nem executa nada (`resolveComplete`, `conversation_with_people`).
+- **O que a IA lê depois** (`dispatch-history.ts`): cada mensagem escrita por
+  uma pessoa vem depois de um evento `system` que diz isso, porque o contrato
+  tem um papel só para toda resposta enviada. O despacho nunca passa de
+  `DISPATCH_MESSAGES_MAX` entradas.
+- **Auditoria** (`entity_type` `conversation`): `conversation.person_replied`,
+  `conversation.taken_by_person`, `conversation.returned_to_ai` e
+  `conversation.send_attempted`. Só ids e códigos.

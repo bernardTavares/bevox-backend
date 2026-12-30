@@ -35,6 +35,10 @@
  * membership inside the organization. The member of a deleted account has
  * none.
  *
+ * Whether a message is the reader's own (`by_me`) is told from the membership
+ * kept with it and the reader's. It is answered as yes or no: a membership's
+ * id never leaves.
+ *
  * What is read here is what a customer wrote: nothing of it is logged, and
  * no error carries it. Parameterized SQL; no static `@db` import.
  */
@@ -68,11 +72,24 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * What the sender of a message written by a person of the team is stored as:
- * the membership, never the name. Whoever records such a message writes this
- * and nothing else, so that this reader recognizes it.
+ * the membership, never the name. This reader recognizes such a message by
+ * it.
  */
 export function personSender(membershipId: string): { actor: "person"; membership_id: string } {
   return { actor: "person", membership_id: membershipId };
+}
+
+/**
+ * The sender a person's message is recorded with: who wrote it, and the name
+ * the screen gave the text (`client_message_id`), by which a retry of the
+ * same message finds it. Whoever records such a message writes this and
+ * nothing else.
+ */
+export function personMessageSender(
+  membershipId: string,
+  clientMessageId: string,
+): ReturnType<typeof personSender> & { client_message_id: string } {
+  return { ...personSender(membershipId), client_message_id: clientMessageId };
 }
 
 /** Who spoke, from the message's direction and what its sender says. */
@@ -360,6 +377,7 @@ export interface ConversationMessageView {
   id: string;
   from: MessageFrom;
   person_name: string | null;
+  by_me: boolean;
   text: string | null;
   media: MessageMedia | null;
   at: string;
@@ -367,11 +385,15 @@ export interface ConversationMessageView {
   time: string;
 }
 
-/** Field by field: nothing of a message leaves but what is named here. */
+/**
+ * Field by field: nothing of a message leaves but what is named here.
+ * `reader` is the membership of whoever reads; null for one that has none.
+ */
 export function toConversationMessage(
   message: ThreadMessage,
   timezone: string,
   personNames: ReadonlyMap<string, string | null>,
+  reader: string | null,
 ): ConversationMessageView {
   const local = localDayTime(message.at, timezone);
   return {
@@ -381,6 +403,7 @@ export function toConversationMessage(
       message.from === "person" && message.membershipId !== null
         ? (personNames.get(message.membershipId) ?? null)
         : null,
+    by_me: message.from === "person" && reader !== null && message.membershipId === reader,
     text: message.text,
     media: message.media,
     at: message.at.toISOString(),

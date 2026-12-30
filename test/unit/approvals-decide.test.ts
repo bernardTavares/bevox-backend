@@ -29,6 +29,9 @@ vi.mock("@/db/client.js", () => ({ getDb: () => "the pool" }));
 vi.mock("@/modules/channels/metaapi/repository.js", async () =>
   (await import("./helpers/decide-doubles.js")).metaApiRepositoryDouble(),
 );
+vi.mock("@/modules/conversations/owner.js", async () =>
+  (await import("./helpers/decide-doubles.js")).ownerDouble(),
+);
 vi.mock("@/modules/orchestration/guard.js", async () =>
   (await import("./helpers/decide-doubles.js")).guardDouble(),
 );
@@ -878,19 +881,63 @@ describe("a rejection", () => {
     });
   });
 
-  it("taking the conversation asks its module, is not made yet, and rejects nothing", async () => {
+  it("taking the conversation without its module is refused, and rejects nothing", async () => {
     expect(await refusal(reject({ then: "take" }))).toMatchObject({
       code: "FORBIDDEN",
       status: 403,
       details: { module: "conversations" },
     });
-    const withModule = callerOf("operator", { hasModule: (module) => module === "conversations" });
-    expect(await refusal(reject({ then: "take", caller: withModule }))).toMatchObject({
-      code: "NOT_IMPLEMENTED",
-      status: 501,
-    });
     expect(doubles.withAnswerLock).not.toHaveBeenCalled();
     expect(doubles.finishAnswer).not.toHaveBeenCalled();
+    expect(doubles.takeConversation).not.toHaveBeenCalled();
+  });
+
+  describe("taking the conversation", () => {
+    const caller = callerOf("operator", { hasModule: (module) => module === "conversations" });
+    const take = () => reject({ then: "take", caller });
+
+    it("puts it in the caller's name in the rejection's own transaction, before it is freed", async () => {
+      doubles.settlePendingWindow.mockResolvedValue("closed");
+      expect(await take()).toMatchObject({ next: "with_me", conversation_owner: "person" });
+      expect(doubles.takeConversation).toHaveBeenCalledWith(TX, {
+        organizationId: ORG,
+        conversationId: CONVERSATION,
+        author: { kind: "user", userId: MEMBERSHIP },
+        membershipId: MEMBERSHIP,
+        fromAi: true,
+        executionId: ANSWER_ID,
+      });
+      expect(
+        calledInOrder(
+          "releaseConversationGuard",
+          "takeConversation",
+          "finishAnswer",
+          "settlePendingWindow",
+        ),
+      ).toEqual([
+        "finishAnswer",
+        "takeConversation",
+        "releaseConversationGuard",
+        "settlePendingWindow",
+      ]);
+    });
+
+    it("one in another person's name stays there: the answer is rejected and nothing is with me", async () => {
+      doubles.takeConversation.mockResolvedValue({ owner: "person", mine: false });
+      expect(await take()).toMatchObject({ next: "none", conversation_owner: "person" });
+    });
+
+    it("when it cannot be taken, the rejection fails with it", async () => {
+      doubles.takeConversation.mockRejectedValue(new Error("gone"));
+      await expect(take()).rejects.toThrow("gone");
+      expect(doubles.settlePendingWindow).not.toHaveBeenCalled();
+      expect(doubles.publishExecutionUpdated).not.toHaveBeenCalled();
+    });
+
+    it("is not asked of a plain rejection", async () => {
+      expect(await reject()).toMatchObject({ conversation_owner: "ai" });
+      expect(doubles.takeConversation).not.toHaveBeenCalled();
+    });
   });
 });
 

@@ -195,6 +195,33 @@ export async function getConversationOwner(conversationId: string): Promise<stri
 }
 
 /**
+ * Whether the customer wrote nothing since a person gave the conversation
+ * back to the AI: every message there is one that person had seen, and the
+ * AI answers the next one. False when nobody of the team ever gave it back,
+ * and after a return that names no message (the staff's own).
+ */
+export async function nothingNewSinceReturn(
+  conversationId: string,
+  conversationKey: string,
+): Promise<boolean> {
+  const res = await getDb().execute(
+    sql`SELECT (last.seen IS NOT NULL
+                AND NOT EXISTS (
+                      SELECT 1 FROM message_records m
+                       WHERE m.conversation_key = ${conversationKey}
+                         AND m.direction = 'incoming'
+                         AND m.id::text > last.seen)) AS nothing_new
+          FROM (SELECT a.after_json->>'last_seen_message_id' AS seen
+                  FROM audit_events a
+                 WHERE a.entity_type = 'conversation' AND a.entity_id = ${conversationId}
+                   AND a.action = 'conversation.returned_to_ai'
+                 ORDER BY a.created_at DESC, a.id DESC
+                 LIMIT 1) last`,
+  );
+  return (res.rows[0] as { nothing_new: boolean } | undefined)?.nothing_new === true;
+}
+
+/**
  * Compare-and-swap claim of the pipeline for cutoff dispatch. The CAS is a
  * single atomic UPDATE (the prior SELECT only seeds the expected version);
  * it guarantees exactly one of two concurrent same-conversation cutoffs
@@ -513,7 +540,8 @@ export class EmptyDispatchMessagesError extends Error {
 /**
  * The conversation as the harness receives it: the most recent text messages
  * and, between them, the changes of who held the conversation (handed to the
- * human team, returned to the AI) as `system` messages.
+ * human team, taken by a person, returned to the AI) and which replies a
+ * person wrote, as `system` messages.
  */
 export async function buildDispatchMessages(
   conversationKey: string,
@@ -523,9 +551,10 @@ export async function buildDispatchMessages(
   // first. The inner ORDER BY is the exact reverse of the outer one, so the
   // LIMIT keeps the tail of the conversation.
   const res = await getDb().execute(
-    sql`SELECT id, external_message_id, direction, content_text
+    sql`SELECT id, external_message_id, direction, content_text, actor
           FROM (
-            SELECT id, external_message_id, direction, content_text, message_created_at
+            SELECT id, external_message_id, direction, content_text, message_created_at,
+                   sender_snapshot_json->>'actor' AS actor
               FROM message_records
              WHERE conversation_key = ${conversationKey} AND content_text IS NOT NULL
              ORDER BY message_created_at DESC NULLS FIRST, external_message_id DESC
@@ -543,12 +572,14 @@ export async function buildDispatchMessages(
       external_message_id: string;
       direction: string;
       content_text: string;
+      actor: string | null;
     }>
   ).map((m) => ({
     role: directionToRole(m.direction),
     content: m.content_text,
     message_id: m.external_message_id,
     recordedAtMs: uuidv7Timestamp(m.id),
+    byPerson: m.direction === "outgoing" && m.actor === "person",
   }));
   if (messages.length === 0) {
     throw new EmptyDispatchMessagesError(conversationKey);

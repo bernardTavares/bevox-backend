@@ -303,7 +303,8 @@ tags:
       person's name; anybody else of the team with this module may still
       write in it. Nothing brings a conversation back to the AI but
       `POST …/return-to-ai` (and the Bevox staff): after it, the AI answers
-      the customer's next message, not the ones already there.
+      the customer's next message, not the ones already there, and reads which
+      of the answers in the conversation a person wrote.
 
       Personal data. A line of the list carries the customer's name, the last
       four digits of the phone (`phone_tail`), the fixed word, times and the
@@ -345,11 +346,24 @@ tags:
         refused the message. Nothing reached the customer and nothing was
         recorded. Next: the text stays with the person, who may change it and
         send it again.
-      - 502 `UPSTREAM_UNAVAILABLE`: the channel's gateway did not answer, after
-        the server's own retries. No message is recorded as sent. Next: send
-        the same request again with the same `client_message_id`: it names the
-        message to the gateway, so that the gateway can refuse to deliver it
-        twice.
+      - 502 `UPSTREAM_UNAVAILABLE` (`details.send_unconfirmed` and
+        `details.retry_after_seconds`, each only when it applies): the
+        channel's gateway did not confirm the message. No message is recorded
+        as sent. With `details.send_unconfirmed` true nobody knows whether the
+        customer received it; without it, the gateway said that it did not
+        send it. The server does not try again by itself, since a
+        second try could deliver it twice; only the gateway's own rate limit is
+        waited for. Next: send the same request again with the same
+        `client_message_id`: it names the message to the gateway, so that the
+        gateway can refuse to deliver it twice. With
+        `details.retry_after_seconds` the first try may still be running at
+        the gateway: until then the same message is answered this same way,
+        and nothing is sent.
+      - 429 `RATE_LIMITED` (`details.scope` `conversation_writes`,
+        `details.retry_after_seconds`): another message of this conversation
+        is on its way to the customer, and the server waited a few seconds for
+        it. Nothing was done. Next: read again, show what arrived, and ask
+        again.
       - `ORGANIZATION_NOT_ACTIVE` (`details.status`): the business is
         suspended, so nothing is given back to the AI. Next: nothing here.
   - name: calendar
@@ -7312,7 +7326,7 @@ components:
         picture, an audio or a document exists and opens nothing. `at` is the
         instant in UTC; `day` and `time` are that instant in the business's
         time zone.
-      required: [id, from, person_name, text, media, at, day, time]
+      required: [id, from, person_name, by_me, text, media, at, day, time]
       additionalProperties: false
       properties:
         id:
@@ -7330,6 +7344,12 @@ components:
             For `person`, the first name of the member of the team who wrote
             it; null when that person's account was deleted. Always null for
             `customer` and `ai`.
+        by_me:
+          type: boolean
+          description: |
+            Whether whoever reads is the member of the team who wrote it.
+            False for every other message: a colleague's, the customer's and
+            the AI's.
         text:
           type: [string, "null"]
           description: The text, or the caption of a media; null for a media with none.
@@ -7350,6 +7370,7 @@ components:
         - id: 0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f21
           from: customer
           person_name: null
+          by_me: false
           text: Bom dia! Vocês abrem no sábado?
           media: null
           at: "2027-01-05T17:31:00.000Z"
@@ -7717,7 +7738,6 @@ components:
             - action_not_runnable
             - module_missing
             - being_sent
-            - not_built
             - null
           description: |
             Null when `allowed`. `not_waiting`: the answer is decided (see
@@ -7731,8 +7751,7 @@ components:
             `module_missing`: the caller does not have the `conversations`
             module. `being_sent`: an earlier try at sending the answer ended
             with no word from the gateway and may still be running there; read
-            the answer again in a moment. `not_built`: this server does not do
-            it yet (only of `take`).
+            the answer again in a moment.
     ApprovalCan:
       type: object
       description: |
@@ -8474,7 +8493,9 @@ components:
             An id the screen makes once for each text and sends again on every
             retry of that text. It names the message to the channel's gateway,
             so that a retry is not delivered twice; a text the person changed
-            gets a new one.
+            gets a new one. One the gateway already delivered with another
+            text is 400 (`details.field` `client_message_id`), and nothing is
+            sent.
         last_seen_message_id:
           type: string
           format: uuid
@@ -8507,6 +8528,7 @@ components:
         What sending a person's message did: the message as it was recorded,
         without its text, and who has the conversation now. It has no text: it
         is kept for a day to answer a repeat of the same `Idempotency-Key`.
+        The message is with the customer whoever has the conversation.
       required: [message, owner]
       additionalProperties: false
       properties:
@@ -8514,8 +8536,12 @@ components:
           $ref: "#/components/schemas/ConversationMessageReceipt"
         owner:
           type: string
-          enum: [person]
-          description: The conversation is in a person's name once a person wrote in it.
+          enum: [ai, queue, person]
+          description: |
+            A conversation is in a person's name once a person wrote in it.
+            `ai` when it went back to the AI since: a message sent before and
+            asked again with the same `client_message_id`, or one that was on
+            its way when the Bevox staff gave the conversation to the AI.
     ConversationReturnRequest:
       type: object
       description: The body of giving a conversation back to the AI, which says what the person had seen.
@@ -13676,14 +13702,6 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "429": { $ref: "#/components/responses/TooManyRequests" }
-        "501":
-          description: |
-            The body asks `then` `take`, which this server does not do yet (`NOT_IMPLEMENTED`):
-            nothing was rejected and the answer keeps waiting
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
   /api/v1/organizations/{organization_id}/conversations/waiting:
     get:
       tags: [conversations]
@@ -13948,14 +13966,15 @@ paths:
         refused, with nothing sent, when the AI has the conversation
         (`CONVERSATION_NOT_WITH_PEOPLE`), when a message arrived after `last_seen_message_id`, the
         customer's or somebody else's of the team (`CONVERSATION_MOVED`), and when the message
-        cannot go (`MESSAGE_CANNOT_BE_SENT`). Then it is sent, with the server's own retries, and
+        cannot go (`MESSAGE_CANNOT_BE_SENT`). Then it is sent, once, and
         recorded in the conversation with its author's membership. A conversation that was in the
         queue passes to the writer's name; one in another person's name stays there. The AI is not
         called: it reads this message as an answer already given if the conversation goes back to
         it.
         `client_message_id` names the text to the channel's gateway: a retry of the same text
         carries the same one, so that it is not delivered twice, and a `client_message_id` already
-        recorded in this conversation sends nothing and answers that message. Repeating the request with the
+        recorded in this conversation sends nothing and answers that message, before
+        `last_seen_message_id` and who has the conversation are asked. Repeating the request with the
         same `Idempotency-Key` answers what the first one answered. The answer carries no text.
         Recorded as `conversation.person_replied` (and `conversation.taken_by_person` when the
         conversation changes hands), with the author's membership, the conversation and the
@@ -13994,7 +14013,8 @@ paths:
           description: |
             `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, a body out of its
             format (a field missing, out of its bounds, or unknown; a `text` of white space only),
-            or a `last_seen_message_id` that is no message of this conversation. The answer does
+            a `last_seen_message_id` that is no message of this conversation, or a
+            `client_message_id` the gateway already delivered with another text. The answer does
             not repeat `text`
           content:
             application/json:
@@ -14033,11 +14053,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
-        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "429":
+          description: |
+            RATE_LIMITED: another message of this conversation is on its way to the customer
+            (`details.scope` `conversation_writes`), and nothing was done; or (partner key) the
+            per-key limit. `Retry-After` and `details.retry_after_seconds` say when to try again
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "502":
           description: |
-            UPSTREAM_UNAVAILABLE: the channel's gateway did not answer. No message is recorded as
-            sent: the same request may be sent again, with the same `client_message_id`
+            UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message. No message is
+            recorded as sent: the same request may be sent again, with the same
+            `client_message_id`, after `details.retry_after_seconds` when it is there.
+            `details.send_unconfirmed` is true when nobody knows whether the customer received it
           content:
             application/json:
               schema:
@@ -14054,9 +14087,12 @@ paths:
         left with no answer. It is also refused when the AI already has the conversation
         (`CONVERSATION_NOT_WITH_PEOPLE`) and when the business is suspended
         (`ORGANIZATION_NOT_ACTIVE`). An answer of the AI that waited for approval in the
-        conversation can be approved again after it. Repeating the request with the same
+        conversation can be approved again after it, and the customer's next message waits for that
+        decision. A person's message nobody knows the end of does not refuse it: the record says
+        so (`send_unconfirmed`). Repeating the request with the same
         `Idempotency-Key` answers what the first one answered. Recorded as
-        `conversation.returned_to_ai`, with the membership of who did it and the conversation's id.
+        `conversation.returned_to_ai`, with the membership of who did it, the conversation's id and
+        `last_seen_message_id`.
         Who may call: a Bevox login and a partner's person (embed access token) with the
         organization role `operator` or above, each only with the `conversations` module in its
         effective access (403 `FORBIDDEN` with `details.module` without it; a login's role is
@@ -14125,7 +14161,18 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
-        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "429":
+          description: |
+            RATE_LIMITED: another message of this conversation is on its way to the customer
+            (`details.scope` `conversation_writes`), and nothing was done; or (partner key) the
+            per-key limit. `Retry-After` and `details.retry_after_seconds` say when to try again
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/v1/executions/{id}/status:
     post:

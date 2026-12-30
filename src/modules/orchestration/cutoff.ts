@@ -25,6 +25,7 @@ import {
   getConversationOwner,
   getOrgContext,
   getPromotableWindow,
+  nothingNewSinceReturn,
   releasePipelineClaim,
 } from "./repository.js";
 
@@ -70,6 +71,18 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
       bufferWindowId: buffer_window_id,
       executionId: null,
       status: "skipped_owner",
+    });
+    return;
+  }
+
+  // A person of the team gave the conversation back having seen everything in
+  // it: the AI answers the customer's next message, not these. The window may
+  // have been opened by one of them just before the return, or just after.
+  if (await nothingNewSinceReturn(conversation_id, win.conversationKey)) {
+    await closeBufferWindow({
+      bufferWindowId: buffer_window_id,
+      executionId: null,
+      status: "skipped_returned",
     });
     return;
   }

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   validateAndBuild,
   buildIdempotencyKey,
+  buildPersonMessageKey,
   type SendMessageInput,
 } from "@/modules/channels/metaapi/send-message-intent.js";
 
@@ -107,5 +108,29 @@ describe("validateAndBuild — body trim", () => {
     expect(r.kind).toBe("ok");
     if (r.kind !== "ok") return;
     expect(r.payload.content.body).toBe("hello");
+  });
+});
+
+describe("a message a person wrote", () => {
+  const CONVERSATION = "0193e45a-c5e4-7000-9000-000000000030";
+  const NAME = "7c1f3f52-0c0b-4f6e-9a55-1c2b3d4e5f60";
+  const { executionId, ...rest } = baseInput;
+  const person = { ...rest, conversationId: CONVERSATION, clientMessageId: NAME };
+  const keyOf = (input: Parameters<typeof validateAndBuild>[0]) => {
+    const built = validateAndBuild(input);
+    if (built.kind !== "ok") throw new Error(built.reason);
+    return built.idempotencyKey;
+  };
+
+  it("goes under its own name, inside its conversation, in the form the gateway takes", () => {
+    const key = keyOf(person);
+    expect(key).toBe(buildPersonMessageKey(CONVERSATION, NAME));
+    expect(key).toMatch(/^[A-Za-z0-9._\-:/=+]{1,128}$/);
+    expect(keyOf({ ...person, conversationId: NAME })).not.toBe(key);
+    expect(keyOf({ ...person, responseText: "other words" })).toBe(key);
+  });
+
+  it("is never the key of an AI's answer, whatever name a screen chose", () => {
+    expect(keyOf({ ...person, clientMessageId: executionId })).not.toBe(keyOf(baseInput));
   });
 });

@@ -1637,7 +1637,7 @@ describe("the three lines of the approvals", () => {
     });
   });
 
-  it("taking the conversation is not made yet: it asks the conversations module, and rejects nothing", async () => {
+  it("taking the conversation asks the conversations module, and without it rejects nothing", async () => {
     const { w, id, seen } = await seedCase();
     const person = await seedPerson(w);
     const body = { last_seen_message_id: seen, reason_code: "answer_myself", then: "take" };
@@ -1648,13 +1648,13 @@ describe("the three lines of the approvals", () => {
       code: "FORBIDDEN",
       details: { module: "conversations" },
     });
-    const withIt = await refusalOf(
-      line(w, id, "reject", person, body, ["approvals", "conversations"]),
-    );
-    expect(withIt).toMatchObject({ status: 501, code: "NOT_IMPLEMENTED" });
     // Nothing was rejected: the customer is not handed back to the AI by a decision that was not made.
     expect(await statusOf(id)).toBe("waiting_approval");
     expect(await auditOf(w.orgId, "execution.rejected")).toEqual([]);
+
+    const withIt = await line(w, id, "reject", person, body, ["approvals", "conversations"]);
+    expect(withIt.body).toMatchObject({ next: "with_me", conversation_owner: "person" });
+    expect(await statusOf(id)).toBe("rejected");
   });
 
   it("an execution that never waited for a person is no answer: 404, and the older routes keep their 409", async () => {

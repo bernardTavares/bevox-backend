@@ -142,6 +142,18 @@ async function seedMessages(conversationKey: string, count: number): Promise<voi
   }
 }
 
+/**
+ * Gives the conversation the file shares back to the AI: a case before may
+ * have left it with the team, and the AI does not speak in one it lost.
+ */
+async function theAiHasTheConversation(): Promise<void> {
+  await pool.query(
+    `UPDATE conversations
+        SET status = 'open', current_owner_type = 'ai', current_owner_id = NULL WHERE id = $1`,
+    [convId],
+  );
+}
+
 async function ownerOf(
   conversationId: string,
 ): Promise<{ status: string; current_owner_type: string }> {
@@ -715,6 +727,7 @@ describe("harness → backend callbacks (X-Execution-Token)", () => {
 
   it("autonomous_supervised /complete → status done", async () => {
     const { uuidv7 } = await import("@/shared/uuid.js");
+    await theAiHasTheConversation();
     const id = uuidv7();
     const token = randomBytes(32).toString("hex");
     await pool.query(
@@ -3247,6 +3260,7 @@ describe("harness → backend /traces after the execution ends", () => {
 
   it("the last batch right after /complete is accepted", async () => {
     const { id, token } = await makeLive();
+    await theAiHasTheConversation();
     const done = await app.inject({
       method: "POST",
       url: `/api/v1/executions/${id}/complete`,
