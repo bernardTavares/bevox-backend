@@ -5,12 +5,10 @@
  *   - POST  /api/v1/executions/:id/status   (PATCH kept as alias)
  *   - POST  /api/v1/executions/:id/traces
  *   - POST  /api/v1/executions/:id/stream
- *   - POST  /api/v1/executions/:id/complete   (Marco-1 STUB)
+ *   - POST  /api/v1/executions/:id/complete
  *
- * The harness is `organization_id`-native (ADR-019): callback bodies carry
- * `organization_id` directly — no translation. `/complete` is a Marco-1 stub:
- * it validates + persists execution state with the ADR-011 concurrency
- * guard, but the inference/proposal/SSE work is deferred to Marco 2.
+ * The harness is `organization_id`-native (ADR-019). An execution is of the
+ * organization on its own row, whatever a body names.
  */
 
 import type {
@@ -21,8 +19,7 @@ import type {
 } from "fastify";
 import { z } from "zod";
 
-import { completeErrorSummary } from "@/modules/executions/attempts.js";
-import { resolveComplete } from "@/modules/executions/complete-service.js";
+import { completeExecution } from "@/modules/executions/completion.js";
 import { recordUnanswered } from "@/modules/faq/unanswered.js";
 import { releaseGuardAndPromote } from "@/modules/orchestration/guard.js";
 import { getRedis } from "@/lib/redis.js";
@@ -50,10 +47,7 @@ import {
   type ExecutionRow,
   findExecution,
   findExecutionContext,
-  finalizeCompletion,
   handoffAiConversationToQueue,
-  insertExecutionAudit,
-  lockForCompletion,
   markExecutionDeadLetter,
   storeTraceBatch,
 } from "./harness-callbacks.repository.js";
@@ -139,9 +133,9 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   // 404. Both methods share one handler.
   //
   // Dead-letter-aware auth (dispatch-contract amendment 2026-06-03, Option 2):
-  // the other statuses, /stream and /complete keep the default
-  // terminal-excluding token resolution (/traces has its own, see below);
-  // only `status='dead_letter'` resolves regardless of status, because the
+  // the other statuses and /stream keep the default terminal-excluding token
+  // resolution (/traces and /complete have their own, see below); here only
+  // `status='dead_letter'` resolves regardless of status, because the
   // authoritative dead_letter transition (ADR-019 Amendment 1) must act on
   // terminal executions (e.g. `error`).
   // The token of the execution, as `requireExecutionToken()` asks it, but for a
@@ -189,8 +183,14 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         }
         return reply.status(200).send({ ok: true, outcome });
       }
-      const ok = await applyStatusTransition(id, body.status, body.attempt);
-      if (!ok) throw errors.notFound("Execution", id);
+      const change = await applyStatusTransition(id, body.status, body.attempt);
+      if (change === "not_found") throw errors.notFound("Execution", id);
+      // The harness starts again a run that already gave its answer: any
+      // answer but a 2xx makes it leave before it asks a model anything, and
+      // come back later (`execution-handler.ts` of the harness).
+      if (change === "refused") {
+        throw errors.conflict("The run of this execution is over", { execution_id: id });
+      }
       if (body.status === "cancelled") await releaseGuardAndPromote(id, "cancelled");
       return reply.status(200).send({ ok: true });
     },
@@ -281,10 +281,16 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
     },
   );
 
-  // POST /api/v1/executions/:id/complete — Marco-1 STUB.
+  // POST /api/v1/executions/:id/complete
+  //
+  // The token resolves whatever the status: a /complete that repeats one
+  // already done is answered 200 with how the execution ended, which is what
+  // makes the harness close its job instead of running it again. While the
+  // first is being worked on the answer is 409: the harness comes back later,
+  // and is stopped at /status before it runs anything.
   app.post(
     "/api/v1/executions/:id/complete",
-    { preHandler: [app.requireExecutionToken()] },
+    { preHandler: [app.requireExecutionToken(resolveExecutionTokenAnyStatus)] },
     async (req, reply) => {
       const { id } = idParamSchema.parse(req.params);
       const body = CompleteCallbackSchema.parse(req.body);
@@ -292,83 +298,30 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
       const existing = await findExecution(id);
       if (!existing) throw errors.notFound("Execution", id);
 
-      // Harness is organization_id-native (ADR-019): read organization_id
-      // directly from the callback body; fall back to the row when absent.
-      const bodyOrgId = (req.body as Record<string, unknown>)["organization_id"];
-      const organizationId =
-        typeof bodyOrgId === "string" && bodyOrgId.length > 0
-          ? bodyOrgId
-          : existing.organization_id;
-
-      // ADR-011 concurrency guard: atomic dispatching/processing/
-      // waiting_input → completing. No row → already terminal/raced → 409.
-      const locked = await lockForCompletion(id);
-      if (!locked) {
-        throw errors.conflict("Execution is not in a completable state", {
-          execution_id: id,
-        });
-      }
-
-      // ADR-007 §6 desfecho (ADR-019 — sobre a execução, sem AISuggestion).
-      // O bloco Marco-1 acima (lock/finalize/audit) é PRESERVADO; este passo
-      // decide entrega vs retenção ANTES do finalize.
-      const outcome = await resolveComplete({
-        organizationId,
-        executionId: id,
-        executionMode: locked.execution_mode,
-        strategy: body.strategy,
-        responseText: body.response_text,
-        proposals: body.proposals ?? [],
-        handoffReason: body.handoff_reason,
-      });
-
-      const resultPayload = {
+      // Built field by field: `knowledge_gaps` never goes with the answer.
+      const answer = await completeExecution(id, {
         response_text: body.response_text,
         sentiment: body.sentiment,
         strategy: body.strategy,
         usage: body.usage,
         proposals: body.proposals ?? [],
         ...(body.handoff_reason ? { handoff_reason: body.handoff_reason } : {}),
-        ...outcome.resultPayloadExtra,
-      };
-      await finalizeCompletion(
-        id,
-        outcome.finalStatus,
-        resultPayload,
-        outcome.finalStatus === "waiting_approval"
-          ? { suggestion_type: outcome.suggestionType }
-          : {},
-        // The attempt's error summary: a code from the failure_reason the
-        // outcome already carries, never the answer nor the handoff reason.
-        outcome.finalStatus === "error"
-          ? completeErrorSummary(outcome.resultPayloadExtra["failure_reason"])
-          : null,
-      );
-      // Terminal outcome → hand the conversation back to the pipeline so the
-      // next cutoff can dispatch (see CompleteOutcome.releaseConversationGuard).
-      if (outcome.releaseConversationGuard && outcome.finalStatus !== "waiting_approval") {
-        await releaseGuardAndPromote(id, outcome.finalStatus);
-      }
-
-      await insertExecutionAudit({
-        organizationId,
-        executionId: id,
-        action: `execution.complete.${outcome.finalStatus}`,
-        afterJson: {
-          execution_mode: locked.execution_mode,
-          final_status: outcome.finalStatus,
-          suggestion_type: outcome.suggestionType,
-          strategy: body.strategy,
-        },
       });
+      if (answer.kind === "not_found") throw errors.notFound("Execution", id);
+      if (answer.kind === "busy") {
+        throw errors.conflict("Execution is not in a completable state", {
+          execution_id: id,
+        });
+      }
 
       // Last, once the callback's own work is done: the searches that found
       // nothing go to the FAQ's waiting line. Nothing here changes the answer
-      // below. `knowledge_gaps` is read here and only here: `resultPayload`
-      // and the audit event above are built field by field and never carry it.
-      await storeKnowledgeGaps(req.log, existing, body.knowledge_gaps);
+      // below. `knowledge_gaps` is read here and only here.
+      if (answer.kind === "completed") {
+        await storeKnowledgeGaps(req.log, existing, body.knowledge_gaps);
+      }
 
-      return reply.status(200).send({ ok: true, status: outcome.finalStatus });
+      return reply.status(200).send({ ok: true, status: answer.status });
     },
   );
 };

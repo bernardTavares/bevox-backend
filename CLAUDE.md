@@ -1963,3 +1963,39 @@ conversa muda só em `owner.ts`, e nas ações de staff.
 - **Auditoria** (`entity_type` `conversation`): `conversation.person_replied`,
   `conversation.taken_by_person`, `conversation.returned_to_ai` e
   `conversation.send_attempted`. Só ids e códigos.
+
+## 19. Completar uma execução: uma resposta da IA é uma mensagem
+
+O `/complete` do harness é feito em `src/modules/executions/completion.ts`
+(quem faz e que é feito uma vez), `completion.repository.ts` (o que grava) e
+`complete-service.ts` (o que a resposta vira). O harness desiste dele depois
+de 10 segundos e roda tudo de novo; um gateway lento demora mais do que isso.
+
+- **O primeiro `/complete` toma a execução** (`takeCompletion`: de uma rodada
+  em curso para `completing`) e grava, no mesmo comando, o que o harness disse
+  e a posse dele (`result_payload.completion.claim`). Todo comando seguinte
+  pede essa posse. Outro `/complete`, com qualquer texto, não faz nada: 409
+  enquanto o primeiro está em curso, 200 com o estado depois.
+- **A tentativa é gravada antes de sair** (`recordSendTry`, o mesmo
+  `execution.send_attempted` das aprovações, aqui sem autor), uma por
+  execução, com a linha travada: só quem tem a posse, e só a primeira vez.
+  Nenhuma conexão fica presa durante o envio.
+- **O desfecho é uma transação** (`finishCompletion`): estado, resultado,
+  evento e soltura da conversa.
+- **Processo que morre no meio:** a varredura dos tempos esgotados (processo
+  de workers, a cada 2 minutos) toma a execução parada há mais de
+  `COMPLETION_LEASE_SECONDS` (120) e a termina (`finishInterruptedCompletions`).
+  Sem tentativa gravada, faz o que faltava com o que estava guardado, o envio
+  inclusive. Com tentativa, nunca envia: a prova da entrega
+  (`readSendEvidence`) a completa como enviada; sem prova, ela termina em
+  `error` (`delivery_failed`, `delivery_unconfirmed`) e a conversa vai para a
+  equipe. A que falha três vezes também vai (`completion_interrupted`). A que
+  a equipe trocou por outra execução termina calada (`completion_replaced`).
+- **Conversa que ficou presa** a uma execução terminada, e mensagem que chegou
+  nesse meio tempo e ninguém despachou: `settleLeftConversations`
+  (`src/modules/orchestration/leftovers.ts`), no mesmo job.
+- **Quantas vezes o servidor insiste** numa resposta que a IA envia sozinha
+  está num lugar só, `ALONE_SEND_RETRY` (`alone-send.ts`). Hoje `any`: até
+  quatro tentativas, que podem entregar até quatro cópias quando o gateway
+  entrega e não confirma. Os dois valores têm teste
+  (`test/integration/alone-sends-once.test.ts`).

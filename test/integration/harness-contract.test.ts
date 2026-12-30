@@ -2528,13 +2528,15 @@ describe("realtime: execution.updated on every status change", () => {
     expect(await statusesOf(e.executionId)).toEqual(["completing", "error"]);
   });
 
-  it("a /complete that loses the guard (409) publishes nothing", async () => {
+  it("a /complete of an execution that has its answer (200) publishes nothing", async () => {
     const c = await seedConversation({ owner: "ai" });
     const e = await seedGuardedExecution(c.conversationId, {
       mode: "autonomous_supervised",
       status: "waiting_approval",
     });
-    expect((await complete(e.executionId, e.token)).statusCode).toBe(409);
+    const res = await complete(e.executionId, e.token);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ ok: true, status: "waiting_approval" });
     expect(await eventsOf(e.executionId)).toEqual([]);
   });
 
@@ -3343,7 +3345,7 @@ describe("harness → backend /traces after the execution ends", () => {
     expect(res.statusCode).toBe(401);
   });
 
-  it("/complete still refuses the token of an ended execution (401)", async () => {
+  it("/complete of an ended execution is told how it ended (200) and changes nothing", async () => {
     const { id, token } = await doneAgo(1);
     const res = await app.inject({
       method: "POST",
@@ -3351,7 +3353,8 @@ describe("harness → backend /traces after the execution ends", () => {
       headers: { "x-execution-token": token },
       payload: { ...completeBody, organization_id: orgId },
     });
-    expect(res.statusCode).toBe(401);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ ok: true, status: "done" });
     expect((await executionRowOf(id)).status).toBe("done");
   });
 

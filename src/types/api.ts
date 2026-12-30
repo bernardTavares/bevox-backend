@@ -8223,6 +8223,8 @@ export interface paths {
          * Callback do harness — transição de status da execução
          * @description Método do contrato do harness (`openapi/agent-harness-v1.yaml` do
          *     bevox-agent-harness declara `post`; o harness envia POST).
+         *     409 quando a execução já deu a resposta dela: nada muda. O harness que
+         *     recomeça a execução para ali, antes de chamar um modelo.
          */
         post: {
             parameters: {
@@ -8261,6 +8263,7 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
             };
         };
         delete?: never;
@@ -8308,6 +8311,7 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
             };
         };
         trace?: never;
@@ -8414,7 +8418,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Callback do harness — execução concluída (stub Marco 1) */
+        /**
+         * Callback do harness — execução concluída
+         * @description Só o primeiro de uma execução faz alguma coisa. O repetido recebe 200
+         *     com o `status` em que ela terminou, com qualquer corpo, e o harness
+         *     encerra o job; enquanto o primeiro ainda está em curso, 409.
+         */
         post: {
             parameters: {
                 query?: never;

@@ -1354,6 +1354,7 @@ describe("the AI never speaks in a conversation a person has", () => {
       strategy: "react",
       responseText: AI_TEXT,
       proposals: [],
+      recordTry: async () => true,
     });
 
   it("an answer it finished by itself after a person took the conversation is not sent", async () => {

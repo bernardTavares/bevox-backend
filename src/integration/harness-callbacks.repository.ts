@@ -75,10 +75,11 @@ export async function findExecutionIdByTokenHashForTraces(
 }
 
 /**
- * Status-agnostic token→execution_id lookup. Used ONLY by the dead_letter
- * signal (/status='dead_letter', dispatch-contract amendment 2026-06-03):
- * the authoritative dead_letter transition (ADR-019 Amendment 1) must resolve
- * terminal executions that `findExecutionIdByTokenHash` excludes.
+ * Status-agnostic token→execution_id lookup. Used by the dead_letter signal
+ * (/status='dead_letter', dispatch-contract amendment 2026-06-03): the
+ * authoritative dead_letter transition (ADR-019 Amendment 1) must resolve
+ * terminal executions that `findExecutionIdByTokenHash` excludes. And by
+ * /complete, which tells the harness how an execution that is over ended.
  */
 export async function findExecutionIdByTokenHashAnyStatus(
   tokenHash: string,
@@ -90,29 +91,51 @@ export async function findExecutionIdByTokenHashAnyStatus(
   return row?.id ?? null;
 }
 
+/** The statuses of an execution whose run is not over: only then does the harness's /status move it. */
+const RUN_NOT_OVER = ["pending", "dispatching", "processing", "waiting_input"];
+
+/**
+ * What a /status finds the execution in, when it may change it. A run that
+ * already gave its answer is over: the harness that starts it again (it gave
+ * up on a /complete this server is still working on, or whose answer it did
+ * not hear) is refused, since taking the execution back to `processing`
+ * would let a second answer be sent, or replace one a person is reading.
+ * A `cancelled` also ends an answer that waits for a person.
+ */
+const STATUS_MAY_FOLLOW = {
+  running: RUN_NOT_OVER,
+  paused: RUN_NOT_OVER,
+  cancelled: [...RUN_NOT_OVER, "waiting_approval"],
+} as const;
+
 /**
  * /status (POST; PATCH alias) — map harness status to internal execution
  * status. `running` opens an attempt (`attempt` is its number, contract
  * 1.2.0; absent from a 1.1.0 harness), `cancelled` closes it, `paused` leaves
- * it open.
+ * it open. `refused` when the execution is past the point where the status
+ * could change it (`STATUS_MAY_FOLLOW`): nothing is written.
  */
 export async function applyStatusTransition(
   id: string,
   status: "running" | "paused" | "cancelled",
   attempt?: number,
-): Promise<boolean> {
+): Promise<"applied" | "refused" | "not_found"> {
   const internal =
     status === "running" ? "processing" : status === "paused" ? "waiting_input" : "cancelled";
   const res = await getDb().execute(
     sql`UPDATE executions SET status = ${internal}, updated_at = now()
-         WHERE id = ${id} RETURNING id, organization_id`,
+         WHERE id = ${id} AND status IN (${sql.join(
+           STATUS_MAY_FOLLOW[status].map((from) => sql`${from}`),
+           sql`, `,
+         )})
+         RETURNING id, organization_id`,
   );
   const updated = res.rows[0] as { id: string; organization_id: string } | undefined;
-  if (!updated) return false;
+  if (!updated) return (await findExecution(id)) ? "refused" : "not_found";
   void publishExecutionUpdated(updated.organization_id, id, internal);
   if (status === "running") await openAttempt(id, attempt);
   else if (status === "cancelled") await closeAttempt(id, "cancelled");
-  return true;
+  return "applied";
 }
 
 export type DeadLetterOutcome =
@@ -123,12 +146,16 @@ export type DeadLetterOutcome =
 
 /**
  * /status='dead_letter' — authoritative, idempotent terminal transition
- * (ADR-019 Amendment 1, aceito 2026-06-03). Wins over `error` and any non-`done`
- * state; idempotent no-op over `dead_letter`/`cancelled`; NEVER overwrites a
- * successful `done` (records an anomaly AuditEvent instead). Emits
+ * (ADR-019 Amendment 1, aceito 2026-06-03). Wins over `error` and any state of
+ * a run that gave no answer; idempotent no-op over `dead_letter`/`cancelled`;
+ * NEVER overwrites a successful `done` (records an anomaly AuditEvent instead),
+ * nor an answer: one this server is still working on (`completing`), one that
+ * waits for a person or one a person or the clock ended (`waiting_approval`,
+ * `rejected`, `expired`). The harness that did not hear the answer of its
+ * /complete runs out of attempts all the same, and says so here. Emits
  * `action='retry_exhausted'` on a real transition. Order-independent vs a prior
- * `/complete('failed')`: the conclusion guard already 409s a late `/complete`
- * once the row is `dead_letter`.
+ * `/complete('failed')`: a late `/complete` does nothing once the row is
+ * `dead_letter`.
  *
  * A real transition closes the open attempt as `dead_letter`, with the
  * harness's `failedReason` (cut to 500 characters) when it sent one. A no-op
@@ -141,7 +168,9 @@ export async function markExecutionDeadLetter(
   const db = getDb();
   const upd = await db.execute(
     sql`UPDATE executions SET status = 'dead_letter', updated_at = now()
-         WHERE id = ${id} AND status NOT IN ('done','cancelled','dead_letter')
+         WHERE id = ${id}
+           AND status NOT IN ('done','cancelled','dead_letter',
+                              'completing','waiting_approval','rejected','expired')
          RETURNING id, organization_id`,
   );
   const updated = upd.rows[0] as { id: string; organization_id: string } | undefined;
@@ -156,16 +185,15 @@ export async function markExecutionDeadLetter(
     });
     return "transitioned";
   }
-  // 0 rows updated: classify the no-op. The excluded set is done/cancelled/
-  // dead_letter (+ a missing row).
+  // 0 rows updated: classify the no-op.
   const cur = await db.execute(
     sql`SELECT organization_id, status FROM executions WHERE id = ${id} LIMIT 1`,
   );
   const row = cur.rows[0] as { organization_id: string; status: string } | undefined;
   if (!row) return "not_found";
-  if (row.status === "dead_letter" || row.status === "cancelled") return "noop_idempotent";
-  // Only `done` remains: never regress a successful execution. Record the
-  // anomaly for forensics (signals a producer ordering/duplication bug).
+  if (row.status !== "done") return "noop_idempotent";
+  // Never regress a successful execution. Record the anomaly for forensics:
+  // the harness did not hear how its /complete ended.
   await insertExecutionAudit({
     organizationId: row.organization_id,
     executionId: id,
@@ -175,61 +203,17 @@ export async function markExecutionDeadLetter(
   return "noop_done_anomaly";
 }
 
-/**
- * ADR-011 concurrency guard: atomically move to `completing` only from a
- * live state. Returns the row when it won the transition, else null (→409).
- */
-export async function lockForCompletion(id: string): Promise<ExecutionRow | null> {
-  const res = await getDb().execute(
-    sql`UPDATE executions SET status = 'completing', updated_at = now()
-         WHERE id = ${id}
-           AND status IN ('processing','dispatching','waiting_input')
-         RETURNING id, organization_id, execution_mode, status`,
-  );
-  const locked = (res.rows[0] as ExecutionRow | undefined) ?? null;
-  if (locked) void publishExecutionUpdated(locked.organization_id, id, "completing");
-  return locked;
-}
-
-/**
- * Writes the outcome of /complete. Runs only after lockForCompletion won, so
- * the row is this caller's. `eventExtra` is added to the execution.updated
- * event (the waiting_approval event carries its suggestion_type).
- *
- * Closes the attempt: `completed` for done and waiting_approval (the run
- * ended when the answer started waiting), `failed` for error, with
- * `errorSummary`, a short code saying where it failed (never the answer).
- */
-export async function finalizeCompletion(
-  id: string,
-  finalStatus: "done" | "waiting_approval" | "error",
-  resultPayload: unknown,
-  eventExtra: Record<string, unknown> = {},
-  errorSummary: string | null = null,
+export async function insertExecutionAudit(
+  input: {
+    organizationId: string;
+    executionId: string;
+    action: string;
+    afterJson: Record<string, unknown>;
+  },
+  // The caller's transaction, when the event belongs to a write of its own.
+  db: Pick<ReturnType<typeof getDb>, "execute"> = getDb(),
 ): Promise<void> {
-  const res = await getDb().execute(
-    sql`UPDATE executions
-           SET status = ${finalStatus},
-               result_payload = ${JSON.stringify(resultPayload)}::jsonb,
-               completed_at = now(),
-               updated_at = now()
-         WHERE id = ${id}
-         RETURNING organization_id`,
-  );
-  const updated = res.rows[0] as { organization_id: string } | undefined;
-  if (!updated) return;
-  void publishExecutionUpdated(updated.organization_id, id, finalStatus, eventExtra);
-  if (finalStatus === "error") await closeAttempt(id, "failed", errorSummary);
-  else await closeAttempt(id, "completed");
-}
-
-export async function insertExecutionAudit(input: {
-  organizationId: string;
-  executionId: string;
-  action: string;
-  afterJson: Record<string, unknown>;
-}): Promise<void> {
-  await getDb().execute(
+  await db.execute(
     sql`INSERT INTO audit_events
           (organization_id, entity_type, entity_id, action,
            actor_type, actor_id, execution_id, after_json)

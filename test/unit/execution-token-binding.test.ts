@@ -8,7 +8,7 @@ import fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/integration/harness-callbacks.repository.js", () => ({
-  applyStatusTransition: vi.fn(async () => true),
+  applyStatusTransition: vi.fn(async () => "applied"),
   findExecution: vi.fn(async (id: string) => ({
     id,
     organization_id: "00000000-0000-7000-8000-0000000000aa",
@@ -19,12 +19,13 @@ vi.mock("@/integration/harness-callbacks.repository.js", () => ({
     conversation_id: "00000000-0000-7000-8000-0000000000cc",
     channel_connection_id: null,
   })),
-  finalizeCompletion: vi.fn(),
   handoffAiConversationToQueue: vi.fn(async () => true),
   insertExecutionAudit: vi.fn(),
   storeTraceBatch: vi.fn(async () => ({ accepted: 1, rejected: 0 })),
-  lockForCompletion: vi.fn(),
   markExecutionDeadLetter: vi.fn(async () => "marked"),
+}));
+vi.mock("@/modules/executions/completion.js", () => ({
+  completeExecution: vi.fn(async () => ({ kind: "over", status: "done" })),
 }));
 vi.mock("@/modules/orchestration/guard.js", () => ({
   releaseGuardAndPromote: vi.fn(async () => true),
@@ -44,6 +45,7 @@ import executionToken, {
 } from "@/plugins/execution-token.js";
 import { harnessCallbackRoutes } from "@/integration/harness-callbacks.routes.js";
 import * as repo from "@/integration/harness-callbacks.repository.js";
+import * as completion from "@/modules/executions/completion.js";
 import * as orchestrationGuard from "@/modules/orchestration/guard.js";
 
 const EXEC_A = "00000000-0000-7000-8000-00000000000a";
@@ -117,7 +119,7 @@ describe("execution token is bound to its own execution", () => {
     expect(repo.findExecution).not.toHaveBeenCalled();
   });
 
-  it("POST /complete on another execution → 403, nothing locked", async () => {
+  it("POST /complete on another execution → 403, nothing completed", async () => {
     const res = await app.inject({
       method: "POST",
       url: `/api/v1/executions/${EXEC_B}/complete`,
@@ -126,7 +128,7 @@ describe("execution token is bound to its own execution", () => {
     });
     expect(res.statusCode).toBe(403);
     expect(repo.findExecution).not.toHaveBeenCalled();
-    expect(repo.lockForCompletion).not.toHaveBeenCalled();
+    expect(completion.completeExecution).not.toHaveBeenCalled();
   });
 
   it("PATCH /status on its own execution still works → 200", async () => {
@@ -226,8 +228,9 @@ describe("POST /status dead_letter on its own execution", () => {
 });
 
 // /traces resolves the token with its own lookup: the one that also finds an
-// execution that ended a short time ago (harness contract 1.2.0). The other
-// callbacks keep the default lookup, which never finds an ended execution.
+// execution that ended a short time ago (harness contract 1.2.0). /status and
+// /stream keep the default lookup, which never finds an ended execution, and
+// /complete finds one in any status: a repeat is told how it ended.
 describe("/traces has its own token lookup", () => {
   /** An ended execution: only the /traces lookup still finds it. */
   function endedExecution(): void {
@@ -306,7 +309,24 @@ describe("/traces has its own token lookup", () => {
       payload: {},
     });
     expect(res.statusCode).toBe(401);
-    expect(repo.lockForCompletion).not.toHaveBeenCalled();
+    expect(completion.completeExecution).not.toHaveBeenCalled();
+  });
+
+  it("POST /complete finds an ended execution, and answers how it ended → 200", async () => {
+    setExecutionTokenLookup(async () => null);
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${EXEC_A}/complete`,
+      headers,
+      payload: {
+        response_text: "late",
+        sentiment: "neutral",
+        strategy: "react",
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+      },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ ok: true, status: "done" });
   });
 
   it("resolveExecutionTokenForTraces looks up the hash of the token", async () => {

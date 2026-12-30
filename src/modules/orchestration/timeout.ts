@@ -4,9 +4,16 @@
  * per-conversation guard, and hands the conversation to the generic
  * human queue (status='waiting_human', owner='queue') + AuditEvent.
  * Specific-attendant assignment (ConversationAssignment/HandoffEvent) is
- * Módulo 7 — out of scope (spec §5/§9). Zero external provider call.
+ * Módulo 7 — out of scope (spec §5/§9).
+ *
+ * The same job then finishes what a process that died left in the middle:
+ * the completions (`finishInterruptedCompletions`, the only step that may
+ * call the gateway) and the conversations (`settleLeftConversations`).
  */
 
+import { finishInterruptedCompletions } from "@/modules/executions/completion.js";
+
+import { settleLeftConversations } from "./leftovers.js";
 import { claimTimedOutExecutions, handoffConversationOnTimeout } from "./repository.js";
 
 export async function handleTimeoutScan(): Promise<void> {
@@ -14,4 +21,6 @@ export async function handleTimeoutScan(): Promise<void> {
   for (const e of timedOut) {
     await handoffConversationOnTimeout(e);
   }
+  await finishInterruptedCompletions();
+  await settleLeftConversations();
 }

@@ -441,6 +441,9 @@ type Outgoing =
       membershipId: string;
     };
 
+/** Which failed tries a delivery repeats: see `DeliveryInput.retryOn`. */
+export type SendRetry = "any" | "not_sent_only";
+
 interface DeliveryInput {
   organizationId: string;
   conversationId: string;
@@ -459,7 +462,7 @@ interface DeliveryInput {
    * running at the gateway, which records a message's key only when it ends:
    * a second request then would deliver the message twice.
    */
-  retryOn?: "any" | "not_sent_only";
+  retryOn?: SendRetry;
 }
 
 /** Sends the answer of an execution to its customer. */

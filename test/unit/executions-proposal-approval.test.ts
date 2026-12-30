@@ -112,6 +112,7 @@ function complete(executionMode: Mode, actions: string[], strategy = "react") {
     strategy,
     responseText: "A synthetic answer.",
     proposals: actions.map(proposal),
+    recordTry: async () => true,
   });
 }
 

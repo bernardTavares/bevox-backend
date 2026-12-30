@@ -385,6 +385,66 @@ export async function findOpenWindowOfExecution(executionId: string): Promise<{
   };
 }
 
+/** A conversation still held by an execution that is over. */
+export interface HeldByEnded extends TimedOutExecution {
+  status: TerminalExecutionOutcome | "timeout";
+}
+
+/** The conversations held by an execution that ended more than `afterSeconds` ago. */
+export async function findHeldByEnded(afterSeconds: number, limit: number): Promise<HeldByEnded[]> {
+  const res = await getDb().execute(
+    sql`SELECT e.id, e.organization_id, e.conversation_id, e.status
+          FROM conversation_pipeline_state cps
+          JOIN executions e ON e.id = cps.active_execution_id
+         WHERE e.status IN ('done','error','cancelled','dead_letter','rejected','expired','timeout')
+           AND e.conversation_id = cps.conversation_id
+           AND e.updated_at < now() - make_interval(secs => ${afterSeconds}::int)
+         ORDER BY e.updated_at
+         LIMIT ${limit}`,
+  );
+  return (
+    res.rows as unknown as Array<{
+      id: string;
+      organization_id: string;
+      conversation_id: string;
+      status: HeldByEnded["status"];
+    }>
+  ).map((row) => ({
+    executionId: row.id,
+    organizationId: row.organization_id,
+    conversationId: row.conversation_id,
+    status: row.status,
+  }));
+}
+
+/**
+ * The last execution of each conversation that nobody holds and whose window
+ * is still open long past its time, when that execution ended recently: the
+ * window was left under it.
+ */
+export async function findExecutionsWithForgottenWindow(input: {
+  afterSeconds: number;
+  withinSeconds: number;
+  limit: number;
+}): Promise<string[]> {
+  const res = await getDb().execute(
+    sql`SELECT last.id
+          FROM buffer_windows bw
+          JOIN conversation_pipeline_state cps ON cps.conversation_id = bw.conversation_id
+          JOIN LATERAL (SELECT e.id, e.updated_at FROM executions e
+                         WHERE e.conversation_id = bw.conversation_id
+                         ORDER BY e.id DESC LIMIT 1) last ON true
+         WHERE bw.state = 'open'
+           AND bw.cutoff_at < now() - make_interval(secs => ${input.afterSeconds}::int)
+           AND cps.active_execution_id IS NULL
+           AND (cps.lease_expires_at IS NULL OR cps.lease_expires_at < now())
+           AND last.updated_at < now() - make_interval(secs => ${input.afterSeconds}::int)
+           AND last.updated_at > now() - make_interval(secs => ${input.withinSeconds}::int)
+         LIMIT ${input.limit}`,
+  );
+  return (res.rows as Array<{ id: string }>).map((row) => row.id);
+}
+
 export async function closeBufferWindow(input: {
   bufferWindowId: string;
   executionId: string | null;
