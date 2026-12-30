@@ -1,0 +1,393 @@
+/**
+ * Unit — the statements of the agenda's reads
+ * (src/modules/agenda/repository.ts): what each one sends to the database, as
+ * text and parameters. The database handle is a recorder; the statements run
+ * against a real Postgres in test/integration/agenda-read-routes.test.ts.
+ *
+ * What matters here:
+ *  - every statement is scoped by the organization, as a parameter, and an
+ *    appointment is read only through a calendar, a service and a
+ *    professional of that organization; the customer's card only when it is
+ *    the organization's and not deleted;
+ *  - the reader `own` is tied to its professional by the id and by the link
+ *    to its membership, and its statement does not read a customer's phone
+ *    nor a cancellation's reason; whatever the database hands back, its rows
+ *    carry neither;
+ *  - no statement reads a customer's e-mail or notes, nor a professional's
+ *    e-mail or phone;
+ *  - a day is the business's: counted in the time zone given, never in the
+ *    session's, on a range of instants a whole day wider on each side;
+ *  - the business's time zone is the oldest active calendar's, or the
+ *    organization's own, and its today is the instant given, in that zone.
+ */
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { SQL } from "drizzle-orm";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  type AgendaDbOrTx,
+  type AgendaReader,
+  type BusinessFrame,
+  countAppointmentDays,
+  findAppointmentRow,
+  findLinkedProfessional,
+  listAppointmentRows,
+  periodListStatement,
+  periodSummaryStatement,
+  readBusinessFrame,
+} from "@/modules/agenda/repository.js";
+import { AppError } from "@/shared/errors.js";
+
+const ORG = "01890a5d-ac96-774b-bcce-b302099f7000";
+const CALENDAR = "01890a5d-ac96-774b-bcce-b302099f7001";
+const OTHER_CALENDAR = "01890a5d-ac96-774b-bcce-b302099f7002";
+const PROFESSIONAL = "01890a5d-ac96-774b-bcce-b302099f7005";
+const MEMBERSHIP = "01890a5d-ac96-774b-bcce-b302099f7006";
+const APPOINTMENT = "01890a5d-ac96-774b-bcce-b302099f7007";
+const ZONE = "America/Sao_Paulo";
+const PHONE = "+00 0000 0000";
+const REASON = "Synthetic reason";
+
+const FRAME: BusinessFrame = {
+  timezone: ZONE,
+  today: "2027-01-12",
+  calendarIds: [CALENDAR, OTHER_CALENDAR],
+};
+const PERIOD = { from: "2027-01-11", to: "2027-01-17" };
+const WHOLE: AgendaReader = { kind: "organization", professionalId: null };
+const FILTERED: AgendaReader = { kind: "organization", professionalId: PROFESSIONAL };
+const OWN: AgendaReader = { kind: "own", professionalId: PROFESSIONAL, membershipId: MEMBERSHIP };
+
+const execute = vi.fn();
+const db = { execute } as unknown as AgendaDbOrTx;
+
+function render(statement: SQL): { sql: string; params: unknown[] } {
+  const query = new PgDialect().sqlToQuery(statement);
+  return { sql: query.sql.replace(/\s+/g, " ").trim(), params: query.params };
+}
+
+function sent(call = 0): { sql: string; params: unknown[] } {
+  return render(execute.mock.calls[call]![0] as SQL);
+}
+
+/** The parameters a statement was sent with that are exactly `value`. */
+const count = (params: unknown[], value: unknown) => params.filter((p) => p === value).length;
+
+const RAW = {
+  id: APPOINTMENT,
+  date: "2027-01-12",
+  start_time: "21:30",
+  end_time: "22:15",
+  start_at: "2027-01-13T00:30:00.000Z",
+  end_at: "2027-01-13T01:15:00.000Z",
+  status: "scheduled",
+  source: "manual",
+  service_id: "01890a5d-ac96-774b-bcce-b302099f7008",
+  service_name: "Example service",
+  service_duration_minutes: 45,
+  service_price_amount: "90.00",
+  service_currency: "BRL",
+  professional_id: PROFESSIONAL,
+  professional_name: "Example professional",
+  customer_id: "01890a5d-ac96-774b-bcce-b302099f7009",
+  customer_name: "Example customer",
+  customer_phone: PHONE,
+  cancellation_reason: REASON,
+};
+
+beforeEach(() => {
+  execute.mockReset();
+  execute.mockResolvedValue({ rows: [] });
+});
+
+describe("the business", () => {
+  it("is read by the organization: the oldest active calendar's zone, or its own, and its today", async () => {
+    execute.mockResolvedValue({
+      rows: [{ timezone: ZONE, today: "2027-01-12", calendar_ids: [CALENDAR] }],
+    });
+    const now = new Date("2027-01-13T00:30:00.000Z");
+    const frame = await readBusinessFrame(db, ORG, now);
+    const { sql, params } = sent();
+    expect(sql).toContain("FROM organizations o WHERE o.id = $2");
+    expect(sql).toContain(
+      "COALESCE( (SELECT c.timezone FROM calendars c WHERE c.organization_id = o.id AND c.is_active = true ORDER BY c.created_at ASC, c.id ASC LIMIT 1), o.timezone) AS timezone",
+    );
+    // Today is the instant given, in the business's zone: never the database's clock.
+    expect(sql).toContain(
+      "to_char($1::timestamptz AT TIME ZONE b.timezone, 'YYYY-MM-DD') AS today",
+    );
+    expect(sql).not.toMatch(/now\(\)|CURRENT_DATE|CURRENT_TIMESTAMP/i);
+    // Every calendar of the organization, active or not.
+    expect(sql).toContain(
+      "ARRAY(SELECT c.id::text FROM calendars c WHERE c.organization_id = o.id ORDER BY c.id ASC)",
+    );
+    expect(params).toEqual(["2027-01-13T00:30:00.000Z", ORG]);
+    expect(frame).toEqual({ timezone: ZONE, today: "2027-01-12", calendarIds: [CALENDAR] });
+    // A read: nothing is written, no calendar is made.
+    expect(sql).not.toMatch(/INSERT|UPDATE|DELETE|FOR UPDATE/);
+  });
+
+  it("is a fault when the organization or its calendars cannot be read", async () => {
+    const now = new Date("2027-01-13T00:30:00.000Z");
+    for (const rows of [
+      [],
+      [{ timezone: null, today: "2027-01-12", calendar_ids: [] }],
+      [{ timezone: ZONE, today: null, calendar_ids: [] }],
+      [{ timezone: ZONE, today: "2027-01-12", calendar_ids: "{}" }],
+      [{ timezone: ZONE, today: "2027-01-12", calendar_ids: ["not-a-uuid"] }],
+      [{ timezone: ZONE, today: "2027-01-12", calendar_ids: [`${CALENDAR}},{`] }],
+    ]) {
+      execute.mockResolvedValue({ rows });
+      await expect(readBusinessFrame(db, ORG, now)).rejects.toMatchObject({ code: "INTERNAL" });
+      await expect(readBusinessFrame(db, ORG, now)).rejects.toBeInstanceOf(AppError);
+    }
+  });
+});
+
+describe("the professional a membership is linked to", () => {
+  it("is found by the organization and the membership, both as parameters", async () => {
+    execute.mockResolvedValue({ rows: [{ id: PROFESSIONAL }] });
+    expect(await findLinkedProfessional(db, ORG, MEMBERSHIP)).toBe(PROFESSIONAL);
+    const { sql, params } = sent();
+    expect(sql).toBe(
+      "SELECT id FROM professionals WHERE organization_id = $1 AND membership_id = $2 ORDER BY id ASC LIMIT 1",
+    );
+    expect(params).toEqual([ORG, MEMBERSHIP]);
+    // Active or not: the professional is still the caller's own.
+    expect(sql).not.toContain("is_active");
+  });
+
+  it("is null when the membership is linked to none", async () => {
+    expect(await findLinkedProfessional(db, ORG, MEMBERSHIP)).toBeNull();
+  });
+});
+
+describe("the list of a period", () => {
+  it("is scoped by the organization everywhere: the appointment, its service, its professional, its customer", () => {
+    const { sql, params } = render(periodListStatement(ORG, FRAME, PERIOD, WHOLE));
+    expect(sql).toContain("FROM appointments a");
+    expect(sql).toMatch(/JOIN services s ON s\.id = a\.service_id AND s\.organization_id = \$\d+/);
+    expect(sql).toMatch(
+      /JOIN professionals p ON p\.id = a\.professional_id AND p\.organization_id = \$\d+/,
+    );
+    expect(sql).toMatch(
+      /LEFT JOIN customers cu ON cu\.id = a\.customer_id AND cu\.organization_id = \$\d+ AND cu\.deleted_at IS NULL/,
+    );
+    expect(sql).toMatch(
+      /WHERE a\.organization_id = \$\d+ AND a\.calendar_id = ANY\(\$\d+::uuid\[\]\)/,
+    );
+    // The organization, four times; its calendars, as one array.
+    expect(count(params, ORG)).toBe(4);
+    expect(params).toContain(`{${CALENDAR},${OTHER_CALENDAR}}`);
+    // No join is by an id alone.
+    const joins = sql.match(/JOIN \w+ \w+ ON .+?(?= JOIN| LEFT JOIN| WHERE)/g) ?? [];
+    expect(joins).toHaveLength(3);
+    for (const join of joins) expect(join, join).toContain(".organization_id = $");
+    expect(sql).toContain("ORDER BY a.start_at ASC, a.id ASC");
+    expect(sql).not.toContain("SELECT *");
+    expect(sql).not.toContain("a.*");
+  });
+
+  it("counts a day in the business's time zone, on a range of instants a day wider on each side", () => {
+    const { sql, params } = render(periodListStatement(ORG, FRAME, PERIOD, WHOLE));
+    expect(sql).toMatch(
+      /a\.start_at >= \(\(\$\d+::date - 1\)::timestamp AT TIME ZONE 'UTC'\) AND a\.start_at < \(\(\$\d+::date \+ 2\)::timestamp AT TIME ZONE 'UTC'\)/,
+    );
+    expect(sql).toMatch(
+      /\(a\.start_at AT TIME ZONE \$\d+::text\)::date BETWEEN \$\d+::date AND \$\d+::date/,
+    );
+    expect(sql).toMatch(/to_char\(a\.start_at AT TIME ZONE \$\d+::text, 'YYYY-MM-DD'\) AS date/);
+    expect(sql).toMatch(/to_char\(a\.start_at AT TIME ZONE \$\d+::text, 'HH24:MI'\) AS start_time/);
+    expect(sql).toMatch(/to_char\(a\.end_at AT TIME ZONE \$\d+::text, 'HH24:MI'\) AS end_time/);
+    // The instants leave as UTC text, whatever the session's time zone.
+    expect(sql).toContain(
+      `to_char(a.start_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS start_at`,
+    );
+    expect(sql).toContain(
+      `to_char(a.end_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS end_at`,
+    );
+    // The zone: three times in the columns, once in the day of the period.
+    expect(count(params, ZONE)).toBe(4);
+    expect(count(params, PERIOD.from)).toBe(2);
+    expect(count(params, PERIOD.to)).toBe(2);
+    // Nothing is left to the session's zone or the database's clock.
+    expect(sql).not.toMatch(/now\(\)|CURRENT_DATE|CURRENT_TIMESTAMP|::timestamptz/i);
+    expect(sql).not.toMatch(/a\.(start|end)_at::(date|text|time)/);
+  });
+
+  it("leaves the cancelled ones out", () => {
+    const { sql } = render(periodListStatement(ORG, FRAME, PERIOD, WHOLE));
+    expect(sql).toContain("AND a.status <> 'cancelled'");
+  });
+
+  it("for the whole organization reads the customer's phone and the reason, from the card when there is one", () => {
+    const { sql, params } = render(periodListStatement(ORG, FRAME, PERIOD, WHOLE));
+    expect(sql).toContain(
+      "CASE WHEN cu.id IS NULL THEN a.customer_name ELSE cu.full_name END AS customer_name",
+    );
+    expect(sql).toContain(
+      "CASE WHEN cu.id IS NULL THEN a.customer_phone ELSE cu.primary_phone END AS customer_phone",
+    );
+    expect(sql).toContain("a.cancellation_reason");
+    expect(sql).toContain("cu.id AS customer_id");
+    // No professional is named, and no membership.
+    expect(sql).not.toContain("a.professional_id = $");
+    expect(sql).not.toContain("membership_id");
+    expect(params).not.toContain(PROFESSIONAL);
+  });
+
+  it("a filter names the professional as a parameter, and nothing else changes", () => {
+    const whole = render(periodListStatement(ORG, FRAME, PERIOD, WHOLE));
+    const filtered = render(periodListStatement(ORG, FRAME, PERIOD, FILTERED));
+    expect(filtered.sql).toMatch(/AND a\.professional_id = \$\d+ AND a\.status <> 'cancelled'/);
+    expect(count(filtered.params, PROFESSIONAL)).toBe(1);
+    expect(filtered.sql).not.toContain("membership_id");
+    expect(filtered.sql.replace(/ AND a\.professional_id = \$\d+/, "").replace(/\$\d+/g, "$")).toBe(
+      whole.sql.replace(/\$\d+/g, "$"),
+    );
+  });
+
+  it("the reader `own` is tied to its professional twice: by the id and by the link to its membership", () => {
+    const { sql, params } = render(periodListStatement(ORG, FRAME, PERIOD, OWN));
+    expect(sql).toMatch(
+      /JOIN professionals p ON p\.id = a\.professional_id AND p\.organization_id = \$\d+ AND p\.membership_id = \$\d+/,
+    );
+    expect(sql).toMatch(/AND a\.professional_id = \$\d+/);
+    expect(count(params, PROFESSIONAL)).toBe(1);
+    expect(count(params, MEMBERSHIP)).toBe(1);
+    expect(count(params, ORG)).toBe(4);
+  });
+
+  it("the statement of the reader `own` does not read a phone nor a cancellation's reason", () => {
+    const { sql } = render(periodListStatement(ORG, FRAME, PERIOD, OWN));
+    expect(sql).toContain("NULL::text AS customer_phone, NULL::text AS cancellation_reason");
+    // The only mentions left are the two names the nulls are given.
+    expect(sql.match(/phone/g)).toEqual(["phone"]);
+    expect(sql.match(/cancellation_reason/g)).toEqual(["cancellation_reason"]);
+    expect(sql).not.toContain("primary_phone");
+    expect(sql).not.toContain("a.customer_phone");
+    expect(sql).not.toContain("a.cancellation_reason");
+    // The name is still the customer's.
+    expect(sql).toContain(
+      "CASE WHEN cu.id IS NULL THEN a.customer_name ELSE cu.full_name END AS customer_name",
+    );
+  });
+
+  it("no reader's statement reads an e-mail, the team's notes or a professional's contact", () => {
+    for (const reader of [WHOLE, FILTERED, OWN]) {
+      const { sql } = render(periodListStatement(ORG, FRAME, PERIOD, reader));
+      expect(sql, reader.kind).not.toMatch(/email|notes|metadata|preferences|risk_flags/);
+      expect(sql, reader.kind).not.toMatch(/p\.(phone|email)/);
+    }
+  });
+
+  it("an organization with no calendar sends an empty array, which matches nothing", () => {
+    const { params } = render(
+      periodListStatement(ORG, { ...FRAME, calendarIds: [] }, PERIOD, WHOLE),
+    );
+    expect(params).toContain("{}");
+  });
+
+  it("builds a row field by field; for the reader `own`, never the phone or the reason, whatever came back", async () => {
+    execute.mockResolvedValue({ rows: [{ ...RAW, customer_email: "x@example.com", extra: 1 }] });
+    const whole = await listAppointmentRows(db, ORG, FRAME, PERIOD, WHOLE);
+    expect(whole).toEqual([RAW]);
+    const own = await listAppointmentRows(db, ORG, FRAME, PERIOD, OWN);
+    expect(own).toEqual([{ ...RAW, customer_phone: null, cancellation_reason: null }]);
+    expect(JSON.stringify(own)).not.toContain(PHONE);
+    expect(JSON.stringify(own)).not.toContain(REASON);
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
+
+  it("a row with no card, no name and no price keeps its nulls", async () => {
+    execute.mockResolvedValue({
+      rows: [
+        {
+          ...RAW,
+          customer_id: null,
+          customer_name: null,
+          customer_phone: null,
+          cancellation_reason: null,
+          service_price_amount: null,
+        },
+      ],
+    });
+    const [row] = await listAppointmentRows(db, ORG, FRAME, PERIOD, WHOLE);
+    expect(row).toMatchObject({
+      customer_id: null,
+      customer_name: null,
+      customer_phone: null,
+      cancellation_reason: null,
+      service_price_amount: null,
+    });
+  });
+});
+
+describe("the summary of a period", () => {
+  it("counts the same appointments the list shows, by business day", async () => {
+    execute.mockResolvedValue({ rows: [{ date: "2027-01-12", total: 3, extra: "x" }] });
+    const days = await countAppointmentDays(db, ORG, FRAME, PERIOD, WHOLE);
+    expect(days).toEqual([{ date: "2027-01-12", total: 3 }]);
+    const { sql, params } = sent();
+    expect(sql).toMatch(
+      /SELECT \(a\.start_at AT TIME ZONE \$\d+::text\)::date AS day, count\(\*\)::int AS total FROM appointments a/,
+    );
+    expect(sql).toContain("GROUP BY 1) d ORDER BY d.day ASC");
+    expect(sql).toContain("to_char(d.day, 'YYYY-MM-DD') AS date");
+    // The same source and the same period as the list, to the letter.
+    const list = render(periodListStatement(ORG, FRAME, PERIOD, WHOLE)).sql;
+    const from = (text: string) =>
+      text
+        .slice(text.indexOf("FROM appointments a"), text.lastIndexOf("::date") + 6)
+        .replace(/ LEFT JOIN customers cu ON .*? AND cu\.deleted_at IS NULL/, "")
+        .replace(/\$\d+/g, "$");
+    expect(from(sql)).toBe(from(list));
+    expect(count(params, ORG)).toBe(3);
+    // A count reads nothing of a customer.
+    expect(sql).not.toMatch(/customers|phone|cancellation_reason|full_name|customer_name/);
+  });
+
+  it("the reader `own` counts only its professional's, tied twice", () => {
+    const { sql, params } = render(periodSummaryStatement(ORG, FRAME, PERIOD, OWN));
+    expect(sql).toMatch(/AND p\.membership_id = \$\d+/);
+    expect(sql).toMatch(/AND a\.professional_id = \$\d+/);
+    expect(count(params, PROFESSIONAL)).toBe(1);
+    expect(count(params, MEMBERSHIP)).toBe(1);
+  });
+});
+
+describe("one appointment", () => {
+  it("is read by its id inside the organization, through the same joins, cancelled or not", async () => {
+    execute.mockResolvedValue({ rows: [RAW] });
+    expect(await findAppointmentRow(db, ORG, APPOINTMENT, FRAME, WHOLE)).toEqual(RAW);
+    const { sql, params } = sent();
+    expect(sql).toMatch(
+      /WHERE a\.organization_id = \$\d+ AND a\.calendar_id = ANY\(\$\d+::uuid\[\]\) AND a\.id = \$\d+ LIMIT 1/,
+    );
+    expect(count(params, ORG)).toBe(4);
+    expect(count(params, APPOINTMENT)).toBe(1);
+    // No status is left out, and no period is asked.
+    expect(sql).not.toContain("cancelled");
+    expect(sql).not.toContain("BETWEEN");
+    expect(sql).toMatch(/JOIN services s ON s\.id = a\.service_id AND s\.organization_id = \$\d+/);
+    expect(sql).toMatch(/LEFT JOIN customers cu .* AND cu\.deleted_at IS NULL/);
+  });
+
+  it("for the reader `own`, only its professional's, tied twice, without the phone or the reason", async () => {
+    execute.mockResolvedValue({ rows: [RAW] });
+    const row = await findAppointmentRow(db, ORG, APPOINTMENT, FRAME, OWN);
+    expect(row).toEqual({ ...RAW, customer_phone: null, cancellation_reason: null });
+    const { sql, params } = sent();
+    expect(sql).toMatch(/AND p\.membership_id = \$\d+/);
+    expect(sql).toMatch(/AND a\.professional_id = \$\d+ AND a\.id = \$\d+ LIMIT 1/);
+    expect(count(params, PROFESSIONAL)).toBe(1);
+    expect(count(params, MEMBERSHIP)).toBe(1);
+    expect(sql).not.toContain("primary_phone");
+    expect(sql).not.toContain("a.customer_phone");
+    expect(sql).not.toContain("a.cancellation_reason");
+  });
+
+  it("is null when the database finds none", async () => {
+    expect(await findAppointmentRow(db, ORG, APPOINTMENT, FRAME, WHOLE)).toBeNull();
+  });
+});

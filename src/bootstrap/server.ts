@@ -42,6 +42,7 @@ import staffAuth from "@/plugins/staff-auth.js";
 import telemetry from "@/plugins/telemetry.js";
 import organizationScope from "@/plugins/organization-scope.js";
 
+import { agendaRoutes } from "@/modules/agenda/routes.js";
 import { authRoutes } from "@/modules/auth/routes.js";
 import { bootstrapSubscription } from "@/modules/channels/metaapi/subscription-bootstrap.js";
 import {
@@ -275,6 +276,7 @@ export async function buildServer(): Promise<FastifyInstance> {
   // partner's origins (embed service secret).
   await app.register(embedServiceRoutes);
   await app.register(calendarRoutes);
+  await app.register(agendaRoutes);
   await app.register(waitlistRoutes);
   // C2 Google — rotas org-scoped do cliente + webhooks públicos
   // (callback OAuth + push). Webhooks são plugins encapsulados (buffer

@@ -1,0 +1,380 @@
+/**
+ * Repository of the agenda's reads. Parameterized SQL with explicit columns;
+ * no static `@db` import (the flat-dist gate). Nothing here writes, and
+ * nothing here logs.
+ *
+ * One organization never reads another's. Every statement is scoped by the
+ * organization, and an appointment is read only through a calendar, a service
+ * and a professional that are all the organization's: a row that names
+ * another organization's is shown to nobody. The customer's card is read only
+ * when it is the organization's and not deleted; otherwise the appointment
+ * answers what was typed when it was booked, and no card id.
+ *
+ * Who reads (`AgendaReader`):
+ *
+ *  - `organization`: every appointment of the organization, or one
+ *    professional's when a filter names it, with the customer's phone and the
+ *    reason of a cancellation;
+ *  - `own`: only the appointments of one professional, which must still be
+ *    linked to the reader's membership when the statement runs (the join asks
+ *    it again, so a link changed in between answers nothing rather than
+ *    another professional's agenda). The statement of this reader does not
+ *    read a customer's phone nor a cancellation's reason: no answer can carry
+ *    what was never read.
+ *
+ * The business's time. Which day an appointment falls on, and its start and
+ * end on the clock, are computed by the database in the business's time zone
+ * (`start_at AT TIME ZONE <zone>`), never from the time zone of the session
+ * or of the process. A period is asked as days of the business:
+ *
+ *  - the index is searched on a range of instants that is wider than the
+ *    period by a whole day on each side, in UTC. A time zone is at most
+ *    fourteen hours from UTC, so every instant whose business day is in the
+ *    period is inside that range, whatever the zone and its clock changes;
+ *  - the rows found are then kept by their business day, exactly.
+ *
+ * The instants themselves (`start_at`, `end_at`) leave as UTC text.
+ *
+ * The index. `appointments` has no index by organization and start. The
+ * period is searched by the organization's calendars
+ * (`appointments_calendar_start_idx`) and, with a professional, by it
+ * (`appointments_prof_start_idx`); both end in `start_at`.
+ */
+import { type SQL, sql } from "drizzle-orm";
+
+import type { getDb } from "@/db/client.js";
+import { errors } from "@/shared/errors.js";
+
+type Db = ReturnType<typeof getDb>;
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+/** A database handle or a transaction. */
+export type AgendaDbOrTx = Db | Tx;
+
+/** The business as a read needs it: its time zone, its today and its calendars. */
+export interface BusinessFrame {
+  /** An IANA name: the oldest active calendar's, or the organization's while it has none. */
+  timezone: string;
+  /** Today's date in that time zone, `YYYY-MM-DD`. */
+  today: string;
+  /** Every calendar of the organization, active or not. */
+  calendarIds: string[];
+}
+
+/** Who reads, and so what is read. */
+export type AgendaReader =
+  | { kind: "organization"; professionalId: string | null }
+  | { kind: "own"; professionalId: string; membershipId: string };
+
+/** A period of whole days of the business, both ends counted. */
+export interface AgendaPeriod {
+  from: string;
+  to: string;
+}
+
+/** An appointment as an answer is built from it. */
+export interface AppointmentRow {
+  id: string;
+  /** In the business's time zone. */
+  date: string;
+  start_time: string;
+  end_time: string;
+  /** The same instants, as UTC text. */
+  start_at: string;
+  end_at: string;
+  status: string;
+  source: string;
+  service_id: string;
+  service_name: string;
+  service_duration_minutes: number;
+  /** The decimal text of the numeric column; null for a service with no price. */
+  service_price_amount: string | null;
+  service_currency: string;
+  professional_id: string;
+  professional_name: string;
+  /** The customer's card; null when the appointment has none to show. */
+  customer_id: string | null;
+  customer_name: string | null;
+  /** Always null for the reader `own`. */
+  customer_phone: string | null;
+  /** Always null for the reader `own`. */
+  cancellation_reason: string | null;
+}
+
+type Raw = Record<string, unknown>;
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const textOrNull = (value: unknown): string | null =>
+  value === null || value === undefined ? null : String(value);
+
+/**
+ * The business's time zone, its today at the instant `now`, and its
+ * calendars. The time zone is the one of the organization's oldest active
+ * calendar, the one the AI's bookings use, or the organization's own while it
+ * has no calendar. Reading never creates a calendar.
+ */
+export async function readBusinessFrame(
+  db: AgendaDbOrTx,
+  organizationId: string,
+  now: Date,
+): Promise<BusinessFrame> {
+  const res = await db.execute(
+    sql`SELECT b.timezone,
+               to_char(${now.toISOString()}::timestamptz AT TIME ZONE b.timezone,
+                       'YYYY-MM-DD') AS today,
+               b.calendar_ids
+          FROM (SELECT COALESCE(
+                         (SELECT c.timezone
+                            FROM calendars c
+                           WHERE c.organization_id = o.id AND c.is_active = true
+                           ORDER BY c.created_at ASC, c.id ASC
+                           LIMIT 1),
+                         o.timezone) AS timezone,
+                       ARRAY(SELECT c.id::text
+                               FROM calendars c
+                              WHERE c.organization_id = o.id
+                              ORDER BY c.id ASC) AS calendar_ids
+                  FROM organizations o
+                 WHERE o.id = ${organizationId}) b`,
+  );
+  const row = res.rows[0] as Raw | undefined;
+  // The scope guard let the request in: the organization exists.
+  if (!row || typeof row["timezone"] !== "string" || typeof row["today"] !== "string") {
+    throw errors.internal("agenda: the organization has no time zone to read");
+  }
+  const ids = row["calendar_ids"];
+  if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !UUID.test(id))) {
+    throw errors.internal("agenda: the organization's calendars cannot be read");
+  }
+  return { timezone: row["timezone"], today: row["today"], calendarIds: ids as string[] };
+}
+
+/**
+ * The professional of the organization a membership is linked to, active or
+ * not; null when it is linked to none. A professional of another organization
+ * is never found, whatever membership it names.
+ */
+export async function findLinkedProfessional(
+  db: AgendaDbOrTx,
+  organizationId: string,
+  membershipId: string,
+): Promise<string | null> {
+  const res = await db.execute(
+    sql`SELECT id
+          FROM professionals
+         WHERE organization_id = ${organizationId} AND membership_id = ${membershipId}
+         ORDER BY id ASC
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as Raw | undefined;
+  return row ? String(row["id"]) : null;
+}
+
+// ---------------------------------------------------------------------------
+// The statements
+// ---------------------------------------------------------------------------
+
+/** The organization's calendars as one array parameter; an empty one matches nothing. */
+function calendarsOf(frame: BusinessFrame): SQL {
+  return sql`${`{${frame.calendarIds.join(",")}}`}::uuid[]`;
+}
+
+/**
+ * What an answer shows of an appointment. The reader `own` gets no phone and
+ * no reason: its statement names neither column.
+ */
+function columnsFor(timezone: string, reader: AgendaReader): SQL {
+  const contact =
+    reader.kind === "organization"
+      ? sql`CASE WHEN cu.id IS NULL THEN a.customer_phone ELSE cu.primary_phone END
+              AS customer_phone,
+            a.cancellation_reason`
+      : sql`NULL::text AS customer_phone, NULL::text AS cancellation_reason`;
+  return sql`a.id,
+             to_char(a.start_at AT TIME ZONE ${timezone}::text, 'YYYY-MM-DD') AS date,
+             to_char(a.start_at AT TIME ZONE ${timezone}::text, 'HH24:MI') AS start_time,
+             to_char(a.end_at AT TIME ZONE ${timezone}::text, 'HH24:MI') AS end_time,
+             to_char(a.start_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS start_at,
+             to_char(a.end_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS end_at,
+             a.status, a.source,
+             s.id AS service_id, s.name AS service_name,
+             s.duration_minutes AS service_duration_minutes,
+             s.price_amount::text AS service_price_amount, s.currency AS service_currency,
+             p.id AS professional_id, p.name AS professional_name,
+             cu.id AS customer_id,
+             CASE WHEN cu.id IS NULL THEN a.customer_name ELSE cu.full_name END AS customer_name,
+             ${contact}`;
+}
+
+/**
+ * An appointment with its service and its professional, both the
+ * organization's: one that names another organization's is not read. The
+ * reader `own` is tied to its professional by the link to its membership,
+ * asked here again.
+ */
+function appointmentsOf(organizationId: string, reader: AgendaReader): SQL {
+  const link = reader.kind === "own" ? sql` AND p.membership_id = ${reader.membershipId}` : sql``;
+  return sql`FROM appointments a
+             JOIN services s
+               ON s.id = a.service_id AND s.organization_id = ${organizationId}
+             JOIN professionals p
+               ON p.id = a.professional_id AND p.organization_id = ${organizationId}${link}`;
+}
+
+/** The customer's card: the organization's own, and not a deleted one. */
+function customerOf(organizationId: string): SQL {
+  return sql`LEFT JOIN customers cu
+               ON cu.id = a.customer_id AND cu.organization_id = ${organizationId}
+              AND cu.deleted_at IS NULL`;
+}
+
+/**
+ * The appointments of the organization, in one of its calendars, and of the
+ * reader's professional when it has one.
+ */
+function withinOrganization(
+  organizationId: string,
+  frame: BusinessFrame,
+  reader: AgendaReader,
+): SQL {
+  const professional =
+    reader.professionalId === null ? sql`` : sql` AND a.professional_id = ${reader.professionalId}`;
+  return sql`WHERE a.organization_id = ${organizationId}
+               AND a.calendar_id = ANY(${calendarsOf(frame)})${professional}`;
+}
+
+/**
+ * The appointments that start in the period and are not cancelled: a range of
+ * instants the index can search, a day wider than the period on each side,
+ * and then exactly the business days of the period.
+ */
+function withinPeriod(timezone: string, period: AgendaPeriod): SQL {
+  return sql`AND a.status <> 'cancelled'
+             AND a.start_at >= ((${period.from}::date - 1)::timestamp AT TIME ZONE 'UTC')
+             AND a.start_at < ((${period.to}::date + 2)::timestamp AT TIME ZONE 'UTC')
+             AND (a.start_at AT TIME ZONE ${timezone}::text)::date
+                 BETWEEN ${period.from}::date AND ${period.to}::date`;
+}
+
+/**
+ * The statement of a period's list: by start, the earliest first. Exported so
+ * that its plan can be read against a real database.
+ */
+export function periodListStatement(
+  organizationId: string,
+  frame: BusinessFrame,
+  period: AgendaPeriod,
+  reader: AgendaReader,
+): SQL {
+  return sql`SELECT ${columnsFor(frame.timezone, reader)}
+               ${appointmentsOf(organizationId, reader)}
+               ${customerOf(organizationId)}
+              ${withinOrganization(organizationId, frame, reader)}
+               ${withinPeriod(frame.timezone, period)}
+              ORDER BY a.start_at ASC, a.id ASC`;
+}
+
+/**
+ * The statement of a period's summary: how many appointments start on each
+ * business day, by day, only the days that have some. The same appointments
+ * the list of that period shows, counted.
+ */
+export function periodSummaryStatement(
+  organizationId: string,
+  frame: BusinessFrame,
+  period: AgendaPeriod,
+  reader: AgendaReader,
+): SQL {
+  return sql`SELECT to_char(d.day, 'YYYY-MM-DD') AS date, d.total
+               FROM (SELECT (a.start_at AT TIME ZONE ${frame.timezone}::text)::date AS day,
+                            count(*)::int AS total
+                       ${appointmentsOf(organizationId, reader)}
+                      ${withinOrganization(organizationId, frame, reader)}
+                       ${withinPeriod(frame.timezone, period)}
+                      GROUP BY 1) d
+              ORDER BY d.day ASC`;
+}
+
+function rowOf(raw: Raw, reader: AgendaReader): AppointmentRow {
+  // Whatever the database handed back, the reader `own` never carries the
+  // customer's phone nor the reason of a cancellation.
+  const contact = reader.kind === "organization";
+  return {
+    id: String(raw["id"]),
+    date: String(raw["date"]),
+    start_time: String(raw["start_time"]),
+    end_time: String(raw["end_time"]),
+    start_at: String(raw["start_at"]),
+    end_at: String(raw["end_at"]),
+    status: String(raw["status"]),
+    source: String(raw["source"]),
+    service_id: String(raw["service_id"]),
+    service_name: String(raw["service_name"]),
+    service_duration_minutes: Number(raw["service_duration_minutes"]),
+    service_price_amount: textOrNull(raw["service_price_amount"]),
+    service_currency: String(raw["service_currency"]),
+    professional_id: String(raw["professional_id"]),
+    professional_name: String(raw["professional_name"]),
+    customer_id: textOrNull(raw["customer_id"]),
+    customer_name: textOrNull(raw["customer_name"]),
+    customer_phone: contact ? textOrNull(raw["customer_phone"]) : null,
+    cancellation_reason: contact ? textOrNull(raw["cancellation_reason"]) : null,
+  };
+}
+
+/** The appointments that start in the period, the cancelled ones left out, by start. */
+export async function listAppointmentRows(
+  db: AgendaDbOrTx,
+  organizationId: string,
+  frame: BusinessFrame,
+  period: AgendaPeriod,
+  reader: AgendaReader,
+): Promise<AppointmentRow[]> {
+  const res = await db.execute(periodListStatement(organizationId, frame, period, reader));
+  return res.rows.map((row) => rowOf(row as Raw, reader));
+}
+
+/** A business day of a period and how many appointments start on it. */
+export interface AppointmentDayRow {
+  date: string;
+  total: number;
+}
+
+/** How many appointments start on each business day of the period, by day. */
+export async function countAppointmentDays(
+  db: AgendaDbOrTx,
+  organizationId: string,
+  frame: BusinessFrame,
+  period: AgendaPeriod,
+  reader: AgendaReader,
+): Promise<AppointmentDayRow[]> {
+  const res = await db.execute(periodSummaryStatement(organizationId, frame, period, reader));
+  return res.rows.map((row) => {
+    const raw = row as Raw;
+    return { date: String(raw["date"]), total: Number(raw["total"]) };
+  });
+}
+
+/**
+ * One appointment the reader may see, cancelled or not; null when it is
+ * unknown, another organization's or, for the reader `own`, another
+ * professional's. The three are one answer: nothing tells them apart.
+ */
+export async function findAppointmentRow(
+  db: AgendaDbOrTx,
+  organizationId: string,
+  appointmentId: string,
+  frame: BusinessFrame,
+  reader: AgendaReader,
+): Promise<AppointmentRow | null> {
+  const res = await db.execute(
+    sql`SELECT ${columnsFor(frame.timezone, reader)}
+          ${appointmentsOf(organizationId, reader)}
+          ${customerOf(organizationId)}
+         ${withinOrganization(organizationId, frame, reader)}
+           AND a.id = ${appointmentId}
+         LIMIT 1`,
+  );
+  const row = res.rows[0] as Raw | undefined;
+  return row ? rowOf(row, reader) : null;
+}
