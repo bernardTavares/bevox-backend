@@ -337,6 +337,8 @@ export async function findExecutionContext(id: string): Promise<ExecutionContext
 export type QueueHandoffAction =
   | "conversation.handoff_request_human"
   | "conversation.handoff_execution_failed"
+  // The run passed its time.
+  | "conversation.handoff_timeout"
   // The conversation could not be dispatched at all: no execution exists.
   | "conversation.handoff_dispatch_failed"
   // The organization is suspended or disabled: the AI does not answer.

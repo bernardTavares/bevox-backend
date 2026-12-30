@@ -9,6 +9,7 @@
 import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
+import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
 import { closeAttempts } from "@/modules/executions/attempts.js";
 import { parseRoutingConfig } from "@/modules/channels/routing-config.schema.js";
 import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
@@ -708,40 +709,31 @@ export async function claimTimedOutExecutions(): Promise<TimedOutExecution[]> {
 }
 
 /**
- * Performs THREE sequential writes with NO transaction (no tx helper
- * exists in the codebase — same pattern as C's resolveOrCreateCustomerChannel
- * / D's applyProfilePatch): (1) conversation_pipeline_state → 'timeout' +
- * lease/guard released, (2) conversations → waiting_human/queue, (3)
- * audit_events insert. Partial-failure window: a crash after (1)/(2) hands
- * the conversation to the human queue WITHOUT the corresponding audit_events
- * row — 'conversation.handoff_timeout' is an auditable sensitive state
- * transition (parity with D's PRD §5.5 concern). Follow-on: wrap the 3
- * writes in a transaction once a tx helper exists (B2 pipeline tx follow-on,
- * tracked).
+ * Ends what a run that passed its time held, in one transaction: the
+ * pipeline's guard is always released, and the conversation goes to the human
+ * queue, with its event, only while the AI still has it. One the team took
+ * meanwhile stays with whoever has it, and the trail records no handoff that
+ * did not happen.
  */
 export async function handoffConversationOnTimeout(e: TimedOutExecution): Promise<void> {
-  const db = getDb();
-  await db.execute(
-    sql`UPDATE conversation_pipeline_state
-        SET active_execution_id = NULL,
-            version = (CAST(version AS bigint) + 1)::text,
-            lease_owner = NULL, lease_expires_at = NULL,
-            pipeline_status = 'timeout', updated_at = now()
-        WHERE conversation_id = ${e.conversationId}`,
-  );
-  await db.execute(
-    sql`UPDATE conversations
-        SET status = 'waiting_human', current_owner_type = 'queue',
-            current_owner_id = NULL, updated_at = now()
-        WHERE id = ${e.conversationId}`,
-  );
-  const auditId = uuidv7();
-  await db.execute(
-    sql`INSERT INTO audit_events
-          (id, organization_id, entity_type, entity_id, action,
-           actor_type, execution_id, after_json)
-        VALUES (${auditId}, ${e.organizationId}, 'conversation', ${e.conversationId},
-                'conversation.handoff_timeout', 'system', ${e.executionId},
-                ${JSON.stringify({ reason: "execution_timeout" })}::jsonb)`,
-  );
+  await getDb().transaction(async (tx) => {
+    await tx.execute(
+      sql`UPDATE conversation_pipeline_state
+          SET active_execution_id = NULL,
+              version = (CAST(version AS bigint) + 1)::text,
+              lease_owner = NULL, lease_expires_at = NULL,
+              pipeline_status = 'timeout', updated_at = now()
+          WHERE conversation_id = ${e.conversationId}`,
+    );
+    await handoffAiConversationToQueue(
+      {
+        organizationId: e.organizationId,
+        conversationId: e.conversationId,
+        executionId: e.executionId,
+        action: "conversation.handoff_timeout",
+        reason: "execution_timeout",
+      },
+      tx,
+    );
+  });
 }

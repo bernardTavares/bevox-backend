@@ -1181,6 +1181,61 @@ describe("handoff only while the AI owns the conversation", () => {
   );
 });
 
+describe("a run that passes its time hands over only what the AI still has", () => {
+  it.each([
+    ["ai", "queue", 1],
+    ["queue", "queue", 0],
+    ["user", "user", 0],
+  ] as const)(
+    "a conversation with '%s' ends with '%s', and is free",
+    async (owner, after, events) => {
+      const { handleTimeoutScan } = await import("@/modules/orchestration/timeout.js");
+      const c = await seedConversation({ owner });
+      // The person who took it, when somebody did: she keeps it in her name.
+      const { uuidv7 } = await import("@/shared/uuid.js");
+      const holder = owner === "user" ? uuidv7() : null;
+      await pool.query(`UPDATE conversations SET current_owner_id = $1 WHERE id = $2`, [
+        holder,
+        c.conversationId,
+      ]);
+      const e = await seedGuardedExecution(c.conversationId, {
+        mode: "manual_assisted",
+        status: "processing",
+      });
+      await pool.query(
+        `UPDATE executions SET dispatched_at = now() - interval '10 minutes' WHERE id = $1`,
+        [e.executionId],
+      );
+
+      await handleTimeoutScan();
+
+      expect(await ownerOf(c.conversationId)).toEqual({
+        status: "waiting_human",
+        current_owner_type: after,
+      });
+      const { rows } = await pool.query<{ current_owner_id: string | null }>(
+        `SELECT current_owner_id FROM conversations WHERE id = $1`,
+        [c.conversationId],
+      );
+      expect(rows[0]!.current_owner_id).toBe(holder);
+      expect(await activeExecutionOf(c.conversationId)).toBeNull();
+      const trail = await pool.query(
+        `SELECT actor_type::text AS actor_type, execution_id, after_json FROM audit_events
+        WHERE entity_type = 'conversation' AND entity_id = $1
+          AND action = 'conversation.handoff_timeout'`,
+        [c.conversationId],
+      );
+      expect(trail.rows).toEqual(
+        Array.from({ length: events }, () => ({
+          actor_type: "system",
+          execution_id: e.executionId,
+          after_json: { reason: "execution_timeout" },
+        })),
+      );
+    },
+  );
+});
+
 describe("releasing the guard never strands a pending window", () => {
   it("re-queues the open window when the AI still owns the conversation", async () => {
     const { releaseGuardAndPromote } = await import("@/modules/orchestration/guard.js");

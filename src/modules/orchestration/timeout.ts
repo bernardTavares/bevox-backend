@@ -2,7 +2,8 @@
  * Timeout scan handler — repeat job. Atomically claims executions whose
  * processing deadline passed (status → timeout), releases the
  * per-conversation guard, and hands the conversation to the generic
- * human queue (status='waiting_human', owner='queue') + AuditEvent.
+ * human queue (status='waiting_human', owner='queue') + AuditEvent, when
+ * the AI still has it.
  * Specific-attendant assignment (ConversationAssignment/HandoffEvent) is
  * Módulo 7 — out of scope (spec §5/§9).
  *
