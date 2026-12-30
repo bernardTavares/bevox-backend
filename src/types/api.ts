@@ -6808,9 +6808,12 @@ export interface paths {
          * List the appointments of a period
          * @description The organization's appointments that start in the period, by start: from the beginning of
          *     `from` to the end of `to`, both days counted in the business's time zone, at most seven
-         *     days. Cancelled appointments are left out. `date`, `start_time`, `end_time` and `today` are
-         *     in the business's time zone, which `timezone` names. No page: the period is short. Writes
-         *     nothing.
+         *     days. `from` and `to` come together or not at all: without them the period is the week of
+         *     the business's today, from its Monday to its Sunday, so that a screen that has just opened
+         *     can ask before it knows what day it is there. The answer always says the period it
+         *     covers (`from`, `to`). Cancelled appointments are left out. `date`, `start_time`,
+         *     `end_time`, `today`, `from` and `to` are in the business's time zone, which `timezone`
+         *     names. No page: the period is short. Writes nothing.
          *     A caller with the role `professional_viewer` gets only the appointments of the professional
          *     its membership is linked to, whatever `professional_id` says, each with `customer.phone` and
          *     `cancellation_reason` null; while its membership is linked to no professional, `linked` is
@@ -6825,14 +6828,18 @@ export interface paths {
          */
         get: {
             parameters: {
-                query: {
-                    /** @description The first day of the period, in the business's time zone. */
-                    from: string;
+                query?: {
+                    /**
+                     * @description The first day of the period, in the business's time zone. Only together with `to`;
+                     *     without the two, the Monday of the week of the business's today.
+                     */
+                    from?: string;
                     /**
                      * @description The last day of the period, in the business's time zone: not before `from`, and at
-                     *     most seven days counting both.
+                     *     most seven days counting both. Only together with `from`; without the two, the Sunday
+                     *     of the week of the business's today.
                      */
-                    to: string;
+                    to?: string;
                     /**
                      * @description Only this professional's appointments. An id that is no professional of the
                      *     organization matches nothing. Ignored for a caller with the role
@@ -6859,8 +6866,8 @@ export interface paths {
                     };
                 };
                 /**
-                 * @description `INVALID_INPUT`: a path id that is no UUID, `from` or `to` missing or no date, `to` before
-                 *     `from`, or more than seven days
+                 * @description `INVALID_INPUT`: a path id that is no UUID, only one of `from` and `to`, one of them that
+                 *     is no date, `to` before `from`, or more than seven days
                  */
                 400: {
                     headers: {
@@ -24879,16 +24886,26 @@ export interface components {
             replaces: string | null;
         };
         /**
-         * @description The appointments of a period, with the business's time zone and its
-         *     today. `linked` is false only for a caller with the role
-         *     `professional_viewer` whose membership is linked to no professional:
-         *     `items` is then empty.
+         * @description The appointments of a period, with the business's time zone, its
+         *     today and the period itself. `linked` is false only for a caller with
+         *     the role `professional_viewer` whose membership is linked to no
+         *     professional: `items` is then empty.
          */
         AgendaAppointmentList: {
             /** @description The business's time zone, an IANA name. */
             timezone: string;
             /** @description Today's date in the business's time zone. */
             today: string;
+            /**
+             * @description The first day of the period answered, in the business's time
+             *     zone: the one asked, or the Monday of the week of `today`.
+             */
+            from: string;
+            /**
+             * @description The last day of the period answered, in the business's time zone:
+             *     the one asked, or the Sunday of the week of `today`.
+             */
+            to: string;
             linked: boolean;
             /** @description By start, the earliest first. No cancelled appointment. */
             items: components["schemas"]["AgendaAppointment"][];
