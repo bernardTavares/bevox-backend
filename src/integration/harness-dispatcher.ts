@@ -8,7 +8,9 @@
  *      `DispatchPayloadSchema` BEFORE any write (a rejected payload leaves
  *      no orphan row); the tenant field is `organization_id` carrying the
  *      org UUID directly (the harness is organization_id-native per
- *      ADR-019 — no translation).
+ *      ADR-019 — no translation). `execution_mode` is always one in which
+ *      the harness proposes (`modeForHarness`); the row of step 3 keeps the
+ *      mode of the business.
  *   3. Create the `executions` row (status pending → dispatching) and add
  *      the DB-clock `deadline_ms` to the payload.
  *   4. Enqueue to `EXECUTION_DISPATCH_QUEUE` with jobId = execution_id
@@ -35,6 +37,7 @@ const PROCESSING_TIMEOUT_MS = 120_000;
 
 export interface DispatchInput {
   organizationId: string;
+  /** The mode of the business, or of the channel. What the harness reads is `modeForHarness`. */
   executionMode: "manual_assisted" | "copilot" | "autonomous_supervised";
   conversation: { id: string; channel_account_id: string };
   messages: Array<{ role: "user" | "assistant" | "system"; content: string; message_id?: string }>;
@@ -55,6 +58,20 @@ export interface DispatchInput {
 export interface DispatchResult {
   execution_id: string;
   payload: DispatchPayload;
+}
+
+/**
+ * The mode written for the harness. Told `autonomous_supervised`, its tools
+ * book, move and cancel by themselves and /complete says nothing of it: the
+ * request would never wait for a person. In the other two they propose, and
+ * this server decides what waits and what goes by itself, from the mode of
+ * the business kept on the execution (`resolveComplete`). The harness treats
+ * the two alike.
+ */
+export function modeForHarness(
+  mode: DispatchInput["executionMode"],
+): Exclude<DispatchInput["executionMode"], "autonomous_supervised"> {
+  return mode === "autonomous_supervised" ? "manual_assisted" : mode;
 }
 
 function sha256(s: string): string {
@@ -86,7 +103,7 @@ export async function dispatchExecution(input: DispatchInput): Promise<DispatchR
     execution_token: token,
     callback_base_url: cfg.HARNESS_CALLBACK_BASE_URL,
     organization_id: input.organizationId,
-    execution_mode: input.executionMode,
+    execution_mode: modeForHarness(input.executionMode),
     conversation: input.conversation,
     messages: input.messages,
     context: input.context,

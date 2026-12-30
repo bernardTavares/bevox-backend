@@ -20,7 +20,7 @@ Schema em `src/integration/harness-dispatch.schema.ts`. Campos obrigatórios:
 - `execution_id: string` (UUIDv7)
 - `execution_token: string` (token efêmero; backend valida em callbacks via `X-Execution-Token`)
 - `organization_id: string` (UUID; ADR-021 canon)
-- `execution_mode: "manual_assisted" | "copilot" | "autonomous_supervised"` (ADR-006)
+- `execution_mode: "manual_assisted" | "copilot" | "autonomous_supervised"` (ADR-006). O despacho nunca escreve `autonomous_supervised` (`modeForHarness`): nele as ferramentas de agenda do harness marcam sozinhas e o `/complete` não diz nada. A execução guarda o modo do negócio, e é por ele que `resolveComplete` decide o que espera uma pessoa
 - `messages: Array<...>` (histórico recente, em ordem). `role`: `user` = fala do
   cliente; `assistant` = resposta enviada; `system` = evento da conversa (foi
   para a equipe humana, uma pessoa assumiu, voltou para a IA; e, antes de cada

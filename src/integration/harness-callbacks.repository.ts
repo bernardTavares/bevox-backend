@@ -344,19 +344,6 @@ export type QueueHandoffAction =
   // The organization is suspended or disabled: the AI does not answer.
   | "conversation.handoff_organization_suspended";
 
-/**
- * Hands the conversation to the human queue and records why (own-domain;
- * precedent: the B2 timeout handoff). From here on the cutoff does not
- * dispatch the conversation: only one owned by the AI is dispatched.
- *
- * Two sequential writes with NO transaction (no tx helper exists in the
- * codebase, same pattern as handoffConversationOnTimeout): (1) conversations
- * → waiting_human/queue, (2) audit_events insert. Invoked from
- * resolveComplete BEFORE the route's finalizeCompletion, so the same non-tx
- * partial-failure window applies: if a later step fails, the conversation
- * may be handed off while the execution stays in 'completing', bounded by
- * the Marco-1 lock.
- */
 /** A database handle or a transaction. */
 type HandoffDb = Pick<ReturnType<typeof getDb>, "execute">;
 
@@ -385,25 +372,22 @@ async function insertQueueHandoffAudit(
   );
 }
 
-export async function handoffConversationToQueue(input: QueueHandoffInput): Promise<void> {
-  await getDb().execute(
-    sql`UPDATE conversations
-          SET status = 'waiting_human', current_owner_type = 'queue',
-              current_owner_id = NULL, updated_at = now()
-        WHERE id = ${input.conversationId}`,
-  );
-  await insertQueueHandoffAudit(input);
-}
-
 /**
- * Same handoff, but only while the AI still owns the conversation: the
- * UPDATE is conditional and the audit event is written only when it took
- * effect. Returns whether the conversation was handed off.
+ * Hands the conversation to the human queue and records why, only while the
+ * AI still owns it: the UPDATE is conditional and the audit event is written
+ * only when it took effect. Returns whether the conversation was handed off.
+ * From here on the cutoff does not dispatch it: only a conversation owned by
+ * the AI is dispatched.
  *
- * For failure paths that may run after the conversation already left the AI:
- * a dead letter that follows a failed /complete (the conversation is already
- * in the queue, and must not be audited twice), or a failure that lands after
- * a person took the conversation (it must stay with that person).
+ * A run may end after the conversation already left the AI: a dead letter
+ * that follows a failed /complete (the conversation is already in the queue,
+ * and must not be audited twice), or a run that fails or asks for a person
+ * after a person took the conversation (it must stay with that person).
+ *
+ * Two sequential writes, with NO transaction unless the caller gives its own.
+ * /complete calls it BEFORE the outcome is written: if a later step fails, the
+ * conversation may be handed off while the execution stays in 'completing',
+ * until the sweep finishes it.
  */
 export async function handoffAiConversationToQueue(
   input: QueueHandoffInput,

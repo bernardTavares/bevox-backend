@@ -9,7 +9,6 @@ import type { z } from "zod";
 import {
   findExecutionContext,
   handoffAiConversationToQueue,
-  handoffConversationToQueue,
   type QueueHandoffAction,
 } from "@/integration/harness-callbacks.repository.js";
 import type { ProposalSchema } from "@/integration/harness-callbacks.schema.js";
@@ -119,6 +118,8 @@ const FAILURE_STRATEGIES = new Set(["failed", "aborted_timeout", "aborted_cost"]
  *  - request-human                        → conversation to the queue, 'done'.
  *  - failed | aborted_* | empty answer    → conversation to the queue, 'error'.
  *    Nothing is delivered: a run with no answer never reaches the customer.
+ *    In both, only while the AI has the conversation: one the team has by
+ *    then stays with whoever has it.
  *  - autonomous_supervised & only replies → seams (proposals + delivery),
  *    'done'. When the delivery fails: 'error' and conversation to the queue,
  *    the same rule as a failed run. When the organization is suspended or
@@ -147,44 +148,59 @@ export async function resolveComplete(input: {
   const ctx = await findExecutionContext(input.executionId);
   const conversationId = ctx?.conversation_id ?? "";
 
-  // conversation_id is NOT NULL in executions, so the "skipped" branch is
-  // unreachable in practice. When it is reached, the trail must not claim a
-  // handoff that did not happen.
-  const handoff = async (action: QueueHandoffAction, reason: string): Promise<boolean> => {
-    if (!conversationId) return false;
-    await handoffConversationToQueue({
+  // Only while the AI has the conversation: one that left it while the run
+  // worked stays with whoever has it, and neither the trail nor the result
+  // claims a handoff that did not happen. What the run found out is in the
+  // execution's result either way. conversation_id is NOT NULL in executions,
+  // so the first "skipped" is unreachable in practice.
+  const handoff = async <Word extends string>(
+    action: QueueHandoffAction,
+    reason: string,
+    word: Word,
+  ): Promise<Word | "skipped_owner" | "skipped_no_conversation"> => {
+    if (!conversationId) return "skipped_no_conversation";
+    const handedOff = await handoffAiConversationToQueue({
       organizationId: input.organizationId,
       conversationId,
       executionId: input.executionId,
       action,
       reason,
     });
-    return true;
+    return handedOff ? word : "skipped_owner";
   };
 
   if (input.strategy === "request-human") {
     const reason = input.handoffReason?.trim() || "strategy_request_human";
-    const handedOff = await handoff("conversation.handoff_request_human", reason);
+    const escalated = await handoff("conversation.handoff_request_human", reason, "request_human");
     return {
       finalStatus: "done",
       suggestionType: null,
-      resultPayloadExtra: { escalated: handedOff ? "request_human" : "skipped_no_conversation" },
+      resultPayloadExtra: { escalated },
       releaseConversationGuard: true,
     };
   }
 
+  // The harness proposes also the sending of a message (`modeForHarness`): a
+  // blank one that would go by itself is an empty answer, not one sent.
+  const nothingToDo =
+    input.proposals.length === 0 ||
+    (input.executionMode === "autonomous_supervised" && runsWithoutApproval(input.proposals));
   const failureReason = FAILURE_STRATEGIES.has(input.strategy)
     ? input.strategy
-    : input.responseText.trim().length === 0 && input.proposals.length === 0
+    : input.responseText.trim().length === 0 && nothingToDo
       ? "empty_response"
       : null;
   if (failureReason !== null) {
-    const handedOff = await handoff("conversation.handoff_execution_failed", failureReason);
+    const escalated = await handoff(
+      "conversation.handoff_execution_failed",
+      failureReason,
+      "execution_failed",
+    );
     return {
       finalStatus: "error",
       suggestionType: null,
       resultPayloadExtra: {
-        escalated: handedOff ? "execution_failed" : "skipped_no_conversation",
+        escalated,
         failure_reason: failureReason,
       },
       releaseConversationGuard: true,

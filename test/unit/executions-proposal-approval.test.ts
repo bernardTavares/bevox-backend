@@ -33,7 +33,6 @@ const mocks = vi.hoisted(() => ({
     attempt_count: 1,
   })),
   findExecutionContext: vi.fn(async () => ({ conversation_id: "conv-1" })),
-  handoffConversationToQueue: vi.fn(async () => undefined),
   handoffAiConversationToQueue: vi.fn(async () => true),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(async () => "active"),
 }));
@@ -49,7 +48,6 @@ vi.mock("@/modules/executions/seams.js", async () => {
 });
 vi.mock("@/integration/harness-callbacks.repository.js", () => ({
   findExecutionContext: mocks.findExecutionContext,
-  handoffConversationToQueue: mocks.handoffConversationToQueue,
   handoffAiConversationToQueue: mocks.handoffAiConversationToQueue,
 }));
 vi.mock("@/modules/organizations/repository.js", () => ({
