@@ -1045,6 +1045,74 @@ describe("a booking", () => {
     expect((await bookFor(w, customerId)).status).toBe("slot_conflict");
     expect(await written(w.orgId)).toEqual(before);
   });
+
+  const keyed = (w: World, customerId: string, key: string) => ({
+    organizationId: w.orgId,
+    calendarId: w.calendarId,
+    serviceId: w.serviceId,
+    customerId,
+    date: day(3),
+    startTime: "10:00",
+    source: "manual" as const,
+    idempotencyKey: key,
+    author: AUTHOR,
+  });
+
+  it("the same booking again, once Redis forgot its key, is its own appointment and not a taken slot", async () => {
+    const w = await newWorld();
+    const customerId = await seedCustomer(w.orgId);
+    const input = keyed(w, customerId, `test-${newId()}`);
+    const first = await booking.createAppointment(input);
+    expect(first.status).toBe("booked");
+    const before = await written(w.orgId);
+
+    // The slot holds one appointment, and it is this booking's own.
+    const { getRedis } = await import("@/lib/redis.js");
+    await getRedis().flushdb();
+    expect(await booking.createAppointment(input)).toEqual(first);
+    expect(await written(w.orgId)).toEqual(before);
+
+    // Another key for the same slot is another booking: the slot is taken.
+    const other = await booking.createAppointment({ ...input, idempotencyKey: `test-${newId()}` });
+    expect(other).toEqual({ status: "slot_conflict" });
+    expect(await written(w.orgId)).toEqual(before);
+  });
+
+  it("the same booking several times at once, by its key: one appointment, and every answer is it", async () => {
+    for (const maxConcurrent of [1, 3]) {
+      const w = await newWorld({ maxConcurrent });
+      const customerId = await seedCustomer(w.orgId);
+      const input = keyed(w, customerId, `test-${newId()}`);
+      const answers = await Promise.all([1, 2, 3, 4].map(() => booking.createAppointment(input)));
+      const after = await written(w.orgId);
+      expect(after.appointments, `room for ${maxConcurrent}`).toHaveLength(1);
+      expect(after.audit, `room for ${maxConcurrent}`).toHaveLength(1);
+      for (const answer of answers) {
+        expect(answer, `room for ${maxConcurrent}`).toEqual({
+          status: "booked",
+          appointment_id: after.appointments[0]!.id,
+        });
+      }
+    }
+  });
+
+  it("a key of one organization answers nothing in another", async () => {
+    const w = await newWorld();
+    const stranger = await newWorld();
+    const key = `test-${newId()}`;
+    const theirs = await booking.createAppointment(
+      keyed(stranger, await seedCustomer(stranger.orgId), key),
+    );
+    expect(theirs.status).toBe("booked");
+    const { getRedis } = await import("@/lib/redis.js");
+    await getRedis().flushdb();
+
+    const mine = await booking.createAppointment(keyed(w, await seedCustomer(w.orgId), key));
+    expect(mine.status).toBe("booked");
+    expect(mine.appointment_id).not.toBe(theirs.appointment_id);
+    expect((await written(w.orgId)).appointments).toHaveLength(1);
+    expect((await written(stranger.orgId)).appointments).toHaveLength(1);
+  });
 });
 
 // ----- One organization never reaches another's -----
