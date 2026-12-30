@@ -24,6 +24,7 @@ import {
   metaapiOutboundLatencySeconds,
 } from "@/shared/metrics.js";
 import { errorSummary } from "@/shared/error-log.js";
+import { isAppError } from "@/shared/errors.js";
 
 const RETRY_DELAYS_MS = [1000, 2000, 4000];
 const RETRYABLE_CODES = new Set(["META_UNAVAILABLE", "RATE_LIMITED", "INTERNAL", "UNKNOWN"]);
@@ -255,12 +256,13 @@ export async function executeProposals(input: {
         results.push({ action: p.action, status: "error", idempotency_key: p.idempotency_key });
         continue;
       }
-      // booking.ts.rescheduleAppointment exige start_time real p/ sucesso;
-      // sem horário derivável → slot_conflict honesto (carry-forward Task 4).
-      // Pode lançar AppError (notFound: appointment stale; conflict: notice-
-      // window violada). O seam captura e reporta como result `error` honesto
-      // por-proposal, nunca aborta o batch (preserva o rollup); distinto do
-      // slot_conflict §133, que é um RETORNO de BookResult, não exceção.
+      // A reschedule that books nothing answers why, and does not throw: no
+      // day or time to derive, a status that refuses (cancelled, completed,
+      // a no-show, or already rescheduled), the service's notice passed, or
+      // a slot that is taken. Every one of them is reported as the conflict
+      // an approval stops on, so the customer is never told of a move that
+      // was not made. Only an appointment that is not the organization's
+      // throws, and is an `error` of this proposal alone.
       try {
         const r = await rescheduleAppointment(
           input.organizationId,
@@ -300,8 +302,17 @@ export async function executeProposals(input: {
           "ai_cancelled",
         );
         results.push({ action: p.action, status: "success", idempotency_key: p.idempotency_key });
-      } catch {
-        results.push({ action: p.action, status: "error", idempotency_key: p.idempotency_key });
+      } catch (err) {
+        // A cancel the appointment's status refuses (it is completed, or a
+        // no-show) is reported as the conflict an approval stops on, not as
+        // an error an approval goes past: the AI's text says the appointment
+        // was cancelled, and it must not reach the customer when it was not.
+        const refused = isAppError(err) && err.code === "APPOINTMENT_INVALID_STATE";
+        results.push({
+          action: p.action,
+          status: refused ? "slot_conflict" : "error",
+          idempotency_key: p.idempotency_key,
+        });
         continue;
       }
     }
