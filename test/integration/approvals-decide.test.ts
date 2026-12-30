@@ -1331,6 +1331,123 @@ describe("the customer is never told what was not done", () => {
   });
 });
 
+describe("the waiting list of an approved answer", () => {
+  const waitlistOf = async (orgId: string) =>
+    (
+      await pool.query<{
+        calendar_id: string;
+        service_id: string | null;
+        professional_id: string | null;
+        customer_id: string | null;
+        customer_name: string | null;
+        customer_phone: string | null;
+        customer_email: string | null;
+      }>(
+        `SELECT calendar_id, service_id, professional_id, customer_id, customer_name,
+                customer_phone, customer_email
+           FROM waitlist_entries WHERE organization_id = $1`,
+        [orgId],
+      )
+    ).rows;
+  const waitlist = (params: Record<string, unknown>) =>
+    ({
+      action: "waitlist-add",
+      params,
+      idempotency_key: `waitlist-${newId()}`,
+    }) as unknown as HarnessProposal;
+  const takesWaitlist = (w: World) =>
+    pool.query(`UPDATE services SET allow_waitlist = true WHERE id = $1`, [w.serviceId]);
+
+  it("is for the conversation's customer, at the number written from: never who a model wrote", async () => {
+    const w = await newWorld();
+    await takesWaitlist(w);
+    const talk = await seedTalk(w);
+    await customerWrote(talk);
+    const elsewhere = await newWorld();
+    const stranger = await seedTalk(elsewhere);
+    const id = await seedWaiting(w, talk, {
+      proposals: [
+        waitlist({
+          calendar_id: w.calendarId,
+          service_id: w.serviceId,
+          professional_id: w.professionalId,
+          // Another business's customer, and a name, a phone and an e-mail of a model's own.
+          customer_id: stranger.customerId,
+          customer_name: "Name Written By The Model",
+          customer_phone: "+5500000000000",
+          customer_email: "written@example.com",
+          preferred_date_from: day(3),
+        }),
+      ],
+    });
+
+    const res = await older(w, id, "approve", await seedPerson(w));
+    expect(res.statusCode, res.body).toBe(200);
+    expect(await waitlistOf(w.orgId)).toEqual([
+      {
+        calendar_id: w.calendarId,
+        service_id: w.serviceId,
+        professional_id: w.professionalId,
+        customer_id: talk.customerId,
+        customer_name: CARD_NAME,
+        customer_phone: WROTE_FROM,
+        customer_email: null,
+      },
+    ]);
+    expect(await waitlistOf(elsewhere.orgId)).toEqual([]);
+    expect(gateway.state.delivered).toHaveLength(1);
+  });
+
+  it.each(["calendar_id", "service_id", "professional_id"] as const)(
+    "another business's %s is as one that does not exist: nothing written, nothing sent",
+    async (name) => {
+      const w = await newWorld();
+      await takesWaitlist(w);
+      const elsewhere = await newWorld();
+      await takesWaitlist(elsewhere);
+      const theirs = {
+        calendar_id: elsewhere.calendarId,
+        service_id: elsewhere.serviceId,
+        professional_id: elsewhere.professionalId,
+      };
+      const person = await seedPerson(w);
+
+      const refusals: unknown[] = [];
+      for (const value of [theirs[name], newId()]) {
+        const talk = await seedTalk(w);
+        await customerWrote(talk);
+        const id = await seedWaiting(w, talk, {
+          proposals: [
+            waitlist({
+              calendar_id: w.calendarId,
+              service_id: w.serviceId,
+              professional_id: w.professionalId,
+              [name]: value,
+            }),
+          ],
+        });
+        const res = await older(w, id, "approve", person);
+        expect(res.statusCode, res.body).toBe(409);
+        refusals.push({
+          ...res.json().error,
+          request_id: null,
+          details: { ...res.json().error.details, approval_id: null },
+        });
+        expect(await statusOf(id)).toBe("waiting_approval");
+      }
+      // The same refusal for another business's id and for one nobody has.
+      expect(refusals[0]).toEqual(refusals[1]);
+      expect(refusals[0]).toMatchObject({
+        code: "APPROVAL_ACTION_FAILED",
+        details: { action: "waitlist", reason: "not_possible", partial: false },
+      });
+      expect(await waitlistOf(w.orgId)).toEqual([]);
+      expect(await waitlistOf(elsewhere.orgId)).toEqual([]);
+      expect(gateway.state.calls).toEqual([]);
+    },
+  );
+});
+
 describe("whoever decides has seen the customer's last message", () => {
   it("the customer wrote again: approving, editing and rejecting are refused until it is seen", async () => {
     const { w, talk, id, seen } = await seedCase();

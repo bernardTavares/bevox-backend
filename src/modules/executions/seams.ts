@@ -274,7 +274,12 @@ export async function executeProposals(input: {
     if (p.action === "waitlist-add") {
       try {
         const { handleWaitlistAdd } = await import("@/modules/calendar/waitlist/seam-tool.js");
-        const out = await handleWaitlistAdd(input.organizationId, p.params, p.idempotency_key);
+        const out = await handleWaitlistAdd(
+          input.organizationId,
+          p.params,
+          p.idempotency_key,
+          input.conversationId,
+        );
         if (out.status === "success") record(p, "success");
         else record(p, "error", { reason: "failed" });
       } catch {
