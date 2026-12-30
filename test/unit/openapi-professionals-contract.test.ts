@@ -14,9 +14,10 @@
  *  - the routes list the login, the embed access token and the partner key,
  *    name their minimum role and the module, and only the POST and the PATCH
  *    carry the `Idempotency-Key` parameter;
- *  - the change, and only it, names the version conflict, with what its
- *    details carry; every route with an id answers 404 for a professional
- *    that is not the organization's;
+ *  - a write that carries the professional's revision (today, the change),
+ *    and no other route, names the version conflict, with what its details
+ *    carry; every route with an id answers 404 for a professional that is
+ *    not the organization's;
  *  - no answer format has a professional's e-mail or phone, while the two
  *    bodies still take them;
  *  - compile time: the zod wire formats of
@@ -140,12 +141,24 @@ const text = (block: string | null) => (block ?? "").replace(/\s+/g, " ");
 const operationOf = (r: Pick<ProfessionalsRoute, "method" | "path">) =>
   operationBlock(`${PREFIX}${contractPath(r.path)}`, r.method) ?? "";
 
-/** What each route answers and takes. */
-const FORMATS: Record<string, { status: "200" | "201"; answer: string; body?: string }> = {
+/**
+ * What each route answers and takes, one line a route; `revised` for a write
+ * that carries the professional's revision, and so may meet a conflict. A
+ * route that enters the table gets its line here.
+ */
+const FORMATS: Record<
+  string,
+  { status: "200" | "201"; answer: string; body?: string; revised?: true }
+> = {
   "GET ": { status: "200", answer: "ProfessionalList" },
   "POST ": { status: "201", answer: "ProfessionalCard", body: "ProfessionalCreate" },
   "GET /:id": { status: "200", answer: "ProfessionalCard" },
-  "PATCH /:id": { status: "200", answer: "ProfessionalCard", body: "ProfessionalPatch" },
+  "PATCH /:id": {
+    status: "200",
+    answer: "ProfessionalCard",
+    body: "ProfessionalPatch",
+    revised: true,
+  },
   "DELETE /:id": { status: "200", answer: "ProfessionalDeactivated" },
 };
 
@@ -250,18 +263,20 @@ describe("openapi contract — professionals routes", () => {
     }
   });
 
-  it("names the version conflict on the change, and on no other route of the table", () => {
+  it("names the version conflict on a write that carries the revision, and on no other route", () => {
     for (const r of PROFESSIONALS_ROUTES) {
+      const { revised, body } = FORMATS[label(r)]!;
       const conflict = answerBlock(operationOf(r), "409");
-      if (label(r) !== "PATCH /:id") {
+      if (!revised) {
         expect(conflict, label(r)).toBeNull();
         continue;
       }
-      expect(conflict).toContain("PROFESSIONAL_VERSION_CONFLICT");
-      expect(conflict).toContain("`details.current_revision`");
-      expect(conflict).toContain("`details.professional_id`");
+      expect(conflict, label(r)).toContain("PROFESSIONAL_VERSION_CONFLICT");
+      expect(conflict, label(r)).toContain("`details.current_revision`");
+      expect(conflict, label(r)).toContain("`details.professional_id`");
+      // Its body cannot be sent without the revision the caller read.
+      expect(componentBlock(body!), label(r)).toMatch(/^ {6}required: \[base_revision(, \w+)?\]$/m);
     }
-    expect(componentBlock("ProfessionalPatch")).toMatch(/^ {6}required: \[base_revision\]$/m);
     expect(componentBlock("ProfessionalPatch")).toMatch(/^ {6}minProperties: 2$/m);
     // The code is the server's too, and the contract lists it.
     expect(ERROR_CODES).toContain("PROFESSIONAL_VERSION_CONFLICT");
