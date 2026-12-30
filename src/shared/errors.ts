@@ -36,6 +36,7 @@ export const ERROR_CODES = [
   "TEAM_INVALID_STATE",
   "TEAM_VERSION_CONFLICT",
   "INTERNAL",
+  "PROFESSIONAL_VERSION_CONFLICT",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -70,6 +71,7 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   TEAM_INVALID_STATE: 409,
   TEAM_VERSION_CONFLICT: 409,
   INTERNAL: 500,
+  PROFESSIONAL_VERSION_CONFLICT: 409,
 };
 
 export interface AppErrorOptions {

@@ -1,0 +1,382 @@
+/**
+ * Contract test of the professionals' routes against
+ * openapi/bevox-backend-v1.yaml.
+ *
+ *  - every route of the table (`PROFESSIONALS_ROUTES`) is declared under the
+ *    organization prefix, with its method, and the contract declares no
+ *    operation under that prefix that neither the table serves nor a later
+ *    change is known to add (`DECLARED_AHEAD`): a route that enters the table
+ *    leaves that list;
+ *  - every success answer points at its `Professional*` component, with only
+ *    its success status, and no route answers a free object;
+ *  - the creation and the change declare their body; a read and a
+ *    deactivation take none;
+ *  - the routes list the login, the embed access token and the partner key,
+ *    name their minimum role and the module, and only the POST and the PATCH
+ *    carry the `Idempotency-Key` parameter;
+ *  - the change, and only it, names the version conflict, with what its
+ *    details carry; every route with an id answers 404 for a professional
+ *    that is not the organization's;
+ *  - no answer format has a professional's e-mail or phone, while the two
+ *    bodies still take them;
+ *  - compile time: the zod wire formats of
+ *    src/modules/professionals/schemas.ts and the contract's components
+ *    describe the same types.
+ *
+ * Text and regex only: the repository has no YAML parser dependency.
+ */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { describe, expect, it } from "vitest";
+import type { z } from "zod";
+
+import { PROFESSIONALS_MODULE } from "@/modules/professionals/policy.js";
+import {
+  PROFESSIONALS_ROUTES,
+  type ProfessionalsRoute,
+} from "@/modules/professionals/route-table.js";
+import { PROFESSIONALS_ORGANIZATION_PREFIX } from "@/modules/professionals/routes.js";
+import type {
+  ProfessionalCardSchema,
+  professionalCreateSchema,
+  ProfessionalDeactivatedSchema,
+  ProfessionalHoursDaySchema,
+  ProfessionalHoursSummaryDaySchema,
+  professionalListQuerySchema,
+  ProfessionalListSchema,
+  professionalPatchSchema,
+  ProfessionalServiceRefSchema,
+  ProfessionalSummarySchema,
+} from "@/modules/professionals/schemas.js";
+import { ERROR_CODES } from "@/shared/errors.js";
+import type { components, paths } from "@/types/api.js";
+
+const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
+const yaml = readFileSync(resolve(root, "openapi/bevox-backend-v1.yaml"), "utf8");
+const yamlLines = yaml.split("\n");
+
+const PREFIX = "/api/v1/organizations/{organization_id}/professionals";
+
+/**
+ * What the contract already declares under the prefix and the table does not
+ * serve yet: the working week, the services attended and the time off, each
+ * added by its own change. Whoever adds one of them to the table takes its
+ * line out of here.
+ */
+const DECLARED_AHEAD = [
+  "PUT /:id/hours",
+  "PUT /:id/services",
+  "GET /:id/time-off",
+  "POST /:id/time-off",
+  "DELETE /:id/time-off/:time_off_id",
+];
+
+/** Under the prefix, and another module's: the calendar's schedule overrides. */
+const OF_ANOTHER_MODULE = ["POST /:professionalId/schedule-overrides"];
+
+/** A table path as the contract writes it: `{id}`, not `:id`. */
+const contractPath = (path: string) => path.replace(/:([a-zA-Z_]+)/g, "{$1}");
+
+/** The text of one path item: from its line to the next path or top-level key. */
+function pathBlock(path: string): string | null {
+  const start = yamlLines.findIndex((line) => line === `  ${path}:`);
+  if (start === -1) return null;
+  let end = yamlLines.length;
+  for (let i = start + 1; i < yamlLines.length; i++) {
+    if (/^ {2}\/\S/.test(yamlLines[i]!) || /^\S/.test(yamlLines[i]!)) {
+      end = i;
+      break;
+    }
+  }
+  return yamlLines.slice(start, end).join("\n");
+}
+
+/** The text of one operation of a path item, or null. */
+function operationBlock(path: string, method: string): string | null {
+  const block = pathBlock(path);
+  if (block === null) return null;
+  const lines = block.split("\n");
+  const start = lines.findIndex((line) => line === `    ${method.toLowerCase()}:`);
+  if (start === -1) return null;
+  const end = lines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
+  return lines.slice(start, end === -1 ? lines.length : end).join("\n");
+}
+
+/** The text of one answer of an operation, or null. */
+function answerBlock(operation: string, status: string): string | null {
+  const lines = operation.split("\n");
+  const start = lines.findIndex((line) => line.startsWith(`        "${status}":`));
+  if (start === -1) return null;
+  const end = lines.findIndex((line, i) => i > start && /^ {0,8}\S/.test(line));
+  return lines.slice(start, end === -1 ? lines.length : end).join("\n");
+}
+
+/** The text of one component schema. */
+function componentBlock(name: string): string {
+  const start = yamlLines.findIndex((line) => line === `    ${name}:`);
+  expect(start, name).toBeGreaterThan(-1);
+  const end = yamlLines.findIndex((line, i) => i > start && /^ {4}\S/.test(line));
+  return yamlLines.slice(start, end).join("\n");
+}
+
+/** The names of the properties a component declares at its first level. */
+function propertiesOf(name: string): string[] {
+  const lines = componentBlock(name).split("\n");
+  const start = lines.findIndex((line) => line === "      properties:");
+  expect(start, name).toBeGreaterThan(-1);
+  const names: string[] = [];
+  for (const line of lines.slice(start + 1)) {
+    if (/^ {0,6}\S/.test(line)) break;
+    const match = /^ {8}([a-z_]+):/.exec(line);
+    if (match) names.push(match[1]!);
+  }
+  return names;
+}
+
+const label = (r: Pick<ProfessionalsRoute, "method" | "path">) => `${r.method} ${r.path}`;
+const text = (block: string | null) => (block ?? "").replace(/\s+/g, " ");
+const operationOf = (r: Pick<ProfessionalsRoute, "method" | "path">) =>
+  operationBlock(`${PREFIX}${contractPath(r.path)}`, r.method) ?? "";
+
+/** What each route answers and takes. */
+const FORMATS: Record<string, { status: "200" | "201"; answer: string; body?: string }> = {
+  "GET ": { status: "200", answer: "ProfessionalList" },
+  "POST ": { status: "201", answer: "ProfessionalCard", body: "ProfessionalCreate" },
+  "GET /:id": { status: "200", answer: "ProfessionalCard" },
+  "PATCH /:id": { status: "200", answer: "ProfessionalCard", body: "ProfessionalPatch" },
+  "DELETE /:id": { status: "200", answer: "ProfessionalDeactivated" },
+};
+
+describe("openapi contract — professionals routes", () => {
+  it("has the five routes to check, under the contract's prefix, and is contract 1.33.0", () => {
+    expect(PROFESSIONALS_ROUTES).toHaveLength(5);
+    expect(new Set(PROFESSIONALS_ROUTES.map(label)).size).toBe(5);
+    expect(PROFESSIONALS_ROUTES.map(label).sort()).toEqual(Object.keys(FORMATS).sort());
+    expect(contractPath(PROFESSIONALS_ORGANIZATION_PREFIX)).toBe(PREFIX);
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.33\.0$/m);
+  });
+
+  it("declares every route under the organization prefix, with its method", () => {
+    const missing = PROFESSIONALS_ROUTES.filter(
+      (r) => operationBlock(`${PREFIX}${contractPath(r.path)}`, r.method) === null,
+    ).map(label);
+    expect(missing).toEqual([]);
+  });
+
+  it("declares nothing under the prefix that neither the table serves nor a later change adds", () => {
+    const declared: string[] = [];
+    yamlLines.forEach((line, index) => {
+      if (line !== `  ${PREFIX}:` && !line.startsWith(`  ${PREFIX}/`)) return;
+      const path = line.trim().replace(/:$/, "").slice(PREFIX.length);
+      for (let i = index + 1; i < yamlLines.length && !/^ {0,2}\S/.test(yamlLines[i]!); i++) {
+        const method = /^ {4}(get|post|patch|put|delete):$/.exec(yamlLines[i]!)?.[1];
+        if (method) declared.push(`${method.toUpperCase()} ${path}`);
+      }
+    });
+    const served = PROFESSIONALS_ROUTES.map((r) => `${r.method} ${contractPath(r.path)}`);
+    const ahead = DECLARED_AHEAD.map(contractPath);
+    const others = OF_ANOTHER_MODULE.map(contractPath);
+    expect(declared.sort()).toEqual([...served, ...ahead, ...others].sort());
+    // A route that entered the table is no longer one a later change adds.
+    expect(ahead.filter((route) => served.includes(route))).toEqual([]);
+  });
+
+  it("answers every route with its component, and only its success status", () => {
+    for (const r of PROFESSIONALS_ROUTES) {
+      const { status, answer } = FORMATS[label(r)]!;
+      const operation = operationOf(r);
+      expect(answerBlock(operation, status), label(r)).toContain(
+        `$ref: "#/components/schemas/${answer}"`,
+      );
+      for (const other of ["200", "201", "202", "204"].filter((s) => s !== status)) {
+        expect(answerBlock(operation, other), `${label(r)} ${other}`).toBeNull();
+      }
+      expect(operation, label(r)).not.toContain("additionalProperties: true");
+      expect(operation, label(r)).not.toContain("GenericResource");
+    }
+  });
+
+  it("declares the body of the creation and of the change, and none elsewhere", () => {
+    for (const r of PROFESSIONALS_ROUTES) {
+      const { body } = FORMATS[label(r)]!;
+      const operation = operationOf(r);
+      if (body) {
+        expect(operation, label(r)).toContain("requestBody:\n        required: true");
+        expect(operation.slice(operation.indexOf("requestBody:")), label(r)).toContain(
+          `$ref: "#/components/schemas/${body}"`,
+        );
+      } else {
+        expect(operation, label(r)).not.toMatch(/^ {6}requestBody:/m);
+      }
+    }
+  });
+
+  it("lists the login, the embed access token and the partner key, and no staff token", () => {
+    for (const r of PROFESSIONALS_ROUTES) {
+      const operation = operationOf(r);
+      for (const scheme of ["clerkBearer", "embedAccess", "partnerKey"]) {
+        expect(operation, `${label(r)} ${scheme}`).toContain(`- ${scheme}: []`);
+      }
+      expect(operation, label(r)).not.toContain("- staffBearer: []");
+      // The per-key limit of the partner key.
+      expect(operation, label(r)).toMatch(/^ {8}"429":/m);
+      expect(answerBlock(operation, "401"), label(r)).not.toBeNull();
+    }
+  });
+
+  it("puts the Idempotency-Key parameter on the POST and the PATCH, and only there", () => {
+    for (const r of PROFESSIONALS_ROUTES) {
+      const has = operationOf(r).includes('$ref: "#/components/parameters/IdempotencyKey"');
+      expect(has, label(r)).toBe(r.write && (r.method === "POST" || r.method === "PATCH"));
+    }
+  });
+
+  it("names the minimum role and the module of every route, in its description and its 403", () => {
+    for (const r of PROFESSIONALS_ROUTES) {
+      const operation = text(operationOf(r));
+      const forbidden = text(answerBlock(operationOf(r), "403"));
+      expect(operation, label(r)).toContain(`organization role \`${r.minimum}\` or above`);
+      expect(operation, label(r)).toContain(
+        `each only with the \`${PROFESSIONALS_MODULE}\` module in its effective access`,
+      );
+      expect(operation, label(r)).toContain("a login's role is checked first");
+      expect(forbidden, label(r)).toContain(`below \`${r.minimum}\` (\`details.required_role\`)`);
+      expect(forbidden, label(r)).toContain(
+        `does not have the \`${PROFESSIONALS_MODULE}\` module (\`details.module\`)`,
+      );
+      expect(forbidden, label(r)).toContain("`ORGANIZATION_DISABLED`");
+    }
+  });
+
+  it("names the version conflict on the change, and on no other route of the table", () => {
+    for (const r of PROFESSIONALS_ROUTES) {
+      const conflict = answerBlock(operationOf(r), "409");
+      if (label(r) !== "PATCH /:id") {
+        expect(conflict, label(r)).toBeNull();
+        continue;
+      }
+      expect(conflict).toContain("PROFESSIONAL_VERSION_CONFLICT");
+      expect(conflict).toContain("`details.current_revision`");
+      expect(conflict).toContain("`details.professional_id`");
+    }
+    expect(componentBlock("ProfessionalPatch")).toMatch(/^ {6}required: \[base_revision\]$/m);
+    expect(componentBlock("ProfessionalPatch")).toMatch(/^ {6}minProperties: 2$/m);
+    // The code is the server's too, and the contract lists it.
+    expect(ERROR_CODES).toContain("PROFESSIONAL_VERSION_CONFLICT");
+    expect(componentBlock("Error")).toMatch(/^ {16}- PROFESSIONAL_VERSION_CONFLICT$/m);
+  });
+
+  it("answers 400 and 404 on every route, the 404 of an id for one that is not the organization's", () => {
+    for (const r of PROFESSIONALS_ROUTES) {
+      const operation = operationOf(r);
+      expect(answerBlock(operation, "400"), label(r)).toContain("`INVALID_INPUT`");
+      const notFound = text(answerBlock(operation, "404"));
+      expect(notFound, label(r)).toContain("(`NOT_FOUND`)");
+      expect(notFound.includes("The professional is not the organization's"), label(r)).toBe(
+        r.path.includes(":id"),
+      );
+    }
+  });
+
+  it("the list takes only `active`, and has no page", () => {
+    const list = operationOf({ method: "GET", path: "" });
+    const query = [...list.matchAll(/^ {8}- name: ([a-z_]+)\n {10}in: query$/gm)].map((m) => m[1]);
+    expect(query).toEqual(["active"]);
+    expect(list).toContain('enum: ["true", "false"]');
+  });
+
+  it("no answer format has a professional's e-mail or phone; the bodies still take them", () => {
+    for (const name of [
+      "ProfessionalSummary",
+      "ProfessionalCard",
+      "ProfessionalHoursDay",
+      "ProfessionalHoursSummaryDay",
+      "ProfessionalServiceRef",
+      "ProfessionalList",
+      "ProfessionalDeactivated",
+    ]) {
+      expect(componentBlock(name), name).toMatch(/^ {6}additionalProperties: false$/m);
+      expect(componentBlock(name), name).not.toMatch(/^ {8,}(e?mail|phone)\w*:/m);
+    }
+    for (const name of ["ProfessionalCreate", "ProfessionalPatch"]) {
+      expect(componentBlock(name), name).toMatch(/^ {6}additionalProperties: false$/m);
+      expect(propertiesOf(name), name).toEqual(expect.arrayContaining(["email", "phone"]));
+    }
+    expect(propertiesOf("ProfessionalCreate")).toEqual([
+      "name",
+      "is_bookable",
+      "role_type",
+      "email",
+      "phone",
+      "bio",
+      "can_take_handoffs",
+    ]);
+    expect(componentBlock("ProfessionalCreate")).toMatch(/^ {6}required: \[name\]$/m);
+    expect(propertiesOf("ProfessionalSummary")).toContain("hours_summary");
+    expect(propertiesOf("ProfessionalCard")).toEqual(
+      expect.arrayContaining(["revision", "timezone", "hours", "services"]),
+    );
+  });
+});
+
+// ----- Compile time: `pnpm typecheck` fails when a format drifts. -----
+
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+type Expect<T extends true> = T;
+/** Resolves intersections, so two spellings of one shape compare equal. */
+type Flat<T> = T extends readonly (infer U)[]
+  ? Flat<U>[]
+  : T extends object
+    ? { [K in keyof T]: Flat<T[K]> }
+    : T;
+type Same<A, B> = Equal<Flat<A>, Flat<B>>;
+type Api = components["schemas"];
+type Json<T> = T extends { content: { "application/json": infer B } } ? B : never;
+/** Whether a format has none of the keys. */
+type Without<T, K extends string> = Extract<keyof T, K> extends never ? true : false;
+
+type Collection = paths["/api/v1/organizations/{organization_id}/professionals"];
+type One = paths["/api/v1/organizations/{organization_id}/professionals/{id}"];
+
+type ListAnswer = Json<Collection["get"]["responses"]["200"]>;
+type CreateAnswer = Json<Collection["post"]["responses"]["201"]>;
+type CardAnswer = Json<One["get"]["responses"]["200"]>;
+type PatchAnswer = Json<One["patch"]["responses"]["200"]>;
+type DeleteAnswer = Json<One["delete"]["responses"]["200"]>;
+type CreateBody = Json<NonNullable<Collection["post"]["requestBody"]>>;
+type PatchBody = Json<NonNullable<One["patch"]["requestBody"]>>;
+type ListQuery = NonNullable<Collection["get"]["parameters"]["query"]>;
+/** The list's filter as the zod query reads it. */
+type ZodListQuery = z.input<typeof professionalListQuerySchema>;
+
+export type ProfessionalsContractAssertions = [
+  // Answers.
+  Expect<Same<Api["ProfessionalHoursDay"], z.infer<typeof ProfessionalHoursDaySchema>>>,
+  Expect<
+    Same<Api["ProfessionalHoursSummaryDay"], z.infer<typeof ProfessionalHoursSummaryDaySchema>>
+  >,
+  Expect<Same<Api["ProfessionalServiceRef"], z.infer<typeof ProfessionalServiceRefSchema>>>,
+  Expect<Same<Api["ProfessionalSummary"], z.infer<typeof ProfessionalSummarySchema>>>,
+  Expect<Same<Api["ProfessionalList"], z.infer<typeof ProfessionalListSchema>>>,
+  Expect<Same<Api["ProfessionalCard"], z.infer<typeof ProfessionalCardSchema>>>,
+  Expect<Same<Api["ProfessionalDeactivated"], z.infer<typeof ProfessionalDeactivatedSchema>>>,
+  Expect<Same<ListAnswer, Api["ProfessionalList"]>>,
+  Expect<Same<CreateAnswer, Api["ProfessionalCard"]>>,
+  Expect<Same<CardAnswer, Api["ProfessionalCard"]>>,
+  Expect<Same<PatchAnswer, Api["ProfessionalCard"]>>,
+  Expect<Same<DeleteAnswer, Api["ProfessionalDeactivated"]>>,
+  // A professional never comes with its e-mail or phone, from the server either.
+  Expect<Without<z.infer<typeof ProfessionalSummarySchema>, "email" | "phone">>,
+  Expect<Without<z.infer<typeof ProfessionalCardSchema>, "email" | "phone">>,
+  // Bodies.
+  Expect<Same<Api["ProfessionalCreate"], z.input<typeof professionalCreateSchema>>>,
+  Expect<Same<Api["ProfessionalPatch"], z.input<typeof professionalPatchSchema>>>,
+  Expect<Same<CreateBody, Api["ProfessionalCreate"]>>,
+  Expect<Same<PatchBody, Api["ProfessionalPatch"]>>,
+  // The list's filter.
+  Expect<Same<keyof ListQuery, keyof ZodListQuery>>,
+  Expect<Same<ListQuery["active"], ZodListQuery["active"]>>,
+];
