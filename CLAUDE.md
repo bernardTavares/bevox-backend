@@ -1340,8 +1340,10 @@ próprio login, em `src/modules/me/`.
   - **na primeira entrada:** login de token válido sem vínculo na
     organização e sem pessoa ainda: o backend pede o usuário ao Clerk
     (`GET {CLERK_API_BASE_URL}/v1/users/{id}`) e liga, depois lê o
-    vínculo de novo. Consulta que não ligou fica lembrada por login por
-    60 segundos no Redis (`LOGIN_LOOKUP_CACHE_SECONDS`; mais com um 429
+    vínculo de novo, seja qual for o desfecho: outro pedido do mesmo login
+    pode tê-lo ligado nesse meio-tempo. Consulta que não ligou fica
+    lembrada por login por 60 segundos no Redis
+    (`LOGIN_LOOKUP_CACHE_SECONDS`; mais com um 429
     e `Retry-After`, até uma hora), para o login recusado não chamar o
     Clerk a cada pedido. Sem `CLERK_SECRET_KEY`, nada é pedido nem
     ligado;

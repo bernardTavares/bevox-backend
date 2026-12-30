@@ -12,6 +12,8 @@
  *     carried as it is, and the route answers;
  *   - invited, disabled, none, another organization's → the same 403, with
  *     the same message and no details;
+ *   - no membership at first: linking is tried once, and whatever it says the
+ *     membership is read again, which alone decides;
  *   - a token claim that differs from the path: the path wins and the
  *     membership decides;
  *   - a route without an organization in the path: the claim's organization,
@@ -27,6 +29,7 @@
 import Fastify, { type FastifyInstance, type LightMyRequestResponse } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { FirstUseOutcome } from "@/modules/team/login-link.js";
 import type { MembershipWithProfileRow } from "@/modules/team/repository.js";
 import clerkAuth from "@/plugins/clerk-auth.js";
 import errorHandlerPlugin from "@/plugins/error-handler.js";
@@ -194,16 +197,58 @@ describe("clerk-auth: the login's membership in the path's organization", () => 
     });
   }
 
-  it("no membership: linking at first use is tried once, and nothing linked is refused", async () => {
-    findMembershipMock.mockResolvedValue(null);
-    linkMock.mockResolvedValue("not_verified");
-    await build();
-    const res = await get(pathUrl(ORG), { "x-test-clerk-user": "test_new_login" });
-    expect(res.statusCode).toBe(403);
-    expect(errorOf(res).message).toBe(REFUSAL);
-    expect(linkMock).toHaveBeenCalledExactlyOnceWith("test_new_login");
-    expect(findMembershipMock).toHaveBeenCalledOnce();
-  });
+  // Whatever the lookup of this request ended as, another request of the same
+  // login (or the webhook) may have linked it since the membership was read.
+  for (const outcome of [
+    "linked",
+    "has_person",
+    "not_configured",
+    "cached",
+    "paused",
+    "no_email",
+    "not_verified",
+    "not_linked",
+    "clerk_failed",
+  ] satisfies FirstUseOutcome[]) {
+    describe(`no membership, and linking at first use says ${outcome}`, () => {
+      const ask = () => get(pathUrl(ORG), { "x-test-clerk-user": "test_new_login" });
+
+      beforeEach(async () => {
+        linkMock.mockResolvedValue(outcome);
+        findMembershipMock.mockResolvedValueOnce(null);
+        await build();
+      });
+
+      it("a membership there by now is let in, active or by its open invitation", async () => {
+        findMembershipMock.mockResolvedValueOnce(membership());
+        expect((await ask()).statusCode).toBe(200);
+        expect(acceptMock).not.toHaveBeenCalled();
+        findMembershipMock
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce(membership({ status: "invited" }));
+        acceptMock.mockResolvedValue(true);
+        expect((await ask()).statusCode).toBe(200);
+        expect(acceptMock).toHaveBeenCalledOnce();
+      });
+
+      for (const [label, row, reads] of [
+        ["none", null, 2],
+        ["disabled", membership({ status: "disabled" }), 2],
+        ["invited with no open invitation", membership({ status: "invited" }), 3],
+        ["another organization's", membership({ organization_id: OTHER_ORG }), 2],
+      ] as const) {
+        it(`${label}: refused, tried once and read no further`, async () => {
+          findMembershipMock.mockResolvedValue(row);
+          const res = await ask();
+          expect(res.statusCode, res.body).toBe(403);
+          expect(errorOf(res).message).toBe(REFUSAL);
+          expect(errorOf(res).details).toBeUndefined();
+          expect(linkMock).toHaveBeenCalledExactlyOnceWith("test_new_login");
+          expect(findMembershipMock).toHaveBeenCalledTimes(reads);
+        });
+      }
+    });
+  }
 
   it("no membership: a login linked at first use is read again and let in", async () => {
     const adjustments = { remove_modules: ["faq"] };

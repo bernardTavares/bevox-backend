@@ -10,6 +10,11 @@
  *  - two first requests at once make one person; an invited person's two
  *    first requests accept the invitation once; two logins with one e-mail
  *    at once make one person, and the other login is refused;
+ *  - a first request into an organization that finds nobody, while another
+ *    of the same login links it (each outcome of its own lookup, the order
+ *    forced): let in; without a membership there, with a disabled one or
+ *    with no open invitation, refused as ever; and the whole first page at
+ *    once, many times: everything answered 200, one acceptance;
  *  - the invited person of that e-mail (no login yet): linked, its
  *    invitation accepted, its membership active with its access, the audit
  *    event of the acceptance, and no new person;
@@ -48,9 +53,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { setTimeout } from "node:timers/promises";
 
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
+import type { Redis } from "ioredis";
 import { SignJWT } from "jose";
 import pg from "pg";
 import pino from "pino";
@@ -126,6 +133,13 @@ function handleClerk(req: IncomingMessage, res: ServerResponse): void {
     send(res, 401, { errors: [{ code: "authentication_invalid" }] });
     return;
   }
+  const held = heldReads.findIndex((h) => path === `/v1/users/${h.login}`);
+  if (held >= 0) {
+    const [read] = heldReads.splice(held, 1);
+    read!.arrive();
+    void read!.answer.then(({ status, body }) => send(res, status, body));
+    return;
+  }
   if (clerkMode === "fail500") {
     send(res, 500, { errors: [{ code: "internal_clerk_error" }] });
     return;
@@ -148,6 +162,26 @@ function handleClerk(req: IncomingMessage, res: ServerResponse): void {
   send(res, 404, { errors: [{ code: "resource_not_found" }] });
 }
 
+/** One user read at the fake Clerk that waits, and is then answered with what the case says. */
+interface HeldRead {
+  login: string;
+  arrive: () => void;
+  answer: Promise<{ status: number; body: unknown }>;
+}
+const heldReads: HeldRead[] = [];
+
+/** The next read of this login at the fake Clerk waits: `arrived` when it is there, `answer` lets it go. */
+function holdUserRead(login: string): {
+  arrived: Promise<void>;
+  answer: (status: number, body: unknown) => void;
+} {
+  let arrive!: () => void;
+  let answer!: (given: { status: number; body: unknown }) => void;
+  const arrived = new Promise<void>((resolve) => (arrive = resolve));
+  heldReads.push({ login, arrive, answer: new Promise((resolve) => (answer = resolve)) });
+  return { arrived, answer: (status, body) => answer({ status, body }) };
+}
+
 const userGets = (login: string) =>
   recorded.filter((r) => r.method === "GET" && r.path === `/v1/users/${login}`);
 
@@ -161,6 +195,7 @@ let redisContainer: StartedTestContainer;
 let pool: pg.Pool;
 let app: FastifyInstance;
 let flushRedis: () => Promise<unknown>;
+let redis: () => Redis;
 let resetEnv: () => void;
 let issuePartnerKey: () => { key: string };
 let staffToken = "";
@@ -218,6 +253,7 @@ beforeAll(async () => {
 
   const { getRedis } = await import("@/lib/redis.js");
   flushRedis = () => getRedis().flushdb();
+  redis = getRedis;
   const { __resetEnvCacheForTests } = await import("@/config/env.js");
   resetEnv = __resetEnvCacheForTests;
   ({ issuePartnerKey } = await import("@/modules/partners/keys.js"));
@@ -243,12 +279,14 @@ beforeEach(() => {
   clerkMode = "ok";
   clerkRetryAfter = "30";
   recorded.length = 0;
+  heldReads.length = 0;
   clerkUsers.clear();
   logLines.length = 0;
 });
 
 afterEach(async () => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   // What the process remembers of its lookups at Clerk is the process's: a
   // case must not leave a refusal, or a pause, to the next one.
   clerkLookupMemory.clear();
@@ -355,6 +393,30 @@ function enter(login: string, organizationId: string): Promise<LightMyRequestRes
   });
 }
 
+/**
+ * The next request of this login that found no membership waits before its
+ * lookup looks at anything: `arrived` when it is there, `go` lets it go on.
+ * What it read is by then from before whatever the case does meanwhile.
+ */
+function holdLookup(login: string): { arrived: Promise<void>; go: () => void } {
+  let arrive!: () => void;
+  let go!: () => void;
+  const arrived = new Promise<void>((resolve) => (arrive = resolve));
+  const gone = new Promise<void>((resolve) => (go = resolve));
+  const client = redis();
+  const exists = client.exists.bind(client) as (key: string) => Promise<number>;
+  let held = false;
+  vi.spyOn(client, "exists").mockImplementation((async (key: string) => {
+    if (!held && key === `team:clerk-lookup:${login}`) {
+      held = true;
+      arrive();
+      await gone;
+    }
+    return exists(key);
+  }) as unknown as typeof client.exists);
+  return { arrived, go };
+}
+
 /** A membership's status and the statuses of its invitation rows, the oldest first. */
 async function membershipState(
   membershipId: string,
@@ -382,6 +444,9 @@ async function peopleWith(where: string, value: string): Promise<Array<Record<st
 }
 
 const ownerProfile = PLATFORM_PROFILES.find((p) => p.key === "owner")!;
+
+/** How many first pages are opened, each of a login never seen before. */
+const FIRST_PAGE_ROUNDS = 60;
 
 // ----- The person of a first login -----
 
@@ -739,6 +804,214 @@ describe("GET /api/v1/me — the person of a first login", () => {
       expect(events, `round ${round}`).toEqual([{ action: "team.invitation_accepted" }]);
       expect(await peopleWith("lower(email) = lower($1)", email)).toHaveLength(1);
     }
+  });
+
+  // The order is forced in each: the late request has read "no membership"
+  // and stands still while another of the same login links it.
+  describe("a request whose login another one links meanwhile", () => {
+    interface Invited {
+      login: string;
+      email: string;
+      organizationId: string;
+      membershipId: string;
+    }
+
+    async function invite(
+      label: string,
+      options: { status?: "invited" | "disabled"; invitation?: string } = {},
+    ): Promise<Invited> {
+      const login = `user_test_race_${label}`;
+      const email = `race.${label}@example.com`;
+      const organizationId = await seedOrganization(`Org Race ${label}`);
+      const { membershipId } = await seedMember(pool, {
+        organizationId,
+        role: "operator",
+        status: options.status ?? "invited",
+        email,
+        clerkUserId: null,
+      });
+      await seedInvitation(membershipId, organizationId, options.invitation ?? "sent");
+      clerkUsers.set(login, clerkUser(login, email));
+      return { login, email, organizationId, membershipId };
+    }
+
+    async function expectAcceptedOnce(invited: Invited): Promise<void> {
+      expect(await membershipState(invited.membershipId)).toEqual({
+        status: "active",
+        invitations: ["accepted"],
+      });
+      const { rows } = await pool.query(`SELECT action FROM audit_events`);
+      expect(rows).toEqual([{ action: "team.invitation_accepted" }]);
+      expect(await peopleWith("clerk_user_id = $1", invited.login)).toHaveLength(1);
+    }
+
+    it("the login has its person by then: let in, Clerk asked once in all", async () => {
+      const invited = await invite("has_person");
+      const hold = holdLookup(invited.login);
+      const late = enter(invited.login, invited.organizationId);
+      await hold.arrived;
+      const first = await enter(invited.login, invited.organizationId);
+      expect(first.statusCode, first.body).toBe(200);
+      hold.go();
+      const res = await late;
+      expect(res.statusCode, res.body).toBe(200);
+      expect(userGets(invited.login)).toHaveLength(1);
+      await expectAcceptedOnce(invited);
+    });
+
+    it("linked by GET /api/v1/me, which accepts nothing: the late request accepts, and is let in", async () => {
+      const invited = await invite("me_first");
+      const hold = holdLookup(invited.login);
+      const late = enter(invited.login, invited.organizationId);
+      await hold.arrived;
+      expect((await me(invited.login)).statusCode).toBe(200);
+      expect(await membershipState(invited.membershipId)).toMatchObject({ status: "invited" });
+      hold.go();
+      const res = await late;
+      expect(res.statusCode, res.body).toBe(200);
+      expect(userGets(invited.login)).toHaveLength(1);
+      await expectAcceptedOnce(invited);
+    });
+
+    it("a failed lookup of the login is remembered by then, and it was linked after: let in", async () => {
+      const invited = await invite("cached");
+      const hold = holdLookup(invited.login);
+      const late = enter(invited.login, invited.organizationId);
+      await hold.arrived;
+      clerkMode = "fail500";
+      expect((await enter(invited.login, invited.organizationId)).statusCode).toBe(403);
+      clerkMode = "ok";
+      expect((await me(invited.login)).statusCode).toBe(200);
+      hold.go();
+      const res = await late;
+      expect(res.statusCode, res.body).toBe(200);
+      expect(userGets(invited.login)).toHaveLength(2);
+      await expectAcceptedOnce(invited);
+    });
+
+    it("its own read at Clerk fails (500, or 429) after another linked the login: let in", async () => {
+      for (const status of [500, 429]) {
+        const invited = await invite(`clerk_${status}`);
+        const read = holdUserRead(invited.login);
+        const late = enter(invited.login, invited.organizationId);
+        await read.arrived;
+        expect((await enter(invited.login, invited.organizationId)).statusCode).toBe(200);
+        read.answer(status, { errors: [{ code: "example" }] });
+        const res = await late;
+        expect(res.statusCode, `${status} ${res.body}`).toBe(200);
+        await expectAcceptedOnce(invited);
+        await pool.query(`DELETE FROM audit_events`);
+        // What the late one remembered refuses nobody: the login has its person.
+        expect((await enter(invited.login, invited.organizationId)).statusCode).toBe(200);
+      }
+    });
+
+    it("Clerk told it an older e-mail, of somebody else: let in as itself, and that person gets no login", async () => {
+      const invited = await invite("not_linked");
+      const other = await seedMember(pool, {
+        organizationId: invited.organizationId,
+        role: "admin",
+        status: "invited",
+        email: "race.older@example.com",
+        clerkUserId: null,
+      });
+      await seedInvitation(other.membershipId, invited.organizationId, "sent");
+      const read = holdUserRead(invited.login);
+      const late = enter(invited.login, invited.organizationId);
+      await read.arrived;
+      expect((await enter(invited.login, invited.organizationId)).statusCode).toBe(200);
+      read.answer(200, clerkUser(invited.login, "race.older@example.com"));
+      const res = await late;
+      expect(res.statusCode, res.body).toBe(200);
+      expect(res.json().member).toMatchObject({ id: invited.membershipId, role: "operator" });
+      expect(await membershipState(other.membershipId)).toEqual({
+        status: "invited",
+        invitations: ["sent"],
+      });
+      expect(await peopleWith("lower(email) = lower($1)", "race.older@example.com")).toMatchObject([
+        { clerk_user_id: null },
+      ]);
+      await expectAcceptedOnce(invited);
+    });
+
+    it("no membership there, a disabled one, or an invitation not open: still refused, nothing written, Clerk not asked again", async () => {
+      const elsewhere = await invite("no_membership");
+      const refusals: Array<[string, Invited, string]> = [
+        ["no membership", elsewhere, await seedOrganization("Org Race Not Theirs")],
+      ];
+      for (const [label, invited] of [
+        ["disabled", await invite("disabled", { status: "disabled" })],
+        ["not open", await invite("not_open", { invitation: "revoked" })],
+      ] as const) {
+        refusals.push([label, invited, invited.organizationId]);
+      }
+      for (const [label, invited, organizationId] of refusals) {
+        const before = await membershipState(invited.membershipId);
+        const hold = holdLookup(invited.login);
+        const late = enter(invited.login, organizationId);
+        await hold.arrived;
+        expect((await me(invited.login)).statusCode).toBe(200);
+        hold.go();
+        const res = await late;
+        expect(res.statusCode, `${label} ${res.body}`).toBe(403);
+        expect(res.json().error.message, label).toBe(
+          "The login has no active access to this organization",
+        );
+        expect(res.json().error.details, label).toBeUndefined();
+        expect(await membershipState(invited.membershipId), label).toEqual(before);
+        expect(userGets(invited.login), label).toHaveLength(1);
+      }
+      expect((await pool.query(`SELECT action FROM audit_events`)).rows).toEqual([]);
+    });
+  });
+
+  it("the whole first page at once, many times: everything answered, one person, one acceptance", async () => {
+    const codes = new Map<number, number>();
+    for (let round = 0; round < FIRST_PAGE_ROUNDS; round++) {
+      const login = `user_test_first_page_${round}`;
+      const email = `first.page.${round}@example.com`;
+      const organizationId = await seedOrganization(`Org First Page ${round}`);
+      const invited = await seedMember(pool, {
+        organizationId,
+        role: "admin",
+        status: "invited",
+        email,
+        clerkUserId: null,
+      });
+      await seedInvitation(invited.membershipId, organizationId, "sent");
+      clerkUsers.set(login, clerkUser(login, email));
+      const inOrganization = `/api/v1/organizations/${organizationId}`;
+      const page = [
+        "/api/v1/me",
+        `${inOrganization}/team/me`,
+        `${inOrganization}/faq/summary`,
+        `${inOrganization}/faq/readiness`,
+        `${inOrganization}/team/members?status=active&per_page=1`,
+        `${inOrganization}/team/members?status=invited&per_page=1`,
+      ];
+      // Each round starts with another of them, and they arrive together or a
+      // few milliseconds apart: some while the login is being linked.
+      const first = round % page.length;
+      const apart = Math.floor(round / page.length) % 5;
+      const answers = await Promise.all(
+        [...page.slice(first), ...page.slice(0, first)].map(async (url, i) => {
+          await setTimeout(i * apart);
+          return app.inject({ method: "GET", url, headers: { "x-test-clerk-user": login } });
+        }),
+      );
+      for (const res of answers) codes.set(res.statusCode, (codes.get(res.statusCode) ?? 0) + 1);
+      expect(await membershipState(invited.membershipId)).toEqual({
+        status: "active",
+        invitations: ["accepted"],
+      });
+      const { rows: events } = await pool.query(
+        `SELECT action FROM audit_events WHERE organization_id = $1`,
+        [organizationId],
+      );
+      expect(events, `round ${round}`).toEqual([{ action: "team.invitation_accepted" }]);
+      expect(await peopleWith("lower(email) = lower($1)", email)).toHaveLength(1);
+    }
+    expect(Object.fromEntries(codes)).toEqual({ 200: FIRST_PAGE_ROUNDS * 6 });
   });
 
   it("an invitation cancelled, or no longer open, gives nothing", async () => {
