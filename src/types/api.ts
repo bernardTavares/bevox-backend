@@ -6452,6 +6452,13 @@ export interface paths {
          *     Who may call: a Bevox login and a partner's person with an active membership
          *     and the organization role `professional_viewer` or above, which every active
          *     member has. No module is asked.
+         *     What each receives: `execution.updated`, `execution.traces` and
+         *     `waitlist.offered` carry ids, statuses, counts and times, and go whole to
+         *     every member. `execution.stream` carries in `data.chunk` the text the AI is
+         *     writing to a customer: it goes whole to the role `operator` and above, and
+         *     without the text (only `data.execution_id` and `data.index`) to the role
+         *     `professional_viewer`, which also gets an event of any other type with its
+         *     `type` and `ts` and an empty `data`.
          */
         get: {
             parameters: {

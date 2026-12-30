@@ -22,6 +22,12 @@
  * phones: read, changed and added to by the reception, by no professional,
  * and by nobody without the agenda.
  *
+ * And the live events, which every member receives: the text the AI is
+ * writing to a customer reaches the reception and nobody below it. The
+ * stream is read over a real listening port (127.0.0.1, port chosen by the
+ * system) with `fetch` and an `AbortController`, because an injected request
+ * to a hijacked stream never ends.
+ *
  * Bevox logins come through their test seam (`x-test-clerk-user`, honored
  * only with TEST_AUTH_BYPASS_ENABLED=true). Every value is synthetic.
  *
@@ -38,6 +44,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import type { FastifyInstance, LightMyRequestResponse, RouteOptions } from "fastify";
 
+import type * as Publish from "@/modules/realtime/publish.js";
 import type * as RouteGuards from "@/shared/route-guards.js";
 
 import { seedMember, setMemberAdjustments } from "./helpers/team.js";
@@ -74,6 +81,7 @@ let redisContainer: StartedTestContainer;
 let pool: pg.Pool;
 let app: FastifyInstance;
 let newId: () => string;
+let publish: typeof Publish;
 let orgId: string;
 let otherOrgId: string;
 let calendarId: string;
@@ -147,6 +155,7 @@ beforeAll(async () => {
   });
   await app.ready();
   ({ uuidv7: newId } = await import("@/shared/uuid.js"));
+  publish = await import("@/modules/realtime/publish.js");
 
   // Two organizations, and in the first one a login for each role, by the
   // platform profile of the role.
@@ -468,5 +477,103 @@ describe("the waiting list, where a professional read customers' names and phone
     const admin = await app.inject({ method: "GET", url, headers: headers("admin") });
     expect(admin.statusCode).toBe(200);
     expect(admin.json()).toEqual({ data: [] });
+  });
+});
+
+describe("the live events, which every member receives", () => {
+  // Synthetic: what an answer being written to a customer could hold.
+  const TEXT = "Hello Wanda Example, your phone +5500000000077 is confirmed";
+  let baseUrl: string | undefined;
+
+  /** Opens the stream as a login and collects what arrives until `text` has, or `ms` pass. */
+  async function listenAs(login: string) {
+    baseUrl ??= await app.listen({ port: 0, host: "127.0.0.1" });
+    const controller = new AbortController();
+    const res = await fetch(`${baseUrl}/api/v1/realtime`, {
+      headers: { "x-test-clerk-user": loginOf(login), "x-test-clerk-organization": orgId },
+      signal: controller.signal,
+    });
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let pending: ReturnType<typeof reader.read> | null = null;
+    return {
+      status: res.status,
+      received: () => buffer,
+      async waitFor(text: string, ms: number): Promise<boolean> {
+        const deadline = Date.now() + ms;
+        while (!buffer.includes(text)) {
+          const left = deadline - Date.now();
+          if (left <= 0) return false;
+          pending ??= reader.read();
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const timeout = new Promise<"timeout">((resolve) => {
+            timer = setTimeout(() => resolve("timeout"), left);
+          });
+          const result = await Promise.race([pending, timeout]);
+          clearTimeout(timer);
+          if (result === "timeout") return false;
+          pending = null;
+          if (result.done) return false;
+          buffer += decoder.decode(result.value, { stream: true });
+        }
+        return true;
+      },
+      async close() {
+        controller.abort();
+        await reader.cancel().catch(() => undefined);
+      },
+    };
+  }
+
+  /** The route subscribes after it answers: a marker is published until the stream shows it. */
+  async function untilSubscribed(stream: Awaited<ReturnType<typeof listenAs>>) {
+    const marker = `ready-${newId()}`;
+    for (let i = 0; i < 50; i += 1) {
+      await publish.publishRealtime(orgId, "execution.updated", { marker });
+      if (await stream.waitFor(marker, 200)) return;
+    }
+    throw new Error("the stream never showed an event");
+  }
+
+  it("the text the AI is writing reaches the reception whole, and a professional without it", async () => {
+    const reception = await listenAs("operator");
+    const professional = await listenAs("professional_viewer");
+    try {
+      expect(reception.status).toBe(200);
+      expect(professional.status).toBe(200);
+      await untilSubscribed(reception);
+      await untilSubscribed(professional);
+
+      const executionId = newId();
+      await publish.publishRealtime(orgId, "execution.stream", {
+        execution_id: executionId,
+        index: 3,
+        chunk: TEXT,
+      });
+      // An event after it, which both receive whole: once it is there, the one before it was sent.
+      const last = `last-${newId()}`;
+      await publish.publishRealtime(orgId, "execution.updated", {
+        execution_id: executionId,
+        status: "done",
+        marker: last,
+      });
+      expect(await reception.waitFor(last, 5_000)).toBe(true);
+      expect(await professional.waitFor(last, 5_000)).toBe(true);
+
+      expect(reception.received()).toContain(TEXT);
+      expect(professional.received()).not.toContain("Wanda");
+      expect(professional.received()).not.toContain("5500000000077");
+      // The professional still learns that the answer is being written, and of which execution.
+      const stream = professional
+        .received()
+        .split("\n")
+        .filter((line) => line.startsWith("data: ") && line.includes("execution.stream"))
+        .map((line) => JSON.parse(line.slice("data: ".length)) as { data: unknown });
+      expect(stream.map((sent) => sent.data)).toEqual([{ execution_id: executionId, index: 3 }]);
+    } finally {
+      await reception.close();
+      await professional.close();
+    }
   });
 });

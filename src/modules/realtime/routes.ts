@@ -7,6 +7,7 @@
 import type { FastifyInstance, FastifyPluginAsync } from "fastify";
 
 import { getRedis } from "@/lib/redis.js";
+import { readsConversationText, withoutConversationText } from "./audience.js";
 import { realtimeChannel } from "./publish.js";
 
 /**
@@ -37,6 +38,7 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   // membership. A later change moves this route under a path organization.
   // Every active member connects, whatever it was given: the least role is
   // said on purpose, with no module, so that no route is left without one.
+  // What each member is sent is decided below, event by event.
   app.get(
     "/api/v1/realtime",
     {
@@ -69,10 +71,17 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
       let heartbeat: ReturnType<typeof setInterval> | undefined = undefined;
       let closed = false;
 
+      // What this caller receives of each event (`audience.ts`): the text the
+      // AI is writing to a customer goes to the role `operator` and above.
+      // Decided once, by the role the guard just read: a role changed later
+      // counts on the next connection.
+      const whole = readsConversationText(req.orgRole);
+
       const sub = getRedis().duplicate();
       // Handler ANTES do subscribe para fechar a janela de mensagem perdida.
       sub.on("message", (_channel, message) => {
-        reply.raw.write(`data: ${message}\n\n`);
+        const event = whole ? message : withoutConversationText(message);
+        if (event !== null) reply.raw.write(`data: ${event}\n\n`);
       });
 
       const cleanup = (): void => {
