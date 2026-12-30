@@ -272,6 +272,23 @@ fastify.post('/customers', {
 - Corpos e respostas são componentes `Team*` no OpenAPI, fechados; os corpos de staff são `TeamStaff*`, com `reason`. `test/unit/openapi-team-contract.test.ts` lê `TEAM_ROUTES`: rota que não está nos dois prefixos do contrato (fora `me`, só na organização), ou formato que diverge, falha o teste ou o `pnpm typecheck`.
 - `GET /api/v1/organizations/:organization_id/users` está marcada como obsoleta (`deprecated: true`): responde os campos de sempre dos vínculos da organização (com nome e e-mail), só ao login da Bevox (`requireOrganizationActor({ loginOnly: true })`: a chave do parceiro e a pessoa dele recebem 401) e com o que pede `GET …/team/members`, que a substitui: o papel `admin` e o módulo `team`.
 
+## Aprovações (`/api/v1/organizations/:organization_id/approvals`)
+
+- As rotas são declaradas uma vez em `src/modules/approvals/route-table.ts` (`APPROVAL_ROUTES`, duas listas: as leituras e as decisões) e montadas por `routes.ts`. Uma resposta que espera é uma execução da IA: o id é o da execução.
+
+| Rota (depois de `/approvals`) | Mínimo | Resposta |
+|---|---|---|
+| `GET` (nenhum; `page`, `per_page` de 1 a 100, 25 por padrão) | `operator` | 200 `ApprovalPage`: as que esperam, a mais antiga primeiro |
+| `GET /summary` | `operator` | 200 `ApprovalCounts` |
+| `GET /:id` | `operator` | 200 `ApprovalDetail`: a resposta, as últimas 50 mensagens da conversa e o que quem chama pode fazer |
+
+- **Guardas, nesta ordem:** `requireOrganizationActor()`; o guarda de pessoa (`requirePerson`, `policy.ts`); `requireOrganizationScope()`; `requireOrganizationRole({ minimum, module: "approvals" })`; nas decisões, `requireIdempotency()`. Entram o login e a pessoa de um parceiro. **A chave do parceiro passa no guarda de papel de todo módulo, então é este módulo que a recusa:** 403 `FORBIDDEN` com `details.reason` `person_required`, antes do escopo, do papel e de qualquer leitura (a de outro parceiro continua 404, no guarda do ator). O papel do profissional não alcança nenhuma rota: o mínimo do módulo no catálogo o corta.
+- **Dado pessoal.** Uma linha da fila e a contagem não leem texto nenhum: a consulta não seleciona o texto da IA nem os parâmetros de uma proposta, só os nomes das ações, e de um telefone só os quatro últimos dígitos (`phoneTail`, a regra da lista de clientes). O texto só sai em `GET /:id`. Nenhuma resposta leva uma proposta como a IA a escreveu: a ação sai em palavras (`readAnswerActions`, `actions.ts`). Toda resposta é montada campo a campo num formato fechado (`schemas.ts`); nada de uma conversa vai para log, erro ou endereço (as rotas registram o pedido sem a consulta).
+- **O relógio é um por resposta** (`queue.ts`): o instante em que a leitura começou decide o que venceu e se o canal ainda aceita resposta, e volta como `now`, com `today` e `timezone` do negócio. Uma resposta além do prazo (`AI_SUGGESTION_TTL_HOURS`) é `expired` pelo relógio, tenha ou não a varredura gravado o estado: sai da fila e da contagem.
+- **404 igual** para id desconhecido, de outra organização (ou cuja conversa é de outra) e para a execução que nunca esperou uma pessoa (`waitedForPerson`): o estado diz que esperou enquanto espera e depois de rejeitada ou vencida; a cancelada esperou quando a rodada dela tinha terminado (`completed_at`); depois de qualquer outro, só o evento gravado quando começou a esperar (`execution.complete.waiting_approval`) ou a decisão de uma pessoa: a marca que a decisão deixa na própria execução (`result_payload.decision`, lida primeiro para dizer quem decidiu e quando) ou, para a que foi decidida antes de a marca existir, o evento dela na auditoria. 400 para id fora do formato. As leituras não gravam nada.
+- **O leitor de conversa e a janela de resposta são das duas áreas** (`src/modules/conversations/`): `thread.ts` (as mensagens na ordem em que o servidor as gravou, quem falou, o tipo da mídia e nunca a mídia; a mensagem de uma pessoa é gravada com `personSender`), `reply-window.ts` (as 24 horas do WhatsApp, recusadas um minuto antes, e `sendProblem`, o que impede um envio) e `waiting.ts` (quem tem a conversa e quantas esperam uma pessoa).
+- Corpos e respostas são componentes `Approval*` e `Conversation*` no OpenAPI, fechados. `test/unit/approvals-route-table.test.ts` lê `APPROVAL_ROUTES` e os guardas do servidor: rota que não está no contrato, guarda fora de ordem ou formato que diverge falha o teste ou o `pnpm typecheck`.
+
 ## Busca de uma pessoa pelo staff (`GET /api/v1/staff/people`)
 
 - Rota da plataforma, em `src/modules/team/people.staff.routes.ts`, fora dos dois montadores do time; formato em `people.staff.schemas.ts` (`StaffPerson*` no OpenAPI), coberto pelo teste de contrato das leituras de staff. Os três papéis.

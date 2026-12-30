@@ -1235,8 +1235,10 @@ próprio login, em `src/modules/me/`.
   `operator`. **O papel do profissional nunca alcança essas duas:** é o
   mínimo do catálogo que impede um perfil ou um ajuste de dar uma delas a
   esse papel (`effectiveAccess` corta, e `checkOrganizationProfile` recusa
-  o perfil). Cada uma é um módulo próprio, que se dá ou se tira sozinho, e
-  ainda não há rota de nenhuma das duas.
+  o perfil). Cada uma é um módulo próprio, que se dá ou se tira sozinho. As
+  aprovações têm as três rotas de leitura (a fila, a contagem e uma resposta
+  com a conversa; regra `backend-routes`, "Aprovações"), que a chave de um
+  parceiro não abre; as conversas ainda não têm rota.
   A parte `team.agenda` é do time, não da área `agenda`. Espelha as
   definições do console à mão: módulo ou parte nova entra dos dois lados
   (`team` entrou aqui primeiro; o console o ganha depois).

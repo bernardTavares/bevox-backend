@@ -111,6 +111,15 @@ export function cardOrChannelPhone(cardPhone: SQL, channelPhone: SQL): SQL {
 /** The digits of a phone, whatever else it was written with. */
 const digits = (phone: SQL): SQL => sql`regexp_replace(${phone}, '[^0-9]', '', 'g')`;
 
+/**
+ * The last four digits of a phone: null for none, and for one with fewer
+ * than four digits. What a list shows of a phone, here and wherever else a
+ * customer is listed (the approvals): only this ever leaves the database.
+ */
+export function phoneTail(phone: SQL): SQL {
+  return sql`substring(${digits(phone)} from '[0-9]{4}$')`;
+}
+
 /** The columns of the card, in a statement whose table is `customers`. */
 function cardColumns(organizationId: string): SQL {
   return sql`id, organization_id, full_name, preferred_name, primary_phone,
@@ -205,9 +214,9 @@ export async function listCustomerPage(
            LIMIT ${perPage} OFFSET ${offset}
         )
         SELECT page.id, page.full_name,
-               substring(${digits(
+               ${phoneTail(
                  cardOrChannelPhone(sql`page.primary_phone`, sql`channel.phone_number`),
-               )} from '[0-9]{4}$') AS phone_tail
+               )} AS phone_tail
           FROM page
           LEFT JOIN (${channelPhones(
             organizationId,
