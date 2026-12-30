@@ -4,6 +4,7 @@
  * waiting_approval (reaplicar = 409 conflict).
  */
 import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
+import { approvalHold } from "@/modules/approvals/actions.js";
 import { releaseGuardAndPromote } from "@/modules/orchestration/guard.js";
 import { errors } from "@/shared/errors.js";
 import { logger } from "@/shared/logger.js";
@@ -69,13 +70,17 @@ async function runApproval(
     proposals,
     approverClerkUserId: clerkUserId ?? undefined, // P3b: o aprovador humano (audit do refund)
   });
-  // ADR-011 §133 / PRD §8.2: slot ocupado entre a IA propor e o humano
-  // aprovar → NÃO aprovar; 409 p/ a UI pedir nova sugestão. A execução
-  // permanece waiting_approval (NÃO chama transitionApproved); como o
-  // seam roda ANTES do UPDATE guardado, nenhuma transição vazou.
-  const conflict = proposalExecution.results.find((r) => r.status === "slot_conflict");
-  if (conflict) {
-    throw errors.conflict("slot_conflict", { execution_id: id, action: conflict.action });
+  // Any action that was not made holds the approval, not only a slot somebody
+  // took: the AI's text says the action was done, and it is not sent when it
+  // was not. 409, and the execution keeps waiting (no transition ran: the
+  // seam runs before the guarded UPDATE). `details` carries codes only.
+  const hold = approvalHold(proposalExecution.results);
+  if (hold) {
+    throw errors.conflict(hold.reason === "slot_taken" ? "slot_conflict" : "action_not_possible", {
+      execution_id: id,
+      action: hold.action,
+      reason: hold.reason,
+    });
   }
   // M4: quando deliverToChannel virar envio real, responseText vazio (approve
   // sem texto canônico) NÃO deve produzir outbound — guardar/decidir semântica

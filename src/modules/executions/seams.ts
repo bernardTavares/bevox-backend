@@ -24,7 +24,10 @@ import {
   metaapiOutboundLatencySeconds,
 } from "@/shared/metrics.js";
 import { errorSummary } from "@/shared/error-log.js";
-import { isAppError } from "@/shared/errors.js";
+import { errors, isAppError } from "@/shared/errors.js";
+import type { SlotRefusal } from "@/modules/calendar/booking.js";
+import type { AgendaAction, AgendaProblem } from "@/modules/calendar/seam-context.js";
+import type { AuditAuthor } from "@/shared/audit-trail.js";
 
 const RETRY_DELAYS_MS = [1000, 2000, 4000];
 const RETRYABLE_CODES = new Set(["META_UNAVAILABLE", "RATE_LIMITED", "INTERNAL", "UNKNOWN"]);
@@ -82,11 +85,34 @@ export interface Proposal {
   idempotency_key: string;
 }
 
+/**
+ * Why a proposal's result is not a success, in fixed words: never a text of
+ * the customer, of the proposal or of an error.
+ *
+ *  - an `AgendaProblem`: the action of the agenda was read against the
+ *    business and cannot be made (`src/modules/calendar/seam-context.ts`);
+ *  - `slot_taken`: somebody took the slot; `slot_not_offered`: nobody offers
+ *    it (the professional, the hours, the services, a day off, the notice);
+ *  - `reschedule_notice`: the service's notice to move has passed;
+ *  - `failed`: the action ran and was not made;
+ *  - `not_run`: another action of the same answer was not made, so this one
+ *    was not tried.
+ */
+export type ProposalFailureReason =
+  | AgendaProblem
+  | "slot_taken"
+  | "slot_not_offered"
+  | "reschedule_notice"
+  | "failed"
+  | "not_run";
+
 export interface ProposalExecutionResult {
   status: "executed" | "partial" | "deferred";
   results: Array<{
     action: string;
     status: "success" | "slot_conflict" | "deferred" | "error";
+    /** Why, when the status is `slot_conflict` or `error`. */
+    reason?: ProposalFailureReason;
     appointment_id?: string;
     idempotency_key: string;
   }>;
@@ -127,35 +153,132 @@ export function isDeliveryFailure(result: DeliveryResult): boolean {
   return result.status === "failed_retryable_exhausted" || result.status === "failed_rejected";
 }
 
+type ProposalResult = ProposalExecutionResult["results"][number];
+
+/** Why the calendar refused a slot, in the seam's words; nothing when it did not say. */
+function slotRefusal(reason: SlotRefusal | undefined): Pick<ProposalResult, "reason"> {
+  if (reason === "slot_conflict") return { reason: "slot_taken" };
+  if (reason === "slot_not_offered") return { reason: "slot_not_offered" };
+  return {};
+}
+
+/**
+ * Makes the actions an answer proposes: the agenda's (a booking, a move, a
+ * cancel, the waiting list) and money's (a charge, a refund). A reply
+ * (`send-message`) is not made here: the delivery sends the text, and its
+ * result is `deferred`.
+ *
+ * Nothing is made up, and nothing is half understood:
+ *
+ *  - every action that books, moves or cancels is first read against the
+ *    business (`readAgendaAction`), all of them before any action runs. When
+ *    one cannot be made, none of the answer's actions runs: the one says why
+ *    and the others are `not_run`;
+ *  - after the first action that was not made, the ones after it are not
+ *    tried either. What was made before it stays made, and its result says
+ *    so: the actions of an answer are not one transaction;
+ *  - a result that is not a success carries its `reason`. Whoever sends the
+ *    answer asks `approvalHold` (`src/modules/approvals/actions.ts`) first.
+ *
+ * The booking is for the conversation's customer, at the number the
+ * conversation was written from; the proposal's own name, phone and calendar
+ * are not read. The same proposal made again answers the appointment it made
+ * the first time and writes nothing.
+ *
+ * `author` is who approved, as the audit trail names them. With it, each
+ * write of the agenda records its event in its own transaction, and the
+ * event of a move is what later says which appointment replaced which. With
+ * only the approver's login (`approverClerkUserId`), the author is that
+ * login's membership in the organization.
+ *
+ * The calendar, payments and team modules are loaded on use: no static
+ * dependency of this seam on what it calls.
+ */
 export async function executeProposals(input: {
   organizationId: string;
   executionId: string;
   conversationId: string;
   proposals: Proposal[];
   approverClerkUserId?: string;
+  author?: AuditAuthor;
 }): Promise<ProposalExecutionResult> {
-  // M3-C1: ações de calendar → booking REAL (Task 4); demais ações
-  // (create-charge = Payments M3 futuro, send-message = M4 outbound)
-  // permanecem HONESTAS `deferred`. Assinatura de INPUT inalterada.
-  // Imports dinâmicos: evitam ciclo executions↔calendar e mantêm o seam
-  // sem dependência estática do módulo trocado.
   const { createAppointment, rescheduleAppointment, transitionAppointment } =
     await import("@/modules/calendar/booking.js");
-  const { resolveConversationCalendarContext } = await import("@/modules/calendar/seam-context.js");
+  const { agendaActionType, appointmentWasReplaced, isAgendaRefusal, readAgendaAction } =
+    await import("@/modules/calendar/seam-context.js");
 
-  const results: ProposalExecutionResult["results"] = [];
-  for (const p of input.proposals) {
+  // What each action of the agenda would write, read before anything runs.
+  const read: Array<AgendaAction | undefined> = [];
+  for (const [index, p] of input.proposals.entries()) {
+    if (agendaActionType(p.action) === null) continue;
+    read[index] = await readAgendaAction({
+      organizationId: input.organizationId,
+      conversationId: input.conversationId,
+      proposal: p,
+    });
+  }
+  // True from the start when an action cannot be made; then, from the first
+  // action that was not made on.
+  let stopped = read.some((action) => action !== undefined && !action.runnable);
+
+  const results: ProposalResult[] = [];
+  const record = (
+    p: Proposal,
+    status: ProposalResult["status"],
+    more: Pick<ProposalResult, "reason" | "appointment_id"> = {},
+  ): void => {
+    if (status === "slot_conflict" || status === "error") stopped = true;
+    results.push({ action: p.action, status, ...more, idempotency_key: p.idempotency_key });
+  };
+
+  // Who approved, read once and only when an action of the agenda runs.
+  let author = input.author;
+  let authorRead = false;
+  const asAuthor = async (): Promise<{ author?: AuditAuthor }> => {
+    if (!authorRead) {
+      authorRead = true;
+      if (!author && input.approverClerkUserId) {
+        const { findMembershipByClerkUser } = await import("@/modules/team/repository.js");
+        const membership = await findMembershipByClerkUser(
+          input.organizationId,
+          input.approverClerkUserId,
+        );
+        if (membership) author = { kind: "user", userId: membership.membership_id };
+      }
+    }
+    return author ? { author } : {};
+  };
+
+  for (const [index, p] of input.proposals.entries()) {
+    const action = read[index];
+    if (action && action.problem !== null) {
+      record(p, isAgendaRefusal(action.problem) ? "slot_conflict" : "error", {
+        reason: action.problem,
+      });
+      continue;
+    }
+    const made =
+      action !== undefined ||
+      p.action === "waitlist-add" ||
+      p.action === "create-charge" ||
+      p.action === "create-refund";
+    if (!made) {
+      record(p, "deferred");
+      continue;
+    }
+    if (stopped) {
+      record(p, "error", { reason: "not_run" });
+      continue;
+    }
+
     if (p.action === "waitlist-add") {
       try {
         const { handleWaitlistAdd } = await import("@/modules/calendar/waitlist/seam-tool.js");
         const out = await handleWaitlistAdd(input.organizationId, p.params, p.idempotency_key);
-        results.push({
-          action: p.action,
-          status: out.status === "success" ? "success" : "error",
-          idempotency_key: p.idempotency_key,
-        });
+        if (out.status === "success") record(p, "success");
+        else record(p, "error", { reason: "failed" });
       } catch {
-        results.push({ action: p.action, status: "error", idempotency_key: p.idempotency_key });
+        record(p, "error", { reason: "failed" });
       }
       continue;
     }
@@ -163,13 +286,10 @@ export async function executeProposals(input: {
       try {
         const { handleCreateCharge } = await import("@/modules/payments/seam-tool.js");
         const out = await handleCreateCharge(input.organizationId, p.params, p.idempotency_key);
-        results.push({
-          action: p.action,
-          status: out.status === "success" ? "success" : "error",
-          idempotency_key: p.idempotency_key,
-        });
+        if (out.status === "success") record(p, "success");
+        else record(p, "error", { reason: "failed" });
       } catch {
-        results.push({ action: p.action, status: "error", idempotency_key: p.idempotency_key });
+        record(p, "error", { reason: "failed" });
       }
       continue;
     }
@@ -182,138 +302,114 @@ export async function executeProposals(input: {
           p.idempotency_key,
           input.approverClerkUserId,
         );
-        results.push({
-          action: p.action,
-          status: out.status === "success" ? "success" : "error",
-          idempotency_key: p.idempotency_key,
-        });
+        if (out.status === "success") record(p, "success");
+        else record(p, "error", { reason: "failed" });
       } catch {
-        results.push({ action: p.action, status: "error", idempotency_key: p.idempotency_key });
+        record(p, "error", { reason: "failed" });
       }
       continue;
     }
-    const isCalendar =
-      p.action === "create-appointment" ||
-      p.action === "reschedule-appointment" ||
-      p.action === "cancel-appointment";
-    if (!isCalendar) {
-      results.push({ action: p.action, status: "deferred", idempotency_key: p.idempotency_key });
+    if (!action) continue;
+
+    // The same proposal made before: the appointment it made is the answer.
+    if (action.repeatOf !== null) {
+      record(p, "success", { appointment_id: action.repeatOf });
       continue;
     }
 
-    const ctx = await resolveConversationCalendarContext(
-      input.organizationId,
-      input.conversationId,
-      p.params,
-    );
-    if (!ctx) {
-      // Contexto não-resolvível (calendar default ausente / conversa
-      // inexistente). Honesto: nunca fabrica dados.
-      results.push({ action: p.action, status: "error", idempotency_key: p.idempotency_key });
-      continue;
-    }
-
-    if (p.action === "create-appointment") {
-      if (!ctx.serviceId || !ctx.date || !ctx.startTime) {
-        // Faltam service_id / start_at parseável → erro honesto.
-        results.push({ action: p.action, status: "error", idempotency_key: p.idempotency_key });
-        continue;
-      }
-      // booking pode lançar AppError (notFound: service/calendar stale).
-      // O seam captura e reporta como result `error` honesto por-proposal,
-      // nunca aborta o batch (preserva o rollup); distinto do slot_conflict
-      // §133, que é um RETORNO de BookResult, não exceção.
+    // The calendar throws for what is not the organization's (a service, a
+    // calendar, an appointment gone since it was read): an `error` of this
+    // proposal. A slot or a status that refuses is an answer, not a throw.
+    if (action.type === "book") {
       try {
+        if (!action.service || !action.slot || !action.customer) {
+          throw errors.internal("agenda action: a booking read with a part missing");
+        }
+        let calendarId = action.calendarId;
+        if (calendarId === null) {
+          // A business that never booked has no calendar yet: the one the
+          // agenda's own writes make, in the organization's time zone.
+          const { ensureBusinessCalendar } = await import("@/modules/agenda/calendar.js");
+          calendarId = (await ensureBusinessCalendar(input.organizationId)).id;
+        }
         const r = await createAppointment({
           organizationId: input.organizationId,
-          calendarId: ctx.calendarId,
-          serviceId: ctx.serviceId,
-          professionalId: ctx.professionalId ?? null,
-          customerId: ctx.customerId ?? null,
-          customerName: ctx.customerName ?? null,
-          customerPhone: ctx.customerPhone ?? null,
+          calendarId,
+          serviceId: action.service.id,
+          professionalId: action.professional?.id ?? null,
+          customerId: action.customer.id,
+          customerName: action.customer.name,
+          customerPhone: action.customer.phone,
           customerEmail: null,
-          date: ctx.date,
-          startTime: ctx.startTime,
+          date: action.slot.date,
+          startTime: action.slot.startTime,
           source: "ai",
           conversationId: input.conversationId,
           idempotencyKey: p.idempotency_key,
+          ...(await asAuthor()),
         });
-        results.push({
-          action: p.action,
-          status: r.status === "booked" ? "success" : "slot_conflict",
-          appointment_id: r.appointment_id,
-          idempotency_key: p.idempotency_key,
-        });
+        if (r.status === "booked") record(p, "success", { appointment_id: r.appointment_id });
+        else record(p, "slot_conflict", slotRefusal(r.reason));
       } catch {
-        results.push({ action: p.action, status: "error", idempotency_key: p.idempotency_key });
-        continue;
+        record(p, "error", { reason: "failed" });
       }
-    } else if (p.action === "reschedule-appointment") {
-      // Guard explícito (sem `!` que possa lançar): reschedule exige
-      // appointment_id na proposal. Ausente → erro honesto.
-      if (!ctx.appointmentId) {
-        results.push({ action: p.action, status: "error", idempotency_key: p.idempotency_key });
-        continue;
-      }
-      // A reschedule that books nothing answers why, and does not throw: no
-      // day or time to derive, a status that refuses (cancelled, completed,
-      // a no-show, or already rescheduled), the service's notice passed, or
-      // a slot that is taken. Every one of them is reported as the conflict
+    } else if (action.type === "move") {
+      // A move that books nothing answers why, and does not throw: a status
+      // that refuses (cancelled, over, or already moved), the service's
+      // notice passed, or a slot that cannot be booked. Each is the conflict
       // an approval stops on, so the customer is never told of a move that
-      // was not made. Only an appointment that is not the organization's
-      // throws, and is an `error` of this proposal alone.
+      // was not made.
       try {
+        if (!action.appointment || !action.slot) {
+          throw errors.internal("agenda action: a move read with a part missing");
+        }
         const r = await rescheduleAppointment(
           input.organizationId,
-          ctx.appointmentId,
+          action.appointment.id,
           {
-            date: ctx.date || undefined,
-            start_time: ctx.startTime || undefined,
-            professional_id: ctx.professionalId ?? null,
+            date: action.slot.date,
+            start_time: action.slot.startTime,
+            professional_id: action.professional?.id ?? null,
           },
-          ctx.calendarTimezone,
+          undefined,
+          { ...(await asAuthor()), idempotencyKey: p.idempotency_key },
         );
-        results.push({
-          action: p.action,
-          status: r.status === "booked" ? "success" : "slot_conflict",
-          appointment_id: r.appointment_id,
-          idempotency_key: p.idempotency_key,
-        });
+        if (r.status === "booked") record(p, "success", { appointment_id: r.appointment_id });
+        else if (r.status === "slot_conflict") record(p, "slot_conflict", slotRefusal(r.reason));
+        else if (r.status === "invalid_state") {
+          record(p, "slot_conflict", { reason: "appointment_closed" });
+        } else if (r.status === "reschedule_notice") {
+          record(p, "slot_conflict", { reason: "reschedule_notice" });
+        } else record(p, "slot_conflict", { reason: "time_unknown" });
       } catch {
-        results.push({ action: p.action, status: "error", idempotency_key: p.idempotency_key });
-        continue;
+        record(p, "error", { reason: "failed" });
       }
     } else {
-      // cancel-appointment
-      if (!ctx.appointmentId) {
-        results.push({ action: p.action, status: "error", idempotency_key: p.idempotency_key });
-        continue;
-      }
-      // booking pode lançar AppError (notFound: appointment stale). O seam
-      // captura e reporta como result `error` honesto por-proposal, nunca
-      // aborta o batch (preserva o rollup); distinto do slot_conflict §133,
-      // que é um RETORNO de BookResult, não exceção.
       try {
-        await transitionAppointment(
+        if (!action.appointment) {
+          throw errors.internal("agenda action: a cancel read with a part missing");
+        }
+        const r = await transitionAppointment(
           input.organizationId,
-          ctx.appointmentId,
+          action.appointment.id,
           "cancelled",
           "ai_cancelled",
+          await asAuthor(),
         );
-        results.push({ action: p.action, status: "success", idempotency_key: p.idempotency_key });
+        // Found cancelled already. When that was a move, the appointment that
+        // replaced it stands: the customer's appointment was not cancelled.
+        const replaced =
+          !r.changed && (await appointmentWasReplaced(input.organizationId, action.appointment.id));
+        if (replaced) record(p, "slot_conflict", { reason: "appointment_closed" });
+        else record(p, "success");
       } catch (err) {
         // A cancel the appointment's status refuses (it is completed, or a
         // no-show) is reported as the conflict an approval stops on, not as
-        // an error an approval goes past: the AI's text says the appointment
-        // was cancelled, and it must not reach the customer when it was not.
+        // an error: the AI's text says the appointment was cancelled, and it
+        // must not reach the customer when it was not.
         const refused = isAppError(err) && err.code === "APPOINTMENT_INVALID_STATE";
-        results.push({
-          action: p.action,
-          status: refused ? "slot_conflict" : "error",
-          idempotency_key: p.idempotency_key,
-        });
-        continue;
+        if (refused) record(p, "slot_conflict", { reason: "appointment_closed" });
+        else record(p, "error", { reason: "failed" });
       }
     }
   }

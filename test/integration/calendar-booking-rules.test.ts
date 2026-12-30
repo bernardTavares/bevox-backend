@@ -1230,9 +1230,11 @@ describe("the AI's booking seam", () => {
 
   it("a cancel of an appointment that is over is a conflict, never a success, and changes nothing", async () => {
     const w = await newWorld();
-    const { conversationId } = await seedConversation(w);
+    const { conversationId, customerId } = await seedConversation(w);
     for (const status of ["completed", "no_show"] as const) {
-      const id = await book(w, day(status === "completed" ? 3 : 4), "10:00", status);
+      const id = await book(w, day(status === "completed" ? 3 : 4), "10:00", status, {
+        customerId,
+      });
       const before = await written(w.orgId);
       const result = await run(w, conversationId, {
         action: "cancel-appointment",
@@ -1247,8 +1249,8 @@ describe("the AI's booking seam", () => {
 
   it("the same cancel again is a success that writes nothing", async () => {
     const w = await newWorld();
-    const { conversationId } = await seedConversation(w);
-    const id = await book(w, day(3), "10:00");
+    const { conversationId, customerId } = await seedConversation(w);
+    const id = await book(w, day(3), "10:00", "scheduled", { customerId });
     const proposal = {
       action: "cancel-appointment",
       params: { appointment_id: id },
@@ -1264,10 +1266,10 @@ describe("the AI's booking seam", () => {
 
   it("a reschedule of an appointment that is cancelled or over is a conflict, and books nothing", async () => {
     const w = await newWorld();
-    const { conversationId } = await seedConversation(w);
+    const { conversationId, customerId } = await seedConversation(w);
     let n = 3;
     for (const status of ["cancelled", "completed", "no_show"] as const) {
-      const id = await book(w, day(n++), "10:00", status);
+      const id = await book(w, day(n++), "10:00", status, { customerId });
       const before = await written(w.orgId);
       const result = await run(w, conversationId, {
         action: "reschedule-appointment",
@@ -1280,25 +1282,70 @@ describe("the AI's booking seam", () => {
     }
   });
 
-  it("the same reschedule again, after it was done, is a conflict and books no second appointment", async () => {
+  it("the same reschedule again, with its key, answers the appointment it booked and books no second one", async () => {
     const w = await newWorld({ maxConcurrent: 2 });
-    const { conversationId } = await seedConversation(w);
-    const id = await book(w, day(3), "10:00");
+    const { conversationId, customerId } = await seedConversation(w);
+    const id = await book(w, day(3), "10:00", "scheduled", { customerId });
     const proposal = {
       action: "reschedule-appointment",
       params: { appointment_id: id, start_at: at(day(4), "18") },
       idempotency_key: `test-${newId()}`,
     };
-    expect((await run(w, conversationId, proposal)).status).toBe("success");
+    const first = await run(w, conversationId, proposal);
+    expect(first.status).toBe("success");
     const before = await written(w.orgId);
-    expect((await run(w, conversationId, proposal)).status).toBe("slot_conflict");
+    // The proposal's key is on the appointment it booked: sent again, the
+    // same proposal is that appointment, and nothing is written.
+    expect(await run(w, conversationId, proposal)).toEqual(first);
+    expect(await written(w.orgId)).toEqual(before);
+    // Another proposal for the appointment already moved is still refused.
+    const other = await run(w, conversationId, {
+      ...proposal,
+      idempotency_key: `test-${newId()}`,
+    });
+    expect(other.status).toBe("slot_conflict");
     expect(await written(w.orgId)).toEqual(before);
   });
 
-  it("a reschedule with no instant is a conflict, and reads no date out of anything", async () => {
-    const w = await newWorld();
-    const { conversationId } = await seedConversation(w);
+  it("a reschedule with no key is never a repeat, and one with a key is, straight at the module", async () => {
+    const w = await newWorld({ maxConcurrent: 2 });
     const id = await book(w, day(3), "10:00");
+    const key = `test-${newId()}`;
+    const to = { date: day(4), start_time: "15:00" };
+    const first = await booking.rescheduleAppointment(w.orgId, id, to, undefined, {
+      idempotencyKey: key,
+    });
+    expect(first.status).toBe("booked");
+    const before = await written(w.orgId);
+
+    expect(
+      await booking.rescheduleAppointment(w.orgId, id, to, undefined, { idempotencyKey: key }),
+    ).toEqual({ status: "booked", appointment_id: first.appointment_id, replaces: id });
+    // With no key, or with another one, the status refuses as it always did.
+    expect((await booking.rescheduleAppointment(w.orgId, id, to)).status).toBe("invalid_state");
+    expect(
+      (
+        await booking.rescheduleAppointment(w.orgId, id, to, undefined, {
+          idempotencyKey: `test-${newId()}`,
+        })
+      ).status,
+    ).toBe("invalid_state");
+    // The appointment a move booked can itself be moved, under a key of its own.
+    const again = await booking.rescheduleAppointment(
+      w.orgId,
+      first.appointment_id!,
+      { date: day(5), start_time: "09:00" },
+      undefined,
+      { idempotencyKey: `test-${newId()}` },
+    );
+    expect(again.status).toBe("booked");
+    expect(await written(w.orgId)).not.toEqual(before);
+  });
+
+  it("a reschedule with no instant is not understood, and reads no date out of anything", async () => {
+    const w = await newWorld();
+    const { conversationId, customerId } = await seedConversation(w);
+    const id = await book(w, day(3), "10:00", "scheduled", { customerId });
     const before = await written(w.orgId);
     for (const params of [
       { appointment_id: id },
@@ -1309,7 +1356,10 @@ describe("the AI's booking seam", () => {
         params,
         idempotency_key: `test-${newId()}`,
       });
-      expect(result.status, JSON.stringify(params)).toBe("slot_conflict");
+      expect(result, JSON.stringify(params)).toMatchObject({
+        status: "error",
+        reason: "time_unknown",
+      });
     }
     expect(await written(w.orgId)).toEqual(before);
     expect((await rowOf(id)).status).toBe("scheduled");
