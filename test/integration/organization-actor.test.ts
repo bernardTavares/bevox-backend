@@ -1,11 +1,13 @@
 /**
- * Integration test — the organization actor guard on routes that use it, and
- * a route that still takes only a Bevox login:
+ * Integration test — the organization actor guard on routes that use it, a
+ * route of a module the caller was not given, and a route that still takes
+ * only a Bevox login:
  *
  *   GET   /api/v1/organizations/{organization_id}   (organization actor)
  *   GET   /api/v1/realtime                          (organization actor)
  *   PATCH /api/v1/organizations/{organization_id}   (organization actor; not a partner's person)
- *   GET   /api/v1/organizations/{organization_id}/customers (Bevox login only)
+ *   GET   /api/v1/organizations/{organization_id}/customers (organization actor, module `customers`)
+ *   GET   /api/v1/organizations/{organization_id}/users     (Bevox login only)
  *
  * The partner key on the organization routes is covered by
  * test/integration/partner-organizations.test.ts.
@@ -58,6 +60,7 @@ const URL_REDEEM = "/api/v1/embed/grants/redeem";
 const URL_REALTIME = "/api/v1/realtime";
 const urlOrganization = (id: string) => `/api/v1/organizations/${id}`;
 const urlCustomers = (id: string) => `/api/v1/organizations/${id}/customers`;
+const urlUsers = (id: string) => `/api/v1/organizations/${id}/users`;
 
 // Obviously fake secrets, 32 characters or more.
 const EMBED_JWT_SECRET = "test-embed-jwt-secret-not-a-real-one-000";
@@ -389,12 +392,24 @@ describe("routes not open to a partner's person — refuse an embed token", () =
     expect(row.rows[0]!.name).toBe("Org Alpha");
   });
 
+  // The customers list takes a partner's person, by the module: this token
+  // asks for other modules, and is refused by that one. Never a 2xx.
+  it("the customers list, without the customers module", async () => {
+    const token = await embedTokenForOrgA();
+    const res = await get(urlCustomers(orgA), bearer(token));
+    expect(res.statusCode, res.body).toBeGreaterThanOrEqual(300);
+    expect(res.statusCode, res.body).toBe(403);
+    expect(errorCode(res)).toBe("FORBIDDEN");
+    const { details } = (res.json() as { error: { details?: unknown } }).error;
+    expect(details).toEqual({ module: "customers" });
+  });
+
   // In this environment the login guard answers 401 UNAUTHENTICATED to an
   // embed token: no login keys are configured, and the login path accepts
   // only RS256 anyway. Never a 2xx.
-  it("the customers list (Bevox login only)", async () => {
+  it("the older list of users (Bevox login only)", async () => {
     const token = await embedTokenForOrgA();
-    const res = await get(urlCustomers(orgA), bearer(token));
+    const res = await get(urlUsers(orgA), bearer(token));
     expect(res.statusCode, res.body).toBeGreaterThanOrEqual(300);
     expect(res.statusCode, res.body).toBe(401);
     expect(errorCode(res)).toBe("UNAUTHENTICATED");

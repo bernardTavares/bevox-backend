@@ -1,15 +1,44 @@
 /**
- * Repository — customers module. ALWAYS organization_id-scoped,
- * parameterized SQL via getDb() (no static @db import — flat-dist gate).
+ * Repository of an organization's customers. Every statement is scoped by
+ * `organization_id`, as a parameter, and a deleted customer is in none of
+ * them. Parameterized SQL (no static `@db` import: the flat-dist gate).
+ *
+ * Two shapes are read, and a list never reads the second:
+ *
+ *  - a line of a list or of a search (`CustomerSummaryRow`): the id, the name
+ *    and the last four digits of the phone, cut by the database. The whole
+ *    phone, the e-mail and the notes are not among the columns read, so no
+ *    list can answer them, whatever is done with its rows afterwards;
+ *  - the card (`CustomerRow`): the contact and the team's notes, read for one
+ *    customer by its id.
+ *
+ * A page and its total come from one rule (`matching`): the same condition,
+ * with the same parameters, counts and lists. The order is the name ignoring
+ * case, then the name, then the id, so that two customers with one name keep
+ * their places from a page to the next.
+ *
+ * What a person typed to search arrives here as two patterns
+ * (`CustomerSearch`, `policy.ts`) and leaves only as parameters of the
+ * statement: never as part of its text.
+ *
+ * Every write of an existing customer raises its `revision` by one and sets
+ * `updated_at`. Nothing here logs.
  */
 
-import { sql } from "drizzle-orm";
+import { type SQL, sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
-import type { CustomerCreate, CustomerPatch, FactCreate } from "./schemas.js";
+import type { CustomerSearch } from "./policy.js";
+import type { FactCreate } from "./schemas.js";
 
+type Db = ReturnType<typeof getDb>;
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+/** A database handle or a transaction. */
+export type CustomersDbOrTx = Db | Tx;
+
+/** A customer as the card shows it. */
 export interface CustomerRow {
   id: string;
   organization_id: string;
@@ -20,70 +49,202 @@ export interface CustomerRow {
   notes_internal: string | null;
   ai_opt_out: boolean;
   status: string;
+  revision: number;
 }
 
-const COLS = `id, organization_id, full_name, preferred_name, primary_phone,
-              primary_email, notes_internal, ai_opt_out, status`;
+/** A customer as a list shows it: never the whole phone. */
+export interface CustomerSummaryRow {
+  id: string;
+  full_name: string;
+  /** The last four digits of the phone; null without a phone, or with fewer than four digits. */
+  phone_tail: string | null;
+}
 
-export async function listCustomers(orgId: string): Promise<CustomerRow[]> {
-  const res = await getDb().execute(
-    sql`SELECT ${sql.raw(COLS)} FROM customers
-         WHERE organization_id = ${orgId} AND deleted_at IS NULL
-         ORDER BY created_at ASC`,
+/** What a write stores of a customer. */
+export interface CustomerValues {
+  full_name: string;
+  preferred_name: string | null;
+  primary_phone: string | null;
+  primary_email: string | null;
+  notes_internal: string | null;
+  ai_opt_out: boolean;
+}
+
+const CARD_COLUMNS = sql`id, organization_id, full_name, preferred_name, primary_phone,
+                         primary_email, notes_internal, ai_opt_out, status, revision`;
+
+/**
+ * The columns of a line of a list. The phone is reduced to its digits and
+ * only the last four leave the database; a phone with fewer than four digits
+ * gives null, and so does no phone.
+ */
+const SUMMARY_COLUMNS = sql`id, full_name,
+                            substring(regexp_replace(primary_phone, '[^0-9]', '', 'g')
+                                      from '[0-9]{4}$') AS phone_tail`;
+
+type Raw = Record<string, unknown>;
+
+const textOrNull = (value: unknown): string | null =>
+  value === null || value === undefined ? null : String(value);
+
+function toRow(raw: Raw): CustomerRow {
+  return {
+    id: String(raw["id"]),
+    organization_id: String(raw["organization_id"]),
+    full_name: String(raw["full_name"]),
+    preferred_name: textOrNull(raw["preferred_name"]),
+    primary_phone: textOrNull(raw["primary_phone"]),
+    primary_email: textOrNull(raw["primary_email"]),
+    notes_internal: textOrNull(raw["notes_internal"]),
+    ai_opt_out: raw["ai_opt_out"] === true,
+    status: String(raw["status"]),
+    revision: Number(raw["revision"]),
+  };
+}
+
+function toSummaryRow(raw: Raw): CustomerSummaryRow {
+  return {
+    id: String(raw["id"]),
+    full_name: String(raw["full_name"]),
+    phone_tail: textOrNull(raw["phone_tail"]),
+  };
+}
+
+/**
+ * The one rule of which customers a list holds: the organization's, not
+ * deleted and, for a search, those the term finds: by the name, or by the
+ * digits of the phone when the term has enough of them. The count and the
+ * page both use it.
+ */
+function matching(organizationId: string, search: CustomerSearch | null): SQL {
+  const own = sql`organization_id = ${organizationId} AND deleted_at IS NULL`;
+  if (search === null) return own;
+  const byName = sql`full_name ILIKE ${search.namePattern} ESCAPE '\\'`;
+  if (search.phonePattern === null) return sql`${own} AND ${byName}`;
+  const byPhone = sql`regexp_replace(coalesce(primary_phone, ''), '[^0-9]', '', 'g')
+                        LIKE ${search.phonePattern}`;
+  return sql`${own} AND (${byName} OR ${byPhone})`;
+}
+
+/**
+ * A page of the organization's customers, by name, and how many there are in
+ * all: every customer, or those a search finds. A page past the last one is
+ * empty, with the same total.
+ */
+export async function listCustomerPage(
+  db: CustomersDbOrTx,
+  organizationId: string,
+  search: CustomerSearch | null,
+  page: number,
+  perPage: number,
+): Promise<{ rows: CustomerSummaryRow[]; total: number }> {
+  const where = matching(organizationId, search);
+  const counted = await db.execute(
+    sql`SELECT count(*)::int AS total FROM customers WHERE ${where}`,
   );
-  return res.rows as unknown as CustomerRow[];
-}
-
-export async function getCustomer(orgId: string, id: string): Promise<CustomerRow | null> {
-  const res = await getDb().execute(
-    sql`SELECT ${sql.raw(COLS)} FROM customers
-         WHERE organization_id = ${orgId} AND id = ${id}
-           AND deleted_at IS NULL LIMIT 1`,
+  const total = Number((counted.rows[0] as Raw | undefined)?.["total"] ?? 0);
+  const offset = (page - 1) * perPage;
+  // Nothing can be on a page that starts at or after the last customer.
+  if (offset >= total) return { rows: [], total };
+  const res = await db.execute(
+    sql`SELECT ${SUMMARY_COLUMNS}
+          FROM customers
+         WHERE ${where}
+         ORDER BY lower(full_name), full_name, id
+         LIMIT ${perPage} OFFSET ${offset}`,
   );
-  return (res.rows[0] as CustomerRow | undefined) ?? null;
+  return { rows: res.rows.map((row) => toSummaryRow(row as Raw)), total };
 }
 
-export async function createCustomer(orgId: string, input: CustomerCreate): Promise<CustomerRow> {
-  const id = uuidv7();
-  await getDb().execute(
+/** A customer of the organization; null when unknown, deleted or another's. */
+export async function findCustomer(
+  db: CustomersDbOrTx,
+  organizationId: string,
+  customerId: string,
+): Promise<CustomerRow | null> {
+  const res = await db.execute(
+    sql`SELECT ${CARD_COLUMNS}
+          FROM customers
+         WHERE id = ${customerId} AND organization_id = ${organizationId}
+           AND deleted_at IS NULL`,
+  );
+  const row = res.rows[0] as Raw | undefined;
+  return row ? toRow(row) : null;
+}
+
+/** A customer of the organization, locked for a write; null when unknown, deleted or another's. */
+export async function lockCustomer(
+  db: CustomersDbOrTx,
+  organizationId: string,
+  customerId: string,
+): Promise<CustomerRow | null> {
+  const res = await db.execute(
+    sql`SELECT ${CARD_COLUMNS}
+          FROM customers
+         WHERE id = ${customerId} AND organization_id = ${organizationId}
+           AND deleted_at IS NULL
+           FOR UPDATE`,
+  );
+  const row = res.rows[0] as Raw | undefined;
+  return row ? toRow(row) : null;
+}
+
+/** Stores a new customer, at revision 1. Returns it as stored. */
+export async function insertCustomer(
+  db: CustomersDbOrTx,
+  organizationId: string,
+  values: CustomerValues,
+): Promise<CustomerRow> {
+  const res = await db.execute(
     sql`INSERT INTO customers
           (id, organization_id, full_name, preferred_name, primary_phone,
-           primary_email, notes_internal)
-        VALUES (${id}, ${orgId}, ${input.full_name},
-                ${input.preferred_name ?? null}, ${input.primary_phone ?? null},
-                ${input.primary_email ?? null}, ${input.notes_internal ?? null})`,
+           primary_email, notes_internal, ai_opt_out, revision)
+        VALUES (${uuidv7()}, ${organizationId}, ${values.full_name}, ${values.preferred_name},
+                ${values.primary_phone}, ${values.primary_email}, ${values.notes_internal},
+                ${values.ai_opt_out}, 1)
+        RETURNING ${CARD_COLUMNS}`,
   );
-  const row = await getCustomer(orgId, id);
-  if (!row) throw new Error("customer insert vanished");
-  return row;
+  return toRow(res.rows[0] as Raw);
 }
 
-const PATCH_COLS: Record<keyof CustomerPatch, string> = {
-  full_name: "full_name",
-  preferred_name: "preferred_name",
-  primary_phone: "primary_phone",
-  primary_email: "primary_email",
-  notes_internal: "notes_internal",
-  ai_opt_out: "ai_opt_out",
-};
-
-export async function updateCustomer(
-  orgId: string,
-  id: string,
-  patch: CustomerPatch,
+/**
+ * Writes the fields given, and only those, and raises the customer's revision
+ * by one. Null clears a field that may be empty; a field left out is not
+ * touched. The caller holds the row's lock (`lockCustomer`) and gives at
+ * least one field. Returns the customer as stored; null when it is not the
+ * organization's.
+ */
+export async function writeCustomer(
+  db: CustomersDbOrTx,
+  organizationId: string,
+  customerId: string,
+  changed: Partial<CustomerValues>,
 ): Promise<CustomerRow | null> {
-  const entries = Object.entries(patch).filter(([, v]) => v !== undefined);
-  if (entries.length > 0) {
-    const sets = entries.map(
-      ([k, v]) => sql`${sql.identifier(PATCH_COLS[k as keyof CustomerPatch])} = ${v}`,
-    );
-    await getDb().execute(
-      sql`UPDATE customers SET ${sql.join(sets, sql`, `)}, updated_at = now()
-           WHERE organization_id = ${orgId} AND id = ${id}`,
-    );
+  const sets: SQL[] = [];
+  if (changed.full_name !== undefined) sets.push(sql`full_name = ${changed.full_name}`);
+  if (changed.preferred_name !== undefined) {
+    sets.push(sql`preferred_name = ${changed.preferred_name}`);
   }
-  return getCustomer(orgId, id);
+  if (changed.primary_phone !== undefined) sets.push(sql`primary_phone = ${changed.primary_phone}`);
+  if (changed.primary_email !== undefined) sets.push(sql`primary_email = ${changed.primary_email}`);
+  if (changed.notes_internal !== undefined) {
+    sets.push(sql`notes_internal = ${changed.notes_internal}`);
+  }
+  if (changed.ai_opt_out !== undefined) sets.push(sql`ai_opt_out = ${changed.ai_opt_out}`);
+  const res = await db.execute(
+    sql`UPDATE customers
+           SET ${sql.join([...sets, sql`revision = revision + 1`, sql`updated_at = now()`], sql`, `)}
+         WHERE id = ${customerId} AND organization_id = ${organizationId}
+           AND deleted_at IS NULL
+        RETURNING ${CARD_COLUMNS}`,
+  );
+  const row = res.rows[0] as Raw | undefined;
+  return row ? toRow(row) : null;
 }
+
+// ---------------------------------------------------------------------------
+// A customer's facts
+// ---------------------------------------------------------------------------
 
 export interface FactRow {
   id: string;
