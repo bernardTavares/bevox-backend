@@ -103,15 +103,12 @@ export const SENSITIVE_TOPIC_REASON = "sensitive_topic";
 /** The reason the server records when an answer could not be delivered. */
 export const DELIVERY_FAILED_REASON = "delivery_failed";
 
-/** Every action by which the AI hands a conversation to the team. */
-type HandoffAction = QueueHandoffAction | "conversation.handoff_timeout";
-
 /**
  * The word of each way the AI hands a conversation over. Keyed by every
  * action that does it: one added to the server without its word here does
  * not compile.
  */
-const HANDOFF_WORD: Record<HandoffAction, (change: OwnerChange) => WaitingReason> = {
+const HANDOFF_WORD: Record<QueueHandoffAction, (change: OwnerChange) => WaitingReason> = {
   "conversation.handoff_request_human": (change) =>
     change.sensitive ? "sensitive_topic" : "asked_person",
   "conversation.handoff_execution_failed": (change) =>
@@ -143,7 +140,7 @@ export const OWNER_CHANGE_ACTIONS: readonly string[] = Object.freeze([
   RETURNED_TO_AI,
 ]);
 
-const isHandoff = (action: string): action is HandoffAction =>
+const isHandoff = (action: string): action is QueueHandoffAction =>
   Object.prototype.hasOwnProperty.call(HANDOFF_WORD, action);
 
 /**

@@ -9,6 +9,7 @@
 import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
+import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
 import { closeAttempts } from "@/modules/executions/attempts.js";
 import { parseRoutingConfig } from "@/modules/channels/routing-config.schema.js";
 import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
@@ -385,6 +386,66 @@ export async function findOpenWindowOfExecution(executionId: string): Promise<{
   };
 }
 
+/** A conversation still held by an execution that is over. */
+export interface HeldByEnded extends TimedOutExecution {
+  status: TerminalExecutionOutcome | "timeout";
+}
+
+/** The conversations held by an execution that ended more than `afterSeconds` ago. */
+export async function findHeldByEnded(afterSeconds: number, limit: number): Promise<HeldByEnded[]> {
+  const res = await getDb().execute(
+    sql`SELECT e.id, e.organization_id, e.conversation_id, e.status
+          FROM conversation_pipeline_state cps
+          JOIN executions e ON e.id = cps.active_execution_id
+         WHERE e.status IN ('done','error','cancelled','dead_letter','rejected','expired','timeout')
+           AND e.conversation_id = cps.conversation_id
+           AND e.updated_at < now() - make_interval(secs => ${afterSeconds}::int)
+         ORDER BY e.updated_at
+         LIMIT ${limit}`,
+  );
+  return (
+    res.rows as unknown as Array<{
+      id: string;
+      organization_id: string;
+      conversation_id: string;
+      status: HeldByEnded["status"];
+    }>
+  ).map((row) => ({
+    executionId: row.id,
+    organizationId: row.organization_id,
+    conversationId: row.conversation_id,
+    status: row.status,
+  }));
+}
+
+/**
+ * The last execution of each conversation that nobody holds and whose window
+ * is still open long past its time, when that execution ended recently: the
+ * window was left under it.
+ */
+export async function findExecutionsWithForgottenWindow(input: {
+  afterSeconds: number;
+  withinSeconds: number;
+  limit: number;
+}): Promise<string[]> {
+  const res = await getDb().execute(
+    sql`SELECT last.id
+          FROM buffer_windows bw
+          JOIN conversation_pipeline_state cps ON cps.conversation_id = bw.conversation_id
+          JOIN LATERAL (SELECT e.id, e.updated_at FROM executions e
+                         WHERE e.conversation_id = bw.conversation_id
+                         ORDER BY e.id DESC LIMIT 1) last ON true
+         WHERE bw.state = 'open'
+           AND bw.cutoff_at < now() - make_interval(secs => ${input.afterSeconds}::int)
+           AND cps.active_execution_id IS NULL
+           AND (cps.lease_expires_at IS NULL OR cps.lease_expires_at < now())
+           AND last.updated_at < now() - make_interval(secs => ${input.afterSeconds}::int)
+           AND last.updated_at > now() - make_interval(secs => ${input.withinSeconds}::int)
+         LIMIT ${input.limit}`,
+  );
+  return (res.rows as Array<{ id: string }>).map((row) => row.id);
+}
+
 export async function closeBufferWindow(input: {
   bufferWindowId: string;
   executionId: string | null;
@@ -648,40 +709,31 @@ export async function claimTimedOutExecutions(): Promise<TimedOutExecution[]> {
 }
 
 /**
- * Performs THREE sequential writes with NO transaction (no tx helper
- * exists in the codebase — same pattern as C's resolveOrCreateCustomerChannel
- * / D's applyProfilePatch): (1) conversation_pipeline_state → 'timeout' +
- * lease/guard released, (2) conversations → waiting_human/queue, (3)
- * audit_events insert. Partial-failure window: a crash after (1)/(2) hands
- * the conversation to the human queue WITHOUT the corresponding audit_events
- * row — 'conversation.handoff_timeout' is an auditable sensitive state
- * transition (parity with D's PRD §5.5 concern). Follow-on: wrap the 3
- * writes in a transaction once a tx helper exists (B2 pipeline tx follow-on,
- * tracked).
+ * Ends what a run that passed its time held, in one transaction: the
+ * pipeline's guard is always released, and the conversation goes to the human
+ * queue, with its event, only while the AI still has it. One the team took
+ * meanwhile stays with whoever has it, and the trail records no handoff that
+ * did not happen.
  */
 export async function handoffConversationOnTimeout(e: TimedOutExecution): Promise<void> {
-  const db = getDb();
-  await db.execute(
-    sql`UPDATE conversation_pipeline_state
-        SET active_execution_id = NULL,
-            version = (CAST(version AS bigint) + 1)::text,
-            lease_owner = NULL, lease_expires_at = NULL,
-            pipeline_status = 'timeout', updated_at = now()
-        WHERE conversation_id = ${e.conversationId}`,
-  );
-  await db.execute(
-    sql`UPDATE conversations
-        SET status = 'waiting_human', current_owner_type = 'queue',
-            current_owner_id = NULL, updated_at = now()
-        WHERE id = ${e.conversationId}`,
-  );
-  const auditId = uuidv7();
-  await db.execute(
-    sql`INSERT INTO audit_events
-          (id, organization_id, entity_type, entity_id, action,
-           actor_type, execution_id, after_json)
-        VALUES (${auditId}, ${e.organizationId}, 'conversation', ${e.conversationId},
-                'conversation.handoff_timeout', 'system', ${e.executionId},
-                ${JSON.stringify({ reason: "execution_timeout" })}::jsonb)`,
-  );
+  await getDb().transaction(async (tx) => {
+    await tx.execute(
+      sql`UPDATE conversation_pipeline_state
+          SET active_execution_id = NULL,
+              version = (CAST(version AS bigint) + 1)::text,
+              lease_owner = NULL, lease_expires_at = NULL,
+              pipeline_status = 'timeout', updated_at = now()
+          WHERE conversation_id = ${e.conversationId}`,
+    );
+    await handoffAiConversationToQueue(
+      {
+        organizationId: e.organizationId,
+        conversationId: e.conversationId,
+        executionId: e.executionId,
+        action: "conversation.handoff_timeout",
+        reason: "execution_timeout",
+      },
+      tx,
+    );
+  });
 }

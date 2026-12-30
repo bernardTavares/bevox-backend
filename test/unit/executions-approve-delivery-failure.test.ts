@@ -32,9 +32,9 @@ const mocks = vi.hoisted(() => ({
       conversation_id: "conv-1",
     }),
   ),
-  handoffConversationToQueue: vi.fn(async () => undefined),
   handoffAiConversationToQueue: vi.fn(async () => true),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(async () => "active"),
+  recordTry: vi.fn(async () => true),
 }));
 vi.mock("@/modules/executions/seams.js", async () => {
   // Preserve isDeliveryFailure helper (regra centralizada) — única função que NÃO mockamos.
@@ -49,14 +49,13 @@ vi.mock("@/modules/executions/seams.js", async () => {
 });
 vi.mock("@/integration/harness-callbacks.repository.js", () => ({
   findExecutionContext: mocks.findExecutionContext,
-  handoffConversationToQueue: mocks.handoffConversationToQueue,
   handoffAiConversationToQueue: mocks.handoffAiConversationToQueue,
 }));
 vi.mock("@/modules/organizations/repository.js", () => ({
   getOrganizationStatus: mocks.getOrganizationStatus,
 }));
 
-import { resolveComplete } from "@/modules/executions/complete-service.js";
+import { CompletionLostError, resolveComplete } from "@/modules/executions/complete-service.js";
 
 const REJECTED: DeliveryResult = {
   status: "failed_rejected",
@@ -107,6 +106,7 @@ beforeEach(() => {
   mocks.getOrganizationStatus.mockResolvedValue("active");
   mocks.findExecutionContext.mockResolvedValue({ conversation_id: "conv-1" });
   mocks.handoffAiConversationToQueue.mockResolvedValue(true);
+  mocks.recordTry.mockResolvedValue(true);
 });
 
 describe("PRD §8.1 — resolveComplete (autonomous_supervised reply) honra delivery failure", () => {
@@ -125,6 +125,7 @@ describe("PRD §8.1 — resolveComplete (autonomous_supervised reply) honra deli
       strategy: "react",
       responseText: "hello",
       proposals: [],
+      recordTry: mocks.recordTry,
     });
 
     expect(outcome.finalStatus).toBe("error");
@@ -154,6 +155,7 @@ describe("PRD §8.1 — resolveComplete (autonomous_supervised reply) honra deli
       strategy: "react",
       responseText: "hello",
       proposals: [],
+      recordTry: mocks.recordTry,
     });
 
     expect(outcome.finalStatus).toBe("error");
@@ -175,6 +177,7 @@ describe("PRD §8.1 — resolveComplete (autonomous_supervised reply) honra deli
       strategy: "react",
       responseText: "hello",
       proposals: [],
+      recordTry: mocks.recordTry,
     });
 
     expect(outcome.finalStatus).toBe("done");
@@ -188,12 +191,13 @@ describe("PRD §8.1 — resolveComplete (autonomous_supervised reply) honra deli
       strategy: "react",
       responseText: "",
       proposals: [],
+      recordTry: mocks.recordTry,
     });
 
     expect(outcome.finalStatus).toBe("error");
     expect(outcome.releaseConversationGuard).toBe(true);
     expect(mocks.deliverToChannel).not.toHaveBeenCalled();
-    expect(mocks.handoffConversationToQueue).toHaveBeenCalledWith({
+    expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledWith({
       organizationId: "org-1",
       conversationId: "conv-1",
       executionId: "ex-1",
@@ -212,6 +216,7 @@ describe("a delivery failure in autonomous mode hands the conversation to the qu
       strategy: "react",
       responseText: "hello",
       proposals: [],
+      recordTry: mocks.recordTry,
     });
   }
 
@@ -227,8 +232,6 @@ describe("a delivery failure in autonomous mode hands the conversation to the qu
       expect(outcome.releaseConversationGuard).toBe(true);
       expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledTimes(1);
       expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledWith(DELIVERY_FAILED_HANDOFF);
-      // Only the handoff that respects the current owner is used here.
-      expect(mocks.handoffConversationToQueue).not.toHaveBeenCalled();
       expect(outcome.resultPayloadExtra).toEqual({
         suggestion_type: "reply",
         proposal_execution: { status: "executed", results: [] },
@@ -278,7 +281,6 @@ describe("a delivery failure in autonomous mode hands the conversation to the qu
       expect(outcome.finalStatus).toBe("done");
       expect(outcome.releaseConversationGuard).toBe(true);
       expect(mocks.handoffAiConversationToQueue).not.toHaveBeenCalled();
-      expect(mocks.handoffConversationToQueue).not.toHaveBeenCalled();
       expect(outcome.resultPayloadExtra).toEqual({
         suggestion_type: "reply",
         proposal_execution: { status: "executed", results: [] },
@@ -297,6 +299,7 @@ describe("an answer of an organization that is not active is not sent", () => {
       strategy: "react",
       responseText: "hello",
       proposals: [],
+      recordTry: mocks.recordTry,
     });
   }
 
@@ -317,7 +320,6 @@ describe("an answer of an organization that is not active is not sent", () => {
         action: "conversation.handoff_organization_suspended",
         reason: `organization_${status}`,
       });
-      expect(mocks.handoffConversationToQueue).not.toHaveBeenCalled();
       expect(outcome).toEqual({
         finalStatus: "error",
         suggestionType: "reply",
@@ -366,6 +368,7 @@ describe("an answer of an organization that is not active is not sent", () => {
       strategy: "react",
       responseText: "hello",
       proposals: [],
+      recordTry: mocks.recordTry,
     });
 
     expect(outcome.finalStatus).toBe("waiting_approval");
@@ -382,6 +385,7 @@ describe("an answer the AI finished by itself, by who has the conversation then"
       strategy: "react",
       responseText: "hello",
       proposals: [],
+      recordTry: mocks.recordTry,
     });
 
   it.each(["user", "queue"])(
@@ -419,5 +423,25 @@ describe("an answer the AI finished by itself, by who has the conversation then"
       attempt_count: 1,
     });
     expect((await finish()).finalStatus).toBe("done");
+  });
+
+  it("the try is recorded before anything runs or is sent", async () => {
+    mocks.deliverToChannel.mockResolvedValueOnce(SENT);
+    await finish();
+    expect(
+      firstCallOrder({
+        deliverToChannel: mocks.deliverToChannel,
+        executeProposals: mocks.executeProposals,
+        recordTry: mocks.recordTry,
+      }),
+    ).toEqual(["recordTry", "executeProposals", "deliverToChannel"]);
+  });
+
+  it("a try that may not be recorded stops it: nothing runs, is sent or changes hands", async () => {
+    mocks.recordTry.mockResolvedValueOnce(false);
+    await expect(finish()).rejects.toBeInstanceOf(CompletionLostError);
+    expect(mocks.executeProposals).not.toHaveBeenCalled();
+    expect(mocks.deliverToChannel).not.toHaveBeenCalled();
+    expect(mocks.handoffAiConversationToQueue).not.toHaveBeenCalled();
   });
 });

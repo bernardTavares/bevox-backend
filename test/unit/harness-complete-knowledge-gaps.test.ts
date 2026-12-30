@@ -27,10 +27,9 @@ const MARKER = "MARKER-credit-cards-7f3a";
 const mocks = vi.hoisted(() => ({
   findExecution: vi.fn(),
   findExecutionContext: vi.fn(),
-  lockForCompletion: vi.fn(),
-  finalizeCompletion: vi.fn(),
-  insertExecutionAudit: vi.fn(),
-  releaseGuardAndPromote: vi.fn(),
+  takeCompletion: vi.fn(),
+  finishCompletion: vi.fn(),
+  settlePendingWindow: vi.fn(),
   resolveComplete: vi.fn(),
   recordUnanswered: vi.fn(),
 }));
@@ -39,26 +38,29 @@ vi.mock("@/integration/harness-callbacks.repository.js", () => ({
   applyStatusTransition: vi.fn(),
   findExecution: mocks.findExecution,
   findExecutionContext: mocks.findExecutionContext,
-  finalizeCompletion: mocks.finalizeCompletion,
   handoffAiConversationToQueue: vi.fn(),
-  insertExecutionAudit: mocks.insertExecutionAudit,
-  lockForCompletion: mocks.lockForCompletion,
   markExecutionDeadLetter: vi.fn(),
   storeTraceBatch: vi.fn(),
 }));
+vi.mock("@/modules/executions/completion.repository.js", () => ({
+  takeCompletion: mocks.takeCompletion,
+  finishCompletion: mocks.finishCompletion,
+}));
 vi.mock("@/modules/executions/complete-service.js", () => ({
+  CompletionLostError: class extends Error {},
   resolveComplete: mocks.resolveComplete,
 }));
 vi.mock("@/modules/faq/unanswered.js", () => ({ recordUnanswered: mocks.recordUnanswered }));
 vi.mock("@/modules/orchestration/guard.js", () => ({
-  releaseGuardAndPromote: mocks.releaseGuardAndPromote,
+  releaseGuardAndPromote: vi.fn(),
+  settlePendingWindow: mocks.settlePendingWindow,
 }));
 vi.mock("@/modules/realtime/publish.js", () => ({ publishRealtime: vi.fn(async () => undefined) }));
 vi.mock("@/lib/redis.js", () => ({ getRedis: () => ({}) }));
 
 import { harnessCallbackRoutes } from "@/integration/harness-callbacks.routes.js";
 import errorHandlerPlugin from "@/plugins/error-handler.js";
-import executionToken, { setExecutionTokenLookup } from "@/plugins/execution-token.js";
+import executionToken, { setExecutionTokenLookupAnyStatus } from "@/plugins/execution-token.js";
 
 const gap = { mode: "tool", query: `Do you accept ${MARKER}?`, best_score: 0.41 };
 const otherGap = { mode: "auto", query: `Is there parking nearby? ${MARKER}`, best_score: null };
@@ -85,10 +87,10 @@ function complete(body: Record<string, unknown>) {
 /** Everything the callback stored or logged outside the waiting line, as one text. */
 function everythingElse(): string {
   return JSON.stringify([
-    mocks.finalizeCompletion.mock.calls,
-    mocks.insertExecutionAudit.mock.calls,
+    mocks.takeCompletion.mock.calls,
+    mocks.finishCompletion.mock.calls,
     mocks.resolveComplete.mock.calls,
-    mocks.releaseGuardAndPromote.mock.calls,
+    mocks.settlePendingWindow.mock.calls,
     logLines,
   ]);
 }
@@ -106,21 +108,21 @@ beforeEach(async () => {
     conversation_id: CONVERSATION,
     channel_connection_id: null,
   });
-  mocks.lockForCompletion.mockResolvedValue({
-    id: EXEC,
-    organization_id: ORG,
-    execution_mode: "autonomous_supervised",
-    status: "completing",
+  mocks.takeCompletion.mockResolvedValue({
+    executionId: EXEC,
+    organizationId: ORG,
+    executionMode: "autonomous_supervised",
+    claim: "claim-1",
   });
+  mocks.finishCompletion.mockResolvedValue({ released: true });
   mocks.resolveComplete.mockResolvedValue({
     finalStatus: "done",
     suggestionType: "reply",
     resultPayloadExtra: { delivery: { status: "sent" } },
     releaseConversationGuard: true,
   });
-  mocks.releaseGuardAndPromote.mockResolvedValue(true);
   mocks.recordUnanswered.mockResolvedValue(undefined);
-  setExecutionTokenLookup(async () => EXEC);
+  setExecutionTokenLookupAnyStatus(async () => EXEC);
 
   app = fastify({
     logger: {
@@ -164,41 +166,34 @@ describe("/complete with knowledge_gaps", () => {
     expect(mocks.recordUnanswered.mock.calls[0]![0]).toMatchObject({ organizationId: ORG });
   });
 
-  it("stores them last: after the result, the guard release and the audit event", async () => {
+  it("stores them last: after the result is written and the conversation is free", async () => {
     await complete({ ...answer, knowledge_gaps: [gap] });
 
     const order = (mock: { mock: { invocationCallOrder: number[] } }) =>
       mock.mock.invocationCallOrder[0]!;
     const recorded = order(mocks.recordUnanswered);
-    expect(recorded).toBeGreaterThan(order(mocks.finalizeCompletion));
-    expect(recorded).toBeGreaterThan(order(mocks.releaseGuardAndPromote));
-    expect(recorded).toBeGreaterThan(order(mocks.insertExecutionAudit));
+    expect(recorded).toBeGreaterThan(order(mocks.finishCompletion));
+    expect(recorded).toBeGreaterThan(order(mocks.settlePendingWindow));
   });
 
   it("keeps the text out of the stored result, the audit event and the log", async () => {
     await complete({ ...answer, knowledge_gaps: [gap, otherGap] });
 
-    const [, finalStatus, resultPayload] = mocks.finalizeCompletion.mock.calls[0]!;
-    expect(finalStatus).toBe("done");
-    expect(resultPayload).toEqual({
+    const said = {
       response_text: answer.response_text,
       sentiment: "neutral",
       strategy: "react",
       usage: answer.usage,
       proposals: [],
-      delivery: { status: "sent" },
-    });
-    expect(resultPayload).not.toHaveProperty("knowledge_gaps");
-    expect(mocks.insertExecutionAudit.mock.calls[0]![0]).toEqual({
-      organizationId: ORG,
-      executionId: EXEC,
-      action: "execution.complete.done",
-      afterJson: {
-        execution_mode: "autonomous_supervised",
-        final_status: "done",
-        suggestion_type: "reply",
-        strategy: "react",
-      },
+    };
+    expect(mocks.takeCompletion.mock.calls[0]![2]).toEqual(said);
+    expect(mocks.finishCompletion.mock.calls[0]![1]).toEqual({
+      status: "done",
+      resultPayload: { ...said, delivery: { status: "sent" } },
+      event: { suggestion_type: "reply", strategy: "react" },
+      announce: {},
+      errorSummary: null,
+      release: true,
     });
     expect(logLines.length).toBeGreaterThan(0);
     expect(everythingElse()).not.toContain(MARKER);
@@ -281,13 +276,23 @@ describe("/complete with knowledge_gaps", () => {
   });
 
   it("does not store anything when the callback itself is refused", async () => {
-    mocks.lockForCompletion.mockResolvedValueOnce(null);
+    mocks.takeCompletion.mockResolvedValueOnce(null);
 
     const res = await complete({ ...answer, knowledge_gaps: [gap] });
 
     expect(res.statusCode).toBe(409);
     expect(mocks.recordUnanswered).not.toHaveBeenCalled();
     expect(logLines.join("\n")).not.toContain(MARKER);
+  });
+
+  it("does not store anything for a repeat of a /complete that was already done", async () => {
+    mocks.takeCompletion.mockResolvedValueOnce(null);
+    mocks.findExecution.mockResolvedValue({ id: EXEC, organization_id: ORG, status: "done" });
+
+    const res = await complete({ ...answer, knowledge_gaps: [gap] });
+
+    expect(res.json()).toEqual({ ok: true, status: "done" });
+    expect(mocks.recordUnanswered).not.toHaveBeenCalled();
   });
 
   it("a body refused for another field does not repeat the text in its answer or its log", async () => {
@@ -348,7 +353,7 @@ describe("/complete with a human handoff (contract 1.3.0)", () => {
       strategy: "request-human",
       handoffReason: "sensitive_topic",
     });
-    expect(mocks.finalizeCompletion.mock.calls[0]![2]).toEqual({
+    expect(mocks.finishCompletion.mock.calls[0]![1].resultPayload).toEqual({
       response_text: "",
       sentiment: "neutral",
       strategy: "request-human",

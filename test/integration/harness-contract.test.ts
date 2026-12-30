@@ -1181,6 +1181,61 @@ describe("handoff only while the AI owns the conversation", () => {
   );
 });
 
+describe("a run that passes its time hands over only what the AI still has", () => {
+  it.each([
+    ["ai", "queue", 1],
+    ["queue", "queue", 0],
+    ["user", "user", 0],
+  ] as const)(
+    "a conversation with '%s' ends with '%s', and is free",
+    async (owner, after, events) => {
+      const { handleTimeoutScan } = await import("@/modules/orchestration/timeout.js");
+      const c = await seedConversation({ owner });
+      // The person who took it, when somebody did: she keeps it in her name.
+      const { uuidv7 } = await import("@/shared/uuid.js");
+      const holder = owner === "user" ? uuidv7() : null;
+      await pool.query(`UPDATE conversations SET current_owner_id = $1 WHERE id = $2`, [
+        holder,
+        c.conversationId,
+      ]);
+      const e = await seedGuardedExecution(c.conversationId, {
+        mode: "manual_assisted",
+        status: "processing",
+      });
+      await pool.query(
+        `UPDATE executions SET dispatched_at = now() - interval '10 minutes' WHERE id = $1`,
+        [e.executionId],
+      );
+
+      await handleTimeoutScan();
+
+      expect(await ownerOf(c.conversationId)).toEqual({
+        status: "waiting_human",
+        current_owner_type: after,
+      });
+      const { rows } = await pool.query<{ current_owner_id: string | null }>(
+        `SELECT current_owner_id FROM conversations WHERE id = $1`,
+        [c.conversationId],
+      );
+      expect(rows[0]!.current_owner_id).toBe(holder);
+      expect(await activeExecutionOf(c.conversationId)).toBeNull();
+      const trail = await pool.query(
+        `SELECT actor_type::text AS actor_type, execution_id, after_json FROM audit_events
+        WHERE entity_type = 'conversation' AND entity_id = $1
+          AND action = 'conversation.handoff_timeout'`,
+        [c.conversationId],
+      );
+      expect(trail.rows).toEqual(
+        Array.from({ length: events }, () => ({
+          actor_type: "system",
+          execution_id: e.executionId,
+          after_json: { reason: "execution_timeout" },
+        })),
+      );
+    },
+  );
+});
+
 describe("releasing the guard never strands a pending window", () => {
   it("re-queues the open window when the AI still owns the conversation", async () => {
     const { releaseGuardAndPromote } = await import("@/modules/orchestration/guard.js");
@@ -1395,6 +1450,63 @@ describe("/complete outcomes hand the conversation to the right owner", () => {
       expect((await handoffAudit(c.conversationId))[0]?.reason).toBe("empty_response");
     },
   );
+
+  // The run started when the AI had the conversation and ended after it left:
+  // it stays with whoever has it, and what the run found out is kept with it.
+  it.each([
+    [
+      "asks for a person",
+      { strategy: "request-human", handoff_reason: "Customer asked about a refund." },
+      { status: "done", handoff_reason: "Customer asked about a refund.", failure_reason: null },
+    ],
+    [
+      "fails",
+      { strategy: "aborted_timeout" },
+      { status: "error", handoff_reason: null, failure_reason: "aborted_timeout" },
+    ],
+    [
+      "has nothing to say",
+      { strategy: "react", response_text: " " },
+      { status: "error", handoff_reason: null, failure_reason: "empty_response" },
+    ],
+  ])("a run that %s takes the conversation from nobody of the team", async (_how, body, kept) => {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    for (const owner of ["user", "queue"] as const) {
+      const c = await seedConversation({ owner });
+      const holder = owner === "user" ? uuidv7() : null;
+      await pool.query(`UPDATE conversations SET current_owner_id = $1 WHERE id = $2`, [
+        holder,
+        c.conversationId,
+      ]);
+      const e = await seedGuardedExecution(c.conversationId, {
+        mode: "autonomous_supervised",
+        status: "processing",
+      });
+
+      const res = await post(e.executionId, e.token, body);
+
+      expect(res.statusCode, res.body).toBe(200);
+      const { rows } = await pool.query(
+        `SELECT c.current_owner_type, c.current_owner_id, c.status AS conversation, e.status,
+                e.result_payload->>'handoff_reason' AS handoff_reason,
+                e.result_payload->>'failure_reason' AS failure_reason,
+                e.result_payload->>'escalated' AS escalated
+           FROM executions e JOIN conversations c ON c.id = e.conversation_id
+          WHERE e.id = $1`,
+        [e.executionId],
+      );
+      expect(rows[0], owner).toEqual({
+        current_owner_type: owner,
+        current_owner_id: holder,
+        conversation: "waiting_human",
+        escalated: "skipped_owner",
+        ...kept,
+      });
+      // The trail does not tell a handoff that did not happen.
+      expect(await handoffAudit(c.conversationId), owner).toEqual([]);
+      expect(await activeExecutionOf(c.conversationId), owner).toBeNull();
+    }
+  });
 
   it("an answer in manual_assisted waits for approval and stays with the AI", async () => {
     const c = await seedConversation({ owner: "ai" });
@@ -2528,13 +2640,15 @@ describe("realtime: execution.updated on every status change", () => {
     expect(await statusesOf(e.executionId)).toEqual(["completing", "error"]);
   });
 
-  it("a /complete that loses the guard (409) publishes nothing", async () => {
+  it("a /complete of an execution that has its answer (200) publishes nothing", async () => {
     const c = await seedConversation({ owner: "ai" });
     const e = await seedGuardedExecution(c.conversationId, {
       mode: "autonomous_supervised",
       status: "waiting_approval",
     });
-    expect((await complete(e.executionId, e.token)).statusCode).toBe(409);
+    const res = await complete(e.executionId, e.token);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ ok: true, status: "waiting_approval" });
     expect(await eventsOf(e.executionId)).toEqual([]);
   });
 
@@ -3343,7 +3457,7 @@ describe("harness → backend /traces after the execution ends", () => {
     expect(res.statusCode).toBe(401);
   });
 
-  it("/complete still refuses the token of an ended execution (401)", async () => {
+  it("/complete of an ended execution is told how it ended (200) and changes nothing", async () => {
     const { id, token } = await doneAgo(1);
     const res = await app.inject({
       method: "POST",
@@ -3351,7 +3465,8 @@ describe("harness → backend /traces after the execution ends", () => {
       headers: { "x-execution-token": token },
       payload: { ...completeBody, organization_id: orgId },
     });
-    expect(res.statusCode).toBe(401);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ ok: true, status: "done" });
     expect((await executionRowOf(id)).status).toBe("done");
   });
 

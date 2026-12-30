@@ -1,20 +1,20 @@
 /**
  * Algoritmo /complete ADR-007 §6, operando sobre a EXECUÇÃO (ADR-019 —
- * sem entidade AISuggestion). O bloco Marco-1 (lock/finalize/audit) é
- * PRESERVADO na rota; este serviço roda DEPOIS, decidindo entrega vs
- * retenção e disparando a escala (o evento realtime sai do finalize).
+ * sem entidade AISuggestion). Quem toma a execução, quem termina uma que
+ * ficou no meio e quem grava o desfecho é `completion.ts`; este serviço
+ * decide entrega vs retenção e dispara a escala.
  */
 import type { z } from "zod";
 
 import {
   findExecutionContext,
   handoffAiConversationToQueue,
-  handoffConversationToQueue,
   type QueueHandoffAction,
 } from "@/integration/harness-callbacks.repository.js";
 import type { ProposalSchema } from "@/integration/harness-callbacks.schema.js";
 import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 
+import { ALONE_SEND_RETRY } from "./alone-send.js";
 import { deliverToChannel, executeProposals, isDeliveryFailure, type Proposal } from "./seams.js";
 
 export type SuggestionType = "reply" | "slot" | "charge" | "refund";
@@ -87,8 +87,8 @@ export interface CompleteOutcome {
   suggestionType: SuggestionType | null;
   resultPayloadExtra: Record<string, unknown>;
   /**
-   * Whether the route releases the conversation guard
-   * (conversation_pipeline_state.active_execution_id) after finalizing.
+   * Whether writing the outcome also releases the conversation guard
+   * (conversation_pipeline_state.active_execution_id).
    * True for every terminal outcome: an answer, a human handoff, a failure.
    * False only for waiting_approval, where a person still decides. The
    * guard is concurrency control; what keeps the AI quiet after a handoff is
@@ -97,17 +97,29 @@ export interface CompleteOutcome {
   releaseConversationGuard: boolean;
 }
 
+/**
+ * The completion is no longer the caller's: somebody else has it, or its
+ * answer was already tried. Thrown before anything is run or sent.
+ */
+export class CompletionLostError extends Error {
+  constructor() {
+    super("the completion is no longer the caller's");
+    this.name = "CompletionLostError";
+  }
+}
+
 /** Strategies the harness sends when a run produced nothing for the customer. */
 const FAILURE_STRATEGIES = new Set(["failed", "aborted_timeout", "aborted_cost"]);
 
 /**
- * Decides the outcome of /complete (ADR-007 §6). Does NOT do the final
- * UPDATE (the route calls finalizeCompletion with finalStatus and the
- * result_payload).
+ * Decides the outcome of /complete (ADR-007 §6). Does NOT write it
+ * (`finishCompletion` does, with finalStatus and the result_payload).
  *
  *  - request-human                        → conversation to the queue, 'done'.
  *  - failed | aborted_* | empty answer    → conversation to the queue, 'error'.
  *    Nothing is delivered: a run with no answer never reaches the customer.
+ *    In both, only while the AI has the conversation: one the team has by
+ *    then stays with whoever has it.
  *  - autonomous_supervised & only replies → seams (proposals + delivery),
  *    'done'. When the delivery fails: 'error' and conversation to the queue,
  *    the same rule as a failed run. When the organization is suspended or
@@ -126,48 +138,69 @@ export async function resolveComplete(input: {
   responseText: string;
   proposals: Proposal[];
   handoffReason?: string;
+  /**
+   * Records that the answer is about to go, right before it does. False when
+   * it must not: the completion is not the caller's any more, or its answer
+   * was already tried (`CompletionLostError`).
+   */
+  recordTry: () => Promise<boolean>;
 }): Promise<CompleteOutcome> {
   const ctx = await findExecutionContext(input.executionId);
   const conversationId = ctx?.conversation_id ?? "";
 
-  // conversation_id is NOT NULL in executions, so the "skipped" branch is
-  // unreachable in practice. When it is reached, the trail must not claim a
-  // handoff that did not happen.
-  const handoff = async (action: QueueHandoffAction, reason: string): Promise<boolean> => {
-    if (!conversationId) return false;
-    await handoffConversationToQueue({
+  // Only while the AI has the conversation: one that left it while the run
+  // worked stays with whoever has it, and neither the trail nor the result
+  // claims a handoff that did not happen. What the run found out is in the
+  // execution's result either way. conversation_id is NOT NULL in executions,
+  // so the first "skipped" is unreachable in practice.
+  const handoff = async <Word extends string>(
+    action: QueueHandoffAction,
+    reason: string,
+    word: Word,
+  ): Promise<Word | "skipped_owner" | "skipped_no_conversation"> => {
+    if (!conversationId) return "skipped_no_conversation";
+    const handedOff = await handoffAiConversationToQueue({
       organizationId: input.organizationId,
       conversationId,
       executionId: input.executionId,
       action,
       reason,
     });
-    return true;
+    return handedOff ? word : "skipped_owner";
   };
 
   if (input.strategy === "request-human") {
     const reason = input.handoffReason?.trim() || "strategy_request_human";
-    const handedOff = await handoff("conversation.handoff_request_human", reason);
+    const escalated = await handoff("conversation.handoff_request_human", reason, "request_human");
     return {
       finalStatus: "done",
       suggestionType: null,
-      resultPayloadExtra: { escalated: handedOff ? "request_human" : "skipped_no_conversation" },
+      resultPayloadExtra: { escalated },
       releaseConversationGuard: true,
     };
   }
 
+  // The harness proposes also the sending of a message (`modeForHarness`): a
+  // blank one that would go by itself is an empty answer, not one sent.
+  const nothingToDo =
+    input.proposals.length === 0 ||
+    (input.executionMode === "autonomous_supervised" && runsWithoutApproval(input.proposals));
   const failureReason = FAILURE_STRATEGIES.has(input.strategy)
     ? input.strategy
-    : input.responseText.trim().length === 0 && input.proposals.length === 0
+    : input.responseText.trim().length === 0 && nothingToDo
       ? "empty_response"
       : null;
   if (failureReason !== null) {
-    const handedOff = await handoff("conversation.handoff_execution_failed", failureReason);
+    const escalated = await handoff(
+      "conversation.handoff_execution_failed",
+      failureReason,
+      "execution_failed",
+    );
     return {
       finalStatus: "error",
       suggestionType: null,
       resultPayloadExtra: {
-        escalated: handedOff ? "execution_failed" : "skipped_no_conversation",
+        escalated,
         failure_reason: failureReason,
       },
       releaseConversationGuard: true,
@@ -228,6 +261,10 @@ export async function resolveComplete(input: {
       };
     }
 
+    // From here on something leaves this server: once, and by whoever holds
+    // the completion.
+    if (!(await input.recordTry())) throw new CompletionLostError();
+
     const proposalExecution = await executeProposals({
       organizationId: input.organizationId,
       executionId: input.executionId,
@@ -239,6 +276,7 @@ export async function resolveComplete(input: {
       conversationId,
       responseText: input.responseText,
       executionId: input.executionId,
+      retryOn: ALONE_SEND_RETRY,
     });
     // PRD §8.1: a failed delivery (META rejected / retries exhausted) makes
     // the execution 'error', not 'done'. Skips (missing recipient / tenant)
@@ -257,8 +295,8 @@ export async function resolveComplete(input: {
     }
 
     // The answer exists but did not reach the customer: a person takes the
-    // conversation, as after a failed run. Done here, before the route
-    // releases the guard, so a pending open window is closed instead of
+    // conversation, as after a failed run. Done here, before the
+    // guard is released, so a pending open window is closed instead of
     // dispatched. Only while the AI still owns the conversation: one that a
     // person already took stays with that person.
     let escalated = "skipped_no_conversation";
@@ -287,7 +325,7 @@ export async function resolveComplete(input: {
   }
 
   // The execution.updated event of waiting_approval is published by
-  // finalizeCompletion, once the status is written.
+  // finishCompletion, once the status is written.
   return {
     finalStatus: "waiting_approval",
     suggestionType,

@@ -2,9 +2,9 @@
  * Zod schemas for the 4 harness → backend callback bodies (PRD §10.4).
  *
  * All callbacks authenticate via `X-Execution-Token` (execution-token
- * plugin). The harness is `organization_id`-native (ADR-019): callback
- * bodies carry `organization_id` directly. `.passthrough()` keeps it
- * available; the route reads it without any translation.
+ * plugin). The harness is `organization_id`-native (ADR-019), and an
+ * execution is of the organization on its own row: a body that names one is
+ * let through (`.passthrough()`) and not read.
  */
 
 import { z } from "zod";
@@ -168,9 +168,8 @@ export function parseKnowledgeGaps(raw: unknown): KnowledgeGap[] {
 }
 
 /**
- * `/complete` body (PRD §10.4). The tenant field is `organization_id`
- * (ADR-019); `.passthrough()` keeps it available and the route reads it
- * directly — no translation.
+ * `/complete` body (PRD §10.4). `.passthrough()` lets through a field this
+ * version does not know, `organization_id` included; none is read.
  */
 export const CompleteCallbackSchema = z
   .object({

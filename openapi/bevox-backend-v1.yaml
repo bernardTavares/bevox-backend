@@ -14181,6 +14181,8 @@ paths:
       description: |
         Método do contrato do harness (`openapi/agent-harness-v1.yaml` do
         bevox-agent-harness declara `post`; o harness envia POST).
+        409 quando a execução já deu a resposta dela: nada muda. O harness que
+        recomeça a execução para ali, antes de chamar um modelo.
       security:
         - executionToken: []
       parameters:
@@ -14212,6 +14214,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
     patch:
       tags: [harness]
       deprecated: true
@@ -14248,6 +14251,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
   /api/v1/executions/{id}/traces:
     post:
       tags: [harness]
@@ -14302,7 +14306,11 @@ paths:
   /api/v1/executions/{id}/complete:
     post:
       tags: [harness]
-      summary: Callback do harness — execução concluída (stub Marco 1)
+      summary: Callback do harness — execução concluída
+      description: |
+        Só o primeiro de uma execução faz alguma coisa. O repetido recebe 200
+        com o `status` em que ela terminou, com qualquer corpo, e o harness
+        encerra o job; enquanto o primeiro ainda está em curso, 409.
       security:
         - executionToken: []
       parameters:

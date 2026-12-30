@@ -13,7 +13,7 @@
  * linha de audit execution.expired. Aceitável para V1: o audit de
  * auto-expiry é evento de baixo risco com actor system; consistente com o
  * precedente documentado do timeout handler (parity com a nota de
- * handoffConversationOnTimeout / handoffConversationToQueue).
+ * handoffConversationOnTimeout / handoffAiConversationToQueue).
  */
 import { env } from "@/config/env.js";
 import { settleSentAnswers } from "@/modules/approvals/decide.js";
