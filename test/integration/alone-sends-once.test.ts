@@ -676,6 +676,28 @@ describe("a completion nobody finished", () => {
     expect(await shortState(run)).toEqual(SENT_BY_ITSELF);
   });
 
+  it("of two that hold it one after the other only the last may send or write, and tries once", async () => {
+    const run = await aRun();
+    const slow = await takenAndLeft(run);
+    const { retakeCompletion, recordSendTry, finishCompletion } = await repository();
+    const last = (await retakeCompletion(run.executionId, newId(), 120))!;
+    expect(last).toMatchObject({ taken: 2, replaced: false });
+    const outcome = {
+      status: "done" as const,
+      resultPayload: {},
+      event: {},
+      announce: {},
+      errorSummary: null,
+      release: true,
+    };
+    expect(await recordSendTry(slow)).toBe(false);
+    expect(await finishCompletion(slow, outcome)).toBeNull();
+    const tries = await Promise.all([1, 2, 3, 4].map(() => recordSendTry(last)));
+    expect(tries.filter(Boolean)).toHaveLength(1);
+    expect(await finishCompletion(last, outcome)).toEqual({ released: true });
+    expect(await eventsOf(run, "execution.send_attempted")).toHaveLength(1);
+  });
+
   it("one that is being worked on now is left alone", async () => {
     const run = await aRun();
     holdGateway(run.talk);
