@@ -534,6 +534,8 @@ describe("a customer's appointments", () => {
     const own = await seedAppointment(agenda, customerId, "2027-01-05T12:00:00Z");
     // Their appointment that names our customer; ours that name their service or professional.
     await seedAppointment(theirs, customerId, "2027-01-06T12:00:00Z");
+    // The same with our service and professional too: only the appointment's own row says it is theirs.
+    await seedAppointment({ ...agenda, organizationId: other }, customerId, "2027-01-09T12:00:00Z");
     await seedAppointment(
       { ...agenda, serviceId: theirs.serviceId },
       customerId,
