@@ -7,6 +7,8 @@
  *  - the list and the search: one read of a page, the search with the two
  *    patterns the rules make of the term, and nothing of the term kept;
  *  - the card: 404 for a customer that is not the organization's;
+ *  - the reads without an organization in the path ask the rules too, the
+ *    export for an admin;
  *  - a creation: what the body gave and none of the rest, at the revision the
  *    repository stores, and an audit event with the id only;
  *  - a change: 404, then a stale revision (409 with the current one), then a
@@ -48,8 +50,11 @@ vi.mock("@/shared/audit-trail.js", () => ({ writeAuditEvent: m.writeAuditEvent }
 
 import {
   createCustomer,
+  exportData,
+  facts,
   getCustomer,
   listCustomers,
+  profile,
   searchCustomers,
   updateCustomer,
 } from "@/modules/customers/service.js";
@@ -82,6 +87,7 @@ function row(over: Partial<CustomerRow> = {}): CustomerRow {
     full_name: NAME,
     preferred_name: null,
     primary_phone: PHONE,
+    channel_phone: null,
     primary_email: EMAIL,
     notes_internal: NOTES,
     ai_opt_out: false,
@@ -111,6 +117,7 @@ function expectNothingRead(): void {
   expect(m.listCustomerPage).not.toHaveBeenCalled();
   expect(m.findCustomer).not.toHaveBeenCalled();
   expect(m.lockCustomer).not.toHaveBeenCalled();
+  expect(m.listFacts).not.toHaveBeenCalled();
 }
 
 function expectNothingWritten(): void {
@@ -136,6 +143,8 @@ describe("the minimum is asked again, before anything is read or written", () =>
       getCustomer(ORG, ID, asViewer),
       createCustomer(ORG, { full_name: NAME, primary_phone: PHONE }, asViewer),
       updateCustomer(ORG, ID, { base_revision: 4, full_name: OTHER_NAME }, asViewer),
+      profile(ORG, ID, asViewer),
+      facts(ORG, ID, asViewer),
     ]) {
       const e = await refusal(attempt);
       expect(e.code).toBe("FORBIDDEN");
@@ -143,6 +152,30 @@ describe("the minimum is asked again, before anything is read or written", () =>
     }
     expectNothingRead();
     expectNothingWritten();
+  });
+
+  it("the export asks an admin: an operator reads nothing of it", async () => {
+    for (const caller of [asViewer, asOperator]) {
+      const e = await refusal(exportData(ORG, ID, caller));
+      expect(e).toMatchObject({ code: "FORBIDDEN", details: { required_role: "admin" } });
+    }
+    expectNothingRead();
+    m.listFacts.mockResolvedValue([]);
+    for (const role of ["admin", "owner"] as const) {
+      expect((await exportData(ORG, ID, callerWith(role))).customer).toEqual(row());
+    }
+  });
+
+  it("the facts of a customer that is not the organization's are not read", async () => {
+    m.findCustomer.mockResolvedValue(null);
+    for (const attempt of [
+      profile(ORG, ID, asOperator),
+      facts(ORG, ID, asOperator),
+      exportData(ORG, ID, callerWith("admin")),
+    ]) {
+      expect((await refusal(attempt)).code).toBe("NOT_FOUND");
+    }
+    expect(m.listFacts).not.toHaveBeenCalled();
   });
 
   it("an operator, an admin and an owner do all of it", async () => {

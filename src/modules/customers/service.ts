@@ -30,7 +30,10 @@
  * value: not a name, a phone, an e-mail or a note.
  *
  * The three older reads and the one older write at the end of the file serve
- * the routes without an organization in the path.
+ * the routes without an organization in the path. The reads ask the rules as
+ * the others do.
+ *
+ * A customer's appointments are read in `appointments.ts`.
  */
 
 import { getDb } from "@/db/client.js";
@@ -236,17 +239,25 @@ export async function updateCustomer(
 export async function profile(
   orgId: string,
   id: string,
+  caller: CustomersCaller,
 ): Promise<{ customer: CustomerRow; facts: FactRow[] }> {
+  requireCustomersMinimum(caller, "read");
   const customer = await findCustomer(getDb(), orgId, id);
   if (!customer) throw errors.notFound("Customer", id);
   const facts = await listFacts(orgId, id);
   return { customer, facts };
 }
 
-export async function facts(orgId: string, id: string) {
+/** GET /api/v1/customers/:id/facts — the active facts, the private ones included. */
+export async function facts(
+  orgId: string,
+  id: string,
+  caller: CustomersCaller,
+): Promise<FactRow[]> {
+  requireCustomersMinimum(caller, "read");
   const customer = await findCustomer(getDb(), orgId, id);
   if (!customer) throw errors.notFound("Customer", id);
-  return { items: await listFacts(orgId, id) };
+  return listFacts(orgId, id);
 }
 
 export async function addFact(orgId: string, id: string, input: FactCreate): Promise<FactRow> {
@@ -268,7 +279,7 @@ export async function addFact(orgId: string, id: string, input: FactCreate): Pro
  * vazios com TODO. O fluxo de assinatura + content-disposition + formato
  * CSV é follow-up de Marco-3.
  */
-export interface CustomerExport {
+export interface CustomerExportData {
   schema_version: "1.0.0-poc";
   generated_at: string;
   organization_id: string;
@@ -288,7 +299,12 @@ export interface CustomerExport {
  * mensagens estiver materializado no backend). NÃO assina o payload e NÃO
  * emite Content-Disposition — esses são follow-ups.
  */
-export async function exportData(orgId: string, id: string): Promise<CustomerExport> {
+export async function exportData(
+  orgId: string,
+  id: string,
+  caller: CustomersCaller,
+): Promise<CustomerExportData> {
+  requireCustomersMinimum(caller, "export");
   const customer = await findCustomer(getDb(), orgId, id);
   if (!customer) throw errors.notFound("Customer", id);
   const factRows = await listFacts(orgId, id);

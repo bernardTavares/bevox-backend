@@ -7,8 +7,10 @@
  * What matters here:
  *  - every statement is scoped by the organization, as a parameter, and
  *    leaves a deleted customer out;
- *  - a list and a search read the id, the name and the end of the phone: the
- *    whole phone, the e-mail and the notes are not among the columns read;
+ *  - a list and a search answer the id, the name and the end of the phone: the
+ *    whole phone, the e-mail and the notes do not leave the database;
+ *  - the channel's phone is read by one rule, by the channel's own
+ *    organization, in the card, the list and the search, and never written;
  *  - the count and the page of a list use one condition, with the same
  *    parameters, and the page has a stable order;
  *  - what a person typed to search is never part of a statement's text: it
@@ -37,6 +39,16 @@ const PHONE = "+00 (12) 3456-7890";
 const EMAIL = "customer.zircon@example.com";
 const NOTES = "Synthetic note about the customer";
 
+/**
+ * The one rule of a customer's channel phone: `$n` is the organization, and
+ * `which` what narrows it to some customers.
+ */
+const channelPhones = (n: number, which = "") =>
+  `SELECT DISTINCT ON (customer_id) customer_id, phone_number FROM customer_channels WHERE organization_id = $${n} AND btrim(phone_number) <> ''${which} ORDER BY customer_id, is_primary DESC, created_at, id`;
+/** The card's columns; `$n` is the organization of the channel. */
+const cardColumns = (n: number) =>
+  `id, organization_id, full_name, preferred_name, primary_phone, (SELECT channel.phone_number FROM (${channelPhones(n, " AND customer_id = customers.id")}) channel ) AS channel_phone, primary_email, notes_internal, ai_opt_out, status, revision`;
+
 const execute = vi.fn();
 const db = { execute } as unknown as CustomersDbOrTx;
 
@@ -46,9 +58,12 @@ function sent(call = 0): { sql: string; params: unknown[] } {
   return { sql: query.sql.replace(/\s+/g, " ").trim(), params: query.params };
 }
 
-/** The condition of a statement: what stands between its WHERE and what follows it. */
+/** The condition on the customers: from its WHERE to the order of a page, the lock or the end. */
 function conditionOf(sql: string): string {
-  const match = / WHERE (.*?)(?: ORDER BY | FOR UPDATE| RETURNING |$)/.exec(sql);
+  const match =
+    / FROM customers WHERE (.*?)(?: ORDER BY lower\(full_name\).*| FOR UPDATE| RETURNING .*)?$/.exec(
+      sql,
+    );
   if (!match) throw new Error(`no condition in: ${sql}`);
   return match[1]!;
 }
@@ -59,6 +74,7 @@ const CARD = {
   full_name: NAME,
   preferred_name: null,
   primary_phone: PHONE,
+  channel_phone: null,
   primary_email: EMAIL,
   notes_internal: NOTES,
   ai_opt_out: false,
@@ -77,7 +93,7 @@ beforeEach(() => {
 });
 
 describe("a page of the list", () => {
-  it("reads the id, the name and the end of the phone, and nothing else of a customer", async () => {
+  it("answers the id, the name and the end of the phone, and nothing else of a customer", async () => {
     answering(1, [
       // Whatever the database handed back, a line never carries more.
       {
@@ -94,13 +110,25 @@ describe("a page of the list", () => {
       total: 1,
     });
     const { sql } = sent(1);
-    const columns = sql.slice("SELECT ".length, sql.indexOf(" FROM customers"));
-    expect(columns).toBe(
-      "id, full_name, substring(regexp_replace(primary_phone, '[^0-9]', '', 'g') from '[0-9]{4}$') AS phone_tail",
+    // The page is chosen first; what leaves the database is said after it.
+    const answered = sql.slice(sql.indexOf(") SELECT ") + ") SELECT ".length);
+    expect(answered.slice(0, answered.indexOf(" FROM page"))).toBe(
+      "page.id, page.full_name, substring(regexp_replace(coalesce(nullif(btrim(page.primary_phone), ''), channel.phone_number), '[^0-9]', '', 'g') from '[0-9]{4}$') AS phone_tail",
     );
     expect(sql).not.toMatch(/primary_email|notes_internal|preferred_name|\*/);
-    // The phone appears once, inside the expression that keeps four digits of it.
-    expect(sql.match(/primary_phone/g)).toHaveLength(1);
+  });
+
+  it("reads the channels of the page's customers only, once, by the organization", async () => {
+    answering(1);
+    await listCustomerPage(db, ORG, null, 1, 25);
+    const { sql, params } = sent(1);
+    expect(sql).toContain(
+      `LEFT JOIN (${channelPhones(4, " AND customer_id IN (SELECT id FROM page)")}) channel ON channel.customer_id = page.id`,
+    );
+    expect(sql.match(/customer_channels/g)).toHaveLength(1);
+    expect(params[3]).toBe(ORG);
+    // The count needs no channel.
+    expect(sent(0).sql).not.toContain("customer_channels");
   });
 
   it("is the organization's, without the deleted, as a parameter", async () => {
@@ -113,15 +141,17 @@ describe("a page of the list", () => {
     );
     expect(count.params).toEqual([ORG]);
     expect(conditionOf(page.sql)).toBe("organization_id = $1 AND deleted_at IS NULL");
-    expect(page.params).toEqual([ORG, 10, 10]);
+    expect(page.params).toEqual([ORG, 10, 10, ORG]);
   });
 
   it("orders by the name ignoring case, then the name, then the id", async () => {
     answering(3);
     await listCustomerPage(db, ORG, null, 1, 25);
-    expect(sent(1).sql).toMatch(
-      / ORDER BY lower\(full_name\), full_name, id LIMIT \$2 OFFSET \$3$/,
+    expect(sent(1).sql).toContain(
+      " ORDER BY lower(full_name), full_name, id LIMIT $2 OFFSET $3 ) SELECT ",
     );
+    // The page keeps its order after its channels are read.
+    expect(sent(1).sql).toMatch(/ ORDER BY lower\(page\.full_name\), page\.full_name, page\.id$/);
   });
 
   it("starts each page where the one before ended", async () => {
@@ -134,7 +164,7 @@ describe("a page of the list", () => {
       execute.mockReset();
       answering(1000);
       await listCustomerPage(db, ORG, null, page, perPage);
-      expect(sent(1).params, `page ${page}`).toEqual([ORG, perPage, offset]);
+      expect(sent(1).params, `page ${page}`).toEqual([ORG, perPage, offset, ORG]);
     }
   });
 
@@ -172,8 +202,8 @@ describe("a search", () => {
       const count = sent(0);
       const page = sent(1);
       expect(conditionOf(page.sql), term).toBe(conditionOf(count.sql));
-      // The page's parameters are the count's, then the size and the start.
-      expect(page.params, term).toEqual([...count.params, 25, 25]);
+      // The page's parameters are the count's, then the size, the start and the channels' organization.
+      expect(page.params, term).toEqual([...count.params, 25, 25, ORG]);
       expect(
         count.sql.startsWith("SELECT count(*)::int AS total FROM customers WHERE "),
         term,
@@ -191,15 +221,16 @@ describe("a search", () => {
     expect(params).toEqual([ORG, "%mar%"]);
   });
 
-  it("by the name or the digits of the phone, from three digits on, inside the organization", async () => {
+  it("by the name or the digits of either phone, from three digits on, inside the organization", async () => {
     answering(1);
     await listCustomerPage(db, ORG, planCustomerSearch("(12) 3456"), 1, 25);
     const { sql, params } = sent(0);
-    // The two ways of finding are in one pair of brackets: the organization holds for both.
+    // The ways of finding are in one pair of brackets: the organization holds for all,
+    // and once more for the channels.
     expect(conditionOf(sql)).toBe(
-      "organization_id = $1 AND deleted_at IS NULL AND (full_name ILIKE $2 ESCAPE '\\' OR regexp_replace(coalesce(primary_phone, ''), '[^0-9]', '', 'g') LIKE $3)",
+      `organization_id = $1 AND deleted_at IS NULL AND (full_name ILIKE $2 ESCAPE '\\' OR regexp_replace(coalesce(primary_phone, ''), '[^0-9]', '', 'g') LIKE $3 OR id IN (SELECT channel.customer_id FROM (${channelPhones(4)}) channel WHERE regexp_replace(channel.phone_number, '[^0-9]', '', 'g') LIKE $5))`,
     );
-    expect(params).toEqual([ORG, "%(12) 3456%", "%123456%"]);
+    expect(params).toEqual([ORG, "%(12) 3456%", "%123456%", ORG, "%123456%"]);
   });
 
   it("what was typed is a parameter, never a part of the statement", async () => {
@@ -242,9 +273,9 @@ describe("one customer", () => {
     const row = await findCustomer(db, ORG, CUSTOMER);
     const { sql, params } = sent();
     expect(sql).toBe(
-      "SELECT id, organization_id, full_name, preferred_name, primary_phone, primary_email, notes_internal, ai_opt_out, status, revision FROM customers WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+      `SELECT ${cardColumns(1)} FROM customers WHERE id = $2 AND organization_id = $3 AND deleted_at IS NULL`,
     );
-    expect(params).toEqual([CUSTOMER, ORG]);
+    expect(params).toEqual([ORG, CUSTOMER, ORG]);
     // Only the declared fields: nothing else the row holds is passed on.
     expect(row).toEqual(CARD);
     execute.mockResolvedValue({ rows: [] });
@@ -255,9 +286,9 @@ describe("one customer", () => {
     execute.mockResolvedValue({ rows: [CARD] });
     const row = await lockCustomer(db, ORG, CUSTOMER);
     const { sql, params } = sent();
-    expect(conditionOf(sql)).toBe("id = $1 AND organization_id = $2 AND deleted_at IS NULL");
+    expect(conditionOf(sql)).toBe("id = $2 AND organization_id = $3 AND deleted_at IS NULL");
     expect(sql.endsWith(" FOR UPDATE")).toBe(true);
-    expect(params).toEqual([CUSTOMER, ORG]);
+    expect(params).toEqual([ORG, CUSTOMER, ORG]);
     expect(row).toEqual(CARD);
     execute.mockResolvedValue({ rows: [] });
     expect(await lockCustomer(db, ORG, CUSTOMER)).toBeNull();
@@ -281,7 +312,7 @@ describe("the writes", () => {
     expect(sql).toContain(
       "INSERT INTO customers (id, organization_id, full_name, preferred_name, primary_phone, primary_email, notes_internal, ai_opt_out, revision) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1)",
     );
-    expect(params.slice(1)).toEqual([ORG, NAME, null, PHONE, EMAIL, NOTES, false]);
+    expect(params.slice(1)).toEqual([ORG, NAME, null, PHONE, EMAIL, NOTES, false, ORG]);
     // The id is made here, a UUID version 7.
     expect(params[0]).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
@@ -294,9 +325,9 @@ describe("the writes", () => {
     const row = await writeCustomer(db, ORG, CUSTOMER, { primary_phone: null });
     const { sql, params } = sent();
     expect(sql).toBe(
-      "UPDATE customers SET primary_phone = $1, revision = revision + 1, updated_at = now() WHERE id = $2 AND organization_id = $3 AND deleted_at IS NULL RETURNING id, organization_id, full_name, preferred_name, primary_phone, primary_email, notes_internal, ai_opt_out, status, revision",
+      `UPDATE customers SET primary_phone = $1, revision = revision + 1, updated_at = now() WHERE id = $2 AND organization_id = $3 AND deleted_at IS NULL RETURNING ${cardColumns(4)}`,
     );
-    expect(params).toEqual([null, CUSTOMER, ORG]);
+    expect(params).toEqual([null, CUSTOMER, ORG, ORG]);
     expect(row?.revision).toBe(4);
   });
 
@@ -310,7 +341,7 @@ describe("the writes", () => {
     expect(sql).toContain(
       "SET full_name = $1, preferred_name = $2, primary_phone = $3, primary_email = $4, notes_internal = $5, ai_opt_out = $6, revision = revision + 1, updated_at = now() WHERE id = $7 AND organization_id = $8",
     );
-    expect(params).toEqual([NAME, "Tester", PHONE, EMAIL, NOTES, true, CUSTOMER, ORG]);
+    expect(params).toEqual([NAME, "Tester", PHONE, EMAIL, NOTES, true, CUSTOMER, ORG, ORG]);
     for (const value of [NAME, PHONE, EMAIL, NOTES]) expect(sql).not.toContain(value);
   });
 

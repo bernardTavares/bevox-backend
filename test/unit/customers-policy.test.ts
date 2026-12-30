@@ -46,19 +46,21 @@ function state(over: Partial<CustomerState> = {}): CustomerState {
 }
 
 describe("who may do what", () => {
-  it("everything the front desk does with a customer asks operator", () => {
+  it("everything the front desk does with a customer asks operator, and the export an admin", () => {
     expect(CUSTOMERS_MINIMUM).toEqual({
       read: "operator",
       search: "operator",
       create: "operator",
       update: "operator",
+      appointments: "operator",
+      export: "admin",
     });
     expect(Object.isFrozen(CUSTOMERS_MINIMUM)).toBe(true);
     expect(CUSTOMERS_MODULE).toBe("customers");
   });
 
   it("refuses a caller below the minimum with FORBIDDEN and the role it needs", () => {
-    for (const what of ["read", "search", "create", "update"] as const) {
+    for (const what of ["read", "search", "create", "update", "appointments"] as const) {
       let thrown: unknown;
       try {
         requireCustomersMinimum(caller("professional_viewer"), what);
@@ -74,6 +76,17 @@ describe("who may do what", () => {
       for (const role of ["operator", "admin", "owner"] as const) {
         expect(() => requireCustomersMinimum(caller(role), what), `${role} ${what}`).not.toThrow();
       }
+    }
+  });
+
+  it("refuses the export to a caller below admin", () => {
+    for (const role of ["professional_viewer", "operator"] as const) {
+      expect(() => requireCustomersMinimum(caller(role), "export"), role).toThrow(
+        expect.objectContaining({ code: "FORBIDDEN", details: { required_role: "admin" } }),
+      );
+    }
+    for (const role of ["admin", "owner"] as const) {
+      expect(() => requireCustomersMinimum(caller(role), "export"), role).not.toThrow();
     }
   });
 });

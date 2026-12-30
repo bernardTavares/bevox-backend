@@ -7,10 +7,18 @@
  *
  *  - a line of a list or of a search (`CustomerSummaryRow`): the id, the name
  *    and the last four digits of the phone, cut by the database. The whole
- *    phone, the e-mail and the notes are not among the columns read, so no
- *    list can answer them, whatever is done with its rows afterwards;
+ *    phone, the e-mail and the notes do not leave the database, so no list
+ *    can answer them, whatever is done with its rows afterwards;
  *  - the card (`CustomerRow`): the contact and the team's notes, read for one
  *    customer by its id.
+ *
+ * A customer may have two phones: the card's (`primary_phone`), which the
+ * team types, and its channel's (`customer_channels.phone_number`), which
+ * comes with its first message. Which channel's is one rule (`channelPhones`),
+ * used by the card, by the end of the phone in a list and by a search. A
+ * channel is read by its own organization as well as through its customer: a
+ * row that names another organization than its customer's is shown to nobody.
+ * No statement here writes a channel.
  *
  * A page and its total come from one rule (`matching`): the same condition,
  * with the same parameters, counts and lists. The order is the name ignoring
@@ -45,6 +53,8 @@ export interface CustomerRow {
   full_name: string;
   preferred_name: string | null;
   primary_phone: string | null;
+  /** The phone of the customer's channel; null without one. Read only. */
+  channel_phone: string | null;
   primary_email: string | null;
   notes_internal: string | null;
   ai_opt_out: boolean;
@@ -56,7 +66,10 @@ export interface CustomerRow {
 export interface CustomerSummaryRow {
   id: string;
   full_name: string;
-  /** The last four digits of the phone; null without a phone, or with fewer than four digits. */
+  /**
+   * The last four digits of the card's phone or, when the card has none, of
+   * the channel's; null without a phone, or with fewer than four digits.
+   */
   phone_tail: string | null;
 }
 
@@ -70,17 +83,30 @@ export interface CustomerValues {
   ai_opt_out: boolean;
 }
 
-const CARD_COLUMNS = sql`id, organization_id, full_name, preferred_name, primary_phone,
-                         primary_email, notes_internal, ai_opt_out, status, revision`;
-
 /**
- * The columns of a line of a list. The phone is reduced to its digits and
- * only the last four leave the database; a phone with fewer than four digits
- * gives null, and so does no phone.
+ * The phone of each customer's channel, one line a customer: the primary
+ * channel's, then the oldest one's, among the organization's channels that
+ * have a phone (an Instagram channel has none). `which` narrows it to some
+ * customers.
  */
-const SUMMARY_COLUMNS = sql`id, full_name,
-                            substring(regexp_replace(primary_phone, '[^0-9]', '', 'g')
-                                      from '[0-9]{4}$') AS phone_tail`;
+function channelPhones(organizationId: string, which: SQL = sql``): SQL {
+  return sql`SELECT DISTINCT ON (customer_id) customer_id, phone_number
+               FROM customer_channels
+              WHERE organization_id = ${organizationId} AND btrim(phone_number) <> ''${which}
+              ORDER BY customer_id, is_primary DESC, created_at, id`;
+}
+
+/** The digits of a phone, whatever else it was written with. */
+const digits = (phone: SQL): SQL => sql`regexp_replace(${phone}, '[^0-9]', '', 'g')`;
+
+/** The columns of the card, in a statement whose table is `customers`. */
+function cardColumns(organizationId: string): SQL {
+  return sql`id, organization_id, full_name, preferred_name, primary_phone,
+             (SELECT channel.phone_number
+                FROM (${channelPhones(organizationId, sql` AND customer_id = customers.id`)}) channel
+             ) AS channel_phone,
+             primary_email, notes_internal, ai_opt_out, status, revision`;
+}
 
 type Raw = Record<string, unknown>;
 
@@ -94,6 +120,7 @@ function toRow(raw: Raw): CustomerRow {
     full_name: String(raw["full_name"]),
     preferred_name: textOrNull(raw["preferred_name"]),
     primary_phone: textOrNull(raw["primary_phone"]),
+    channel_phone: textOrNull(raw["channel_phone"]),
     primary_email: textOrNull(raw["primary_email"]),
     notes_internal: textOrNull(raw["notes_internal"]),
     ai_opt_out: raw["ai_opt_out"] === true,
@@ -113,23 +140,34 @@ function toSummaryRow(raw: Raw): CustomerSummaryRow {
 /**
  * The one rule of which customers a list holds: the organization's, not
  * deleted and, for a search, those the term finds: by the name, or by the
- * digits of the phone when the term has enough of them. The count and the
- * page both use it.
+ * digits of the card's phone or of the channel's when the term has enough of
+ * them. The count and the page both use it.
+ *
+ * The channels are looked up once for the statement, not once a customer:
+ * there is no index of them by customer, and a list would read them all again
+ * for each of its lines.
  */
 function matching(organizationId: string, search: CustomerSearch | null): SQL {
   const own = sql`organization_id = ${organizationId} AND deleted_at IS NULL`;
   if (search === null) return own;
   const byName = sql`full_name ILIKE ${search.namePattern} ESCAPE '\\'`;
   if (search.phonePattern === null) return sql`${own} AND ${byName}`;
-  const byPhone = sql`regexp_replace(coalesce(primary_phone, ''), '[^0-9]', '', 'g')
-                        LIKE ${search.phonePattern}`;
-  return sql`${own} AND (${byName} OR ${byPhone})`;
+  const byCardPhone = sql`${digits(sql`coalesce(primary_phone, '')`)} LIKE ${search.phonePattern}`;
+  const byChannelPhone = sql`id IN (SELECT channel.customer_id
+                                      FROM (${channelPhones(organizationId)}) channel
+                                     WHERE ${digits(sql`channel.phone_number`)}
+                                           LIKE ${search.phonePattern})`;
+  return sql`${own} AND (${byName} OR ${byCardPhone} OR ${byChannelPhone})`;
 }
 
 /**
  * A page of the organization's customers, by name, and how many there are in
  * all: every customer, or those a search finds. A page past the last one is
  * empty, with the same total.
+ *
+ * The page is chosen first, and only then are the channels of its customers
+ * read. A phone is reduced to its digits and only the last four leave the
+ * database; a phone with fewer than four digits gives null, and so does none.
  */
 export async function listCustomerPage(
   db: CustomersDbOrTx,
@@ -147,11 +185,23 @@ export async function listCustomerPage(
   // Nothing can be on a page that starts at or after the last customer.
   if (offset >= total) return { rows: [], total };
   const res = await db.execute(
-    sql`SELECT ${SUMMARY_COLUMNS}
-          FROM customers
-         WHERE ${where}
-         ORDER BY lower(full_name), full_name, id
-         LIMIT ${perPage} OFFSET ${offset}`,
+    sql`WITH page AS MATERIALIZED (
+          SELECT id, full_name, primary_phone
+            FROM customers
+           WHERE ${where}
+           ORDER BY lower(full_name), full_name, id
+           LIMIT ${perPage} OFFSET ${offset}
+        )
+        SELECT page.id, page.full_name,
+               substring(${digits(
+                 sql`coalesce(nullif(btrim(page.primary_phone), ''), channel.phone_number)`,
+               )} from '[0-9]{4}$') AS phone_tail
+          FROM page
+          LEFT JOIN (${channelPhones(
+            organizationId,
+            sql` AND customer_id IN (SELECT id FROM page)`,
+          )}) channel ON channel.customer_id = page.id
+         ORDER BY lower(page.full_name), page.full_name, page.id`,
   );
   return { rows: res.rows.map((row) => toSummaryRow(row as Raw)), total };
 }
@@ -163,7 +213,7 @@ export async function findCustomer(
   customerId: string,
 ): Promise<CustomerRow | null> {
   const res = await db.execute(
-    sql`SELECT ${CARD_COLUMNS}
+    sql`SELECT ${cardColumns(organizationId)}
           FROM customers
          WHERE id = ${customerId} AND organization_id = ${organizationId}
            AND deleted_at IS NULL`,
@@ -179,7 +229,7 @@ export async function lockCustomer(
   customerId: string,
 ): Promise<CustomerRow | null> {
   const res = await db.execute(
-    sql`SELECT ${CARD_COLUMNS}
+    sql`SELECT ${cardColumns(organizationId)}
           FROM customers
          WHERE id = ${customerId} AND organization_id = ${organizationId}
            AND deleted_at IS NULL
@@ -202,7 +252,7 @@ export async function insertCustomer(
         VALUES (${uuidv7()}, ${organizationId}, ${values.full_name}, ${values.preferred_name},
                 ${values.primary_phone}, ${values.primary_email}, ${values.notes_internal},
                 ${values.ai_opt_out}, 1)
-        RETURNING ${CARD_COLUMNS}`,
+        RETURNING ${cardColumns(organizationId)}`,
   );
   return toRow(res.rows[0] as Raw);
 }
@@ -236,7 +286,7 @@ export async function writeCustomer(
            SET ${sql.join([...sets, sql`revision = revision + 1`, sql`updated_at = now()`], sql`, `)}
          WHERE id = ${customerId} AND organization_id = ${organizationId}
            AND deleted_at IS NULL
-        RETURNING ${CARD_COLUMNS}`,
+        RETURNING ${cardColumns(organizationId)}`,
   );
   const row = res.rows[0] as Raw | undefined;
   return row ? toRow(row) : null;
