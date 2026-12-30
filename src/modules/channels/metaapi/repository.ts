@@ -147,8 +147,8 @@ export interface DeliveryContext {
 }
 
 /** A number that is there: null for none and for one that is blank. */
-function filled(value: string | null): string | null {
-  return value !== null && value.trim().length > 0 ? value : null;
+function filled(value: string | null | undefined): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
 interface DeliveryContextRow {
