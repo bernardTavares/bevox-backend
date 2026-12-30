@@ -6,11 +6,18 @@
  * Capacity. A service takes `max_concurrent` appointments of one professional
  * at the same time. That is not something a constraint can say, so it is kept
  * by serializing: `pg_advisory_xact_lock(hashtext(professional_id || date))`,
- * then a count of the overlapping appointments under that lock, then the
- * insert. The lock is by professional and day, not by slot: the count matches
- * any appointment that overlaps in time, so two different starts that overlap
- * must not run side by side. The count is by professional, whatever the
- * calendar, as the free slots are computed (`availability.ts`).
+ * then the slot judged under that lock, then the insert. The lock is by
+ * professional and day, not by slot: the judgement counts any appointment
+ * that overlaps in time, so two different starts that overlap must not run
+ * side by side. The count is by professional, whatever the calendar, as the
+ * free slots are computed (`availability.ts`).
+ *
+ * The slot is judged twice. Before the transaction, with no lock, to choose
+ * the professional and to refuse early. And again inside it, under the
+ * locks, by the same calculation (`judgeSlot`): what the first reading saw
+ * may be minutes old, and a day off, a change of the working hours or of the
+ * services attended, or a professional turned off, committed in between, is
+ * seen by the second. Only the second one decides.
  *
  * The same booking twice. A caller's `idempotencyKey` answers the first
  * appointment again: from Redis for a day, and from the appointment that
@@ -27,12 +34,32 @@
  * appointment, in the transaction that writes, so two changes at the same
  * time are judged one after the other and never by what was read before.
  *
- * Locks, and their order. A change of status takes the appointment's row
- * lock and nothing else. A booking takes the lock of the professional's day
- * and nothing else. A reschedule takes both, always the appointment first and
- * then the day of the new slot, and never the day of the old slot. No path
- * asks for an appointment's row while it holds a day, so two reschedules that
- * cross (each into the other's day) cannot wait for each other.
+ * Locks, and their order. Always this one, each path taking the part of it
+ * that it needs:
+ *
+ *  1. the appointment's row (`FOR NO KEY UPDATE`): a change of status, and a
+ *     reschedule, of the appointment it moves;
+ *  2. the professional's row, shared (`FOR SHARE`): a booking and a
+ *     reschedule, of the professional of the new slot;
+ *  3. the professional's day (the advisory lock): a booking and a reschedule,
+ *     of the day of the new slot, never of the old one.
+ *
+ * The professional's row is what its writers take first and exclusively
+ * (`lockProfessional`, `FOR UPDATE`): a change of the professional, of its
+ * working hours, of the services it attends, a day off or a blocked period.
+ * So a writer and a booking of the same professional run one after the
+ * other: the booking that came first is committed when the writer reads (a
+ * day off counts it), and the writer that came first is committed when the
+ * booking judges its slot. Bookings share the row among themselves and are
+ * put in a line by the day.
+ *
+ * Why it cannot deadlock. A writer of a professional holds that row and waits
+ * for nothing a booking holds: it takes no day and no appointment. A booking
+ * asks for the row before the day, so the booking that holds a day already
+ * has the row and waits for nothing. No path asks for an appointment's row
+ * while it holds a professional's row or a day, so two reschedules that
+ * cross (each into the other's day) cannot wait for each other. A booking
+ * holds one professional's row and one day at a time.
  *
  * The audit trail. A caller that names the author of a write (`author`) gets
  * the event of that write in the write's own transaction, with ids and codes
@@ -51,7 +78,7 @@ import { GOOGLE_PUSH_JOB_NAME } from "./google/constants.js";
 import { WAITLIST_MATCH_JOB_NAME } from "./waitlist/constants.js";
 import { enqueueMatchIntentTx } from "./waitlist/repository.js";
 
-import { getAvailableSlots, formatTime, parseMinutes } from "./availability.js";
+import { getAvailableSlots, formatTime, judgeSlot, parseMinutes } from "./availability.js";
 import { getServicePolicy } from "./repository.js";
 import { isCalendarDate, isClockTime } from "./schemas.js";
 import { errorForLog, errorSummary } from "@/shared/error-log.js";
@@ -319,7 +346,6 @@ interface BookingPlan {
   startTime: string;
   endTime: string;
   timezone: string;
-  maxConcurrent: number;
   requiresPrepayment: boolean;
   priceAmount: string | null;
   /** The appointment this one replaces, in a reschedule. */
@@ -343,12 +369,11 @@ async function planBooking(
   const db = getDb();
 
   const svcR = await db.execute(
-    sql`SELECT duration_minutes, max_concurrent, requires_prepayment, price_amount FROM services WHERE id = ${input.serviceId} AND organization_id = ${input.organizationId} AND is_active = true LIMIT 1`,
+    sql`SELECT duration_minutes, requires_prepayment, price_amount FROM services WHERE id = ${input.serviceId} AND organization_id = ${input.organizationId} AND is_active = true LIMIT 1`,
   );
   const svc = svcR.rows[0] as
     | {
         duration_minutes: number;
-        max_concurrent: number;
         requires_prepayment: boolean | null;
         price_amount: string | null;
       }
@@ -447,31 +472,49 @@ async function planBooking(
     startTime,
     endTime,
     timezone: cal.timezone,
-    maxConcurrent: svc.max_concurrent,
     requiresPrepayment: svc.requires_prepayment === true,
     priceAmount: svc.price_amount,
   };
 }
 
+/** What became of a planned appointment under its locks; only `booked` wrote anything. */
+type Planted = "booked" | "taken" | "not_offered";
+
 /**
- * Inserts the planned appointment under the lock of the professional's day,
- * with its intent for the Google queue. False when the slot filled up since
- * the plan was made; nothing is written then.
+ * Inserts the planned appointment, with its intent for the Google queue,
+ * under the professional's row (shared) and then the professional's day, and
+ * only if the slot is still free when judged there, by the calculation of
+ * free slots, on this transaction. Otherwise nothing is written: `taken` when
+ * the slot filled up since the plan was made, `not_offered` when the
+ * professional no longer offers it.
  */
-async function insertPlanned(tx: Tx, plan: BookingPlan): Promise<boolean> {
+async function insertPlanned(tx: Tx, plan: BookingPlan): Promise<Planted> {
   const { input } = plan;
   const startTs = sql`((${input.date} || ' ' || ${plan.startTime})::timestamp AT TIME ZONE ${plan.timezone})`;
   const endTs = sql`((${input.date} || ' ' || ${plan.endTime})::timestamp AT TIME ZONE ${plan.timezone})`;
 
+  // First the professional's row, shared: a writer of the professional that
+  // holds it is waited for here, and one that comes later waits for this
+  // booking. Then the day, which puts the professional's bookings in a line.
+  const held = await tx.execute(
+    sql`SELECT id FROM professionals WHERE id = ${plan.professionalId} AND organization_id = ${input.organizationId} FOR SHARE`,
+  );
+  if (held.rows.length === 0) return "not_offered";
   await tx.execute(
     sql`SELECT pg_advisory_xact_lock(hashtext(${plan.professionalId + "|" + input.date}))`,
   );
-  const reR = await tx.execute(sql`
-    SELECT COUNT(*)::int AS count FROM appointments
-    WHERE professional_id = ${plan.professionalId} AND status NOT IN ('cancelled')
-      AND start_at < ${endTs} AND end_at > ${startTs}`);
-  const booked = Number((reR.rows[0] as { count: number }).count ?? 0);
-  if (booked >= plan.maxConcurrent) return false;
+
+  // The slot as it is now, whatever the plan read.
+  const verdict = await judgeSlot(tx, {
+    organizationId: input.organizationId,
+    serviceId: input.serviceId,
+    date: input.date,
+    timezone: plan.timezone,
+    professionalId: plan.professionalId,
+    startTime: plan.startTime,
+    endTime: plan.endTime,
+  });
+  if (verdict !== "free") return verdict;
 
   await tx.execute(sql`
     INSERT INTO appointments
@@ -487,7 +530,7 @@ async function insertPlanned(tx: Tx, plan: BookingPlan): Promise<boolean> {
   await tx.execute(sql`
     INSERT INTO google_sync_outbox (id, organization_id, appointment_id, op, status)
     VALUES (${uuidv7()}, ${input.organizationId}, ${plan.id}, 'create', 'pending')`);
-  return true;
+  return "booked";
 }
 
 /** The event of a booked appointment: ids and the source, nothing of the customer but its id. */
@@ -626,7 +669,7 @@ export async function createAppointment(input: CreateAppointmentInput): Promise<
   let booked: boolean;
   try {
     booked = await getDb().transaction(async (tx) => {
-      if (!(await insertPlanned(tx, plan))) return false;
+      if ((await insertPlanned(tx, plan)) !== "booked") return false;
       if (input.author) await writeCreatedEvent(tx, plan, input.author);
       return true;
     });
@@ -716,8 +759,9 @@ async function readRescheduleSource(
  *  2. in the transaction, the old appointment's row is locked and its status
  *     is judged there: what step 1 read decides nothing. If what step 1
  *     copied changed meanwhile, the work starts again;
- *  3. still under that lock, the lock of the new slot's day is taken, the
- *     new appointment inserted and the old one cancelled.
+ *  3. still under that lock, the professional's row and then the lock of the
+ *     new slot's day are taken, the slot is judged again, the new appointment
+ *     inserted and the old one cancelled.
  *
  * The answer says what happened (`RescheduleResult`); only an appointment
  * that is not the organization's throws (404). The fourth argument is not
@@ -785,8 +829,9 @@ export async function rescheduleAppointment(
       if (!planned || COPIED.some((field) => locked[field] !== read[field])) return "again";
       if (!plan) return { status: "slot_conflict" };
 
-      // Second lock, inside `insertPlanned`: the day of the new slot.
-      if (!(await insertPlanned(tx, plan))) return { status: "slot_conflict" };
+      // The other locks, inside `insertPlanned`: the professional's row, then
+      // the day of the new slot, where the slot is judged again.
+      if ((await insertPlanned(tx, plan)) !== "booked") return { status: "slot_conflict" };
 
       const cancelled = await tx.execute(sql`
         UPDATE appointments

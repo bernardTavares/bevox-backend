@@ -38,7 +38,11 @@
  *
  * A write, in one transaction: the professional's lock (404 for one that is
  * not the organization's), the row, and the audit event. The lock is what
- * makes two equal additions sent at once write one. The professional's
+ * makes two equal additions sent at once write one. It is also what a booking
+ * of this professional takes, shared, before it judges its slot
+ * (`calendar/booking.ts`): a booking under way is committed before the count
+ * below is made, so it is counted, and one that comes after this write sees
+ * the time off and books nothing in it. The professional's
  * revision does not move: the card shows none of this, and a person editing
  * the card would be refused for a change it does not show.
  *

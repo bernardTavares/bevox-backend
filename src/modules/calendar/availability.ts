@@ -4,10 +4,29 @@
  * professional_schedules/overrides (TIME) + system_holidays; conta
  * appointments por overlap timestamptz na tz do calendar. Funções de
  * tempo = port verbatim (unit-testadas).
+ *
+ * One calculation, three readers. `layServiceDay` lays the day of a service:
+ * for each professional that attends it, the slots its working hours, its
+ * break, its blocks and its extra hours leave, each with the places still
+ * free in it. From that:
+ *
+ *  - `getServiceDaySlots` (and `getAvailableSlots`, which reads the time zone
+ *    from a calendar) answers the free slots: those with a place left;
+ *  - `judgeSlot` answers, for one professional and one slot, whether it is
+ *    free, taken, or not offered at all. It is what a booking asks again
+ *    under its locks, on the booking's own transaction, so that what was
+ *    offered a moment ago is judged as it is now.
+ *
+ * Every function takes the handle it reads with, a transaction included.
  */
 import { sql } from "drizzle-orm";
 import { getDb } from "@/db/client.js";
 import { errors } from "@/shared/errors.js";
+
+type Db = ReturnType<typeof getDb>;
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+/** A database handle or a transaction. */
+export type AvailabilityDbOrTx = Db | Tx;
 
 export function parseMinutes(t: string): number {
   const p = t.split(":");
@@ -47,6 +66,51 @@ export interface Slot {
   available_members: SlotMember[];
 }
 
+/** The service of a day's slots, as the answers name it. */
+export interface SlotService {
+  id: string;
+  name: string;
+  duration_minutes: number;
+}
+
+/** A slot of one professional's day, with a place left in it or not. */
+interface LaidSlot {
+  start_time: string;
+  end_time: string;
+  /** The service's places at the same time, less the appointments that overlap the slot. */
+  remaining: number;
+}
+
+/** One professional that attends the service, and the slots its day offers. */
+interface LaidMember {
+  professional_id: string;
+  name: string;
+  slots: LaidSlot[];
+}
+
+interface LaidDay {
+  service: SlotService;
+  members: LaidMember[];
+}
+
+/** One day of a service, in a time zone. */
+export interface ServiceDayInput {
+  organizationId: string;
+  serviceId: string;
+  date: string;
+  timezone: string;
+}
+
+/**
+ * Narrows the laying of a day to one professional and one start: the same
+ * rules, and only the reads that slot needs. Who attends the service is
+ * still decided among all the professionals.
+ */
+interface Narrow {
+  professionalId: string;
+  startTime: string;
+}
+
 /**
  * Disponibilidade de UM dia (date YYYY-MM-DD) p/ um serviço, na tz do
  * calendar. Elegíveis =
@@ -61,7 +125,7 @@ export async function getAvailableSlots(input: {
 }): Promise<{
   date: string;
   calendar_id: string;
-  service: { id: string; name: string; duration_minutes: number };
+  service: SlotService;
   slots: Slot[];
 }> {
   const { organizationId, calendarId, serviceId, date } = input;
@@ -88,16 +152,84 @@ export async function getAvailableSlots(input: {
  * zone, which a business has before it has a calendar. No calendar is read:
  * a professional's appointments are counted whatever calendar they are in.
  */
-export async function getServiceDaySlots(input: {
-  organizationId: string;
-  serviceId: string;
-  date: string;
-  timezone: string;
-}): Promise<{
-  service: { id: string; name: string; duration_minutes: number };
+export async function getServiceDaySlots(
+  input: ServiceDayInput,
+  db: AvailabilityDbOrTx = getDb(),
+): Promise<{
+  service: SlotService;
   slots: Slot[];
 }> {
-  const db = getDb();
+  const day = await layServiceDay(db, input);
+
+  const slotMap = new Map<string, SlotMember[]>();
+  for (const member of day.members) {
+    for (const slot of member.slots) {
+      if (slot.remaining <= 0) continue;
+      const key = `${slot.start_time}-${slot.end_time}`;
+      const entry: SlotMember = {
+        professional_id: member.professional_id,
+        name: member.name,
+        remaining_capacity: slot.remaining,
+      };
+      const ex = slotMap.get(key);
+      if (ex) ex.push(entry);
+      else slotMap.set(key, [entry]);
+    }
+  }
+
+  const slots: Slot[] = Array.from(slotMap.entries())
+    .map(([k, am]) => {
+      const [s, e] = k.split("-") as [string, string];
+      return { start_time: s, end_time: e, available_members: am };
+    })
+    .sort((a, b) => a.start_time.localeCompare(b.start_time));
+  return { service: day.service, slots };
+}
+
+/**
+ * What one slot of one professional is right now:
+ *  - `free`: the professional offers it and a place is left;
+ *  - `taken`: the professional offers it and every place is taken;
+ *  - `not_offered`: the professional does not offer it. It is not active or
+ *    does not receive appointments, does not attend the service, does not
+ *    work then, is off that day, or the service's slots no longer start and
+ *    end there.
+ */
+export type SlotVerdict = "free" | "taken" | "not_offered";
+
+/**
+ * Judges one slot of one professional by the calculation of free slots,
+ * reading with the handle given. A booking calls it on its own transaction,
+ * after its locks, so that a day off, a change of hours or of services, or a
+ * professional turned off since the free slots were read is seen. Throws 404
+ * for a service that is not an active one of the organization.
+ */
+export async function judgeSlot(
+  db: AvailabilityDbOrTx,
+  input: ServiceDayInput & { professionalId: string; startTime: string; endTime: string },
+): Promise<SlotVerdict> {
+  const day = await layServiceDay(db, input, {
+    professionalId: input.professionalId,
+    startTime: input.startTime,
+  });
+  const slot = day.members[0]?.slots.find(
+    (candidate) => candidate.start_time === input.startTime && candidate.end_time === input.endTime,
+  );
+  if (!slot) return "not_offered";
+  return slot.remaining > 0 ? "free" : "taken";
+}
+
+/**
+ * Lays one day of a service: who attends it, and for each of them the slots
+ * the day offers, each with the places left. With `narrow`, only that
+ * professional (when it attends the service) and only the slot that starts
+ * then are laid.
+ */
+async function layServiceDay(
+  db: AvailabilityDbOrTx,
+  input: ServiceDayInput,
+  narrow?: Narrow,
+): Promise<LaidDay> {
   const { organizationId, serviceId, date } = input;
   const cal = { timezone: input.timezone };
 
@@ -108,6 +240,11 @@ export async function getServiceDaySlots(input: {
     | { id: string; name: string; duration_minutes: number; max_concurrent: number }
     | undefined;
   if (!svc) throw errors.notFound("Service", serviceId);
+  const service: SlotService = {
+    id: svc.id,
+    name: svc.name,
+    duration_minutes: svc.duration_minutes,
+  };
 
   const linked = await db.execute(sql`
     SELECT p.id, p.name FROM professionals p
@@ -121,11 +258,10 @@ export async function getServiceDaySlots(input: {
     );
     members = all.rows as Array<{ id: string; name: string }>;
   }
-  if (members.length === 0)
-    return {
-      service: { id: svc.id, name: svc.name, duration_minutes: svc.duration_minutes },
-      slots: [],
-    };
+  // Narrowed only now: whether the service is everybody's or only of those
+  // linked to it is a fact about all the professionals.
+  if (narrow) members = members.filter((member) => member.id === narrow.professionalId);
+  if (members.length === 0) return { service, members: [] };
 
   const [, mo, d] = date.split("-").map(Number) as [number, number, number];
   const dayOfWeek = new Date(`${date}T00:00:00`).getDay();
@@ -135,7 +271,7 @@ export async function getServiceDaySlots(input: {
       AND (date = ${date} OR (is_recurring = true AND EXTRACT(MONTH FROM date) = ${mo} AND EXTRACT(DAY FROM date) = ${d})) LIMIT 1`);
   const isSystemHoliday = holR.rows.length > 0;
 
-  const slotMap = new Map<string, SlotMember[]>();
+  const laid: LaidMember[] = [];
   for (const member of members) {
     const schR = await db.execute(
       sql`SELECT start_time, end_time, break_start, break_end FROM professional_schedules WHERE professional_id = ${member.id} AND day_of_week = ${dayOfWeek}`,
@@ -182,12 +318,15 @@ export async function getServiceDaySlots(input: {
       }
     }
 
+    const slots: LaidSlot[] = [];
     for (const [iStart, iEnd] of intervals) {
       let slotStart = iStart;
       while (slotStart + svc.duration_minutes <= iEnd) {
         const slotEnd = slotStart + svc.duration_minutes;
         const startFmt = formatTime(slotStart);
         const endFmt = formatTime(slotEnd);
+        slotStart += svc.duration_minutes;
+        if (narrow && startFmt !== narrow.startTime) continue;
         // overlap por timestamptz na tz do calendar (reconciliação)
         const cR = await db.execute(sql`
           SELECT COUNT(*)::int AS count FROM appointments
@@ -195,31 +334,14 @@ export async function getServiceDaySlots(input: {
             AND start_at < ((${date} || ' ' || ${endFmt})::timestamp AT TIME ZONE ${cal.timezone})
             AND end_at   > ((${date} || ' ' || ${startFmt})::timestamp AT TIME ZONE ${cal.timezone})`);
         const booked = Number((cR.rows[0] as { count: number }).count ?? 0);
-        const remaining = svc.max_concurrent - booked;
-        if (remaining > 0) {
-          const key = `${startFmt}-${endFmt}`;
-          const entry: SlotMember = {
-            professional_id: member.id,
-            name: member.name,
-            remaining_capacity: remaining,
-          };
-          const ex = slotMap.get(key);
-          if (ex) ex.push(entry);
-          else slotMap.set(key, [entry]);
-        }
-        slotStart += svc.duration_minutes;
+        slots.push({
+          start_time: startFmt,
+          end_time: endFmt,
+          remaining: svc.max_concurrent - booked,
+        });
       }
     }
+    laid.push({ professional_id: member.id, name: member.name, slots });
   }
-
-  const slots: Slot[] = Array.from(slotMap.entries())
-    .map(([k, am]) => {
-      const [s, e] = k.split("-") as [string, string];
-      return { start_time: s, end_time: e, available_members: am };
-    })
-    .sort((a, b) => a.start_time.localeCompare(b.start_time));
-  return {
-    service: { id: svc.id, name: svc.name, duration_minutes: svc.duration_minutes },
-    slots,
-  };
+  return { service, members: laid };
 }

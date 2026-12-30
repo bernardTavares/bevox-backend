@@ -86,13 +86,16 @@ export async function createScheduleOverride(
     reason?: string;
   },
 ): Promise<{ id: string }> {
-  const prof = await getDb().execute(
-    sql`SELECT id FROM professionals WHERE id = ${professionalId} AND organization_id = ${orgId} LIMIT 1`,
-  );
-  if (prof.rows.length === 0) throw errors.notFound("Professional", professionalId);
-
   const id = uuidv7();
   await getDb().transaction(async (tx) => {
+    // The professional's row, locked as every writer of a professional locks
+    // it: a booking under way for this professional is waited for, and one
+    // that comes later judges its slot with this override in place.
+    const prof = await tx.execute(
+      sql`SELECT id FROM professionals WHERE id = ${professionalId} AND organization_id = ${orgId} FOR UPDATE`,
+    );
+    if (prof.rows.length === 0) throw errors.notFound("Professional", professionalId);
+
     await tx.execute(sql`
       INSERT INTO professional_schedule_overrides
         (id, organization_id, professional_id, date, type, start_time, end_time, reason)
