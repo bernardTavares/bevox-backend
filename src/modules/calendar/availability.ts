@@ -18,6 +18,26 @@
  *    offered a moment ago is judged as it is now.
  *
  * Every function takes the handle it reads with, a transaction included.
+ *
+ * The day a clock changes. A slot is a start and an end on the business's
+ * clock, and the database turns each into an instant
+ * (`timestamp AT TIME ZONE`). Twice a year, in a zone that changes its clock,
+ * that is not the plain thing it is on the other days:
+ *
+ *  - the hour the clock skips does not exist. The database reads a time in
+ *    it as the same time an hour later, so a slot that starts there would be
+ *    another slot's instant under a start nobody can keep. It is not laid:
+ *    a slot's start must be a time the clock shows that day;
+ *  - a slot that starts before that hour and ends after it would last an
+ *    hour less than the service. It is not laid either: a slot is never
+ *    shorter, in real time, than the service;
+ *  - the hour the clock repeats happens twice, and the database reads a time
+ *    in it as the second one. So a slot in it is the second one's, and the
+ *    slot that ends when it starts runs until then: it is longer than the
+ *    service by that hour, takes the first one whole, and is laid as on any
+ *    day. Nobody is ever booked inside the first one.
+ *
+ * A slot that is not laid is offered by nobody and judged `not_offered`.
  */
 import { sql } from "drizzle-orm";
 import { getDb } from "@/db/client.js";
@@ -327,13 +347,29 @@ async function layServiceDay(
         const endFmt = formatTime(slotEnd);
         slotStart += svc.duration_minutes;
         if (narrow && startFmt !== narrow.startTime) continue;
+        // The slot's two ends on the clock, and the instants the database makes of them.
+        const startsOnClock = sql`(${date} || ' ' || ${startFmt})::timestamp`;
+        const endsOnClock = sql`(${date} || ' ' || ${endFmt})::timestamp`;
+        const startsAt = sql`(${startsOnClock} AT TIME ZONE ${cal.timezone})`;
+        const endsAt = sql`(${endsOnClock} AT TIME ZONE ${cal.timezone})`;
         // overlap por timestamptz na tz do calendar (reconciliação)
         const cR = await db.execute(sql`
-          SELECT COUNT(*)::int AS count FROM appointments
-          WHERE professional_id = ${member.id} AND status NOT IN ('cancelled')
-            AND start_at < ((${date} || ' ' || ${endFmt})::timestamp AT TIME ZONE ${cal.timezone})
-            AND end_at   > ((${date} || ' ' || ${startFmt})::timestamp AT TIME ZONE ${cal.timezone})`);
-        const booked = Number((cR.rows[0] as { count: number }).count ?? 0);
+          SELECT (SELECT COUNT(*)::int FROM appointments
+                   WHERE professional_id = ${member.id} AND status NOT IN ('cancelled')
+                     AND start_at < ${endsAt}
+                     AND end_at   > ${startsAt}) AS count,
+                 ((${startsAt} AT TIME ZONE ${cal.timezone}) = ${startsOnClock}) AS starts_on_clock,
+                 ((${endsAt} - ${startsAt}) >= make_interval(mins => ${svc.duration_minutes}::int))
+                   AS lasts_the_service`);
+        const read = cR.rows[0] as {
+          count: number;
+          starts_on_clock: boolean;
+          lasts_the_service: boolean;
+        };
+        // The day a clock changes: a start the clock does not show, or a slot
+        // shorter than the service, is no slot.
+        if (read.starts_on_clock !== true || read.lasts_the_service !== true) continue;
+        const booked = Number(read.count ?? 0);
         slots.push({
           start_time: startFmt,
           end_time: endFmt,
