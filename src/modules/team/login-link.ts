@@ -19,8 +19,9 @@
  *    organization of the request. When no person has the login yet, it asks
  *    Clerk for the user (`GET /v1/users/{id}`) and links by the primary
  *    e-mail when Clerk verified it; the guard then reads the membership
- *    again and, when it is `invited` there, accepts that one invitation
- *    (`acceptInvitationAtLogin`). Each lookup that did not link is
+ *    again, whatever the outcome (another request of the same login may have
+ *    linked it meanwhile), and, when it is `invited` there, accepts that one
+ *    invitation (`acceptInvitationAtLogin`). Each lookup that did not link is
  *    remembered per login for `LOGIN_LOOKUP_CACHE_SECONDS` in Redis (longer
  *    when Clerk answers 429 with `Retry-After`), so a refused login does not
  *    call Clerk on every request. Without `CLERK_SECRET_KEY` nothing is asked

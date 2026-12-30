@@ -46,9 +46,10 @@
  * Before refusing, two things can give the login its membership
  * (`src/modules/team/login-link.ts`): a login with no person yet is linked
  * to the person of its verified primary e-mail at Clerk, which changes no
- * membership (then the membership is read again); and a login whose own
- * membership here is `invited` with an open invitation accepts it by coming
- * in. That is the only way a login accepts an invitation, and it accepts the
+ * membership (then the membership is read again, whatever came of the
+ * linking: another request of the login may have done it); and a login whose
+ * own membership here is `invited` with an open invitation accepts it by
+ * coming in. That is the only way a login accepts an invitation, and it accepts the
  * one of the organization of the request only: the person's invitations to
  * other organizations stay open until it comes into each. An `invited`
  * membership without an open invitation, and a `disabled` one, are refused
@@ -345,11 +346,14 @@ async function admitToOrganization(req: FastifyRequest, auth: ClerkAuth): Promis
   // verified e-mail at Clerk (team/login-link.ts) may give it one. Linking
   // changes no membership: the one read again is still `invited` when the
   // person was invited here.
+  //
+  // Read again whatever the linking says it did: another request of the same
+  // login, or the webhook, may have linked it since the first read, and then
+  // this one finds that it has a person, or that its own lookup failed or was
+  // remembered. Only the membership read decides; nothing is waited for.
   if (!membership) {
-    const outcome = await linkLoginAtFirstUse(auth.clerk_user_id, req.log);
-    if (outcome === "linked") {
-      membership = await findMembershipWithProfileByClerkUser(organizationId, auth.clerk_user_id);
-    }
+    await linkLoginAtFirstUse(auth.clerk_user_id, req.log);
+    membership = await findMembershipWithProfileByClerkUser(organizationId, auth.clerk_user_id);
   }
   // The login's own person invited here, with an open invitation: coming in
   // accepts it, and only it. Nothing else accepts an invitation for a login.
