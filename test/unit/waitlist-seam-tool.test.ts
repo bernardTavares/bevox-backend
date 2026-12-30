@@ -26,7 +26,7 @@ vi.mock("@/modules/calendar/waitlist/repository.js", () => ({
   readWaitlistTargets: mocks.readWaitlistTargets,
 }));
 
-import { handleWaitlistAdd } from "@/modules/calendar/waitlist/seam-tool.js";
+import { handleWaitlistAdd, waitlistAddProblem } from "@/modules/calendar/waitlist/seam-tool.js";
 
 const ORG = "0190d1a0-0000-7000-8000-0000000000a1";
 const CONVERSATION = "0190d1a0-0000-7000-8000-0000000000a2";
@@ -144,5 +144,41 @@ describe("the waiting list of an approved answer", () => {
     expect(await add()).toEqual({ status: "success", waitlist_entry_id: "entry-1" });
     expect(mocks.readWaitlistTargets).not.toHaveBeenCalled();
     expect(mocks.insertWaitlistEntry).not.toHaveBeenCalled();
+  });
+});
+
+describe("whether it can be made, asked before it is", () => {
+  const problem = (raw: unknown = params()) => waitlistAddProblem(ORG, raw, "key-1", CONVERSATION);
+  const targets = (over: Record<string, unknown>) =>
+    mocks.readWaitlistTargets.mockResolvedValue({
+      calendarIsOurs: true,
+      professionalIsOurs: true,
+      customer: { id: CUSTOMER, name: null, phone: null },
+      ...over,
+    });
+
+  it("says why not, in fixed words, for everything that then writes nothing", async () => {
+    expect(await problem()).toBeNull();
+    const cases: Array<[() => unknown, string, unknown?]> = [
+      [() => targets({ customer: null }), "conversation_unknown"],
+      [() => targets({ calendarIsOurs: false }), "not_understood"],
+      [() => targets({ professionalIsOurs: false }), "professional_unknown"],
+      [() => (targets({}), mocks.serviceAllowsWaitlist.mockResolvedValue(false)), "not_understood"],
+    ];
+    for (const [arrange, word] of cases) {
+      arrange();
+      expect(await problem(), word).toBe(word);
+      expect(await add(), word).toEqual({ status: "error" });
+    }
+    expect(await problem({ calendar_id: "the main one" })).toBe("not_understood");
+    expect(await problem(null)).toBe("not_understood");
+  });
+
+  it("can be made again when it was made before, and asking writes nothing", async () => {
+    mocks.get.mockResolvedValue("entry-1");
+    targets({ calendarIsOurs: false });
+    expect(await problem()).toBeNull();
+    expect(mocks.insertWaitlistEntry).not.toHaveBeenCalled();
+    expect(mocks.set).not.toHaveBeenCalled();
   });
 });

@@ -31,7 +31,12 @@ import { z } from "zod";
 import { getRedis } from "@/lib/redis.js";
 
 import { waitlistIdemKey, WAITLIST_IDEM_TTL_SECONDS } from "./constants.js";
-import { insertWaitlistEntry, readWaitlistTargets, serviceAllowsWaitlist } from "./repository.js";
+import {
+  insertWaitlistEntry,
+  readWaitlistTargets,
+  serviceAllowsWaitlist,
+  type WaitlistTargets,
+} from "./repository.js";
 
 const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const hm = z.string().regex(/^\d{2}:\d{2}$/);
@@ -55,13 +60,73 @@ const paramsSchema = z
   })
   .strict();
 
+type WaitlistParams = z.infer<typeof paramsSchema>;
+
 /**
- * Whether the parameters of a `waitlist-add` are in the form this seam takes,
- * with no database asked: what `handleWaitlistAdd` checks first. For whoever
- * has to say, before the action is made, that it cannot be.
+ * Why a `waitlist-add` cannot be made, in the words an action of the agenda
+ * uses: `conversation_unknown` (its customer is no longer the business's),
+ * `professional_unknown`, or `not_understood` for the rest (parameters in
+ * another form, a calendar that is not the business's, a service that takes
+ * no waiting list).
  */
-export function waitlistParamsUnderstood(rawParams: unknown): boolean {
-  return paramsSchema.safeParse(rawParams).success;
+export type WaitlistAddProblem = "conversation_unknown" | "professional_unknown" | "not_understood";
+
+type WaitlistAddReading =
+  | { problem: WaitlistAddProblem }
+  /** The same proposal was made before: its entry. */
+  | { problem: null; entryId: string }
+  | {
+      problem: null;
+      entryId: null;
+      params: WaitlistParams;
+      customer: NonNullable<WaitlistTargets["customer"]>;
+    };
+
+/**
+ * Reads a `waitlist-add` against the business: the entry it would write, the
+ * one it wrote before, or why it cannot be made. Writes nothing. One reading
+ * for whoever makes it and for whoever says beforehand that it can be made,
+ * so that the two never differ.
+ */
+async function readWaitlistAdd(
+  organizationId: string,
+  rawParams: unknown,
+  idempotencyKey: string,
+  conversationId: string,
+): Promise<WaitlistAddReading> {
+  const parsed = paramsSchema.safeParse(rawParams);
+  if (!parsed.success) return { problem: "not_understood" };
+  const params = parsed.data;
+
+  const made = await getRedis().get(waitlistIdemKey(organizationId, idempotencyKey));
+  if (made) return { problem: null, entryId: made };
+
+  const targets = await readWaitlistTargets({
+    organizationId,
+    conversationId,
+    calendarId: params.calendar_id,
+    professionalId: params.professional_id ?? null,
+  });
+  if (targets.customer === null) return { problem: "conversation_unknown" };
+  if (!targets.calendarIsOurs) return { problem: "not_understood" };
+  if (!targets.professionalIsOurs) return { problem: "professional_unknown" };
+  if (!(await serviceAllowsWaitlist(organizationId, params.service_id ?? null))) {
+    return { problem: "not_understood" };
+  }
+  return { problem: null, entryId: null, params, customer: targets.customer };
+}
+
+/**
+ * Why a `waitlist-add` cannot be made, or null when it can: for a screen that
+ * shows, before the action is made, what approving does.
+ */
+export async function waitlistAddProblem(
+  organizationId: string,
+  rawParams: unknown,
+  idempotencyKey: string,
+  conversationId: string,
+): Promise<WaitlistAddProblem | null> {
+  return (await readWaitlistAdd(organizationId, rawParams, idempotencyKey, conversationId)).problem;
 }
 
 export type WaitlistAddOutcome =
@@ -75,36 +140,19 @@ export async function handleWaitlistAdd(
   /** The conversation of the answer that asks for the entry: its customer is the entry's. */
   conversationId: string,
 ): Promise<WaitlistAddOutcome> {
-  const parsed = paramsSchema.safeParse(rawParams);
-  if (!parsed.success) return { status: "error" };
-  const p = parsed.data;
-
-  const redis = getRedis();
-  const idemK = waitlistIdemKey(organizationId, idempotencyKey);
-  const cached = await redis.get(idemK);
-  if (cached) return { status: "success", waitlist_entry_id: cached };
-
-  const targets = await readWaitlistTargets({
-    organizationId,
-    conversationId,
-    calendarId: p.calendar_id,
-    professionalId: p.professional_id ?? null,
-  });
-  if (!targets.calendarIsOurs || !targets.professionalIsOurs || targets.customer === null) {
-    return { status: "error" };
-  }
-  if (!(await serviceAllowsWaitlist(organizationId, p.service_id ?? null))) {
-    return { status: "error" };
-  }
+  const read = await readWaitlistAdd(organizationId, rawParams, idempotencyKey, conversationId);
+  if (read.problem !== null) return { status: "error" };
+  if (read.entryId !== null) return { status: "success", waitlist_entry_id: read.entryId };
+  const { params: p, customer } = read;
 
   const id = await insertWaitlistEntry({
     organizationId,
     calendarId: p.calendar_id,
     serviceId: p.service_id ?? null,
     professionalId: p.professional_id ?? null,
-    customerId: targets.customer.id,
-    customerName: targets.customer.name,
-    customerPhone: targets.customer.phone,
+    customerId: customer.id,
+    customerName: customer.name,
+    customerPhone: customer.phone,
     customerEmail: null,
     preferredDateFrom: p.preferred_date_from ?? null,
     preferredDateTo: p.preferred_date_to ?? null,
@@ -112,6 +160,11 @@ export async function handleWaitlistAdd(
     preferredTimeTo: p.preferred_time_to ?? null,
     priorityScore: p.priority_score ?? 0,
   });
-  await redis.set(idemK, id, "EX", WAITLIST_IDEM_TTL_SECONDS);
+  await getRedis().set(
+    waitlistIdemKey(organizationId, idempotencyKey),
+    id,
+    "EX",
+    WAITLIST_IDEM_TTL_SECONDS,
+  );
   return { status: "success", waitlist_entry_id: id };
 }
