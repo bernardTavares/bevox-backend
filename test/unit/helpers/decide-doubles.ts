@@ -152,6 +152,10 @@ export const doubles = {
   releaseConversationGuard:
     vi.fn<(id: string, outcome: string, db?: unknown) => Promise<boolean>>(),
   settlePendingWindow: vi.fn<(id: string) => Promise<string>>(),
+  takeConversation:
+    vi.fn<
+      (tx: unknown, input: Record<string, unknown>) => Promise<{ owner: string; mine: boolean }>
+    >(),
   publishExecutionUpdated: vi.fn<(org: string, id: string, status: string) => Promise<void>>(),
 };
 
@@ -184,6 +188,7 @@ export function resetDecideDoubles(): void {
   doubles.handoffAiConversationToQueue.mockResolvedValue(true);
   doubles.releaseConversationGuard.mockResolvedValue(true);
   doubles.settlePendingWindow.mockResolvedValue("none");
+  doubles.takeConversation.mockResolvedValue({ owner: "person", mine: true });
   doubles.publishExecutionUpdated.mockResolvedValue(undefined);
 }
 
@@ -226,6 +231,11 @@ export const agendaRepositoryDouble = () => ({ readBusinessFrame: doubles.readBu
 export const metaApiRepositoryDouble = () => ({
   findExecutionDeliveryContext: doubles.findExecutionDeliveryContext,
   findMetaApiTenant: doubles.findMetaApiTenant,
+});
+
+export const ownerDouble = () => ({
+  takeConversation: doubles.takeConversation,
+  requireMembership: async () => MEMBERSHIP,
 });
 
 export const guardDouble = () => ({ settlePendingWindow: doubles.settlePendingWindow });

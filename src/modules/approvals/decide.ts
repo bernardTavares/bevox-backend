@@ -54,6 +54,7 @@
  */
 import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
 import { clockAt } from "@/modules/conversations/clock.js";
+import { requireMembership, takeConversation } from "@/modules/conversations/owner.js";
 import { sendProblem } from "@/modules/conversations/reply-window.js";
 import { recordedAfter } from "@/modules/conversations/thread.js";
 import type { ConversationOwner } from "@/modules/conversations/waiting.js";
@@ -135,7 +136,7 @@ export interface RejectDecisionInput {
   /** The person's own free detail: kept in the audit trail's reason, answered by no route. */
   reasonText?: string | null;
   lastSeenMessageId?: string;
-  /** `take`: the person answers in the AI's place. Not made yet (see `rejectAnswer`). */
+  /** `take`: the person answers in the AI's place (see `rejectAnswer`). */
   then?: "take";
   olderRoute?: boolean;
 }
@@ -571,11 +572,12 @@ async function sendUnderLock(
  * and with the channel's window closed.
  *
  * `then: "take"` (the person answers in the AI's place) asks the
- * `conversations` module of the caller, and is not made yet: putting a
- * conversation in a person's name belongs to the conversations' own writes.
- * Until those exist it is refused with 501 `NOT_IMPLEMENTED` and nothing is
- * rejected: rejecting without taking would hand the customer back to the AI
- * while the person believes the conversation is theirs.
+ * `conversations` module of the caller, and puts the conversation in the
+ * caller's name in the same transaction: rejecting without taking would hand
+ * the customer back to the AI while the person believes the conversation is
+ * theirs. What the customer wrote meanwhile is then the person's to answer,
+ * and the AI is not called. A conversation already in another person's name
+ * stays there.
  */
 export async function rejectAnswer(input: RejectDecisionInput): Promise<RejectDecisionAnswer> {
   const { organizationId, approvalId, caller } = input;
@@ -586,12 +588,11 @@ export async function rejectAnswer(input: RejectDecisionInput): Promise<RejectDe
         module: CONVERSATIONS_MODULE,
       });
     }
-    throw errors.notImplemented("Taking the conversation of a rejected answer", { then: "take" });
   }
 
   const finish = await withAnswerLock(
     { organizationId, approvalId },
-    async (tx, answer): Promise<Finish<{ owner: ConversationOwner }>> => {
+    async (tx, answer): Promise<Finish<{ owner: ConversationOwner; mine: boolean }>> => {
       const opened = await openDecision(tx, answer, input.olderRoute === true);
       if (opened.finish) return opened.finish;
       const { standing } = opened;
@@ -624,9 +625,20 @@ export async function rejectAnswer(input: RejectDecisionInput): Promise<RejectDe
         ),
       });
       if (!ended) throw errors.internal("approval: an answer under its lock was not waiting");
-      // Rejected is terminal: the conversation is freed. Its owner does not
-      // change, so the AI answers what the customer wrote meanwhile, or the
-      // customer's next message.
+      const taken =
+        input.then === "take"
+          ? await takeConversation(tx, {
+              organizationId,
+              conversationId: answer.conversationId,
+              author: caller.author,
+              membershipId: await requireMembership(tx, organizationId, caller.author),
+              fromAi: true,
+              executionId: approvalId,
+            })
+          : { owner: standing.owner, mine: false };
+      // Rejected is terminal: the conversation is freed. Unless the person
+      // took it, its owner does not change, so the AI answers what the
+      // customer wrote meanwhile, or the customer's next message.
       const released = await releaseConversationGuard(approvalId, "rejected", tx);
       await insertAnswerEvent(tx, {
         organizationId,
@@ -641,7 +653,7 @@ export async function rejectAnswer(input: RejectDecisionInput): Promise<RejectDe
         },
       });
       return {
-        answer: { owner: standing.owner },
+        answer: taken,
         announce: "rejected",
         released,
       };
@@ -652,7 +664,7 @@ export async function rejectAnswer(input: RejectDecisionInput): Promise<RejectDe
   return {
     id: approvalId,
     state: "rejected",
-    next: pending === "dispatched" ? "new_answer_coming" : "none",
+    next: finish.answer.mine ? "with_me" : pending === "dispatched" ? "new_answer_coming" : "none",
     conversation_owner: finish.answer.owner,
   };
 }

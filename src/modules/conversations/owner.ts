@@ -29,6 +29,7 @@
  * No log line, audit event, error or answer carries a text, a name or a phone.
  */
 import { getDb } from "@/db/client.js";
+import { gatewayTimeoutMs } from "@/modules/approvals/standing.js";
 import { errors } from "@/shared/errors.js";
 
 import type { PersonAuthor } from "./person-routes.js";
@@ -39,7 +40,7 @@ import {
   type ConversationsCaller,
 } from "./policy.js";
 import { membershipOf } from "./repository.js";
-import { gatewayTimeoutMs, hasUnconfirmed, inDoubtForMs, secondsOf } from "./send-tries.js";
+import { hasUnconfirmed, inDoubtForMs, secondsOf } from "./send-tries.js";
 import { readConversationStanding } from "./standing.js";
 import { conversationOwner, type ConversationOwner } from "./waiting.js";
 import { patiently, requireSeen } from "./writing.js";

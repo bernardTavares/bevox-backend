@@ -7540,18 +7540,6 @@ export interface paths {
                     };
                 };
                 429: components["responses"]["TooManyRequests"];
-                /**
-                 * @description The body asks `then` `take`, which this server does not do yet (`NOT_IMPLEMENTED`):
-                 *     nothing was rejected and the answer keeps waiting
-                 */
-                501: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
             };
         };
         delete?: never;
@@ -27374,11 +27362,10 @@ export interface components {
              *     `module_missing`: the caller does not have the `conversations`
              *     module. `being_sent`: an earlier try at sending the answer ended
              *     with no word from the gateway and may still be running there; read
-             *     the answer again in a moment. `not_built`: this server does not do
-             *     it yet (only of `take`).
+             *     the answer again in a moment.
              * @enum {string|null}
              */
-            because: "not_waiting" | "conversation_with_people" | "window_closed" | "no_recipient" | "channel_not_connected" | "empty_text" | "needs_admin" | "action_not_runnable" | "module_missing" | "being_sent" | "not_built" | null;
+            because: "not_waiting" | "conversation_with_people" | "window_closed" | "no_recipient" | "channel_not_connected" | "empty_text" | "needs_admin" | "action_not_runnable" | "module_missing" | "being_sent" | null;
         };
         /**
          * @description What the caller may do with the answer now. `approve`: send the AI's

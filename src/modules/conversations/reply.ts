@@ -46,6 +46,7 @@
  * No log line, audit event, error or answer carries a text, a name or a phone.
  */
 import { getDb } from "@/db/client.js";
+import { gatewayTimeoutMs } from "@/modules/approvals/standing.js";
 import { insertMessageRecord } from "@/modules/channels/metaapi/repository.js";
 import { deliverPersonMessage, type DeliveryResult } from "@/modules/executions/seams.js";
 import { localDayTime } from "@/shared/business-clock.js";
@@ -56,7 +57,7 @@ import { requireMembership, takeConversation } from "./owner.js";
 import type { PersonAuthor } from "./person-routes.js";
 import { requireConversationsMinimum, type ConversationsCaller } from "./policy.js";
 import { toConversationMessageSent, type ConversationMessageSent } from "./schemas.js";
-import { gatewayTimeoutMs, inDoubtForMs, secondsOf } from "./send-tries.js";
+import { inDoubtForMs, secondsOf } from "./send-tries.js";
 import { readConversationStanding } from "./standing.js";
 import { personMessageSender } from "./thread.js";
 import { conversationOwner, type ConversationOwner } from "./waiting.js";

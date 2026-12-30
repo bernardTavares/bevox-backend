@@ -1902,8 +1902,11 @@ continuam com os corpos e as respostas de sempre.
   o telefone digitado na ficha. Vale também para a IA respondendo
   sozinha.
 - **`then: "take"`** (a pessoa responde no lugar da IA) pede também o
-  módulo `conversations` e ainda não é feito: responde 501
-  `NOT_IMPLEMENTED` e nada é rejeitado.
+  módulo `conversations`. A rejeição e a conversa no nome de quem rejeitou
+  são a mesma transação (`takeConversation`, seção 18): nunca uma sem a
+  outra. O que o cliente escreveu nesse meio tempo fica para a pessoa, e a
+  IA não é chamada. Conversa que já está no nome de outra pessoa continua
+  com ela.
 - **Texto:** nenhuma resposta de escrita, evento, erro ou linha de log
   leva texto de mensagem, nome ou telefone.
 

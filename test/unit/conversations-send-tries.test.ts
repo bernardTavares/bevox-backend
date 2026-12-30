@@ -3,9 +3,7 @@
  * still be running at the gateway, and when nobody knows whether the customer
  * received a message. No database.
  */
-import { describe, expect, it, vi } from "vitest";
-
-vi.mock("@/config/env.js", () => ({ env: () => ({ META_API_TIMEOUT_MS: "12000" }) }));
+import { describe, expect, it } from "vitest";
 
 import { hasUnconfirmed, inDoubtForMs, secondsOf } from "@/modules/conversations/send-tries.js";
 import type { SendTry, TryEnd } from "@/modules/conversations/writes.repository.js";

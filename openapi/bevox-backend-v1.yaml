@@ -7735,7 +7735,6 @@ components:
             - action_not_runnable
             - module_missing
             - being_sent
-            - not_built
             - null
           description: |
             Null when `allowed`. `not_waiting`: the answer is decided (see
@@ -7749,8 +7748,7 @@ components:
             `module_missing`: the caller does not have the `conversations`
             module. `being_sent`: an earlier try at sending the answer ended
             with no word from the gateway and may still be running there; read
-            the answer again in a moment. `not_built`: this server does not do
-            it yet (only of `take`).
+            the answer again in a moment.
     ApprovalCan:
       type: object
       description: |
@@ -13701,14 +13699,6 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "429": { $ref: "#/components/responses/TooManyRequests" }
-        "501":
-          description: |
-            The body asks `then` `take`, which this server does not do yet (`NOT_IMPLEMENTED`):
-            nothing was rejected and the answer keeps waiting
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
   /api/v1/organizations/{organization_id}/conversations/waiting:
     get:
       tags: [conversations]

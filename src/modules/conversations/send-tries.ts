@@ -11,19 +11,12 @@
  *
  * No database and no clock of its own.
  */
-import { env } from "@/config/env.js";
-import { sendInDoubtUntil } from "@/modules/approvals/decide-policy.js";
+import { sendInDoubtUntil, unconfirmedEnd } from "@/modules/approvals/decide-policy.js";
 
 import type { SendTry } from "./writes.repository.js";
 
-/** The server's own limit for one request to the gateway, in milliseconds. */
-export function gatewayTimeoutMs(): number {
-  const parsed = Number.parseInt(env().META_API_TIMEOUT_MS ?? "", 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 12_000;
-}
-
-/** What the gateway answers when it cannot say that nothing was delivered. */
-const UNKNOWN_ENDS: ReadonlySet<string> = new Set(["UNKNOWN", "META_UNAVAILABLE", "INTERNAL"]);
+/** The gateway's answers that leave open whether the channel took the message. */
+const UNCONFIRMED: ReadonlySet<string> = new Set(["UNKNOWN", "META_UNAVAILABLE", "INTERNAL"]);
 
 /** For how much longer the try may still be running at the gateway, in milliseconds; 0 when it cannot be. */
 export function inDoubtForMs(
@@ -31,7 +24,8 @@ export function inDoubtForMs(
   gatewayTimeoutMs: number,
 ): number {
   // Only no word at all from the gateway leaves the request possibly running.
-  const over = one.end !== null && !(one.end.kind === "not_sent" && one.end.code === "UNKNOWN");
+  const over =
+    one.end !== null && (one.end.kind === "sent" || !unconfirmedEnd(one.end.code).in_doubt);
   const until = sendInDoubtUntil({
     lastAttempt: { id: one.id, at: one.at },
     note: over ? { attempt_id: one.id, in_doubt: false, unconfirmed: false } : null,
@@ -53,7 +47,7 @@ export function hasUnconfirmed(tries: readonly SendTry[]): boolean {
   return tries.some(
     (one) =>
       !delivered.has(one.clientMessageId) &&
-      (one.end === null || (one.end.kind === "not_sent" && UNKNOWN_ENDS.has(one.end.code))),
+      (one.end === null || (one.end.kind === "not_sent" && UNCONFIRMED.has(one.end.code))),
   );
 }
 

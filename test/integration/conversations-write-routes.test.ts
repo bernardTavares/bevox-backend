@@ -4,6 +4,7 @@
  *
  *   /api/v1/organizations/{organization_id}/conversations/{id}/messages       POST
  *   /api/v1/organizations/{organization_id}/conversations/{id}/return-to-ai   POST
+ *   /api/v1/organizations/{organization_id}/approvals/{id}/reject             `then: "take"`
  *
  * What is sent reaches a real person's phone. What must hold, and is raced
  * here against a real database:
@@ -1416,6 +1417,129 @@ describe("the staff's own actions at the same time", () => {
         now.owner === "ai" ? ["ai", "open"] : ["user", "waiting_human"],
       );
     }
+  });
+});
+
+describe("answering in the AI's place", () => {
+  async function seedAnswer(over: Parameters<typeof seedCase>[0] = {}) {
+    const c = await seedCase({ owner: "ai", ...over });
+    const approval = await seedExecution(c.talk, { waitingMsAgo: 9 * MINUTE, text: AI_TEXT });
+    await pool.query(
+      `UPDATE conversation_pipeline_state SET active_execution_id = $1 WHERE conversation_id = $2`,
+      [approval, c.id],
+    );
+    return { ...c, approval };
+  }
+  const takeBody = (c: Case) => ({
+    last_seen_message_id: c.seen,
+    reason_code: "answer_myself",
+    then: "take",
+  });
+  const take = (c: Case & { approval: string }, headers = c.helena.headers) =>
+    post(`/api/v1/organizations/${c.org}/approvals/${c.approval}/reject`, headers, takeBody(c));
+  const statusOf = async (id: string) =>
+    (await pool.query<{ status: string }>(`SELECT status FROM executions WHERE id = $1`, [id]))
+      .rows[0]!.status;
+  const canTake = async (c: Case & { approval: string }, headers = c.helena.headers) => {
+    const res = await app.inject({
+      method: "GET",
+      url: `/api/v1/organizations/${c.org}/approvals/${c.approval}`,
+      headers,
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    return (res.json() as { can: { take: unknown } }).can.take;
+  };
+
+  it("rejects the answer and takes the conversation in one act", async () => {
+    const c = await seedAnswer();
+    expect(await canTake(c)).toEqual({ allowed: true, because: null });
+    // The customer wrote meanwhile, and the person saw it: nobody else answers it.
+    const window = await openWindow(c.talk);
+    const res = await take(c);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({
+      id: c.approval,
+      state: "rejected",
+      next: "with_me",
+      conversation_owner: "person",
+    });
+    expect(await statusOf(c.approval)).toBe("rejected");
+    expect(await ownerOf(c.id)).toEqual({
+      owner: "user",
+      owner_id: c.helena.membershipId,
+      status: "waiting_human",
+    });
+    expect((await windowOf(window)).latest_execution_status).toBe("skipped_owner");
+    expect(gateway.state.calls).toEqual([]);
+    expect(await auditOf(c.org, "conversation.taken_by_person")).toMatchObject([
+      {
+        actor_id: c.helena.membershipId,
+        after_json: { from: "ai", execution_id: c.approval },
+      },
+    ]);
+    // And the person answers.
+    sentOf(await reply(c, messageOf(c)));
+    expect(await auditOf(c.org, "conversation.taken_by_person")).toHaveLength(1);
+  });
+
+  it("neither happens when the other cannot: the taking fails and the answer still waits", async () => {
+    const c = await seedAnswer();
+    await pool.query(
+      `ALTER TABLE conversations ADD CONSTRAINT nobody_takes CHECK (current_owner_type <> 'user') NOT VALID`,
+    );
+    try {
+      expect((await take(c)).statusCode).toBe(500);
+    } finally {
+      await pool.query(`ALTER TABLE conversations DROP CONSTRAINT nobody_takes`);
+    }
+    expect(await statusOf(c.approval)).toBe("waiting_approval");
+    expect((await ownerOf(c.id)).owner).toBe("ai");
+    expect(await auditOf(c.org, "execution.rejected")).toEqual([]);
+    expect(await auditOf(c.org, "conversation.taken_by_person")).toEqual([]);
+  });
+
+  it("raced with an approval: the answer is sent, or the person has the conversation, never both", async () => {
+    for (let round = 0; round < 6; round++) {
+      const c = await seedAnswer();
+      gateway.state.delivered.length = 0;
+      const [approved, taken] = await Promise.all([
+        post(`/api/v1/organizations/${c.org}/approvals/${c.approval}/approve`, c.helena.headers, {
+          last_seen_message_id: c.seen,
+        }),
+        take(c),
+      ]);
+      expect([approved.statusCode, taken.statusCode].sort()).toEqual([200, 409]);
+      const sent = approved.statusCode === 200;
+      expect(gateway.state.delivered).toHaveLength(sent ? 1 : 0);
+      expect((await ownerOf(c.id)).owner).toBe(sent ? "ai" : "user");
+    }
+  });
+
+  it("one already in a colleague's name stays there", async () => {
+    const c = await seedAnswer();
+    const rui = await seedPerson(c.org, "operator", RUI);
+    await pool.query(
+      `UPDATE conversations SET current_owner_type = 'user', current_owner_id = $2,
+              status = 'waiting_human' WHERE id = $1`,
+      [c.id, rui.membershipId],
+    );
+    expect((await take(c)).json()).toMatchObject({ next: "none", conversation_owner: "person" });
+    expect((await ownerOf(c.id)).owner_id).toBe(rui.membershipId);
+    expect(await auditOf(c.org, "conversation.taken_by_person")).toEqual([]);
+  });
+
+  it("without the conversations module: refused, nothing rejected, and the read had said so", async () => {
+    const c = await seedAnswer();
+    const other = await seedPerson(c.org, "admin", RUI);
+    await setMemberAdjustments(pool, other.membershipId, { remove_modules: ["conversations"] });
+    expect(await canTake(c, other.headers)).toEqual({ allowed: false, because: "module_missing" });
+    expect(refusalOf(await take(c, other.headers))).toEqual({
+      status: 403,
+      code: "FORBIDDEN",
+      details: { module: "conversations" },
+    });
+    expect(await statusOf(c.approval)).toBe("waiting_approval");
+    expect((await ownerOf(c.id)).owner).toBe("ai");
   });
 });
 
