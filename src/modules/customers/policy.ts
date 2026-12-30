@@ -45,6 +45,7 @@ export const CUSTOMERS_MINIMUM = Object.freeze({
   create: "operator",
   update: "operator",
   appointments: "operator",
+  add_fact: "operator",
   export: "admin",
 } as const satisfies Record<string, "operator" | "admin">);
 

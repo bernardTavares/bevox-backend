@@ -135,8 +135,12 @@ const OLD_CALENDAR: Array<[method: string, path: string, minimum: Role]> = [
   ["POST", `${ORG}/appointments/{id}/no-show`, "operator"],
 ];
 
-/** The one operation under the areas' paths that stays as it was, and is no route of the list. */
-const KEPT_AS_IT_WAS = ["POST /api/v1/customers/{id}/facts"];
+/**
+ * The one operation under the areas' paths that is no route of the list: the
+ * older write of a fact, whose body and answer are as they were. Who may call
+ * it is in the customers' own contract test.
+ */
+const OLDER_WRITE = ["POST /api/v1/customers/{id}/facts"];
 
 const label = (r: Pick<AreaRoute, "method" | "path">) => `${r.method} ${r.path}`;
 
@@ -224,7 +228,7 @@ describe("openapi contract — the four areas", () => {
   });
 
   it("declares nothing under the areas' paths that is not in the list", () => {
-    const known = new Set([...ROUTES.map(label), ...KEPT_AS_IT_WAS]);
+    const known = new Set([...ROUTES.map(label), ...OLDER_WRITE]);
     const old = new Set(OLD_CALENDAR.map(([, path]) => path));
     const areaPath =
       /^ {2}(\/api\/v1\/organizations\/\{organization_id\}\/(services|professionals|customers|agenda|autonomy)(\/\S*)?|\/api\/v1\/customers\/\S+):$/;
@@ -237,7 +241,7 @@ describe("openapi contract — the four areas", () => {
         if (method) declared.push(`${method.toUpperCase()} ${path}`);
       }
     });
-    expect(declared.length).toBe(ROUTES.length + KEPT_AS_IT_WAS.length);
+    expect(declared.length).toBe(ROUTES.length + OLDER_WRITE.length);
     expect(declared.filter((route) => !known.has(route))).toEqual([]);
   });
 

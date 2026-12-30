@@ -3,6 +3,7 @@
  *
  *   /api/v1/organizations/{organization_id}/customers/{id}/appointments   GET
  *   /api/v1/customers/{id}/profile, /facts, /export                       GET
+ *   /api/v1/customers/{id}/facts                                          POST
  *
  * and the phone a customer has only in its channel, in the card, the list and
  * the search. (Who may call the appointments, by role, module and kind of
@@ -18,6 +19,9 @@
  *  - the three reads without an organization in the path: a Bevox login only,
  *    with the role and the module, refused before anything is read; the
  *    export for an admin; the answers with their declared fields only;
+ *  - the one write beside them, of a fact: a Bevox login only, with the role
+ *    and the module, refused before anything is read or written; written in
+ *    the login's organization and no other, and once for a request repeated;
  *  - the channel's phone: which channel's, only when the card has none, found
  *    by a search, never whole in a list, never taken by a write;
  *  - no name, phone, e-mail, note or fact in a log line or an error, even
@@ -42,7 +46,7 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
 import type * as PartnerService from "@/modules/partners/service.js";
 
-import { seedMember, setMemberAdjustments } from "./helpers/team.js";
+import { seedMember, setMemberAdjustments, setMemberRole } from "./helpers/team.js";
 
 const PG_IMAGE = "ghcr.io/fboulnois/pg_uuidv7:1.6.0";
 const PG_DB = "bevox_backend_test";
@@ -738,18 +742,232 @@ describe("the reads without an organization in the path", () => {
       expect(errorOf(res).code).toBe("ORGANIZATION_DISABLED");
     }
   });
+});
 
-  it("the write of a fact beside them still answers as it did, with the fact and nothing of the card", async () => {
+// ----- The older write of a fact -----
+
+const NEW_FACT = { fact_key: "preferred_time", fact_value: "synthetic value Amber" };
+const factUrl = (customerId: string) => `/api/v1/customers/${customerId}/facts`;
+
+/** Asks the write of a fact; with a fresh Idempotency-Key unless `key` says otherwise. */
+function addFact(
+  customerId: string,
+  headers: Record<string, string>,
+  payload: unknown = NEW_FACT,
+  key: string | null = `test-${newId()}`,
+): Promise<LightMyRequestResponse> {
+  return app.inject({
+    method: "POST",
+    url: factUrl(customerId),
+    headers: { ...headers, ...(key === null ? {} : { "idempotency-key": key }) },
+    payload: payload as Record<string, unknown>,
+  });
+}
+
+/** Every fact stored about the customer, whatever organization its row names. */
+async function factsOf(customerId: string): Promise<Array<Record<string, unknown>>> {
+  const res = await pool.query(
+    `SELECT organization_id, fact_key, fact_value, source_type::text AS source_type
+       FROM customer_facts WHERE customer_id = $1 ORDER BY created_at, id`,
+    [customerId],
+  );
+  return res.rows as Array<Record<string, unknown>>;
+}
+
+describe("the write of a fact without an organization in the path", () => {
+  for (const role of ROLES) {
+    const allowed = ROLES.indexOf(role) >= ROLES.indexOf("operator");
+    it(`a ${role} ${allowed ? "adds a fact, answered with its declared fields" : "gets 403, and nothing is read or written"}`, async () => {
+      const org = await seedOrganization();
+      const customerId = await seedCustomer(org);
+      const res = await addFact(customerId, as(org, role));
+      if (allowed) {
+        const fact = bodyOf<{ id: string }>(res, 201);
+        expect(fact).toEqual({
+          id: fact.id,
+          organization_id: org,
+          customer_id: customerId,
+          fact_key: "preferred_time",
+          fact_value: "synthetic value Amber",
+          category: null,
+          confidence: null,
+          source_type: "manual",
+          is_private: false,
+        });
+        // The fact, and nothing of the card.
+        for (const value of ["Zircon", "3456", EMAIL]) expect(res.body).not.toContain(value);
+        expect(await factsOf(customerId)).toEqual([
+          { organization_id: org, ...NEW_FACT, source_type: "manual" },
+        ]);
+        return;
+      }
+      expect(res.statusCode, res.body).toBe(403);
+      expect(errorOf(res)).toMatchObject({
+        code: "FORBIDDEN",
+        details: { required_role: "operator" },
+      });
+      // Refused before anything of the request is looked at: an id that is no
+      // UUID, an unknown one, a body out of its format, no Idempotency-Key.
+      for (const blind of [
+        await addFact("not-a-uuid", as(org, role)),
+        await addFact(newId(), as(org, role)),
+        await addFact(customerId, as(org, role), { nonsense: true }),
+        await addFact(customerId, as(org, role), NEW_FACT, null),
+      ]) {
+        expect(blind.statusCode, blind.body).toBe(403);
+        expect(errorOf(blind).details).toEqual({ required_role: "operator" });
+      }
+      expect(await factsOf(customerId)).toEqual([]);
+    });
+  }
+
+  it("a login without the customers module gets 403, an owner included", async () => {
     const org = await seedOrganization();
     const customerId = await seedCustomer(org);
-    const res = await app.inject({
+    const owner = await pool.query<{ id: string }>(
+      `SELECT id FROM memberships WHERE organization_id = $1 AND role = 'owner'`,
+      [org],
+    );
+    await setMemberAdjustments(pool, owner.rows[0]!.id, { remove_modules: ["customers"] });
+    for (const res of [
+      await addFact(customerId, as(org, "owner")),
+      await addFact("not-a-uuid", as(org, "owner"), { nonsense: true }, null),
+    ]) {
+      expect(res.statusCode, res.body).toBe(403);
+      expect(errorOf(res).details).toEqual({ module: "customers" });
+    }
+    expect(await factsOf(customerId)).toEqual([]);
+  });
+
+  it("takes a Bevox login only: a partner key and a partner's person get 401, as no credentials do", async () => {
+    const org = await seedOrganization();
+    const customerId = await seedCustomer(org);
+    const partner = await partners.createPartner("Example Partner", CLI);
+    const { key } = await partners.issueCredential(partner.id, "test key", CLI);
+    await partners.linkOrganization(partner.id, org, CLI);
+    const grant = await app.inject({
       method: "POST",
-      url: readUrl(customerId, "facts"),
-      headers: { ...as(org, "operator"), "idempotency-key": `test-${newId()}` },
-      payload: { fact_key: "preferred_time", fact_value: "morning" },
+      url: "/api/v1/partner/embed-grants",
+      headers: bearer(key),
+      payload: {
+        organization_id: org,
+        person: { external_id: "person-owner", name: "Test Person", role: "owner" },
+        modules: ["customers"],
+        delivery: "direct",
+      },
     });
-    expect(bodyOf(res, 201)).toMatchObject({ customer_id: customerId, fact_value: "morning" });
-    for (const value of ["Zircon", "3456", EMAIL]) expect(res.body).not.toContain(value);
+    const { code } = bodyOf<{ code: string }>(grant, 201);
+    const redeemed = bodyOf<{ access_token: string }>(
+      await app.inject({
+        method: "POST",
+        url: "/api/v1/embed/grants/redeem",
+        headers: bearer(EMBED_SERVICE_SECRET),
+        payload: { code },
+      }),
+    );
+    // Both are good on the card of the same customer, and neither adds a fact.
+    for (const token of [key, redeemed.access_token]) {
+      bodyOf(await get(customersUrl(org, `/${customerId}`), bearer(token)));
+      const res = await addFact(customerId, bearer(token));
+      expect(res.statusCode, res.body).toBe(401);
+    }
+    expect((await addFact(customerId, {})).statusCode).toBe(401);
+    // A login whose token names no organization.
+    const noClaim = await addFact(customerId, { "x-test-clerk-user": loginOf("owner") });
+    expect(noClaim.statusCode, noClaim.body).toBe(403);
+    expect(await factsOf(customerId)).toEqual([]);
+  });
+
+  it("another organization's customer, a deleted one and an unknown one are the same 404, and nothing is written", async () => {
+    const org = await seedOrganization();
+    const other = await seedOrganization();
+    const foreign = await seedCustomer(other);
+    const deleted = await seedCustomer(org, { deleted: true });
+    for (const id of [foreign, deleted, newId()]) {
+      const res = await addFact(id, as(org, "owner"));
+      expect(res.statusCode, res.body).toBe(404);
+      expect(errorOf(res)).toEqual({
+        code: "NOT_FOUND",
+        message: `Customer "${id}" not found`,
+        details: { resource: "Customer", id },
+      });
+    }
+    expect(await factsOf(foreign)).toEqual([]);
+    expect(await factsOf(deleted)).toEqual([]);
+    const malformed = await addFact("not-a-uuid", as(org, "owner"));
+    expect(malformed.statusCode, malformed.body).toBe(400);
+    // Its own organization still writes it, and only there.
+    bodyOf(await addFact(foreign, as(other, "operator")), 201);
+    expect(await factsOf(foreign)).toEqual([
+      { organization_id: other, ...NEW_FACT, source_type: "manual" },
+    ]);
+  });
+
+  it("the organization of a fact is the login's: a body that names one, or anything else, is 400", async () => {
+    const org = await seedOrganization();
+    const other = await seedOrganization();
+    const customerId = await seedCustomer(org);
+    for (const body of [
+      { ...NEW_FACT, organization_id: other },
+      { ...NEW_FACT, customer_id: await seedCustomer(other) },
+      { fact_key: "preferred_time" },
+      { ...NEW_FACT, source_type: "harness" },
+    ]) {
+      const res = await addFact(customerId, as(org, "operator"), body);
+      expect(res.statusCode, `${JSON.stringify(body)}: ${res.body}`).toBe(400);
+      expect(errorOf(res).code).toBe("INVALID_INPUT");
+    }
+    expect(await factsOf(customerId)).toEqual([]);
+  });
+
+  it("asks an Idempotency-Key, and the same request twice adds one fact", async () => {
+    const org = await seedOrganization();
+    const customerId = await seedCustomer(org);
+    const operator = as(org, "operator");
+    const without = await addFact(customerId, operator, NEW_FACT, null);
+    expect(without.statusCode, without.body).toBe(400);
+    expect(errorOf(without)).toMatchObject({
+      code: "INVALID_INPUT",
+      details: { header: "Idempotency-Key" },
+    });
+    expect(await factsOf(customerId)).toEqual([]);
+
+    const key = `test-${newId()}`;
+    const first = await addFact(customerId, operator, NEW_FACT, key);
+    const second = await addFact(customerId, operator, NEW_FACT, key);
+    expect(second.headers["idempotent-replay"]).toBe("true");
+    expect(bodyOf(second, 201)).toEqual(bodyOf(first, 201));
+    expect(await factsOf(customerId)).toHaveLength(1);
+  });
+
+  it("a caller who lost the role never gets a stored answer back", async () => {
+    const org = await seedOrganization();
+    const customerId = await seedCustomer(org);
+    const key = `test-${newId()}`;
+    bodyOf(await addFact(customerId, as(org, "operator"), NEW_FACT, key), 201);
+    await setMemberRole(
+      pool,
+      { organizationId: org, clerkUserId: loginOf("operator") },
+      "professional_viewer",
+    );
+    const again = await addFact(customerId, as(org, "operator"), NEW_FACT, key);
+    expect(again.statusCode, again.body).toBe(403);
+    expect(again.headers["idempotent-replay"]).toBeUndefined();
+    expect(errorOf(again).details).toEqual({ required_role: "operator" });
+    expect(again.body).not.toContain("Amber");
+    expect(await factsOf(customerId)).toHaveLength(1);
+  });
+
+  it("a disabled organization is closed, and a fact does not move the customer's revision", async () => {
+    const org = await seedOrganization();
+    const customerId = await seedCustomer(org);
+    bodyOf(await addFact(customerId, as(org, "admin")), 201);
+    expect((await card(org, customerId))["revision"]).toBe(1);
+    await pool.query(`UPDATE organizations SET status = 'disabled' WHERE id = $1`, [org]);
+    const res = await addFact(customerId, as(org, "owner"));
+    expect(res.statusCode, res.body).toBe(403);
+    expect(errorOf(res).code).toBe("ORGANIZATION_DISABLED");
+    expect(await factsOf(customerId)).toHaveLength(1);
   });
 });
 

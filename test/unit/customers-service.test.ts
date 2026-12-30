@@ -49,6 +49,7 @@ vi.mock("@/modules/customers/repository.js", () => ({
 vi.mock("@/shared/audit-trail.js", () => ({ writeAuditEvent: m.writeAuditEvent }));
 
 import {
+  addFact,
   createCustomer,
   exportData,
   facts,
@@ -68,6 +69,11 @@ const PHONE = "+00 (12) 3456-7890";
 const EMAIL = "customer.zircon@example.com";
 const NOTES = "Synthetic note about the customer";
 const TERM = "Zircon 3456";
+const FACT = {
+  fact_key: "synthetic_key",
+  fact_value: "synthetic value",
+  source_type: "manual" as const,
+};
 const PERSONAL = [NAME, OTHER_NAME, PHONE, EMAIL, NOTES, TERM, "Zircon", "3456"];
 
 function callerWith(role: "professional_viewer" | "operator" | "admin" | "owner") {
@@ -145,6 +151,7 @@ describe("the minimum is asked again, before anything is read or written", () =>
       updateCustomer(ORG, ID, { base_revision: 4, full_name: OTHER_NAME }, asViewer),
       profile(ORG, ID, asViewer),
       facts(ORG, ID, asViewer),
+      addFact(ORG, ID, FACT, asViewer),
     ]) {
       const e = await refusal(attempt);
       expect(e.code).toBe("FORBIDDEN");
@@ -152,6 +159,25 @@ describe("the minimum is asked again, before anything is read or written", () =>
     }
     expectNothingRead();
     expectNothingWritten();
+    expect(m.createFact).not.toHaveBeenCalled();
+  });
+
+  it("a fact is added by an operator or above, to a customer of the organization only", async () => {
+    const stored = { id: ID, customer_id: ID, fact_key: FACT.fact_key };
+    m.createFact.mockResolvedValue(stored);
+    for (const role of ["operator", "admin", "owner"] as const) {
+      expect(await addFact(ORG, ID, FACT, callerWith(role))).toBe(stored);
+    }
+    expect(m.createFact).toHaveBeenCalledTimes(3);
+    expect(m.createFact).toHaveBeenLastCalledWith(ORG, ID, FACT);
+    // The customer is looked up in the caller's organization before anything is written.
+    expect(m.findCustomer).toHaveBeenLastCalledWith(expect.anything(), ORG, ID);
+
+    m.createFact.mockClear();
+    m.findCustomer.mockResolvedValue(null);
+    const e = await refusal(addFact(ORG, ID, FACT, asOperator));
+    expect(e).toMatchObject({ code: "NOT_FOUND", details: { resource: "Customer", id: ID } });
+    expect(m.createFact).not.toHaveBeenCalled();
   });
 
   it("the export asks an admin: an operator reads nothing of it", async () => {

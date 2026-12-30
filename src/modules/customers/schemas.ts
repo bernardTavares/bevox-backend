@@ -329,8 +329,9 @@ export function toCustomerAppointmentPage(
   );
 }
 
-export function toCustomerFactList(rows: readonly FactRow[]): CustomerFactList {
-  const items = rows.map((row) => ({
+/** The declared fields of a fact, and no other. */
+function factFields(row: FactRow) {
+  return {
     id: row.id,
     organization_id: row.organization_id,
     customer_id: row.customer_id,
@@ -340,8 +341,16 @@ export function toCustomerFactList(rows: readonly FactRow[]): CustomerFactList {
     confidence: row.confidence,
     source_type: row.source_type,
     is_private: row.is_private,
-  }));
-  return parseOrFault(CustomerFactListSchema, { items }, "fact list");
+  };
+}
+
+/** One fact, as the write of a fact answers it. */
+export function toCustomerFact(row: FactRow): CustomerFact {
+  return parseOrFault(CustomerFactSchema, factFields(row), "fact");
+}
+
+export function toCustomerFactList(rows: readonly FactRow[]): CustomerFactList {
+  return parseOrFault(CustomerFactListSchema, { items: rows.map(factFields) }, "fact list");
 }
 
 export function toCustomerProfile(

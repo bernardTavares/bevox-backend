@@ -6200,7 +6200,18 @@ export interface paths {
             };
         };
         put?: never;
-        /** Adicionar fato ao cliente */
+        /**
+         * Add a fact to a customer (no organization in the path)
+         * @description Adds a fact to what is kept about the customer. Kept from before 1.33.0, with its body and
+         *     its answer as they were. Repeating the request with the same `Idempotency-Key` answers what
+         *     the first one answered and adds nothing again.
+         *     Who may call: a Bevox login with the organization role `operator` or above and the
+         *     `customers` module in its effective access (the role is checked first: 403 `FORBIDDEN` with
+         *     `details.required_role`; then the module: 403 `FORBIDDEN` with `details.module`). A partner
+         *     key and an embed access token are not taken here: 401. No organization is in the path: it is
+         *     the `organization_id` claim of the login's token, where the login must have an active
+         *     membership (403 without the claim).
+         */
         post: {
             parameters: {
                 query?: never;
@@ -6219,7 +6230,7 @@ export interface paths {
                 };
             };
             responses: {
-                /** @description Fato adicionado */
+                /** @description The fact added */
                 201: {
                     headers: {
                         [name: string]: unknown;
@@ -6228,10 +6239,42 @@ export interface paths {
                         "application/json": components["schemas"]["GenericResource"];
                     };
                 };
-                400: components["responses"]["BadRequest"];
+                /**
+                 * @description `INVALID_INPUT`: a path id that is no UUID, no `Idempotency-Key`, or a body out of its
+                 *     format
+                 */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-                404: components["responses"]["NotFound"];
+                /**
+                 * @description The login's role is below `operator` (`details.required_role`), or it does not have the
+                 *     `customers` module (`details.module`), or its token names no organization, or it has no
+                 *     active membership there (`FORBIDDEN`); or the organization is disabled
+                 *     (`ORGANIZATION_DISABLED`)
+                 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The customer is not the organization's (`NOT_FOUND`) */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -7850,7 +7893,8 @@ export interface paths {
          *     nothing and answers the profile as it is. Repeating the request with the same
          *     `Idempotency-Key` answers what the first one answered and changes nothing again. The three
          *     `*_json` objects are still taken and stored, for callers from before 1.33.0, and applied by
-         *     nothing. Answers the profile.
+         *     nothing. A change of a stored object is recorded as `autonomy.updated`, with the names of
+         *     the fields changed, never their values. Answers the profile.
          *     Who may call: a Bevox login and a partner's person (embed access token) with the
          *     organization role `admin` or above, each only with the `autonomy` module in its effective
          *     access (403 `FORBIDDEN` with `details.module` without it; a login's role is checked first,

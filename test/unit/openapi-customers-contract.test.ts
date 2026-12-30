@@ -6,7 +6,8 @@
  *    there; the staff has no customers route;
  *  - the three older reads without an organization in the path
  *    (`CUSTOMER_LOGIN_READS`) are declared too: a login only, the same module,
- *    the minimum of their rule;
+ *    the minimum of their rule; and so is the one older write beside them
+ *    (`CUSTOMER_LOGIN_WRITES`), of a fact;
  *  - every success answer points at a `Customer*` component, with the status
  *    the route answers, and no customers path answers a free object;
  *  - every POST and PATCH declares its body, a `Customer*` component; a GET
@@ -35,6 +36,7 @@ import type { z } from "zod";
 import { CUSTOMERS_MINIMUM, CUSTOMERS_MODULE } from "@/modules/customers/policy.js";
 import {
   CUSTOMER_LOGIN_READS,
+  CUSTOMER_LOGIN_WRITES,
   CUSTOMER_ROUTES,
   type CustomerRoute,
 } from "@/modules/customers/route-table.js";
@@ -434,6 +436,47 @@ describe("openapi contract — customers routes", () => {
         `below \`${minimums[name]}\` (\`details.required_role\`)`,
       );
     }
+  });
+
+  it("the older write of a fact: a login only, the module, an operator, and its key", () => {
+    expect(
+      CUSTOMER_LOGIN_WRITES.map((r) => `${r.method} ${r.path} ${r.minimum} ${r.write}`),
+    ).toEqual(["POST /:id/facts operator true"]);
+    expect(CUSTOMER_LOGIN_WRITES[0]!.minimum).toBe(CUSTOMERS_MINIMUM.add_fact);
+    const operation = operationBlock(contractPath(`${CUSTOMERS_LOGIN_PREFIX}/:id/facts`), "POST");
+    expect(operation).not.toBeNull();
+    // A login only: no partner key, no embed access token, no staff token.
+    expect(operation).toContain("- clerkBearer: []");
+    expect(operation).not.toMatch(/- (embedAccess|partnerKey|staffBearer): \[\]/);
+    expect(text(operation)).toContain(
+      "a Bevox login with the organization role `operator` or above and the `customers` module",
+    );
+    expect(text(operation)).toContain(
+      "A partner key and an embed access token are not taken here: 401.",
+    );
+    expect(text(operation)).toContain("the `organization_id` claim of the login's token");
+    const forbidden = text(answerBlock(operation ?? "", "403"));
+    expect(forbidden).toContain("below `operator` (`details.required_role`)");
+    expect(forbidden).toContain("does not have the `customers` module (`details.module`)");
+    expect(forbidden).toContain("`ORGANIZATION_DISABLED`");
+    // A write: it carries the key, and says what a repeat does.
+    expect(operation).toContain('$ref: "#/components/parameters/IdempotencyKey"');
+    expect(text(answerBlock(operation ?? "", "400"))).toContain("no `Idempotency-Key`");
+    expect(text(operation)).toContain("adds nothing again");
+    expect(answerBlock(operation ?? "", "201")).not.toBeNull();
+    expect(text(answerBlock(operation ?? "", "404"))).toContain(
+      "The customer is not the organization's (`NOT_FOUND`)",
+    );
+    // The tag no longer says that the write asks nothing.
+    const tag = text(
+      yamlLines
+        .slice(yamlLines.indexOf("  - name: customers"), yamlLines.indexOf("  - name: harness"))
+        .join("\n"),
+    );
+    expect(tag).toContain(
+      "`POST /api/v1/customers/{id}/facts`, asks the same: a Bevox login, the `customers` module and the role `operator`",
+    );
+    expect(tag).not.toContain("is as it was");
   });
 
   it("the list takes a page from the address, and the search everything from its body", () => {

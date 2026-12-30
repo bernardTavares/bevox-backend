@@ -53,6 +53,7 @@ describe("who may do what", () => {
       create: "operator",
       update: "operator",
       appointments: "operator",
+      add_fact: "operator",
       export: "admin",
     });
     expect(Object.isFrozen(CUSTOMERS_MINIMUM)).toBe(true);

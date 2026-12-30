@@ -4,32 +4,81 @@
  * PRESERVADO na rota; este serviço roda DEPOIS, decidindo entrega vs
  * retenção e disparando a escala (o evento realtime sai do finalize).
  */
+import type { z } from "zod";
+
 import {
   findExecutionContext,
   handoffAiConversationToQueue,
   handoffConversationToQueue,
   type QueueHandoffAction,
 } from "@/integration/harness-callbacks.repository.js";
+import type { ProposalSchema } from "@/integration/harness-callbacks.schema.js";
 import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 
 import { deliverToChannel, executeProposals, isDeliveryFailure, type Proposal } from "./seams.js";
 
 export type SuggestionType = "reply" | "slot" | "charge" | "refund";
 
+/** A name the callback takes as a proposal's action. */
+type ProposalAction = z.infer<typeof ProposalSchema>["action"];
+
+/** What an action of a proposal touches. */
+export type ProposalActionKind = "agenda" | "money" | "reply";
+
+/**
+ * Every action a proposal may name, and what it touches. The names are the
+ * ones the callback takes (`ProposalSchema`): one added there and not here
+ * fails the type check.
+ *
+ *  - `agenda`: it books, moves or cancels an appointment, or puts a customer
+ *    on the waiting list, from which a freed slot is booked with no person;
+ *  - `money`: it charges or refunds;
+ *  - `reply`: it only says something to the customer.
+ *
+ * Only a reply may run with no person approving it (`runsWithoutApproval`).
+ */
+export const PROPOSAL_ACTION_KINDS = Object.freeze({
+  "create-appointment": "agenda",
+  "reschedule-appointment": "agenda",
+  "cancel-appointment": "agenda",
+  "waitlist-add": "agenda",
+  "create-charge": "money",
+  "create-refund": "money",
+  "send-message": "reply",
+} as const satisfies Record<ProposalAction, ProposalActionKind>);
+
+/** What the action touches; null for a name this server does not know. */
+export function proposalActionKind(action: string): ProposalActionKind | null {
+  return Object.hasOwn(PROPOSAL_ACTION_KINDS, action)
+    ? PROPOSAL_ACTION_KINDS[action as ProposalAction]
+    : null;
+}
+
+/**
+ * Whether the proposals may run with no person approving them: every one is
+ * a reply. An action of the agenda or of money never does, wherever it is
+ * among them, and neither does a name this server does not know: what it
+ * would do is not known here.
+ */
+export function runsWithoutApproval(proposals: Array<{ action: string }>): boolean {
+  return proposals.every((p) => proposalActionKind(p.action) === "reply");
+}
+
+/**
+ * The type of what the AI proposes, by what its proposals touch, wherever
+ * each is among them: refund > charge > slot > reply. Money wins over the
+ * agenda; an action of the agenda in any position makes it a slot. Anything
+ * but a reply waits for a person in every mode.
+ */
 export function inferSuggestionType(
   strategy: string,
   proposals: Array<{ action: string }>,
 ): SuggestionType | null {
   if (strategy === "request-human") return null;
   if (proposals.length === 0) return "reply";
-  // P3b money-safety: QUALQUER ação de dinheiro força tipo não-`reply` (→ waiting_approval,
-  // nunca auto-executa em autonomous_supervised), independente da posição. refund > charge > slot > reply.
   if (proposals.some((p) => p.action === "create-refund")) return "refund";
   if (proposals.some((p) => p.action === "create-charge")) return "charge";
-  const a = proposals[0]!.action;
-  if (a === "create-appointment" || a === "reschedule-appointment" || a === "cancel-appointment") {
-    return "slot";
-  }
+  if (proposals.some((p) => proposalActionKind(p.action) === "agenda")) return "slot";
   return "reply";
 }
 
@@ -59,12 +108,14 @@ const FAILURE_STRATEGIES = new Set(["failed", "aborted_timeout", "aborted_cost"]
  *  - request-human                        → conversation to the queue, 'done'.
  *  - failed | aborted_* | empty answer    → conversation to the queue, 'error'.
  *    Nothing is delivered: a run with no answer never reaches the customer.
- *  - autonomous_supervised & reply        → seams (proposals + delivery),
+ *  - autonomous_supervised & only replies → seams (proposals + delivery),
  *    'done'. When the delivery fails: 'error' and conversation to the queue,
  *    the same rule as a failed run. When the organization is suspended or
  *    disabled: nothing runs or is sent, 'error' and conversation to the
  *    queue.
- *  - otherwise                            → 'waiting_approval'.
+ *  - otherwise                            → 'waiting_approval'. In every
+ *    mode, what touches the agenda or money waits for a person, and so does
+ *    an action this server does not know.
  */
 export async function resolveComplete(input: {
   organizationId: string;
@@ -124,7 +175,13 @@ export async function resolveComplete(input: {
 
   const suggestionType = inferSuggestionType(input.strategy, input.proposals) ?? "reply";
 
-  if (input.executionMode === "autonomous_supervised" && suggestionType === "reply") {
+  // Both are asked: the type says what the proposals are, and the second
+  // that every one of them is known here and only a reply.
+  if (
+    input.executionMode === "autonomous_supervised" &&
+    suggestionType === "reply" &&
+    runsWithoutApproval(input.proposals)
+  ) {
     // The organization was suspended or disabled while the harness worked:
     // the AI's answer is not sent and its proposals do not run. A person
     // takes the conversation, as after a failed delivery.
