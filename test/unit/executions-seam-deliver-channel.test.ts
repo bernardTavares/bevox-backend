@@ -406,15 +406,20 @@ describe("deliverToChannel — the names a message has at the gateway", () => {
     expect(result.status).toBe("sent");
   });
 
-  it("a choice to send again: an older gateway takes it under the first name", async () => {
-    const { asked, result } = await deliver({ again: ["doubt-1"] }, SENT);
+  it("a choice to send again goes on to its own name only when the one before says it never will", async () => {
+    const { asked, result } = await deliver({ names: [null, "doubt-1"] }, SENT);
     expect(asked).toEqual([[OWN, "new"]]);
     expect(result.status).toBe("sent");
   });
 
+  it("a choice over a try the gateway answered goes under its own name at once", async () => {
+    const { asked } = await deliver({ names: ["doubt-1"] }, SENT);
+    expect(asked).toEqual([[again("doubt-1"), "new"]]);
+  });
+
   it("a choice to send again really goes, once, when the gateway will never send under the first name", async () => {
     const { asked, result, kept } = await deliver(
-      { again: ["doubt-1", "doubt-2"] },
+      { names: [null, "doubt-1", "doubt-2"] },
       error("SEND_OUTCOME_UNKNOWN"),
       error("SEND_OUTCOME_UNKNOWN"),
       SENT,
@@ -430,7 +435,10 @@ describe("deliverToChannel — the names a message has at the gateway", () => {
 
   it("any other end stops there: no second name is tried after what may have arrived", async () => {
     for (const code of ["UNKNOWN", "META_UNAVAILABLE", "INTERNAL"] as const) {
-      const { asked, result, unconfirmed } = await deliver({ again: ["doubt-1"] }, error(code));
+      const { asked, result, unconfirmed } = await deliver(
+        { names: [null, "doubt-1"] },
+        error(code),
+      );
       expect(asked).toHaveLength(1);
       expect(result).toMatchObject({ error_code: code, send_unconfirmed: true });
       expect(unconfirmed).toBe(true);
@@ -441,7 +449,7 @@ describe("deliverToChannel — the names a message has at the gateway", () => {
 
   it("a choice that surely sent nothing says nothing of its own text", async () => {
     const { result, unconfirmed } = await deliver(
-      { again: ["doubt-1"] },
+      { names: [null, "doubt-1"] },
       error("SEND_OUTCOME_UNKNOWN"),
       error("META_REJECTED"),
     );
@@ -457,7 +465,7 @@ describe("deliverToChannel — the names a message has at the gateway", () => {
 
   it("held with another text that arrived: that text is what is recorded, by who wrote it", async () => {
     const { asked, result, kept } = await deliver(
-      { again: ["try-2"], earlier: EARLIER },
+      { names: [null, "try-2"], earlier: EARLIER },
       error("IDEMPOTENCY_CONFLICT"),
       SENT,
     );
@@ -473,7 +481,7 @@ describe("deliverToChannel — the names a message has at the gateway", () => {
 
   it("held with the text before that one: asked for in turn", async () => {
     const { asked, result, kept } = await deliver(
-      { again: ["try-2"], earlier: EARLIER },
+      { names: [null, "try-2"], earlier: EARLIER },
       error("IDEMPOTENCY_CONFLICT"),
       error("IDEMPOTENCY_CONFLICT"),
       SENT,
@@ -485,7 +493,7 @@ describe("deliverToChannel — the names a message has at the gateway", () => {
 
   it("held with another text nobody knows the end of: the new one goes under the choice's name", async () => {
     const { asked, result, kept } = await deliver(
-      { again: ["try-2"], earlier: EARLIER },
+      { names: [null, "try-2"], earlier: EARLIER },
       error("IDEMPOTENCY_CONFLICT"),
       error("SEND_OUTCOME_UNKNOWN"),
       SENT,
@@ -501,7 +509,7 @@ describe("deliverToChannel — the names a message has at the gateway", () => {
 
   it("held with a text that is not known here: the same", async () => {
     const { asked, result } = await deliver(
-      { again: ["try-2"] },
+      { names: [null, "try-2"] },
       error("IDEMPOTENCY_CONFLICT"),
       SENT,
     );
@@ -514,7 +522,7 @@ describe("deliverToChannel — the names a message has at the gateway", () => {
 
   it("asked which text it was and not answered: the new text did not go, and is not in doubt", async () => {
     const { result, unconfirmed } = await deliver(
-      { again: ["try-2"], earlier: EARLIER },
+      { names: [null, "try-2"], earlier: EARLIER },
       error("IDEMPOTENCY_CONFLICT"),
       error("UNKNOWN"),
     );
@@ -541,7 +549,7 @@ describe("deliverToChannel — the names a message has at the gateway", () => {
       tryId: "try-9",
       clientMessageId: "name-1",
       membershipId: "membership-1",
-      again: ["try-8"],
+      names: [null, "try-8"],
     });
     expect(result).toMatchObject({ status: "failed_rejected", error_code: "IDEMPOTENCY_CONFLICT" });
     expect(send.mock.calls.map(([call]) => call.idempotencyKey)).toEqual([

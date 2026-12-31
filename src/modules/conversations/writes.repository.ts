@@ -28,6 +28,7 @@
 import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
+import type { SendName } from "@/modules/channels/metaapi/send-names.js";
 import type { AuditAuthor } from "@/shared/audit-trail.js";
 import { toAuditRow } from "@/shared/audit-trail.js";
 import { uuidv7 } from "@/shared/uuid.js";
@@ -164,11 +165,11 @@ export async function insertConversationEvent(
 // The tries at sending a person's message
 // ---------------------------------------------------------------------------
 
-/** How a try ended, as the delivery recorded it. */
+/** How a try ended, as the delivery recorded it, and the name it was asked under last. */
 export type TryEnd =
-  | { kind: "sent"; providerMessageId: string | null; at: Date }
+  | { kind: "sent"; providerMessageId: string | null; at: Date; name: SendName }
   /** Not confirmed as sent: the gateway's code, never its sentence. */
-  | { kind: "not_sent"; code: string };
+  | { kind: "not_sent"; code: string; name: SendName };
 
 /** One try at sending a person's message. */
 export interface SendTry {
@@ -178,7 +179,7 @@ export interface SendTry {
   ageMs: number;
   author: PersonAuthor | null;
   clientMessageId: string;
-  /** The doubt over which a person chose to send it again; null for a try that was no such choice. */
+  /** The try it went over, of the same message (`send-names.ts`); null for a first sending. */
   again: string | null;
   /** Null while it runs, and for one whose request died. */
   end: TryEnd | null;
@@ -212,8 +213,13 @@ function toSendTry(row: Raw): SendTry {
               kind: "sent",
               providerMessageId: textOrNull(row["provider_message_id"]),
               at: new Date(Number(row["end_ms"])),
+              name: textOrNull(row["end_name"]),
             }
-          : { kind: "not_sent", code: textOrNull(row["error_code"]) ?? "UNKNOWN" },
+          : {
+              kind: "not_sent",
+              code: textOrNull(row["error_code"]) ?? "UNKNOWN",
+              name: textOrNull(row["end_name"]),
+            },
   };
 }
 
@@ -251,11 +257,12 @@ export async function readSendTriesOf(
                (extract(epoch FROM a.created_at) * 1000)::float8 AS at_ms,
                (extract(epoch FROM clock_timestamp() - a.created_at) * 1000)::float8 AS age_ms,
                ended.action AS end_action, ended.error_code, ended.provider_message_id,
-               ended.end_ms
+               ended.end_ms, ended.name AS end_name
           FROM audit_events a
           LEFT JOIN LATERAL (
                  SELECT s.action, s.after_json->>'error_code' AS error_code,
                         s.after_json->>'provider_message_id' AS provider_message_id,
+                        s.after_json->>'name' AS name,
                         (extract(epoch FROM s.created_at) * 1000)::float8 AS end_ms
                    FROM audit_events s
                   WHERE s.entity_type = 'metaapi_send' AND s.entity_id = a.id

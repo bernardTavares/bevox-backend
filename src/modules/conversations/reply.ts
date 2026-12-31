@@ -19,8 +19,8 @@
  * this very message too. A repeat of it that a machine made names no doubt
  * and sends nothing; a person who was told that the customer may have it, and
  * sends it again, names that doubt, and the message really goes: under a name
- * of that choice at the gateway (`DeliveryInput.again`), once however many
- * times the choice is pressed.
+ * of that choice at the gateway (`send-names.ts`), once however many times the
+ * choice is pressed.
  *
  * The steps, in this order:
  *
@@ -46,7 +46,7 @@
  * | Dies                              | Customer has it  | Next try                                        |
  * |-----------------------------------|------------------|-------------------------------------------------|
  * | before the try is recorded        | no               | starts over                                     |
- * | with the message on its way       | nobody knows     | held until the gateway cannot be running it, then refused until the person is told. Who chooses to send again asks the gateway by the same name first, which delivers nothing if it knows that it arrived |
+ * | with the message on its way       | nobody knows     | held until the gateway cannot be running it, then refused until the person is told. Who chooses to send again asks the gateway by the name of before first, which delivers nothing if it knows that it arrived |
  * | taken, the message not recorded   | yes              | the end of the try says so: it is recorded now, and nothing is sent |
  * | taken, step 3 not done            | yes              | the message is found: step 3 is done, and nothing is sent |
  * | after step 3                      | yes              | the message is found and answered               |
@@ -62,6 +62,7 @@ import { getDb } from "@/db/client.js";
 import { unconfirmedEnd } from "@/modules/approvals/decide-policy.js";
 import { gatewayTimeoutMs } from "@/modules/approvals/standing.js";
 import { insertMessageRecord } from "@/modules/channels/metaapi/repository.js";
+import { namesToSendAgain, type SendName } from "@/modules/channels/metaapi/send-names.js";
 import { deliverPersonMessage, type DeliveryResult } from "@/modules/executions/seams.js";
 import { localDayTime } from "@/shared/business-clock.js";
 import { errorForLog } from "@/shared/error-log.js";
@@ -74,7 +75,13 @@ import { requireMembership, takeConversation } from "./owner.js";
 import type { PersonAuthor } from "./person-routes.js";
 import { requireConversationsMinimum, type ConversationsCaller } from "./policy.js";
 import { toConversationMessageSent, type ConversationMessageSent } from "./schemas.js";
-import { inDoubtForMs, newestUnconfirmed, secondsOf } from "./send-tries.js";
+import {
+  inDoubtForMs,
+  namedTries,
+  newestRefused,
+  newestUnconfirmed,
+  secondsOf,
+} from "./send-tries.js";
 import { readConversationStanding } from "./standing.js";
 import { personMessageSender } from "./thread.js";
 import { conversationOwner, type ConversationOwner } from "./waiting.js";
@@ -121,8 +128,8 @@ type Opened =
       tried: { id: string; at: Date };
       /** Whether a try before it, at this same message, may have delivered it. */
       unsure: boolean;
-      /** The doubts over which it was chosen to send it again, the oldest first; none for a first sending. */
-      again: string[];
+      /** The names it goes under at the gateway. */
+      names: readonly SendName[];
     };
 
 /** A message a person sent, by the name its screen gave it. */
@@ -153,7 +160,7 @@ export async function sendPersonMessage(
   const opened = await patiently(() => getDb().transaction((tx) => open(tx, input, membershipId)));
   if (opened.sent) return answerOf(organizationId, opened.sent);
 
-  const { tried, unsure, again } = opened;
+  const { tried, unsure, names } = opened;
   const startedAt = Date.now();
   const delivery = await deliverPersonMessage({
     organizationId,
@@ -162,7 +169,7 @@ export async function sendPersonMessage(
     tryId: tried.id,
     clientMessageId,
     membershipId,
-    again,
+    names,
   });
   if (delivery.status !== "sent") {
     throw notSent(delivery, input, { ...tried, ageMs: Date.now() - startedAt, unsure });
@@ -241,20 +248,20 @@ async function open(
 
   // d.
   const unsure = newestUnconfirmed(own);
+  const over = unsure ?? newestRefused(own);
   const tried = await insertConversationEvent(tx, {
     organizationId,
     conversationId,
     action: SEND_ATTEMPTED,
     author: caller.author,
-    after: { client_message_id: clientMessageId, ...(unsure ? { again: unsure.id } : {}) },
+    after: { client_message_id: clientMessageId, ...(over ? { again: over.id } : {}) },
   });
-  const chosenBefore = own.flatMap((one) => (one.again === null ? [] : [one.again])).reverse();
   return {
     busy: false,
     result: {
       tried,
       unsure: unsure !== null,
-      again: unsure ? [...new Set([...chosenBefore, unsure.id])] : [],
+      names: over ? namesToSendAgain(namedTries(own), over.id) : [null],
     },
   };
 }

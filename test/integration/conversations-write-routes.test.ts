@@ -29,8 +29,10 @@
  * The gateway is replaced by one that behaves as the real one was read to:
  * it keeps the key of a message only once the message is accepted, answers a
  * repeat of the same key and text with what it answered first and delivers
- * nothing more, and refuses the same key with another text. What it
- * delivered is what the customer received.
+ * nothing more, and refuses the same key with another text. After a sending
+ * that failed, the next one under the same key is delivered and answered as a
+ * failure. As `newer` it keeps the key before it sends, with the codes that
+ * says it by. What it delivered is what the customer received.
  *
  * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
  * ephemeral ports. Every value is synthetic.
@@ -55,6 +57,8 @@ const gateway = vi.hoisted(() => {
     kept: new Map<string, { text: string; answer: unknown }>(),
     /** What it does with the next requests, in order; then it accepts. */
     script: [] as unknown[],
+    /** Of today's gateway, the names a failed sending was recorded under: the next one collides. */
+    failed: new Set<string>(),
     /** A newer gateway: it keeps a message's name before it calls the channel. */
     newer: false,
     /** Of a newer one, the names with a request running, or that ended with nobody knowing. */
@@ -109,7 +113,19 @@ const gateway = vi.hoisted(() => {
       } else state.held.set(call.key, { text: call.text, running: false });
       return answer;
     }
-    if (step) return step(accept);
+    if (state.failed.has(call.key)) {
+      // Delivered, and its record collides with the one of the first: answered as a failure.
+      accept();
+      state.kept.delete(call.key);
+      return { status: "error", code: "INTERNAL", message: "collided" };
+    }
+    if (step) {
+      const answer = (await step(accept)) as { code?: string };
+      if (/META_|INTERNAL/.test(answer.code ?? "") && !state.kept.has(call.key)) {
+        state.failed.add(call.key);
+      }
+      return answer;
+    }
     // The key is kept only when the request ends: two requests with the same
     // key that overlap are both delivered.
     await new Promise((resolve) => setTimeout(resolve, 15));
@@ -280,6 +296,7 @@ beforeEach(() => {
   gateway.state.kept.clear();
   gateway.state.script.length = 0;
   gateway.state.held.clear();
+  gateway.state.failed.clear();
   gateway.state.newer = false;
   logLines.length = 0;
 });
@@ -300,11 +317,14 @@ const deliveredThenSilent: Step = (accept) => {
   accept();
   return failure("UNKNOWN");
 };
-/** The channel takes the message and its answer to the gateway is lost: delivered, and nobody knows. */
+/**
+ * The channel takes the message and its answer to the gateway is lost:
+ * delivered, and nobody knows. A newer gateway says so with a word of its own.
+ */
 const lost: Step = (accept) => {
   accept();
   gateway.state.kept.delete(gateway.state.delivered.at(-1)!.key);
-  return failure("META_UNAVAILABLE");
+  return failure(gateway.state.newer ? "SEND_OUTCOME_UNKNOWN" : "META_UNAVAILABLE");
 };
 const answers =
   (code: string): Step =>
@@ -2007,9 +2027,9 @@ describe("a message nobody confirmed, and whoever writes after it", () => {
 
       const own = `person:${c.id}:${body.client_message_id}`;
       const names = [...new Set(gateway.state.delivered.map((one) => one.key))];
-      expect(names).toEqual(
-        newer ? [own, `${own}:again:${told[0]}`, `${own}:again:${again[0]}`] : [own],
-      );
+      // By either gateway: the first name is spent, and each choice has its own.
+      expect(names).toEqual([own, `${own}:again:${told[0]}`, `${own}:again:${again[0]}`]);
+      expect(gateway.state.calls).toHaveLength(3);
       for (const { key } of gateway.state.calls)
         expect(key).toMatch(/^[A-Za-z0-9._\-:/=+]{1,128}$/);
     });
@@ -2039,6 +2059,46 @@ describe("a message nobody confirmed, and whoever writes after it", () => {
       expect(res.details).toMatchObject({ send_unconfirmed: true });
       inside.open();
     });
+  });
+
+  it.each([
+    // Code, status and code of the answer, whether anything stays in doubt, how many requests.
+    ["SEND_OUTCOME_UNKNOWN", 502, "UPSTREAM_UNAVAILABLE", true, 1],
+    ["IDEMPOTENCY_IN_PROGRESS", 502, "UPSTREAM_UNAVAILABLE", true, 4],
+    ["META_UNAVAILABLE", 502, "UPSTREAM_UNAVAILABLE", true, 1],
+    ["RATE_LIMITED", 502, "UPSTREAM_UNAVAILABLE", false, 4],
+    ["META_REJECTED", 409, "MESSAGE_REFUSED_BY_CHANNEL", false, 1],
+    ["CONFLICT", 409, "MESSAGE_CANNOT_BE_SENT", false, 1],
+    ["IDEMPOTENCY_CONFLICT", 400, "INVALID_INPUT", false, 1],
+  ])(
+    "the newer gateway's %s, to a person's message: %s %s, in doubt %s, %s requests",
+    async (code, status, said, doubt, requests) => {
+      const c = await seedCase();
+      script(...Array.from({ length: requests }, () => answers(code)));
+      const res = refusalOf(await reply(c, messageOf(c)));
+      expect([res.status, res.code]).toEqual([status, said]);
+      expect(res.details?.["send_unconfirmed"] === true).toBe(doubt);
+      expect((await detailOf(c)).send_unconfirmed).toBe(doubt);
+      expect(gateway.state.calls).toHaveLength(requests);
+      expect(new Set(gateway.state.calls.map((call) => call.key)).size).toBe(1);
+      expect(gateway.state.delivered).toEqual([]);
+    },
+  );
+
+  it("refused by the channel and sent again: under a name of its own, since the first is spent", async () => {
+    for (const newer of [false, true]) {
+      gateway.state.newer = newer;
+      gateway.state.calls.length = 0;
+      gateway.state.delivered.length = 0;
+      const c = await seedCase();
+      const body = messageOf(c);
+      script(answers("META_REJECTED"));
+      expect((await reply(c, body)).statusCode).toBe(409);
+      sentOf(await reply(c, body));
+      sentOf(await reply(c, body));
+      expect(received()).toEqual([ANSWER]);
+      expect(new Set(gateway.state.calls.map((call) => call.key)).size).toBe(2);
+    }
   });
 
   it("the gateway says that the message is still running: the person is told that nobody knows", async () => {
@@ -2228,9 +2288,14 @@ describe("an answer of the AI nobody confirmed, given up to a person", () => {
         // The gateway ended well and its answer was lost on the way here.
         step: (accept) => {
           accept();
-          return failure("META_UNAVAILABLE");
+          return failure("UNKNOWN");
         },
       });
+      await pool.query(
+        `UPDATE audit_events SET created_at = created_at - interval '5 minutes'
+          WHERE entity_id = $1`,
+        [c.approval],
+      );
       gateway.state.delivered.length = 0;
       const rui = await seedPerson(c.org, "operator", RUI);
       const { send_unconfirmed_id } = await c.read();

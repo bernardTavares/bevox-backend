@@ -384,6 +384,7 @@ describe("what stops an approval, with nothing sent", () => {
       edited: false,
       actions: "run" as const,
       again: null,
+      end: null,
     };
     beforeEach(() => {
       withProposals(BOOKING);
@@ -649,6 +650,7 @@ describe("how a sending may end", () => {
         edited: false,
         actions: "run",
         again: null,
+        end: null,
       },
     ]);
     doubles.insertAnswerEvent.mockResolvedValue({ id: "attempt-2", at: new Date() });
@@ -736,6 +738,7 @@ describe("how a sending may end", () => {
         edited: false,
         actions: "run",
         again: null,
+        end: null,
       },
     ]);
     doubles.insertAnswerEvent.mockResolvedValue({ id: "attempt-2", at: new Date() });
@@ -808,6 +811,7 @@ describe("an answer that is already with the channel is never sent again", () =>
     edited: true,
     actions: "skip" as const,
     again: null,
+    end: null,
   };
   const evidence = { sentAt: new Date("2027-01-05T17:44:03.000Z"), text: "what was sent" };
 
@@ -894,7 +898,8 @@ describe("an answer that is already with the channel is never sent again", () =>
     expect(doubles.deliverToChannel).toHaveBeenCalledWith(
       expect.objectContaining({
         responseText: "a later edit",
-        again: ["attempt-1"],
+        // No word came of how it ended, so the gateway is asked about it first.
+        names: [null, "attempt-1"],
         earlier: [{ tryId: "attempt-1", text: "the first edit", writtenBy: MEMBERSHIP }],
       }),
     );
@@ -980,7 +985,7 @@ describe("an answer that is already with the channel is never sent again", () =>
     // A new choice goes on from the names of the ones before.
     expect(await approve({ unconfirmedId: "attempt-2" })).toMatchObject({ state: "sent" });
     expect(doubles.deliverToChannel).toHaveBeenCalledWith(
-      expect.objectContaining({ again: ["attempt-1", "attempt-2"] }),
+      expect.objectContaining({ names: [null, "attempt-1", "attempt-2"] }),
     );
     expect(eventOf("execution.send_attempted")!.input["after"]).toEqual({
       edited: false,
@@ -992,7 +997,7 @@ describe("an answer that is already with the channel is never sent again", () =>
   it("a first sending has the answer's own name and no other", async () => {
     await approve();
     const [input] = doubles.deliverToChannel.mock.calls[0]!;
-    expect(input).not.toHaveProperty("again");
+    expect(input).not.toHaveProperty("names");
     expect(input).not.toHaveProperty("earlier");
   });
 
@@ -1111,6 +1116,7 @@ describe("a rejection", () => {
         edited: false,
         actions: "run",
         again: null,
+        end: null,
       },
     ]);
     scene.answer = waitingAnswer({

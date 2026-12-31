@@ -44,11 +44,10 @@
  * and nothing is sent again (`settleSentAnswer`).
  *
  * The name of the message at the gateway is the answer's id. A choice to send
- * again over a doubt has a name of its own besides, since the gateway may
- * never send again under the first (`DeliveryInput.again`): the message
- * really goes, unless the gateway knows that one of before arrived. Then
- * nothing is sent, and what is recorded is the text the customer has, by who
- * wrote it.
+ * again over a doubt has a name of its own (`send-names.ts`): the message
+ * really goes, unless the gateway, which had said nothing of the try before,
+ * knows that it arrived. Then nothing is sent, and what is recorded is the
+ * text the customer has, by who wrote it.
  *
  * A try at sending is recorded before the gateway is called
  * (`execution.send_attempted`): it says who asked, and a try with no known
@@ -64,6 +63,7 @@
  */
 import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
 import { mayStillRun } from "@/modules/channels/metaapi/send-codes.js";
+import { namesToSendAgain } from "@/modules/channels/metaapi/send-names.js";
 import { clockAt } from "@/modules/conversations/clock.js";
 import { requireMembership, takeConversation } from "@/modules/conversations/owner.js";
 import {
@@ -420,11 +420,6 @@ export async function sendAnswer(input: SendDecisionInput): Promise<SendDecision
   return { ...finish.answer, decided_day: local.day, decided_time: local.time };
 }
 
-/** The doubts over which this answer was already sent again by choice, the oldest first. */
-const choicesOf = (attempts: readonly SendAttempt[]): string[] => [
-  ...new Set(attempts.flatMap((one) => (one.again === null ? [] : [one.again])).reverse()),
-];
-
 /** The other texts of the answer that may have reached the customer, each with who wrote it. */
 async function earlierTexts(
   tx: DecideTx,
@@ -541,8 +536,7 @@ async function sendUnderLock(
     executionId: approvalId,
     retryOn: "not_sent_only",
     ...(writtenBy === undefined ? {} : { writtenBy }),
-    // The choices before this one, and this one: each has its own name.
-    ...(doubt?.id ? { again: [...choicesOf(attempts), doubt.id] } : {}),
+    ...(doubt?.id ? { names: namesToSendAgain(attempts, doubt.id) } : {}),
     ...(earlier.length > 0 ? { earlier } : {}),
   });
   // What is not known of an earlier try stays not known when this one sends

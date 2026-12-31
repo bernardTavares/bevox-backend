@@ -14,6 +14,7 @@
  */
 import { sendInDoubtUntil, unconfirmedEnd } from "@/modules/approvals/decide-policy.js";
 import { notConfirmed } from "@/modules/channels/metaapi/send-codes.js";
+import type { NamedTry } from "@/modules/channels/metaapi/send-names.js";
 
 import type { SendTry } from "./writes.repository.js";
 
@@ -60,6 +61,23 @@ export function newestUnconfirmed(tries: readonly SendTry[]): SendTry | null {
   );
   return tries.find((one) => !delivered.has(one.clientMessageId) && unknownEnd(one)) ?? null;
 }
+
+/**
+ * The newest try of a message that the channel refused, among the tries at
+ * one message given the newest first; null when it refused none. What was
+ * refused did not arrive, but its name is spent: an older gateway delivers the
+ * next one under it and answers that it failed (`send-names.ts`).
+ */
+export const newestRefused = (tries: readonly SendTry[]): SendTry | null =>
+  tries.find((one) => one.end?.kind === "not_sent" && one.end.code === "META_REJECTED") ?? null;
+
+/** The tries as the choice of their names reads them. */
+export const namedTries = (tries: readonly SendTry[]): NamedTry[] =>
+  tries.map(({ id, again, end }) => ({
+    id,
+    again,
+    end: end && { code: end.kind === "sent" ? null : end.code, name: end.name },
+  }));
 
 /** Whether the conversation has a message nobody knows the end of (`newestUnconfirmed`). */
 export const hasUnconfirmed = (tries: readonly SendTry[]): boolean =>

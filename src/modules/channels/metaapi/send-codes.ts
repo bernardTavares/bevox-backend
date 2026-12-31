@@ -4,16 +4,21 @@
  * whether the gateway may still be at it. Everything that decides on a
  * sending that was not confirmed asks here.
  *
- * Two gateways are understood. An older one keeps the name of a message only
- * when its request ends well, and says `META_UNAVAILABLE` or `INTERNAL` when
- * it does not know. A newer one keeps the name before it calls the channel,
- * and answers a repeat of it with one of two codes of its own:
+ * Two gateways are understood, by the code and never by the status. An older
+ * one keeps the name of a message only when its request ends well, and says
+ * `META_UNAVAILABLE` or `INTERNAL` when it does not know. A newer one keeps
+ * the name before it calls the channel, and has two codes of its own:
  *
  *  - `IDEMPOTENCY_IN_PROGRESS`: a request with this name is still running
  *    there. Asking again under the same name never sends twice, so it is
  *    waited for; it is never "not sent";
  *  - `SEND_OUTCOME_UNKNOWN`: the channel was called and nobody knows whether
- *    it took the message. Nothing is ever sent again under this name.
+ *    it took the message, said to the very request it happened in and to every
+ *    repeat of it. Nothing is ever sent again under this name.
+ *
+ * From the newer one `META_UNAVAILABLE` says that nothing was sent. Nothing in
+ * an answer tells the two apart, so it stays a doubt: a person is warned for
+ * nothing now and then, and never told "not sent" of what was.
  *
  * No database, no clock, no log.
  */

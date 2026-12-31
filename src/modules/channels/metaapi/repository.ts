@@ -18,6 +18,7 @@ import {
 import { uuidv7 } from "@/shared/uuid.js";
 
 import { toMetaApiChannel, type MetaApiChannel } from "./provider-vocabulary.js";
+import type { SendName } from "./send-names.js";
 
 /** A database handle or a transaction. Whoever already holds a transaction reads on it. */
 type DbOrTx = Pick<ReturnType<typeof getDb>, "execute">;
@@ -263,6 +264,8 @@ export interface MessageAuditInput {
   attemptCount: number;
   /** Of an error: whether the customer may have the message all the same. Kept only when true. */
   sendUnconfirmed?: boolean;
+  /** The name it was last asked under at the gateway, when it was not the message's own. */
+  name?: SendName;
 }
 
 /**
@@ -288,6 +291,7 @@ export async function insertMessageAudit(input: MessageAuditInput): Promise<void
     attempt_count: input.attemptCount,
     conversation_id: input.conversationId,
     ...(input.sendUnconfirmed ? { send_unconfirmed: true } : {}),
+    ...(input.name ? { name: input.name } : {}),
   };
   await getDb().execute(
     sql`INSERT INTO audit_events

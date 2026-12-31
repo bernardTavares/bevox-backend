@@ -27,6 +27,7 @@ import {
   validateAndBuild,
   type MetaApiSendBody,
 } from "@/modules/channels/metaapi/send-message-intent.js";
+import type { SendName } from "@/modules/channels/metaapi/send-names.js";
 import { editedAnswerSender, personMessageSender } from "@/modules/conversations/thread.js";
 import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 import { logger } from "@/shared/logger.js";
@@ -503,16 +504,15 @@ interface DeliveryInput {
    */
   retryOn?: SendRetry;
   /**
-   * The doubts over which a person chose to send this message again, the
-   * oldest first and this choice's own last (`buildAgainKey`). Absent for a
-   * message nobody chose to send again: it has one name, its own.
+   * The names to hand the message over under, in order, when a person chose
+   * to send it again (`namesToSendAgain`): the choice's own is the last.
+   * Absent for a message nobody chose to send again: it has one name, its own.
    *
-   * The gateway is asked under each name in turn, and goes on to the next
-   * only when it says that it will never send under that one. So a message it
-   * knows to have arrived is found and not sent again, and one nobody knows
-   * of really goes, once, under the choice's name.
+   * The next name is asked only when the gateway says that it will never send
+   * under the one before. So a message it knows to have arrived is found and
+   * not sent again, and one nobody knows of really goes, once.
    */
-  again?: readonly string[];
+  names?: readonly SendName[];
 }
 
 /**
@@ -557,16 +557,16 @@ export async function deliverPersonMessage(input: {
   tryId: string;
   clientMessageId: string;
   membershipId: string;
-  again?: readonly string[];
+  names?: readonly SendName[];
 }): Promise<DeliveryResult> {
-  const { organizationId, conversationId, tryId, clientMessageId, membershipId, again } = input;
+  const { organizationId, conversationId, tryId, clientMessageId, membershipId, names } = input;
   return deliver(
     {
       organizationId,
       conversationId,
       responseText: input.text,
       retryOn: "not_sent_only",
-      ...(again === undefined ? {} : { again }),
+      ...(names === undefined ? {} : { names }),
     },
     { kind: "person", tryId, clientMessageId, membershipId },
   );
@@ -772,7 +772,7 @@ async function deliver(
       : { status: "skipped_missing_recipient" };
   }
 
-  // Step 5: the gateway, under each name the message has (`DeliveryInput.again`).
+  // Step 5: the gateway, under each name the message has (`DeliveryInput.names`).
   let attempt = 0;
   const ask = async (key: string, text?: string): Promise<Asked> => {
     const asked = await askGateway(input, {
@@ -785,17 +785,18 @@ async function deliver(
     attempt += asked.requests;
     return asked;
   };
-  const names = [
-    built.idempotencyKey,
-    ...(input.again ?? []).map((doubtId) => buildAgainKey(built.idempotencyKey, doubtId)),
-  ];
+  const names = input.names ?? [null];
+  const keyOf = (name: SendName) =>
+    name === null ? built.idempotencyKey : buildAgainKey(built.idempotencyKey, name);
+  let lastName: SendName = null;
   let lastResult!: MetaApiSendResult;
   /** Whether this delivery's own text may have reached the customer. */
   let unconfirmed = false;
   /** The earlier text the gateway says the customer has, when it is that one. */
   let arrived: EarlierText | undefined;
   for (const [i, name] of names.entries()) {
-    ({ result: lastResult, unconfirmed } = await ask(name));
+    lastName = name;
+    ({ result: lastResult, unconfirmed } = await ask(keyOf(name)));
     if (lastResult.status === "sent") break;
     // A person's name for a text is that text's only: another one is refused.
     if (lastResult.code === "IDEMPOTENCY_CONFLICT" && outgoing.kind === "answer") {
@@ -803,7 +804,7 @@ async function deliver(
       // the gateway holds the name, so that delivers nothing.
       let end: MetaApiSendResult = lastResult;
       for (const one of earlier) {
-        end = (await ask(name, one.text)).result;
+        end = (await ask(keyOf(name), one.text)).result;
         if (end.status === "sent") arrived = one;
         if (end.status === "sent" || end.code !== "IDEMPOTENCY_CONFLICT") break;
       }
@@ -886,6 +887,7 @@ async function deliver(
       messageId: lastResult.message_id,
       providerMessageId: lastResult.provider_message_id,
       attemptCount: attempt,
+      name: lastName,
     });
     metaapiOutboundMessagesTotal.inc({ channel: ctx.provider, status: "sent" });
     return {
@@ -910,6 +912,7 @@ async function deliver(
       ...sentence(lastResult.message),
       attemptCount: attempt,
       sendUnconfirmed: unconfirmed,
+      name: lastName,
     });
     metaapiOutboundMessagesTotal.inc({
       channel: ctx.provider,
@@ -937,6 +940,7 @@ async function deliver(
     ...sentence(lastResult.message),
     attemptCount: attempt,
     sendUnconfirmed: unconfirmed,
+    name: lastName,
   });
   metaapiOutboundMessagesTotal.inc({ channel: ctx.provider, status: "failed_rejected" });
   return {

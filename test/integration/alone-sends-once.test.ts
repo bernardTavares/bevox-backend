@@ -25,9 +25,12 @@
  * each wait twice the one before; at the end it says `dead_letter`.
  *
  * The stand-in for the gateway behaves as the real one was read to: it keeps
- * the key of a message only when its request ends well. As `newer` it keeps it
- * before it calls the channel, and answers a repeat of one that is running, or
- * whose end nobody knows, with a code of its own.
+ * the key of a message only when its request ends well, and after a sending
+ * that failed the next one under the same key is delivered and answered 500,
+ * since its record collides with the first's. As `newer` it keeps the key
+ * before it calls the channel: it answers one that is running, or whose end
+ * nobody knows, with a code of its own, the request it happens in included,
+ * and frees the key of one that surely was not sent.
  *
  * The times are shortened. With ALONE_REAL_TIME=1 the table of the slow
  * gateway runs with the real ones (some six minutes) and prints its counts.
@@ -114,6 +117,8 @@ type Mode =
   | "lost"
   /** The channel refuses the message. */
   | "refuses"
+  /** The business has no active account or number there: nothing is sent. */
+  | "inactive"
   /** Holds the request until `open()`, then delivers. */
   | "held";
 
@@ -122,6 +127,8 @@ const gateway = {
   delivered: [] as string[],
   asked: [] as string[],
   kept: new Map<string, { text: string; answer: unknown }>(),
+  /** The keys a failed sending was recorded under, by today's. */
+  failed: new Set<string>(),
   newer: false,
   /** Of a newer one: the keys with a request running, or that ended with nobody knowing. */
   held: new Map<string, { text: string; running: boolean }>(),
@@ -164,8 +171,15 @@ async function gatewayHandles(req: IncomingMessage, res: ServerResponse): Promis
     if (held.text !== text) return refuse(422, "IDEMPOTENCY_CONFLICT");
     return refuse(409, held.running ? "IDEMPOTENCY_IN_PROGRESS" : "SEND_OUTCOME_UNKNOWN");
   }
-  if (mode === "down") return refuse(502, "META_UNAVAILABLE");
-  if (mode === "refuses") return refuse(422, "META_REJECTED");
+  if (!gateway.newer && gateway.failed.has(key)) {
+    gateway.delivered.push(text);
+    return refuse(500, "INTERNAL");
+  }
+  if (mode === "inactive") return refuse(409, "CONFLICT");
+  if (mode === "down" || mode === "refuses") {
+    gateway.failed.add(key);
+    return mode === "down" ? refuse(502, "META_UNAVAILABLE") : refuse(422, "META_REJECTED");
+  }
   if (gateway.newer) gateway.held.set(key, { text, running: true });
   if (mode === "held") await gateway.opened;
 
@@ -178,6 +192,7 @@ async function gatewayHandles(req: IncomingMessage, res: ServerResponse): Promis
       gateway.held.set(key, { text, running: false });
       return refuse(409, "SEND_OUTCOME_UNKNOWN");
     }
+    gateway.failed.add(key);
     return refuse(502, "META_UNAVAILABLE");
   }
   const answer = {
@@ -431,7 +446,7 @@ describe("a gateway that fails or is slow, and the service that runs its job aga
   }> = [
     { name: "answers well", mode: null, times: null, any: [1, "sent"], notSentOnly: [1, "sent"] },
     { name: "silent once", mode: "silent", times: 1, any: [1, "sent"], notSentOnly: [0, "person"] },
-    { name: "down once", mode: "down", times: 1, any: [1, "sent"], notSentOnly: [0, "person"] },
+    { name: "down once", mode: "down", times: 1, any: [3, "person"], notSentOnly: [0, "person"] },
     { name: "busy once", mode: "limit", times: 1, any: [1, "sent"], notSentOnly: [1, "sent"] },
     {
       name: "delivers, answers late, once",
@@ -451,7 +466,7 @@ describe("a gateway that fails or is slow, and the service that runs its job aga
       name: "delivers, the channel's answer is lost, once",
       mode: "lost",
       times: 1,
-      any: [2, "sent"],
+      any: [4, "person"],
       notSentOnly: [1, "person"],
     },
     {
@@ -509,6 +524,38 @@ describe("a gateway that fails or is slow, and the service that runs its job aga
     );
     expect(real.ALONE_SEND_RETRY).toBe("not_sent_only");
   });
+
+  it.each([
+    ["200", null, 1, 1, "sent"],
+    ["409 SEND_OUTCOME_UNKNOWN", "lost", 1, 1, "send_unconfirmed"],
+    ["409 IDEMPOTENCY_IN_PROGRESS", "running", 0, 4, "send_unconfirmed"],
+    ["409 CONFLICT", "inactive", 0, 1, "send_failed"],
+    ["422 META_REJECTED", "refuses", 0, 1, "send_failed"],
+    ["422 IDEMPOTENCY_CONFLICT", "other_text", 0, 1, "send_unconfirmed"],
+    ["429 RATE_LIMITED, every time", "limit", 0, 4, "send_failed"],
+    // Nothing was sent, but today's gateway says the same of what may have been.
+    ["502 META_UNAVAILABLE", "down", 0, 1, "send_unconfirmed"],
+  ] as const)(
+    "the newer gateway's %s, to the AI: copies, requests under one key, and what the team is told",
+    { timeout: 30_000 },
+    async (_answer, what, delivered, asked, why) => {
+      gateway.newer = true;
+      const run = await aRun();
+      const key = `delivery:${run.executionId}`;
+      if (what === "running" || what === "other_text") {
+        const text = what === "running" ? answerFor(run.talk) : "another text";
+        gateway.held.set(key, { text, running: true });
+      } else if (what) gatewayWill(run.talk, what);
+      await callback(run, "complete", completion(answerFor(run.talk)));
+      expect([copies(run.talk), requests(run.talk)]).toEqual([delivered, asked]);
+      const { status, owner, reason } = await shortState(run);
+      if (why === "sent") expect([status, owner, reason]).toEqual(["done", "ai", null]);
+      else {
+        expect([status, owner]).toEqual(["error", "queue"]);
+        expect(await whyOf(run)).toBe(why);
+      }
+    },
+  );
 
   it("a message still running at the gateway is asked for by its name, never sent twice", async () => {
     gateway.newer = true;
