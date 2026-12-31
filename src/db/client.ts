@@ -23,6 +23,8 @@ import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import { Pool, type PoolConfig } from "pg";
 
 import { env } from "@/config/env.js";
+import { errorForLog } from "@/shared/error-log.js";
+import { logger } from "@/shared/logger.js";
 
 // R3: NÃO há referência de compile-time a `@db/schema` aqui — nem mesmo
 // `import type`. Sob `tsconfig.build.json rootDir:./src`, qualquer import
@@ -60,11 +62,33 @@ function buildPoolConfig(): PoolConfig {
 
 function buildPool(): Pool {
   const pool = new Pool(buildPoolConfig());
-  // Erros do pool são fatais para a saúde do processo — propagar para
-  // shutdown handler decidir o que fazer.
-  pool.on("error", (err) => {
-    process.emit("uncaughtException", err);
+  // Uma conexão que cai (o banco reinicia, a rede corta) emite `error`, e um
+  // `error` sem ouvinte derruba o processo. O pg-pool só ouve a conexão
+  // parada: tira o ouvinte dele enquanto ela está emprestada, isto é, durante
+  // toda transação. Por isso cada conexão ganha aqui o seu, uma vez, ao
+  // nascer, e fica com ele até sair. Ele registra a queda e devolve a conexão:
+  // a consulta em andamento já é recusada pelo driver, e o pg-pool descarta a
+  // conexão quebrada e abre outra no pedido seguinte.
+  pool.on("connect", (client) => {
+    client.on("error", (err) => {
+      logger().error({ err: errorForLog(err) }, "database connection lost");
+      // O Drizzle envia o BEGIN fora do `try` que devolve a conexão: se ela cai
+      // ali, ninguém a devolve, a vaga some até reiniciar e o `pool.end()` do
+      // desligamento nunca termina. Quem a devolve é este ouvinte, e o
+      // `release` que o Drizzle ainda chame nos outros casos não faz nada.
+      try {
+        client.release(err);
+      } catch {
+        // Já devolvida: estava parada, ou quem a usava chegou antes.
+      }
+      client.release = () => {};
+    });
   });
+  // O pool repete aqui o `error` de uma conexão parada, que o ouvinte acima já
+  // registrou. Tem de haver ouvinte, e ele não faz nada: perder uma conexão
+  // parada não é fatal. Nunca `process.emit("uncaughtException")`: com o
+  // Sentry ligado, encerra o processo; sem ouvinte nenhum, some.
+  pool.on("error", () => {});
   return pool;
 }
 
