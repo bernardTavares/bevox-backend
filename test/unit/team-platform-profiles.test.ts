@@ -1,13 +1,15 @@
 /**
  * Unit — the four platform access profiles (src/modules/team/platform-profiles.ts):
  * their fixed ids and keys, their validity against the module catalog, the
- * profile of each role, and the same values in the three migrations that
+ * profile of each role, and the same values in the four migrations that
  * write them, read as text: 0037_team_move_people.sql inserts the four
  * profiles, 0042_team_module_in_profiles.sql gives owner and admin the module
- * `team`, and 0046_areas_in_profiles.sql gives each profile the areas of a
- * business its role reaches. The test applies the second and the third to
- * the rows of the first and compares the final state with the code. No
- * database here.
+ * `team`, 0046_areas_in_profiles.sql gives each profile the areas of a
+ * business its role reaches, and 0047_approvals_conversations_in_profiles.sql
+ * gives owner, admin and reception the approvals and the conversations, and
+ * the professional neither. The test applies the second, the third and the
+ * fourth to the rows of the first and compares the final state with the
+ * code. No database here.
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -29,6 +31,8 @@ const MOVE_TAG = "0037_team_move_people";
 const TEAM_MODULE_TAG = "0042_team_module_in_profiles";
 const AREAS_SCHEMA_TAG = "0045_areas_revision_and_indexes";
 const AREAS_TAG = "0046_areas_in_profiles";
+const WAITING_TAG = "0047_approvals_conversations_in_profiles";
+const WAITING_INDEX_TAG = "0048_executions_waiting_approval_index";
 /** The areas of a business, in the catalog's order. */
 const AREAS = ["services", "professionals", "customers", "agenda", "autonomy"] as const;
 /** Which platform profiles hold each area: no other profile does. */
@@ -39,6 +43,13 @@ const AREA_HOLDERS: Record<(typeof AREAS)[number], string[]> = {
   agenda: ["owner", "admin", "reception", "professional"],
   autonomy: ["owner", "admin"],
 };
+/**
+ * The two areas where a customer waits for a person, in the catalog's order.
+ * They show what a customer wrote and what the AI answers.
+ */
+const WAITING = ["approvals", "conversations"] as const;
+/** Which platform profiles hold each of the two: never the professional. */
+const WAITING_HOLDERS = ["owner", "admin", "reception"];
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 describe("the platform profiles", () => {
@@ -75,6 +86,8 @@ describe("the platform profiles", () => {
       { module: "customers", hidden: [] },
       { module: "agenda", hidden: [] },
       { module: "autonomy", hidden: [] },
+      { module: "approvals", hidden: [] },
+      { module: "conversations", hidden: [] },
     ]);
     expect(modulesOf("admin")).toEqual(modulesOf("owner"));
     expect(modulesOf("reception")).toEqual([
@@ -87,6 +100,8 @@ describe("the platform profiles", () => {
       { module: "professionals", hidden: [] },
       { module: "customers", hidden: [] },
       { module: "agenda", hidden: [] },
+      { module: "approvals", hidden: [] },
+      { module: "conversations", hidden: [] },
     ]);
     expect(modulesOf("professional")).toEqual([
       { module: "diagnostic", hidden: [] },
@@ -121,6 +136,34 @@ describe("the platform profiles", () => {
     expect(AREA_HOLDERS.autonomy).not.toContain("professional");
   });
 
+  it("the approvals and the conversations are held by owner, admin and reception, never by the professional", () => {
+    for (const area of WAITING) {
+      const holders = PLATFORM_PROFILES.filter((p) => p.modules.some((m) => m.module === area));
+      expect(
+        holders.map((p) => p.key),
+        area,
+      ).toEqual(WAITING_HOLDERS);
+      for (const profile of holders) {
+        expect(
+          profile.modules.find((m) => m.module === area),
+          `${profile.key}: ${area}`,
+        ).toEqual({ module: area, hidden: [] });
+        expect(roleAtLeast(profile.role, "operator"), `${profile.key}: ${area}`).toBe(true);
+      }
+    }
+    const professional = PLATFORM_PROFILES.find((p) => p.key === "professional")!;
+    expect(professional.role).toBe("professional_viewer");
+    expect(professional.modules.map((m) => m.module)).toEqual(["diagnostic", "agenda"]);
+    // No profile whose role is below the two areas' minimum lists either.
+    for (const profile of PLATFORM_PROFILES) {
+      for (const area of WAITING) {
+        const reaches = roleAtLeast(profile.role, moduleDefinition(area).minimumRole);
+        const holds = profile.modules.some((m) => m.module === area);
+        expect(holds, `${profile.key}: ${area}`).toBe(reaches);
+      }
+    }
+  });
+
   it("the access a profile ends with is every module it lists: the role cuts none", () => {
     const listed = (key: string) =>
       effectiveAccess({
@@ -129,7 +172,9 @@ describe("the platform profiles", () => {
       }).modules.map((m) => m.module);
     expect(listed("owner")).toEqual([
       "agenda",
+      "approvals",
       "autonomy",
+      "conversations",
       "customers",
       "diagnostic",
       "faq",
@@ -140,6 +185,8 @@ describe("the platform profiles", () => {
     expect(listed("admin")).toEqual(listed("owner"));
     expect(listed("reception")).toEqual([
       "agenda",
+      "approvals",
+      "conversations",
       "customers",
       "diagnostic",
       "faq",
@@ -200,10 +247,11 @@ describe("the platform profiles", () => {
     }
   });
 
-  it("0037, 0042 and then 0046 write the same ids, keys, names, roles and modules", () => {
+  it("0037, 0042, 0046 and then 0047 write the same ids, keys, names, roles and modules", () => {
     const first = readFileSync(resolve(root, `db/migrations/${MOVE_TAG}.sql`), "utf8");
     const second = readFileSync(resolve(root, `db/migrations/${TEAM_MODULE_TAG}.sql`), "utf8");
     const third = readFileSync(resolve(root, `db/migrations/${AREAS_TAG}.sql`), "utf8");
+    const fourth = readFileSync(resolve(root, `db/migrations/${WAITING_TAG}.sql`), "utf8");
 
     // 0037: the VALUES rows of the profiles' INSERT: id, key, name, role,
     // then the modules as a JSON literal.
@@ -291,7 +339,69 @@ describe("the platform profiles", () => {
     expect(sqlOnly).not.toMatch(/\b(INSERT|DELETE|ALTER|DROP|CREATE|TRUNCATE)\b/);
     expect(sqlOnly).not.toContain("statement-breakpoint");
 
-    // The final state, 0037, 0042 and then 0046, is the code's.
+    // 0047: one UPDATE of the same form, for the approvals and the
+    // conversations. It names three of the four profiles: the professional's
+    // id is nowhere in it.
+    const waitingSql = fourth
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("--"))
+      .join("\n");
+    const waitingRows = [
+      ...waitingSql.matchAll(/\('([0-9a-f-]{36})'(?:::uuid)?, (\d+), '([a-z_]+)'\)/g),
+    ].map((m) => ({ id: m[1]!, position: Number(m[2]), module: m[3]! }));
+    const waitingIds = [...waitingSql.matchAll(/'([0-9a-f]{8}-[0-9a-f-]{27})'/g)].map((m) => m[1]!);
+    expect(waitingRows).toHaveLength(6);
+    expect(waitingIds).toHaveLength(6);
+    expect(new Set(waitingIds)).toEqual(
+      new Set([
+        PLATFORM_PROFILE_IDS.owner,
+        PLATFORM_PROFILE_IDS.admin,
+        PLATFORM_PROFILE_IDS.reception,
+      ]),
+    );
+    expect(fourth).not.toContain(PLATFORM_PROFILE_IDS.professional);
+    // No area twice for a profile, and no position twice.
+    expect(new Set(waitingRows.map((r) => `${r.id} ${r.module}`)).size).toBe(waitingRows.length);
+    expect(new Set(waitingRows.map((r) => `${r.id} ${r.position}`)).size).toBe(waitingRows.length);
+    for (const area of WAITING) {
+      expect(
+        waitingRows
+          .filter((r) => r.module === area)
+          .map((r) => keyOfId[r.id]!)
+          .sort(),
+        area,
+      ).toEqual([...WAITING_HOLDERS].sort());
+    }
+    expect(waitingRows.every((r) => (WAITING as readonly string[]).includes(r.module))).toBe(true);
+    // Each of the two goes only to a profile whose role reaches it.
+    for (const row of waitingRows) {
+      const profile = PLATFORM_PROFILES.find((p) => p.id === row.id)!;
+      expect(
+        roleAtLeast(
+          profile.role,
+          moduleDefinition(row.module as (typeof WAITING)[number]).minimumRole,
+        ),
+        `${profile.key}: ${row.module}`,
+      ).toBe(true);
+      expect(profile.role, `${profile.key}: ${row.module}`).not.toBe("professional_viewer");
+    }
+    expect(waitingSql).toContain(
+      `jsonb_build_object('module', area."module", 'hidden', '[]'::jsonb)`,
+    );
+    expect(waitingSql).toContain(
+      `NOT (held."modules" @> jsonb_build_array(jsonb_build_object('module', area."module")))`,
+    );
+    expect(waitingSql).toContain(`"revision" = profile."revision" + 1`);
+    expect(waitingSql).toContain(`profile."organization_id" IS NULL`);
+    expect(waitingSql.match(/\bUPDATE\b/g)).toHaveLength(1);
+    expect(waitingSql).not.toMatch(/\b(INSERT|DELETE|ALTER|DROP|CREATE|TRUNCATE)\b/);
+    expect(waitingSql).not.toContain("statement-breakpoint");
+    // It writes one table and reads no other: no membership, no person.
+    expect(
+      [...waitingSql.matchAll(/\b(?:UPDATE|FROM|JOIN)\s+"([a-z_]+)"/g)].map((m) => m[1]),
+    ).toEqual(["access_profiles", "access_profiles"]);
+
+    // The final state, 0037, 0042, 0046 and then 0047, is the code's.
     const final = inserted
       .map((row) =>
         updatedIds.includes(row.id) ? { ...row, modules: [...row.modules, ...added] } : row,
@@ -301,6 +411,16 @@ describe("the platform profiles", () => {
         modules: [
           ...row.modules,
           ...areaRows
+            .filter((r) => r.id === row.id)
+            .sort((a, b) => a.position - b.position)
+            .map((r) => ({ module: r.module, hidden: [] })),
+        ],
+      }))
+      .map((row) => ({
+        ...row,
+        modules: [
+          ...row.modules,
+          ...waitingRows
             .filter((r) => r.id === row.id)
             .sort((a, b) => a.position - b.position)
             .map((r) => ({ module: r.module, hidden: [] })),
@@ -321,19 +441,44 @@ describe("the platform profiles", () => {
     }
   });
 
-  it("the journal applies 0042 after 0037, and 0045 and 0046 last, each later than the one before", () => {
+  it("the journal applies 0042 after 0037, and 0045 to 0048 last, each later than the one before", () => {
     const journal = JSON.parse(
       readFileSync(resolve(root, "db/migrations/meta/_journal.json"), "utf8"),
     ) as { entries: Array<{ idx: number; tag: string; when: number }> };
     const tags = journal.entries.map((e) => e.tag);
     expect(tags.indexOf(MOVE_TAG)).toBeGreaterThanOrEqual(0);
     expect(tags.indexOf(TEAM_MODULE_TAG)).toBeGreaterThan(tags.indexOf(MOVE_TAG));
-    expect(tags.slice(-3)).toEqual(["0044_account_deletion", AREAS_SCHEMA_TAG, AREAS_TAG]);
+    expect(tags.slice(-5)).toEqual([
+      "0044_account_deletion",
+      AREAS_SCHEMA_TAG,
+      AREAS_TAG,
+      WAITING_TAG,
+      WAITING_INDEX_TAG,
+    ]);
     expect(journal.entries.map((e) => e.idx)).toEqual(journal.entries.map((_, index) => index));
     // The migrator applies an entry only when it is later than the last one
     // it applied: a time out of order would be skipped in silence.
-    const last = journal.entries.slice(-3).map((e) => e.when);
-    expect(last[1]).toBeGreaterThan(last[0]!);
-    expect(last[2]).toBeGreaterThan(last[1]!);
+    const last = journal.entries.slice(-5).map((e) => e.when);
+    for (let index = 1; index < last.length; index += 1) {
+      expect(last[index], tags.slice(-5)[index]).toBeGreaterThan(last[index - 1]!);
+    }
+  });
+
+  it("each of the two new migrations has its file and its snapshot", () => {
+    for (const tag of [WAITING_TAG, WAITING_INDEX_TAG]) {
+      expect(
+        readFileSync(resolve(root, `db/migrations/${tag}.sql`), "utf8").length,
+        tag,
+      ).toBeGreaterThan(0);
+      const snapshot = JSON.parse(
+        readFileSync(resolve(root, `db/migrations/meta/${tag.slice(0, 4)}_snapshot.json`), "utf8"),
+      ) as { tables: Record<string, { indexes: Record<string, unknown> }> };
+      // The data migration changes no schema: only the index migration's
+      // snapshot has the index.
+      expect(
+        "executions_org_waiting_approval_idx" in snapshot.tables["public.executions"]!.indexes,
+        tag,
+      ).toBe(tag === WAITING_INDEX_TAG);
+    }
   });
 });

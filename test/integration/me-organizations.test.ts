@@ -308,7 +308,9 @@ describe("POST /api/v1/me/organizations — what it creates", () => {
       role: "owner",
       modules: [
         "agenda",
+        "approvals",
         "autonomy",
+        "conversations",
         "customers",
         "diagnostic",
         "faq",

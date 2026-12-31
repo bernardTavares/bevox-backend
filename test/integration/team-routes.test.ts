@@ -847,7 +847,9 @@ describe("who reaches the team", () => {
       role: "admin",
       modules: [
         "agenda",
+        "approvals",
         "autonomy",
+        "conversations",
         "customers",
         "diagnostic",
         "faq",

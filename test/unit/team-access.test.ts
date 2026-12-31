@@ -368,6 +368,8 @@ describe("effectiveAccess: the five areas of a business, each from its lowest ro
   it("a role lowered by the adjustments loses the areas it no longer reaches", () => {
     expect(names(access(profileOf("admin"), { role: "operator" }))).toEqual([
       "agenda",
+      "approvals",
+      "conversations",
       "customers",
       "diagnostic",
       "faq",
@@ -383,7 +385,7 @@ describe("effectiveAccess: the five areas of a business, each from its lowest ro
   it("an area taken out by the adjustments is gone, and nothing can be hidden in one", () => {
     expect(
       names(access(profileOf("reception"), { remove_modules: ["customers", "agenda"] })),
-    ).toEqual(["diagnostic", "faq", "professionals", "services"]);
+    ).toEqual(["approvals", "conversations", "diagnostic", "faq", "professionals", "services"]);
     // The team's part `team.agenda` is the team's: hiding it changes nothing in the agenda.
     expect(
       access(profileOf("owner"), { hide: ["team.agenda"] }).modules.find(
@@ -433,6 +435,175 @@ describe("effectiveAccess: the five areas of a business, each from its lowest ro
       const result = access({ role, modules: [{ module: "diagnostic", hidden: [] }] });
       expect(names(result), role).toEqual(["diagnostic"]);
     }
+  });
+});
+
+describe("effectiveAccess: the approvals and the conversations, from the reception up and never the professional", () => {
+  const WAITING = ["approvals", "conversations"] as const;
+  const both = WAITING.map((module) => ({ module, hidden: [] as string[] }));
+  const profileOf = (key: string): AccessProfile => {
+    const profile = PLATFORM_PROFILES.find((p) => p.key === key)!;
+    return { role: profile.role, modules: profile.modules };
+  };
+  const names = (result: { modules: Array<{ module: string }> }) =>
+    result.modules.map((m) => m.module);
+  /** Which of the two the access ends with. */
+  const waitingOf = (result: { modules: Array<{ module: string }> }) =>
+    names(result).filter((name) => (WAITING as readonly string[]).includes(name));
+
+  it("owner, admin and reception end with both; the professional with neither", () => {
+    expect(waitingOf(access(profileOf("owner")))).toEqual(["approvals", "conversations"]);
+    expect(waitingOf(access(profileOf("admin")))).toEqual(["approvals", "conversations"]);
+    expect(waitingOf(access(profileOf("reception")))).toEqual(["approvals", "conversations"]);
+    expect(waitingOf(access(profileOf("professional")))).toEqual([]);
+    expect(names(access(profileOf("professional")))).toEqual(["agenda", "diagnostic"]);
+  });
+
+  it("a profile that lists both gets them only from the role operator up", () => {
+    const reached = (role: AccessProfile["role"]) => names(access({ role, modules: both }));
+    expect(reached("professional_viewer")).toEqual([]);
+    expect(reached("operator")).toEqual(["approvals", "conversations"]);
+    expect(reached("admin")).toEqual(["approvals", "conversations"]);
+    expect(reached("owner")).toEqual(["approvals", "conversations"]);
+  });
+
+  it("no adjustment gives either to the professional's role", () => {
+    const tries: AccessAdjustments[] = [
+      { add_modules: ["approvals", "conversations"] },
+      { add_modules: ["conversations"] },
+      { add_modules: ["approvals"], show: ["faq.audit"] },
+      { add_modules: ["approvals", "conversations", "faq", "customers", "team"] },
+    ];
+    for (const adjustments of tries) {
+      expect(
+        names(access(profileOf("professional"), adjustments)),
+        JSON.stringify(adjustments),
+      ).toEqual(["agenda", "diagnostic"]);
+    }
+    // Whatever profile the role comes from: a role lowered to the professional's loses both.
+    for (const key of ["owner", "admin", "reception"]) {
+      expect(waitingOf(access(profileOf(key), { role: "professional_viewer" })), key).toEqual([]);
+      expect(
+        waitingOf(
+          access(profileOf(key), {
+            role: "professional_viewer",
+            add_modules: [],
+            remove_modules: [],
+          }),
+        ),
+        key,
+      ).toEqual([]);
+    }
+    // A profile of an organization for a professional that lists both gets neither.
+    expect(
+      names(
+        access(
+          { role: "professional_viewer", modules: [{ module: "agenda", hidden: [] }, ...both] },
+          { add_modules: ["approvals", "conversations"] },
+        ),
+      ),
+    ).toEqual(["agenda"]);
+  });
+
+  it("the professional's profile gives neither even with the role raised: the profile does not list them", () => {
+    expect(names(access(profileOf("professional"), { role: "operator" }))).toEqual([
+      "agenda",
+      "diagnostic",
+    ]);
+    expect(names(access(profileOf("professional"), { role: "owner" }))).toEqual([
+      "agenda",
+      "diagnostic",
+    ]);
+    // Only an adjustment that raises the role and adds the area gives it: a
+    // choice of whoever manages the team, written in the membership.
+    expect(
+      names(
+        access(profileOf("professional"), { role: "operator", add_modules: ["conversations"] }),
+      ),
+    ).toEqual(["agenda", "conversations", "diagnostic"]);
+  });
+
+  it("one can be taken out without the other", () => {
+    expect(
+      waitingOf(access(profileOf("reception"), { remove_modules: ["conversations"] })),
+    ).toEqual(["approvals"]);
+    expect(waitingOf(access(profileOf("reception"), { remove_modules: ["approvals"] }))).toEqual([
+      "conversations",
+    ]);
+    expect(
+      waitingOf(access(profileOf("owner"), { remove_modules: ["approvals", "conversations"] })),
+    ).toEqual([]);
+  });
+
+  it("what a membership took out of its profile before stays out, and the two are gained beside it", () => {
+    // A reception narrowed by its own adjustments keeps the narrowing; the
+    // two areas come through the profile it follows.
+    expect(names(access(profileOf("reception"), { remove_modules: ["faq", "customers"] }))).toEqual(
+      ["agenda", "approvals", "conversations", "diagnostic", "professionals", "services"],
+    );
+  });
+
+  it("a profile that lists neither gets neither, whatever its role", () => {
+    for (const role of ORGANIZATION_ROLES) {
+      const result = access({
+        role,
+        modules: [
+          { module: "diagnostic", hidden: [] },
+          { module: "faq", hidden: [] },
+          { module: "team", hidden: [] },
+          { module: "services", hidden: [] },
+          { module: "professionals", hidden: [] },
+          { module: "customers", hidden: [] },
+          { module: "agenda", hidden: [] },
+          { module: "autonomy", hidden: [] },
+        ],
+      });
+      expect(waitingOf(result), role).toEqual([]);
+    }
+  });
+
+  it("a partner's person gets one only when the partner asks for it, the stored access has it and the lower role reaches it", () => {
+    const crossed = (key: string, role: AccessProfile["role"], modules: string[]) =>
+      waitingOf(
+        effectiveAccess({
+          profile: profileOf(key),
+          adjustments: {},
+          partnerRequest: { role, modules },
+        }),
+      );
+    // A partner that names only the modules it knew before gets neither.
+    expect(
+      crossed("owner", "owner", [
+        "diagnostic",
+        "faq",
+        "team",
+        "services",
+        "professionals",
+        "customers",
+        "agenda",
+        "autonomy",
+      ]),
+    ).toEqual([]);
+    // Asked and stored.
+    expect(crossed("reception", "operator", [...WAITING])).toEqual(["approvals", "conversations"]);
+    expect(crossed("owner", "operator", ["conversations"])).toEqual(["conversations"]);
+    // Asked, stored, and the partner asks the professional's role: neither.
+    expect(crossed("owner", "professional_viewer", [...WAITING])).toEqual([]);
+    expect(crossed("reception", "professional_viewer", [...WAITING])).toEqual([]);
+    // Asked with the highest role over a professional's stored access: neither.
+    expect(crossed("professional", "owner", [...WAITING])).toEqual([]);
+    expect(crossed("professional", "operator", [...WAITING])).toEqual([]);
+  });
+
+  it("the adjustments' schema knows the two names", () => {
+    expect(
+      validateAdjustments.safeParse({
+        add_modules: ["approvals"],
+        remove_modules: ["conversations"],
+      }).success,
+    ).toBe(true);
+    expect(validateAdjustments.safeParse({ add_modules: ["approval"] }).success).toBe(false);
+    expect(validateAdjustments.safeParse({ hide: ["conversations.messages"] }).success).toBe(false);
   });
 });
 

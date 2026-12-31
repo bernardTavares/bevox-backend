@@ -50,10 +50,11 @@ export function setExecutionTokenLookup(fn: ExecutionTokenLookup): void {
   lookupImpl = fn;
 }
 
-// Status-agnostic lookup seam — used ONLY by the dead_letter signal path
-// (dispatch-contract amendment 2026-06-03). The authoritative dead_letter
-// transition (ADR-019 Amendment 1) must resolve terminal executions (e.g.
-// `error`) that the default, status-filtered lookup excludes.
+// Status-agnostic lookup seam — used by the dead_letter signal path
+// (dispatch-contract amendment 2026-06-03) and by /complete. The authoritative
+// dead_letter transition (ADR-019 Amendment 1) must resolve terminal
+// executions (e.g. `error`) that the default, status-filtered lookup excludes;
+// a repeated /complete is told how the execution ended, and changes nothing.
 let lookupAnyStatusImpl: ExecutionTokenLookup = async () => null;
 
 export function setExecutionTokenLookupAnyStatus(fn: ExecutionTokenLookup): void {
@@ -85,13 +86,13 @@ async function resolveWith(
 
 /**
  * Default resolution (excludes terminal executions) — /status (except
- * `dead_letter`), /stream and /complete.
+ * `dead_letter`) and /stream.
  */
 export async function resolveExecutionToken(token: string): Promise<{ execution_id: string }> {
   return resolveWith(token, lookupImpl);
 }
 
-/** Status-agnostic resolution — ONLY the dead_letter signal path. */
+/** Status-agnostic resolution — the dead_letter signal path and /complete. */
 export async function resolveExecutionTokenAnyStatus(
   token: string,
 ): Promise<{ execution_id: string }> {

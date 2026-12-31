@@ -158,7 +158,9 @@ describe("getMe", () => {
       role: "owner",
       modules: [
         { module: "agenda", hidden: [] },
+        { module: "approvals", hidden: [] },
         { module: "autonomy", hidden: [] },
+        { module: "conversations", hidden: [] },
         { module: "customers", hidden: [] },
         { module: "faq", hidden: ["faq.import"] },
         { module: "professionals", hidden: [] },

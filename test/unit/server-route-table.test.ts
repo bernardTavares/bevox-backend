@@ -170,7 +170,8 @@ const PUBLIC = [
  * it asks and its module (`-` for none), and whether only a Bevox login opens
  * it. The module tables (`FAQ_ROUTES`, `TEAM_ROUTES`, `SERVICE_ROUTES`,
  * `PROFESSIONALS_ROUTES`, `CUSTOMER_ROUTES`, `AGENDA_ROUTES`,
- * `AUTONOMY_ROUTES`, `CALENDAR_ROUTES`) have their own tests, table by table.
+ * `AUTONOMY_ROUTES`, `APPROVAL_ROUTES`, `CONVERSATION_ROUTES`,
+ * `CALENDAR_ROUTES`) have their own tests, table by table.
  */
 const LOOSE: Array<[route: string, asks: string, loginOnly: boolean]> = [
   // The organization's own data, settings and first steps.
@@ -210,10 +211,10 @@ const LOOSE: Array<[route: string, asks: string, loginOnly: boolean]> = [
   // The channels a business is reached by.
   [`GET ${ORG}/channel-connections`, "admin -", true],
   // What the AI proposes, and a person approves, edits or rejects.
-  [`GET ${ORG}/executions`, "operator -", true],
-  [`POST ${ORG}/executions/:id/approve`, "operator -", true],
-  [`POST ${ORG}/executions/:id/edit`, "operator -", true],
-  [`POST ${ORG}/executions/:id/reject`, "operator -", true],
+  [`GET ${ORG}/executions`, "operator approvals", true],
+  [`POST ${ORG}/executions/:id/approve`, "operator approvals", true],
+  [`POST ${ORG}/executions/:id/edit`, "operator approvals", true],
+  [`POST ${ORG}/executions/:id/reject`, "operator approvals", true],
   // The live events: every member connects; what each receives is the route's.
   ["GET /api/v1/realtime", "professional_viewer -", false],
 ];
@@ -227,6 +228,8 @@ const TABLE_PREFIXES = [
   "/customers",
   "/agenda",
   "/autonomy",
+  "/approvals",
+  "/conversations",
   "/calendars",
   "/appointments",
 ];

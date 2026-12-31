@@ -250,6 +250,16 @@ export interface BookingWriteOptions {
   author?: AuditAuthor;
 }
 
+/** What a caller may add to a reschedule. */
+export interface RescheduleWriteOptions extends BookingWriteOptions {
+  /**
+   * The caller's key for this reschedule. The new appointment holds it, and
+   * the same reschedule sent again, when it finds the old appointment
+   * cancelled, is answered that appointment and writes nothing.
+   */
+  idempotencyKey?: string;
+}
+
 /**
  * The refusal a route answers for a reschedule that booked nothing, or null
  * when it booked. The refusal of a slot keeps the message the calendar routes
@@ -848,13 +858,19 @@ async function readRescheduleSource(
  * The answer says what happened (`RescheduleResult`); only an appointment
  * that is not the organization's throws (404). The fourth argument is not
  * used: the calendar's own time zone is read.
+ *
+ * The same reschedule twice. A reschedule is never a repeat by its status:
+ * the old appointment is cancelled, and asked again it is refused. A caller
+ * that sends its key (`idempotencyKey`) is the exception: the new
+ * appointment holds the key, and the same reschedule sent again, refused by
+ * the status, is answered the appointment it booked the first time.
  */
 export async function rescheduleAppointment(
   orgId: string,
   id: string,
   b: { date?: string; start_time?: string; professional_id?: string | null },
   _calendarTimezone?: string,
-  options: BookingWriteOptions = {},
+  options: RescheduleWriteOptions = {},
 ): Promise<RescheduleResult> {
   const { date, start_time: startTime } = b;
   if (!isCalendarDate(date) || !isClockTime(startTime)) return { status: "time_required" };
@@ -886,7 +902,7 @@ export async function rescheduleAppointment(
           date,
           startTime,
           source: read.source as "ai" | "manual",
-          idempotencyKey: undefined,
+          idempotencyKey: options.idempotencyKey,
         },
         false,
       );
@@ -967,6 +983,15 @@ export async function rescheduleAppointment(
       // appointment's and the old one's) and the freed slot.
       await afterBooked(plan);
       nudgeWaitlistMatch();
+    }
+    if (outcome.status === "invalid_state" && options.idempotencyKey) {
+      // The old appointment is cancelled, and an appointment of the
+      // organization holds this reschedule's key: this is the same reschedule
+      // sent again, and that appointment is the one it booked.
+      const booked = await findByIdempotencyKey(orgId, options.idempotencyKey);
+      if (outcome.current_status === "cancelled" && booked !== null && booked !== id) {
+        return { status: "booked", appointment_id: booked, replaces: id };
+      }
     }
     return outcome;
   }

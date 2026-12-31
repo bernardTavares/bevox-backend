@@ -85,7 +85,11 @@ const COMPLETE_ERROR_CODES = new Map<string, string>([
   ["aborted_cost", "harness_aborted_cost"],
   ["empty_response", "harness_empty_response"],
   ["delivery_failed", "delivery_failed"],
+  ["delivery_unconfirmed", "delivery_unconfirmed"],
+  ["completion_interrupted", "completion_interrupted"],
+  ["completion_replaced", "completion_replaced"],
   ["organization_not_active", "organization_not_active"],
+  ["conversation_with_people", "conversation_with_people"],
 ]);
 
 export function completeErrorSummary(failureReason: unknown): string {

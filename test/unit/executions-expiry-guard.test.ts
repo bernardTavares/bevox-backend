@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   releaseGuardAndPromote: vi.fn(async () => true),
   expireStaleApprovals: vi.fn(),
   insertApprovalAudit: vi.fn(async () => undefined),
+  settleSentAnswers: vi.fn(async () => 0),
 }));
 
 vi.mock("@/config/env.js", () => ({
@@ -11,6 +12,9 @@ vi.mock("@/config/env.js", () => ({
 }));
 vi.mock("@/modules/orchestration/guard.js", () => ({
   releaseGuardAndPromote: mocks.releaseGuardAndPromote,
+}));
+vi.mock("@/modules/approvals/decide.js", () => ({
+  settleSentAnswers: mocks.settleSentAnswers,
 }));
 vi.mock("@/modules/executions/repository.js", () => ({
   expireStaleApprovals: mocks.expireStaleApprovals,
@@ -35,6 +39,15 @@ describe("approval expiry releases the guard", () => {
     expect(mocks.releaseGuardAndPromote).toHaveBeenCalledWith("ex-1", "expired");
     expect(mocks.releaseGuardAndPromote).toHaveBeenCalledWith("ex-2", "expired");
     expect(mocks.insertApprovalAudit).toHaveBeenCalledTimes(2);
+  });
+
+  it("first completes the record of the answers that were sent, so none of them expires", async () => {
+    mocks.expireStaleApprovals.mockResolvedValue([]);
+    await handleExpiryScan();
+    expect(mocks.settleSentAnswers).toHaveBeenCalledTimes(1);
+    expect(mocks.settleSentAnswers.mock.invocationCallOrder[0]!).toBeLessThan(
+      mocks.expireStaleApprovals.mock.invocationCallOrder[0]!,
+    );
   });
 
   it("does nothing when no approval expired", async () => {

@@ -19,14 +19,13 @@ import { findExecutionDeliveryContext } from "@/modules/channels/metaapi/reposit
 
 const mockGetDb = vi.mocked(getDb);
 
-function deliveryRow(provider: string | null) {
+function deliveryRow(provider: string | null, recipient: string | null = "5511988887777") {
   return {
     channel_connection_id: "01956b00-0000-7000-8000-000000000003",
     provider,
     external_account_id: "wa_phone_xyz",
     customer_id: "01956b00-0000-7000-8000-000000000005",
-    primary_phone: "5511988887777",
-    channel_phone: null,
+    recipient,
     conversation_key: `channel:${provider}:wa_phone_xyz:5511988887777`,
   };
 }
@@ -51,6 +50,34 @@ describe("findExecutionDeliveryContext — stored provider → meta-api channel"
     dbReturning([deliveryRow("unknown")]);
     const ctx = await findExecutionDeliveryContext("01956b00-0000-7000-8000-000000000004");
     expect(ctx?.provider).toBeNull();
+  });
+});
+
+/**
+ * Which number it is (the one written from, the primary channel's, the
+ * card's) is the statement's, by the fragments of
+ * `src/modules/conversations/recipient.ts`: its cases are asked of a database
+ * in test/integration/approvals-joined.test.ts.
+ */
+describe("findExecutionDeliveryContext — the number an answer goes to", () => {
+  it("is the one the statement chose, and none when it found none", async () => {
+    for (const recipient of ["5500000000011", null]) {
+      dbReturning([deliveryRow("wa", recipient)]);
+      const ctx = await findExecutionDeliveryContext("01956b00-0000-7000-8000-000000000004");
+      expect(ctx?.customerPhone).toBe(recipient);
+    }
+  });
+
+  it("is read on the transaction given, when there is one", async () => {
+    mockGetDb.mockClear();
+    const tx = { execute: vi.fn().mockResolvedValue({ rows: [deliveryRow("wa")] }) };
+    const ctx = await findExecutionDeliveryContext(
+      "01956b00-0000-7000-8000-000000000004",
+      tx as unknown as ReturnType<typeof getDb>,
+    );
+    expect(ctx?.customerPhone).toBe("5511988887777");
+    expect(tx.execute).toHaveBeenCalledTimes(1);
+    expect(mockGetDb).not.toHaveBeenCalled();
   });
 });
 

@@ -18,6 +18,22 @@
 
 import { createHash, randomBytes } from "node:crypto";
 
+import { vi } from "vitest";
+
+// The gateway that sends an answer to the customer. It is the real client
+// (which reaches nothing here) unless a case says what it answers.
+const gateway = vi.hoisted(() => ({
+  answer: null as null | (() => unknown),
+}));
+vi.mock("@/modules/channels/metaapi/client.js", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, (...args: unknown[]) => unknown>>();
+  return {
+    ...actual,
+    sendMessage: (...args: unknown[]) =>
+      gateway.answer ? gateway.answer() : actual["sendMessage"]!(...args),
+  };
+});
+
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
@@ -112,18 +128,42 @@ async function seedOpenWindow(conversationId: string, conversationKey: string): 
   return id;
 }
 
-/** Inserts `count` inbound text messages, oldest first ("message 1" … "message N"). */
+/** A UUIDv7 whose timestamp is `atMs`: a message recorded at that instant. */
+async function recordedAt(atMs: number): Promise<string> {
+  const { uuidv7 } = await import("@/shared/uuid.js");
+  const hex = atMs.toString(16).padStart(12, "0");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${uuidv7().slice(14)}`;
+}
+
+/**
+ * Inserts `count` inbound text messages, oldest first ("message 1" … "message
+ * N"), each recorded in a millisecond of its own: two ids of the same
+ * millisecond have no order between them.
+ */
 async function seedMessages(conversationKey: string, count: number): Promise<void> {
   const { uuidv7 } = await import("@/shared/uuid.js");
   for (let i = 1; i <= count; i++) {
+    const id = await recordedAt(Date.now() - (count - i));
     await pool.query(
       `INSERT INTO message_records
          (id, conversation_key, external_message_id, direction, content_text,
           message_created_at)
        VALUES ($1,$2,$3,'incoming',$4, now() - make_interval(secs => $5))`,
-      [uuidv7(), conversationKey, `wamid.${uuidv7()}`, `message ${i}`, count - i],
+      [id, conversationKey, `wamid.${uuidv7()}`, `message ${i}`, count - i],
     );
   }
+}
+
+/**
+ * Gives the conversation the file shares back to the AI: a case before may
+ * have left it with the team, and the AI does not speak in one it lost.
+ */
+async function theAiHasTheConversation(): Promise<void> {
+  await pool.query(
+    `UPDATE conversations
+        SET status = 'open', current_owner_type = 'ai', current_owner_id = NULL WHERE id = $1`,
+    [convId],
+  );
 }
 
 async function ownerOf(
@@ -699,6 +739,7 @@ describe("harness → backend callbacks (X-Execution-Token)", () => {
 
   it("autonomous_supervised /complete → status done", async () => {
     const { uuidv7 } = await import("@/shared/uuid.js");
+    await theAiHasTheConversation();
     const id = uuidv7();
     const token = randomBytes(32).toString("hex");
     await pool.query(
@@ -1152,6 +1193,61 @@ describe("handoff only while the AI owns the conversation", () => {
   );
 });
 
+describe("a run that passes its time hands over only what the AI still has", () => {
+  it.each([
+    ["ai", "queue", 1],
+    ["queue", "queue", 0],
+    ["user", "user", 0],
+  ] as const)(
+    "a conversation with '%s' ends with '%s', and is free",
+    async (owner, after, events) => {
+      const { handleTimeoutScan } = await import("@/modules/orchestration/timeout.js");
+      const c = await seedConversation({ owner });
+      // The person who took it, when somebody did: she keeps it in her name.
+      const { uuidv7 } = await import("@/shared/uuid.js");
+      const holder = owner === "user" ? uuidv7() : null;
+      await pool.query(`UPDATE conversations SET current_owner_id = $1 WHERE id = $2`, [
+        holder,
+        c.conversationId,
+      ]);
+      const e = await seedGuardedExecution(c.conversationId, {
+        mode: "manual_assisted",
+        status: "processing",
+      });
+      await pool.query(
+        `UPDATE executions SET dispatched_at = now() - interval '10 minutes' WHERE id = $1`,
+        [e.executionId],
+      );
+
+      await handleTimeoutScan();
+
+      expect(await ownerOf(c.conversationId)).toEqual({
+        status: "waiting_human",
+        current_owner_type: after,
+      });
+      const { rows } = await pool.query<{ current_owner_id: string | null }>(
+        `SELECT current_owner_id FROM conversations WHERE id = $1`,
+        [c.conversationId],
+      );
+      expect(rows[0]!.current_owner_id).toBe(holder);
+      expect(await activeExecutionOf(c.conversationId)).toBeNull();
+      const trail = await pool.query(
+        `SELECT actor_type::text AS actor_type, execution_id, after_json FROM audit_events
+        WHERE entity_type = 'conversation' AND entity_id = $1
+          AND action = 'conversation.handoff_timeout'`,
+        [c.conversationId],
+      );
+      expect(trail.rows).toEqual(
+        Array.from({ length: events }, () => ({
+          actor_type: "system",
+          execution_id: e.executionId,
+          after_json: { reason: "execution_timeout" },
+        })),
+      );
+    },
+  );
+});
+
 describe("releasing the guard never strands a pending window", () => {
   it("re-queues the open window when the AI still owns the conversation", async () => {
     const { releaseGuardAndPromote } = await import("@/modules/orchestration/guard.js");
@@ -1366,6 +1462,63 @@ describe("/complete outcomes hand the conversation to the right owner", () => {
       expect((await handoffAudit(c.conversationId))[0]?.reason).toBe("empty_response");
     },
   );
+
+  // The run started when the AI had the conversation and ended after it left:
+  // it stays with whoever has it, and what the run found out is kept with it.
+  it.each([
+    [
+      "asks for a person",
+      { strategy: "request-human", handoff_reason: "Customer asked about a refund." },
+      { status: "done", handoff_reason: "Customer asked about a refund.", failure_reason: null },
+    ],
+    [
+      "fails",
+      { strategy: "aborted_timeout" },
+      { status: "error", handoff_reason: null, failure_reason: "aborted_timeout" },
+    ],
+    [
+      "has nothing to say",
+      { strategy: "react", response_text: " " },
+      { status: "error", handoff_reason: null, failure_reason: "empty_response" },
+    ],
+  ])("a run that %s takes the conversation from nobody of the team", async (_how, body, kept) => {
+    const { uuidv7 } = await import("@/shared/uuid.js");
+    for (const owner of ["user", "queue"] as const) {
+      const c = await seedConversation({ owner });
+      const holder = owner === "user" ? uuidv7() : null;
+      await pool.query(`UPDATE conversations SET current_owner_id = $1 WHERE id = $2`, [
+        holder,
+        c.conversationId,
+      ]);
+      const e = await seedGuardedExecution(c.conversationId, {
+        mode: "autonomous_supervised",
+        status: "processing",
+      });
+
+      const res = await post(e.executionId, e.token, body);
+
+      expect(res.statusCode, res.body).toBe(200);
+      const { rows } = await pool.query(
+        `SELECT c.current_owner_type, c.current_owner_id, c.status AS conversation, e.status,
+                e.result_payload->>'handoff_reason' AS handoff_reason,
+                e.result_payload->>'failure_reason' AS failure_reason,
+                e.result_payload->>'escalated' AS escalated
+           FROM executions e JOIN conversations c ON c.id = e.conversation_id
+          WHERE e.id = $1`,
+        [e.executionId],
+      );
+      expect(rows[0], owner).toEqual({
+        current_owner_type: owner,
+        current_owner_id: holder,
+        conversation: "waiting_human",
+        escalated: "skipped_owner",
+        ...kept,
+      });
+      // The trail does not tell a handoff that did not happen.
+      expect(await handoffAudit(c.conversationId), owner).toEqual([]);
+      expect(await activeExecutionOf(c.conversationId), owner).toBeNull();
+    }
+  });
 
   it("an answer in manual_assisted waits for approval and stays with the AI", async () => {
     const c = await seedConversation({ owner: "ai" });
@@ -1626,9 +1779,8 @@ describe("a pending approval is only approved while the AI owns the conversation
 
     expect(res.statusCode, res.body).toBe(409);
     expect(JSON.parse(res.body).error).toMatchObject({
-      code: "CONFLICT",
-      message: "Conversation is no longer owned by the AI",
-      details: { execution_id: s.executionId, conversation_id: s.conversationId },
+      code: "APPROVAL_CONVERSATION_NOT_WITH_AI",
+      details: { approval_id: s.executionId, conversation_id: s.conversationId, owner: "person" },
     });
     expect(await statusOf(s.executionId)).toBe("waiting_approval");
     expect(await deliveryAuditsOf(s.executionId)).toEqual([]);
@@ -1643,8 +1795,8 @@ describe("a pending approval is only approved while the AI owns the conversation
 
     expect(res.statusCode, res.body).toBe(409);
     expect(JSON.parse(res.body).error).toMatchObject({
-      code: "CONFLICT",
-      details: { execution_id: s.executionId, conversation_id: s.conversationId },
+      code: "APPROVAL_CONVERSATION_NOT_WITH_AI",
+      details: { approval_id: s.executionId, conversation_id: s.conversationId, owner: "person" },
     });
     expect(await statusOf(s.executionId)).toBe("waiting_approval");
     expect(await deliveryAuditsOf(s.executionId)).toEqual([]);
@@ -1666,10 +1818,11 @@ describe("a pending approval is only approved while the AI owns the conversation
     expect((await ownerOf(s.conversationId)).current_owner_type).toBe("user");
   });
 
-  it("approve works again once the conversation is returned to the AI", async () => {
+  it("approve is no longer refused for the owner once the conversation is returned to the AI", async () => {
     const s = await seedApprovalTakenOverByStaff();
     const refused = await decide(s.executionId, "approve");
     expect(refused.statusCode, refused.body).toBe(409);
+    expect(JSON.parse(refused.body).error.code).toBe("APPROVAL_CONVERSATION_NOT_WITH_AI");
 
     const returned = await app.inject({
       method: "POST",
@@ -1682,13 +1835,17 @@ describe("a pending approval is only approved while the AI owns the conversation
 
     const res = await decide(s.executionId, "approve");
 
-    expect(res.statusCode, res.body).toBe(200);
-    expect(JSON.parse(res.body)).toEqual({ id: s.executionId, status: "done" });
-    expect(await statusOf(s.executionId)).toBe("done");
-    expect(await approvalAuditsOf(s.executionId)).toEqual(["execution.approved"]);
-    // The delivery step ran this time. The seeded conversation has no channel,
-    // so it is audited as skipped; the refused attempt above left no such row.
-    expect(await deliveryAuditsOf(s.executionId)).toEqual(["metaapi.send.skipped"]);
+    // The owner no longer stops it. The seeded conversation has no number and
+    // no channel, so the next check does: an answer that cannot be sent is
+    // never approved as if it had been, and goes on waiting.
+    expect(res.statusCode, res.body).toBe(409);
+    expect(JSON.parse(res.body).error).toMatchObject({
+      code: "MESSAGE_CANNOT_BE_SENT",
+      details: { reason: "no_recipient", conversation_id: s.conversationId },
+    });
+    expect(await statusOf(s.executionId)).toBe("waiting_approval");
+    expect(await approvalAuditsOf(s.executionId)).toEqual([]);
+    expect(await deliveryAuditsOf(s.executionId)).toEqual([]);
   });
 
   it("staff override-ai cancels the pending approval it replaces", async () => {
@@ -1724,8 +1881,8 @@ describe("a pending approval is only approved while the AI owns the conversation
 
     expect(res.statusCode, res.body).toBe(409);
     expect(JSON.parse(res.body).error).toMatchObject({
-      code: "CONFLICT",
-      message: "Execution is not awaiting approval",
+      code: "APPROVAL_NOT_WAITING",
+      details: { approval_id: pending.executionId },
     });
     expect(await statusOf(pending.executionId)).toBe("cancelled");
     expect(await deliveryAuditsOf(pending.executionId)).toEqual([]);
@@ -1738,7 +1895,13 @@ describe("dispatch history is bounded", () => {
     const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");
     const { DISPATCH_HISTORY_LIMIT } = await import("@/modules/orchestration/constants.js");
     const c = await seedConversation({ owner: "ai" });
-    await seedMessages(c.conversationKey, 120);
+    // Several rows can be written within one millisecond: hold the clock.
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    try {
+      await seedMessages(c.conversationKey, 120);
+    } finally {
+      now.mockRestore();
+    }
 
     const messages = await buildDispatchMessages(c.conversationKey, c.conversationId);
 
@@ -1781,13 +1944,6 @@ describe("dispatch history is bounded", () => {
 describe("dispatch history says who held the conversation", () => {
   const HANDED = "The AI assistant handed the conversation to the human team.";
   const RETURNED = "The human team returned the conversation to the AI assistant.";
-
-  /** A UUIDv7 whose timestamp is `atMs`: a message recorded at that instant. */
-  async function recordedAt(atMs: number): Promise<string> {
-    const { uuidv7 } = await import("@/shared/uuid.js");
-    const hex = atMs.toString(16).padStart(12, "0");
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${uuidv7().slice(14)}`;
-  }
 
   async function seedMessageAt(
     conversationKey: string,
@@ -2046,11 +2202,12 @@ describe("a delivery failure hands the conversation to the queue", () => {
       {
         action: "conversation.handoff_execution_failed",
         actor_type: "system",
-        reason: "delivery_failed",
+        // No word came from the gateway: nobody knows whether it arrived.
+        reason: "delivery_unconfirmed",
       },
     ]);
     expect(execution.rows[0]).toMatchObject({
-      failure_reason: "delivery_failed",
+      failure_reason: "delivery_unconfirmed",
       escalated: "execution_failed",
     });
 
@@ -2495,13 +2652,15 @@ describe("realtime: execution.updated on every status change", () => {
     expect(await statusesOf(e.executionId)).toEqual(["completing", "error"]);
   });
 
-  it("a /complete that loses the guard (409) publishes nothing", async () => {
+  it("a /complete of an execution that has its answer (200) publishes nothing", async () => {
     const c = await seedConversation({ owner: "ai" });
     const e = await seedGuardedExecution(c.conversationId, {
       mode: "autonomous_supervised",
       status: "waiting_approval",
     });
-    expect((await complete(e.executionId, e.token)).statusCode).toBe(409);
+    const res = await complete(e.executionId, e.token);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ ok: true, status: "waiting_approval" });
     expect(await eventsOf(e.executionId)).toEqual([]);
   });
 
@@ -2549,19 +2708,8 @@ describe("realtime: execution.updated on every status change", () => {
     expect(await statusesOf(e.executionId)).toEqual(["timeout"]);
   });
 
-  it("an approval → done, a rejection → rejected, a second decision publishes nothing", async () => {
-    const approved = await seedPendingApproval();
-    expect((await decide(approved.executionId, "approve")).statusCode).toBe(200);
-    expect(await statusesOf(approved.executionId)).toEqual(["done"]);
-
-    const rejected = await seedPendingApproval();
-    expect((await decide(rejected.executionId, "reject")).statusCode).toBe(200);
-    expect((await decide(rejected.executionId, "reject")).statusCode).toBe(409);
-    expect(await statusesOf(rejected.executionId)).toEqual(["rejected"]);
-  });
-
-  // Takes about 7s: the delivery seam really retries before it gives up.
-  it("an approval whose delivery fails → error", async () => {
+  /** Gives the conversation what a delivery needs, for as long as `fn` runs. */
+  async function withAChannel<T>(conversationId: string, fn: () => Promise<T>): Promise<T> {
     const { uuidv7 } = await import("@/shared/uuid.js");
     const gatewayEnv: Record<string, string> = {
       META_API_BASE_URL: "http://test-meta-api.invalid",
@@ -2580,7 +2728,6 @@ describe("realtime: execution.updated on every status change", () => {
       [orgId],
     );
     try {
-      const p = await seedPendingApproval();
       const channelConnectionId = uuidv7();
       await pool.query(
         `INSERT INTO channel_connections
@@ -2590,19 +2737,27 @@ describe("realtime: execution.updated on every status change", () => {
       );
       await pool.query(`UPDATE conversations SET channel_connection_id = $1 WHERE id = $2`, [
         channelConnectionId,
-        p.conversationId,
+        conversationId,
       ]);
       await pool.query(
         `UPDATE customers SET primary_phone = '5500000000000'
           WHERE id = (SELECT customer_id FROM conversations WHERE id = $1)`,
-        [p.conversationId],
+        [conversationId],
       );
-
-      const res = await decide(p.executionId, "approve");
-      expect(res.statusCode, res.body).toBe(200);
-      expect(JSON.parse(res.body)).toMatchObject({ status: "error" });
-      expect(await statusesOf(p.executionId)).toEqual(["error"]);
+      // The customer wrote a minute ago: the channel's window to answer is open.
+      const messageId = uuidv7();
+      await pool.query(
+        `INSERT INTO message_records
+           (id, conversation_key, external_message_id, direction, content_text,
+            message_created_at, sender_snapshot_json)
+         SELECT $1, cps.conversation_key, $2, 'incoming', 'a question', now() - interval '1 minute',
+                '{}'::jsonb
+           FROM conversation_pipeline_state cps WHERE cps.conversation_id = $3`,
+        [messageId, `wamid.in.${messageId}`, conversationId],
+      );
+      return await fn();
     } finally {
+      gateway.answer = null;
       await pool.query(`DELETE FROM organization_meta_api_tenant WHERE organization_id = $1`, [
         orgId,
       ]);
@@ -2611,7 +2766,54 @@ describe("realtime: execution.updated on every status change", () => {
         else process.env[name] = value;
       }
     }
-  }, 30_000);
+  }
+
+  it("an approval → done, a rejection → rejected, a second decision publishes nothing", async () => {
+    const approved = await seedPendingApproval();
+    await withAChannel(approved.conversationId, async () => {
+      gateway.answer = () => ({
+        status: "sent",
+        channel: "whatsapp",
+        message_id: "msg_realtime_1",
+        provider_message_id: "wamid.realtime.1",
+      });
+      expect((await decide(approved.executionId, "approve")).statusCode).toBe(200);
+      expect((await decide(approved.executionId, "approve")).statusCode).toBe(409);
+    });
+    expect(await statusesOf(approved.executionId)).toEqual(["done"]);
+
+    const rejected = await seedPendingApproval();
+    expect((await decide(rejected.executionId, "reject")).statusCode).toBe(200);
+    expect((await decide(rejected.executionId, "reject")).statusCode).toBe(409);
+    expect(await statusesOf(rejected.executionId)).toEqual(["rejected"]);
+  });
+
+  it("an approval the channel refuses → error", async () => {
+    const p = await seedPendingApproval();
+    await withAChannel(p.conversationId, async () => {
+      gateway.answer = () => ({ status: "error", code: "META_REJECTED", message: "refused" });
+      const res = await decide(p.executionId, "approve");
+      expect(res.statusCode, res.body).toBe(200);
+      expect(JSON.parse(res.body)).toMatchObject({ status: "error" });
+    });
+    expect(await statusesOf(p.executionId)).toEqual(["error"]);
+  });
+
+  it("an approval the gateway does not confirm changes no status: nothing is published", async () => {
+    const p = await seedPendingApproval();
+    await withAChannel(p.conversationId, async () => {
+      // The real client, which reaches nothing here: no word from the gateway.
+      const res = await decide(p.executionId, "approve");
+      expect(res.statusCode, res.body).toBe(502);
+      expect(JSON.parse(res.body).error.code).toBe("UPSTREAM_UNAVAILABLE");
+    });
+    const status = await pool.query<{ status: string }>(
+      `SELECT status FROM executions WHERE id = $1`,
+      [p.executionId],
+    );
+    expect(status.rows[0]!.status).toBe("waiting_approval");
+    expect(await statusesOf(p.executionId)).toEqual([]);
+  });
 
   it("the expiry scan → expired", async () => {
     const { handleExpiryScan } = await import("@/modules/executions/expiry.js");
@@ -3184,6 +3386,7 @@ describe("harness → backend /traces after the execution ends", () => {
 
   it("the last batch right after /complete is accepted", async () => {
     const { id, token } = await makeLive();
+    await theAiHasTheConversation();
     const done = await app.inject({
       method: "POST",
       url: `/api/v1/executions/${id}/complete`,
@@ -3266,7 +3469,7 @@ describe("harness → backend /traces after the execution ends", () => {
     expect(res.statusCode).toBe(401);
   });
 
-  it("/complete still refuses the token of an ended execution (401)", async () => {
+  it("/complete of an ended execution is told how it ended (200) and changes nothing", async () => {
     const { id, token } = await doneAgo(1);
     const res = await app.inject({
       method: "POST",
@@ -3274,7 +3477,8 @@ describe("harness → backend /traces after the execution ends", () => {
       headers: { "x-execution-token": token },
       payload: { ...completeBody, organization_id: orgId },
     });
-    expect(res.statusCode).toBe(401);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ ok: true, status: "done" });
     expect((await executionRowOf(id)).status).toBe("done");
   });
 

@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   fillPipelineActiveExecution: vi.fn(async () => undefined),
   releasePipelineClaim: vi.fn(async () => undefined),
   buildDispatchMessages: vi.fn(async () => []),
+  nothingNewSinceReturn: vi.fn(async () => false),
   getOrgContext: vi.fn(async () => ({ timezone: "America/Sao_Paulo", locale: "pt-BR" })),
 }));
 
@@ -49,6 +50,7 @@ vi.mock("@/modules/orchestration/repository.js", () => ({
   getConversationOwner: mocks.getConversationOwner,
   getOrgContext: mocks.getOrgContext,
   getPromotableWindow: mocks.getPromotableWindow,
+  nothingNewSinceReturn: mocks.nothingNewSinceReturn,
   releasePipelineClaim: mocks.releasePipelineClaim,
 }));
 
@@ -74,6 +76,7 @@ beforeEach(() => {
   });
   mocks.getOrganizationStatus.mockResolvedValue("active");
   mocks.getConversationOwner.mockResolvedValue("ai");
+  mocks.nothingNewSinceReturn.mockResolvedValue(false);
 });
 
 describe("cutoff — the organization's status", () => {
@@ -136,5 +139,25 @@ describe("cutoff — the organization's status", () => {
 
     expect(mocks.getOrganizationStatus).not.toHaveBeenCalled();
     expect(mocks.closeBufferWindow).not.toHaveBeenCalled();
+  });
+});
+
+describe("cutoff — a conversation a person gave back", () => {
+  it("dispatches nothing for messages that person had seen, and closes their window", async () => {
+    mocks.nothingNewSinceReturn.mockResolvedValue(true);
+
+    await runCutoff();
+
+    expect(mocks.nothingNewSinceReturn).toHaveBeenCalledWith(
+      CONVERSATION,
+      "channel:wa:acc:5511000000000",
+    );
+    expect(mocks.claimPipelineForCutoff).not.toHaveBeenCalled();
+    expect(mocks.dispatchExecution).not.toHaveBeenCalled();
+    expect(mocks.closeBufferWindow).toHaveBeenCalledWith({
+      bufferWindowId: WINDOW,
+      executionId: null,
+      status: "skipped_returned",
+    });
   });
 });

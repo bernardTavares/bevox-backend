@@ -55,9 +55,9 @@ export async function findExecutionIdByTokenHash(tokenHash: string): Promise<str
  * (done, error, cancelled, dead_letter) at most
  * `TRACE_GRACE_AFTER_END_MINUTES` ago, so the harness can send its last steps
  * after /complete. The end is `COALESCE(completed_at, updated_at)`: /complete
- * and the approval path write completed_at; a dead letter, a cancel and the
- * staff transitions write only updated_at. Storing traces writes neither, so
- * the window does not move.
+ * writes completed_at; a person's decision of an answer, a dead letter, a
+ * cancel and the staff transitions write only updated_at. Storing traces
+ * writes neither, so the window does not move.
  */
 export async function findExecutionIdByTokenHashForTraces(
   tokenHash: string,
@@ -75,10 +75,11 @@ export async function findExecutionIdByTokenHashForTraces(
 }
 
 /**
- * Status-agnostic token→execution_id lookup. Used ONLY by the dead_letter
- * signal (/status='dead_letter', dispatch-contract amendment 2026-06-03):
- * the authoritative dead_letter transition (ADR-019 Amendment 1) must resolve
- * terminal executions that `findExecutionIdByTokenHash` excludes.
+ * Status-agnostic token→execution_id lookup. Used by the dead_letter signal
+ * (/status='dead_letter', dispatch-contract amendment 2026-06-03): the
+ * authoritative dead_letter transition (ADR-019 Amendment 1) must resolve
+ * terminal executions that `findExecutionIdByTokenHash` excludes. And by
+ * /complete, which tells the harness how an execution that is over ended.
  */
 export async function findExecutionIdByTokenHashAnyStatus(
   tokenHash: string,
@@ -90,29 +91,51 @@ export async function findExecutionIdByTokenHashAnyStatus(
   return row?.id ?? null;
 }
 
+/** The statuses of an execution whose run is not over: only then does the harness's /status move it. */
+const RUN_NOT_OVER = ["pending", "dispatching", "processing", "waiting_input"];
+
+/**
+ * What a /status finds the execution in, when it may change it. A run that
+ * already gave its answer is over: the harness that starts it again (it gave
+ * up on a /complete this server is still working on, or whose answer it did
+ * not hear) is refused, since taking the execution back to `processing`
+ * would let a second answer be sent, or replace one a person is reading.
+ * A `cancelled` also ends an answer that waits for a person.
+ */
+const STATUS_MAY_FOLLOW = {
+  running: RUN_NOT_OVER,
+  paused: RUN_NOT_OVER,
+  cancelled: [...RUN_NOT_OVER, "waiting_approval"],
+} as const;
+
 /**
  * /status (POST; PATCH alias) — map harness status to internal execution
  * status. `running` opens an attempt (`attempt` is its number, contract
  * 1.2.0; absent from a 1.1.0 harness), `cancelled` closes it, `paused` leaves
- * it open.
+ * it open. `refused` when the execution is past the point where the status
+ * could change it (`STATUS_MAY_FOLLOW`): nothing is written.
  */
 export async function applyStatusTransition(
   id: string,
   status: "running" | "paused" | "cancelled",
   attempt?: number,
-): Promise<boolean> {
+): Promise<"applied" | "refused" | "not_found"> {
   const internal =
     status === "running" ? "processing" : status === "paused" ? "waiting_input" : "cancelled";
   const res = await getDb().execute(
     sql`UPDATE executions SET status = ${internal}, updated_at = now()
-         WHERE id = ${id} RETURNING id, organization_id`,
+         WHERE id = ${id} AND status IN (${sql.join(
+           STATUS_MAY_FOLLOW[status].map((from) => sql`${from}`),
+           sql`, `,
+         )})
+         RETURNING id, organization_id`,
   );
   const updated = res.rows[0] as { id: string; organization_id: string } | undefined;
-  if (!updated) return false;
+  if (!updated) return (await findExecution(id)) ? "refused" : "not_found";
   void publishExecutionUpdated(updated.organization_id, id, internal);
   if (status === "running") await openAttempt(id, attempt);
   else if (status === "cancelled") await closeAttempt(id, "cancelled");
-  return true;
+  return "applied";
 }
 
 export type DeadLetterOutcome =
@@ -123,12 +146,16 @@ export type DeadLetterOutcome =
 
 /**
  * /status='dead_letter' — authoritative, idempotent terminal transition
- * (ADR-019 Amendment 1, aceito 2026-06-03). Wins over `error` and any non-`done`
- * state; idempotent no-op over `dead_letter`/`cancelled`; NEVER overwrites a
- * successful `done` (records an anomaly AuditEvent instead). Emits
+ * (ADR-019 Amendment 1, aceito 2026-06-03). Wins over `error` and any state of
+ * a run that gave no answer; idempotent no-op over `dead_letter`/`cancelled`;
+ * NEVER overwrites a successful `done` (records an anomaly AuditEvent instead),
+ * nor an answer: one this server is still working on (`completing`), one that
+ * waits for a person or one a person or the clock ended (`waiting_approval`,
+ * `rejected`, `expired`). The harness that did not hear the answer of its
+ * /complete runs out of attempts all the same, and says so here. Emits
  * `action='retry_exhausted'` on a real transition. Order-independent vs a prior
- * `/complete('failed')`: the conclusion guard already 409s a late `/complete`
- * once the row is `dead_letter`.
+ * `/complete('failed')`: a late `/complete` does nothing once the row is
+ * `dead_letter`.
  *
  * A real transition closes the open attempt as `dead_letter`, with the
  * harness's `failedReason` (cut to 500 characters) when it sent one. A no-op
@@ -141,7 +168,9 @@ export async function markExecutionDeadLetter(
   const db = getDb();
   const upd = await db.execute(
     sql`UPDATE executions SET status = 'dead_letter', updated_at = now()
-         WHERE id = ${id} AND status NOT IN ('done','cancelled','dead_letter')
+         WHERE id = ${id}
+           AND status NOT IN ('done','cancelled','dead_letter',
+                              'completing','waiting_approval','rejected','expired')
          RETURNING id, organization_id`,
   );
   const updated = upd.rows[0] as { id: string; organization_id: string } | undefined;
@@ -156,16 +185,15 @@ export async function markExecutionDeadLetter(
     });
     return "transitioned";
   }
-  // 0 rows updated: classify the no-op. The excluded set is done/cancelled/
-  // dead_letter (+ a missing row).
+  // 0 rows updated: classify the no-op.
   const cur = await db.execute(
     sql`SELECT organization_id, status FROM executions WHERE id = ${id} LIMIT 1`,
   );
   const row = cur.rows[0] as { organization_id: string; status: string } | undefined;
   if (!row) return "not_found";
-  if (row.status === "dead_letter" || row.status === "cancelled") return "noop_idempotent";
-  // Only `done` remains: never regress a successful execution. Record the
-  // anomaly for forensics (signals a producer ordering/duplication bug).
+  if (row.status !== "done") return "noop_idempotent";
+  // Never regress a successful execution. Record the anomaly for forensics:
+  // the harness did not hear how its /complete ended.
   await insertExecutionAudit({
     organizationId: row.organization_id,
     executionId: id,
@@ -175,61 +203,17 @@ export async function markExecutionDeadLetter(
   return "noop_done_anomaly";
 }
 
-/**
- * ADR-011 concurrency guard: atomically move to `completing` only from a
- * live state. Returns the row when it won the transition, else null (→409).
- */
-export async function lockForCompletion(id: string): Promise<ExecutionRow | null> {
-  const res = await getDb().execute(
-    sql`UPDATE executions SET status = 'completing', updated_at = now()
-         WHERE id = ${id}
-           AND status IN ('processing','dispatching','waiting_input')
-         RETURNING id, organization_id, execution_mode, status`,
-  );
-  const locked = (res.rows[0] as ExecutionRow | undefined) ?? null;
-  if (locked) void publishExecutionUpdated(locked.organization_id, id, "completing");
-  return locked;
-}
-
-/**
- * Writes the outcome of /complete. Runs only after lockForCompletion won, so
- * the row is this caller's. `eventExtra` is added to the execution.updated
- * event (the waiting_approval event carries its suggestion_type).
- *
- * Closes the attempt: `completed` for done and waiting_approval (the run
- * ended when the answer started waiting), `failed` for error, with
- * `errorSummary`, a short code saying where it failed (never the answer).
- */
-export async function finalizeCompletion(
-  id: string,
-  finalStatus: "done" | "waiting_approval" | "error",
-  resultPayload: unknown,
-  eventExtra: Record<string, unknown> = {},
-  errorSummary: string | null = null,
+export async function insertExecutionAudit(
+  input: {
+    organizationId: string;
+    executionId: string;
+    action: string;
+    afterJson: Record<string, unknown>;
+  },
+  // The caller's transaction, when the event belongs to a write of its own.
+  db: Pick<ReturnType<typeof getDb>, "execute"> = getDb(),
 ): Promise<void> {
-  const res = await getDb().execute(
-    sql`UPDATE executions
-           SET status = ${finalStatus},
-               result_payload = ${JSON.stringify(resultPayload)}::jsonb,
-               completed_at = now(),
-               updated_at = now()
-         WHERE id = ${id}
-         RETURNING organization_id`,
-  );
-  const updated = res.rows[0] as { organization_id: string } | undefined;
-  if (!updated) return;
-  void publishExecutionUpdated(updated.organization_id, id, finalStatus, eventExtra);
-  if (finalStatus === "error") await closeAttempt(id, "failed", errorSummary);
-  else await closeAttempt(id, "completed");
-}
-
-export async function insertExecutionAudit(input: {
-  organizationId: string;
-  executionId: string;
-  action: string;
-  afterJson: Record<string, unknown>;
-}): Promise<void> {
-  await getDb().execute(
+  await db.execute(
     sql`INSERT INTO audit_events
           (organization_id, entity_type, entity_id, action,
            actor_type, actor_id, execution_id, after_json)
@@ -330,44 +314,39 @@ export async function storeTraceBatch(
   });
 }
 
-/** conversation_id + channel_connection_id da execução (para os seams). */
-export async function findExecutionContext(
-  id: string,
-): Promise<{ conversation_id: string; channel_connection_id: string | null } | null> {
+/** An execution's conversation, its channel connection and who has it now. */
+export interface ExecutionContext {
+  conversation_id: string;
+  channel_connection_id: string | null;
+  /** The stored owner: `ai`, `queue` or `user`; null when the conversation is gone. */
+  conversation_owner: string | null;
+}
+
+/** The conversation of an execution, for the seams. */
+export async function findExecutionContext(id: string): Promise<ExecutionContext | null> {
   const res = await getDb().execute(
-    sql`SELECT e.conversation_id,
-               (SELECT c.channel_connection_id FROM conversations c
-                 WHERE c.id = e.conversation_id) AS channel_connection_id
-          FROM executions e WHERE e.id = ${id} LIMIT 1`,
+    sql`SELECT e.conversation_id, c.channel_connection_id,
+               c.current_owner_type AS conversation_owner
+          FROM executions e
+          LEFT JOIN conversations c ON c.id = e.conversation_id
+         WHERE e.id = ${id} LIMIT 1`,
   );
-  return (
-    (res.rows[0] as
-      | { conversation_id: string; channel_connection_id: string | null }
-      | undefined) ?? null
-  );
+  return (res.rows[0] as ExecutionContext | undefined) ?? null;
 }
 
 export type QueueHandoffAction =
   | "conversation.handoff_request_human"
   | "conversation.handoff_execution_failed"
+  // The run passed its time.
+  | "conversation.handoff_timeout"
   // The conversation could not be dispatched at all: no execution exists.
   | "conversation.handoff_dispatch_failed"
   // The organization is suspended or disabled: the AI does not answer.
   | "conversation.handoff_organization_suspended";
 
-/**
- * Hands the conversation to the human queue and records why (own-domain;
- * precedent: the B2 timeout handoff). From here on the cutoff does not
- * dispatch the conversation: only one owned by the AI is dispatched.
- *
- * Two sequential writes with NO transaction (no tx helper exists in the
- * codebase, same pattern as handoffConversationOnTimeout): (1) conversations
- * → waiting_human/queue, (2) audit_events insert. Invoked from
- * resolveComplete BEFORE the route's finalizeCompletion, so the same non-tx
- * partial-failure window applies: if a later step fails, the conversation
- * may be handed off while the execution stays in 'completing', bounded by
- * the Marco-1 lock.
- */
+/** A database handle or a transaction. */
+type HandoffDb = Pick<ReturnType<typeof getDb>, "execute">;
+
 interface QueueHandoffInput {
   organizationId: string;
   conversationId: string;
@@ -377,10 +356,13 @@ interface QueueHandoffInput {
   reason: string;
 }
 
-async function insertQueueHandoffAudit(input: QueueHandoffInput): Promise<void> {
+async function insertQueueHandoffAudit(
+  input: QueueHandoffInput,
+  db: HandoffDb = getDb(),
+): Promise<void> {
   // The agent asked for a person; a failed run is the system's decision.
   const actorType = input.action === "conversation.handoff_request_human" ? "ai" : "system";
-  await getDb().execute(
+  await db.execute(
     sql`INSERT INTO audit_events
           (organization_id, entity_type, entity_id, action,
            actor_type, actor_id, execution_id, after_json)
@@ -390,28 +372,30 @@ async function insertQueueHandoffAudit(input: QueueHandoffInput): Promise<void> 
   );
 }
 
-export async function handoffConversationToQueue(input: QueueHandoffInput): Promise<void> {
-  await getDb().execute(
-    sql`UPDATE conversations
-          SET status = 'waiting_human', current_owner_type = 'queue',
-              current_owner_id = NULL, updated_at = now()
-        WHERE id = ${input.conversationId}`,
-  );
-  await insertQueueHandoffAudit(input);
-}
-
 /**
- * Same handoff, but only while the AI still owns the conversation: the
- * UPDATE is conditional and the audit event is written only when it took
- * effect. Returns whether the conversation was handed off.
+ * Hands the conversation to the human queue and records why, only while the
+ * AI still owns it: the UPDATE is conditional and the audit event is written
+ * only when it took effect. Returns whether the conversation was handed off.
+ * From here on the cutoff does not dispatch it: only a conversation owned by
+ * the AI is dispatched.
  *
- * For failure paths that may run after the conversation already left the AI:
- * a dead letter that follows a failed /complete (the conversation is already
- * in the queue, and must not be audited twice), or a failure that lands after
- * a person took the conversation (it must stay with that person).
+ * A run may end after the conversation already left the AI: a dead letter
+ * that follows a failed /complete (the conversation is already in the queue,
+ * and must not be audited twice), or a run that fails or asks for a person
+ * after a person took the conversation (it must stay with that person).
+ *
+ * Two sequential writes, with NO transaction unless the caller gives its own.
+ * /complete calls it BEFORE the outcome is written: if a later step fails, the
+ * conversation may be handed off while the execution stays in 'completing',
+ * until the sweep finishes it.
  */
-export async function handoffAiConversationToQueue(input: QueueHandoffInput): Promise<boolean> {
-  const res = await getDb().execute(
+export async function handoffAiConversationToQueue(
+  input: QueueHandoffInput,
+  // The caller's transaction, when the handoff belongs to a write of its own:
+  // the two statements are then part of it.
+  db: HandoffDb = getDb(),
+): Promise<boolean> {
+  const res = await db.execute(
     sql`UPDATE conversations
           SET status = 'waiting_human', current_owner_type = 'queue',
               current_owner_id = NULL, updated_at = now()
@@ -419,6 +403,6 @@ export async function handoffAiConversationToQueue(input: QueueHandoffInput): Pr
         RETURNING id`,
   );
   if (res.rows.length === 0) return false;
-  await insertQueueHandoffAudit(input);
+  await insertQueueHandoffAudit(input, db);
   return true;
 }

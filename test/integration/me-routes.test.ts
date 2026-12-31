@@ -447,7 +447,9 @@ const ownerProfile = PLATFORM_PROFILES.find((p) => p.key === "owner")!;
 /** What the access of the platform profile of an owner lists, by name. */
 const OWNER_MODULES = [
   "agenda",
+  "approvals",
   "autonomy",
+  "conversations",
   "customers",
   "diagnostic",
   "faq",

@@ -182,8 +182,6 @@ describe("two stored objects are the same", () => {
 describe("errors", () => {
   it("the version conflict is of the autonomy, 409, with the current revision and nothing else", () => {
     expect(ERROR_CODES).toContain("AUTONOMY_VERSION_CONFLICT");
-    // The newest code is the last line of the list.
-    expect(ERROR_CODES.at(-1)).toBe("AUTONOMY_VERSION_CONFLICT");
     const conflict = autonomyVersionConflict(7);
     expect(conflict).toBeInstanceOf(AppError);
     expect(conflict).toMatchObject({

@@ -279,6 +279,77 @@ export async function insertWaitlistEntry(input: {
   return id;
 }
 
+/** What a waiting-list entry asked for in a conversation may point at. */
+export interface WaitlistTargets {
+  /** The calendar is an active one of the organization. */
+  calendarIsOurs: boolean;
+  /** The professional is an active one of the organization; true when none is named. */
+  professionalIsOurs: boolean;
+  /**
+   * The conversation's customer: the name on the card and the number the
+   * conversation was written from. Null when the conversation, or its
+   * customer, is not the organization's.
+   */
+  customer: { id: string; name: string | null; phone: string | null } | null;
+}
+
+/**
+ * Reads, inside the organization, what an entry of the waiting list asked
+ * for by an answer of the AI may point at. The ids come from what a model
+ * wrote: one of another organization answers exactly as one that does not
+ * exist. The customer is never one of those ids: it is the customer of the
+ * conversation the answer belongs to.
+ */
+export async function readWaitlistTargets(input: {
+  organizationId: string;
+  conversationId: string;
+  calendarId: string;
+  professionalId: string | null;
+}): Promise<WaitlistTargets> {
+  const r = await getDb().execute(sql`
+    SELECT
+      EXISTS (SELECT 1 FROM calendars k
+               WHERE k.id = ${input.calendarId}
+                 AND k.organization_id = ${input.organizationId}
+                 AND k.is_active = true) AS calendar_ours,
+      (${input.professionalId}::uuid IS NULL
+       OR EXISTS (SELECT 1 FROM professionals p
+                   WHERE p.id = ${input.professionalId}::uuid
+                     AND p.organization_id = ${input.organizationId}
+                     AND p.is_active = true)) AS professional_ours,
+      who.customer_id, who.full_name, who.wrote_from
+    FROM (SELECT 1) one
+    LEFT JOIN LATERAL (
+      SELECT cu.id AS customer_id, cu.full_name, ch.phone_number AS wrote_from
+        FROM conversations c
+        JOIN customers cu
+          ON cu.id = c.customer_id AND cu.organization_id = c.organization_id
+         AND cu.deleted_at IS NULL
+        LEFT JOIN customer_channels ch
+          ON ch.id = c.customer_channel_id AND ch.organization_id = c.organization_id
+         AND ch.customer_id = c.customer_id
+       WHERE c.id = ${input.conversationId} AND c.organization_id = ${input.organizationId}
+       LIMIT 1) who ON true`);
+  const row = r.rows[0] as
+    | {
+        calendar_ours: boolean;
+        professional_ours: boolean;
+        customer_id: string | null;
+        full_name: string | null;
+        wrote_from: string | null;
+      }
+    | undefined;
+  const filled = (value: string | null) =>
+    value !== null && value.trim().length > 0 ? value : null;
+  return {
+    calendarIsOurs: row?.calendar_ours === true,
+    professionalIsOurs: row?.professional_ours === true,
+    customer: row?.customer_id
+      ? { id: row.customer_id, name: filled(row.full_name), phone: filled(row.wrote_from) }
+      : null,
+  };
+}
+
 export async function serviceAllowsWaitlist(
   orgId: string,
   serviceId: string | null,

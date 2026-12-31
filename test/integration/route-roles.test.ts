@@ -303,7 +303,17 @@ describe("every route a login reaches in an organization", () => {
   it("refuses an admin from whom the route's module was taken with 403 and `module`", async () => {
     const modules = [...new Set(walked.flatMap((route) => (route.module ? [route.module] : [])))];
     expect(modules.sort()).toEqual(
-      ["agenda", "autonomy", "customers", "faq", "professionals", "services", "team"].sort(),
+      [
+        "agenda",
+        "approvals",
+        "autonomy",
+        "conversations",
+        "customers",
+        "faq",
+        "professionals",
+        "services",
+        "team",
+      ].sort(),
     );
     const wrong: string[] = [];
     for (const module of modules) {

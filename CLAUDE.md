@@ -386,9 +386,11 @@ plataforma. O escopo continua sendo a organização (regra
   numa organização fica sem papel**: as que não são de nenhum módulo do
   catálogo declaram `module: null` e o menor papel (os dados da
   organização e o tempo real, todo membro; ajustes, onboarding,
-  pagamentos e canais, `admin`; aprovações, `operator`), a lista de espera
+  pagamentos e canais, `admin`), a lista de espera
   pede `operator` e a ligação com o Google `admin`, as duas no módulo
-  `agenda`. `test/unit/server-route-table.test.ts` percorre a tabela
+  `agenda`, e as rotas antigas de aprovação (`…/executions`) pedem
+  `operator` no módulo `approvals` (seção 17).
+  `test/unit/server-route-table.test.ts` percorre a tabela
   inteira do servidor e falha quando uma rota nova esquece o papel
   (regra `backend-routes`, "Guarda de papel"). O backend não
   esconde parte nenhuma: só a entrega em `hidden`.
@@ -1135,7 +1137,13 @@ perfis da plataforma as áreas do negócio que o papel de cada um alcança
 (a `0045_areas_revision_and_indexes.sql`, de esquema, dá a revisão a
 `services`, `professionals`, `customers` e `autonomy_profiles` e dois
 índices: os clientes de uma organização por nome e os agendamentos de um
-cliente por horário). Código em
+cliente por horário); `0047_approvals_conversations_in_profiles.sql` (de
+dados, escrita à mão) dá aos perfis da plataforma Dono, Admin e Recepção as
+áreas `approvals` e `conversations`, e ao Profissional nenhuma das duas; e
+`0048_executions_waiting_approval_index.sql` (de esquema) dá a `executions`
+um índice parcial, `executions_org_waiting_approval_idx`: as respostas que
+esperam aprovação de uma organização, pela hora em que passaram a esperar
+(`completed_at`). Código em
 `src/modules/team/` (`repository.ts`, `access.ts`, `platform-profiles.ts`,
 `clerk-sync.ts`, `clerk-client.ts`, `invitations.ts`,
 `invitations.repository.ts`, `login-link.ts`, `cli.ts`,
@@ -1181,14 +1189,14 @@ próprio login, em `src/modules/me/`.
   cada escrita, como em `faq_items`. Os quatro perfis da plataforma têm
   ids fixos, os mesmos no código e na migration `0037`
   (`PLATFORM_PROFILES` em `platform-profiles.ts`; um teste de unidade
-  prende o código e as três migrations que os gravam, `0037`, `0042` e
-  `0046`):
+  prende o código e as quatro migrations que os gravam, `0037`, `0042`,
+  `0046` e `0047`):
 
   | Chave | Nome | Papel | Módulos |
   |---|---|---|---|
-  | `owner` | Dono | `owner` | `diagnostic`, `faq`, `team`, `services`, `professionals`, `customers`, `agenda`, `autonomy` |
+  | `owner` | Dono | `owner` | `diagnostic`, `faq`, `team`, `services`, `professionals`, `customers`, `agenda`, `autonomy`, `approvals`, `conversations` |
   | `admin` | Admin | `admin` | os mesmos de Dono |
-  | `reception` | Recepção | `operator` | `diagnostic`, `faq` sem `faq.import`, `faq.evaluation`, `faq.audit`, `faq.audit.chat` e `faq.starter`, `services`, `professionals`, `customers`, `agenda` |
+  | `reception` | Recepção | `operator` | `diagnostic`, `faq` sem `faq.import`, `faq.evaluation`, `faq.audit`, `faq.audit.chat` e `faq.starter`, `services`, `professionals`, `customers`, `agenda`, `approvals`, `conversations` |
   | `professional` | Profissional | `professional_viewer` | `diagnostic`, `agenda` |
 
   O perfil da plataforma de cada papel está em
@@ -1206,6 +1214,13 @@ próprio login, em `src/modules/me/`.
   organização não é tocado:** ganha uma área só quando quem gere o time a
   marca nele. O acesso de uma pessoa é calculado do perfil guardado, então
   é a migration que dá a área, não a lista do código.
+  As áreas `approvals` e `conversations` entraram pela migration `0047`, de
+  dados e do mesmo jeito, só nos perfis Dono, Admin e Recepção. **O
+  Profissional não ganha nenhuma das duas**, e o id dele não está naquela
+  migration: as duas mostram o que o cliente escreveu, e esse papel vê só a
+  própria agenda. Quem segue um desses três perfis passa a tê-las pelo
+  perfil, inclusive quem tem ajustes próprios: `remove_modules` tira só os
+  módulos que nomeia.
 - **O catálogo de módulos** (`MODULE_CATALOG`): os módulos do console, as
   partes de cada um que podem ser escondidas e o menor papel que vê cada
   um. Hoje `diagnostic` (`diagnostic.details`, `diagnostic.notify`; a
@@ -1213,11 +1228,20 @@ próprio login, em `src/modules/me/`.
   `faq.suggest`, `faq.validate`, `faq.evaluation`, `faq.audit`,
   `faq.audit.chat`, `faq.starter`; a partir de `operator`) e `team` (o
   time: `team.profiles`, os perfis de acesso, e `team.agenda`, a ligação
-  com a agenda; a partir de `admin`), mais as cinco áreas do negócio, sem
+  com a agenda; a partir de `admin`), mais as áreas do negócio, sem
   parte para esconder: `services`, `professionals` e `customers` (a partir
-  de `operator`), `agenda` (a partir de `professional_viewer`) e `autonomy`
-  (a partir de `admin`). A parte `team.agenda` é do time, não da área
-  `agenda`. Espelha as
+  de `operator`), `agenda` (a partir de `professional_viewer`), `autonomy`
+  (a partir de `admin`) e as duas em que um cliente espera uma pessoa,
+  `approvals` (as respostas da IA que esperam a aprovação de alguém) e
+  `conversations` (as conversas com os clientes), as duas a partir de
+  `operator`. **O papel do profissional nunca alcança essas duas:** é o
+  mínimo do catálogo que impede um perfil ou um ajuste de dar uma delas a
+  esse papel (`effectiveAccess` corta, e `checkOrganizationProfile` recusa
+  o perfil). Cada uma é um módulo próprio, que se dá ou se tira sozinho. As
+  aprovações têm as três rotas de leitura (a fila, a contagem e uma resposta
+  com a conversa; regra `backend-routes`, "Aprovações"), que a chave de um
+  parceiro não abre; as conversas ainda não têm rota.
+  A parte `team.agenda` é do time, não da área `agenda`. Espelha as
   definições do console à mão: módulo ou parte nova entra dos dois lados
   (`team` entrou aqui primeiro; o console o ganha depois).
   `profileModulesSchema` confere os módulos de um perfil contra o
@@ -1791,3 +1815,216 @@ moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
   …/users` está marcada como obsoleta (`deprecated`): use
   `GET …/team/members`; ela responde os campos de sempre, só ao login, com
   o papel e o módulo daquela lista.
+
+## 17. Aprovações: decidir uma resposta
+
+Uma resposta que a IA preparou e que espera uma pessoa (execução em
+`waiting_approval`) é decidida por três ações: aprovar (o texto da IA é
+enviado como está), editar (outro texto é enviado no lugar) e rejeitar
+(nada é enviado). As regras moram num lugar só,
+`src/modules/approvals/decide.ts`, e por ali passam as três linhas das
+aprovações (`decide.route-lines.ts`: `POST …/approvals/:id/approve`,
+`/edit` e `/reject`) e as rotas antigas por execução
+(`…/executions/:id/approve|edit|reject`, `src/modules/executions/`), que
+continuam com os corpos e as respostas de sempre.
+
+- **Uma decisão de cada vez.** A decisão segura a linha da execução do
+  primeiro ao último passo, numa transação (`withAnswerLock`,
+  `FOR NO KEY UPDATE NOWAIT`): quem chega em segundo recebe na hora 409
+  `APPROVAL_BEING_DECIDED`, e a trava some no instante em que quem a
+  segura termina ou morre. Não é `FOR UPDATE`: as linhas que só apontam
+  para a execução (um evento de auditoria, um rastro) continuam sendo
+  gravadas pelas outras conexões que a própria decisão usa enquanto segura
+  a trava. A varredura de vencimento pula a resposta que está sendo
+  decidida (`SKIP LOCKED`).
+- **Os passos de um envio**, nesta ordem, cada um parando com nada
+  enviado: a resposta ainda espera (pelo estado e pelo relógio: passada a
+  hora, é vencida, com ou sem varredura); nada dela chegou ao canal ainda
+  e nenhuma tentativa pode estar rodando no gateway; a conversa ainda é da
+  IA; o cliente não escreveu depois da última mensagem que a pessoa viu
+  (`last_seen_message_id`; as rotas antigas não sabem disso e não são
+  perguntadas); a mensagem pode sair (texto, número, canal conectado,
+  dentro das 24 horas do WhatsApp, com um minuto de margem), perguntado
+  **antes** de marcar qualquer coisa; se uma tentativa anterior pode ter
+  chegado, a pessoa foi avisada (abaixo); as ações da resposta são feitas, a
+  menos que a pessoa as deixe de fora (`actions: "skip"`), e qualquer uma
+  que não foi feita segura o envio (`approvalHold`); a mensagem é enviada;
+  o estado, a soltura da conversa e o registro de quem decidiu são
+  gravados juntos, na transação da trava.
+- **Uma tentativa por toque.** O envio de uma aprovação não repete
+  sozinho uma falha que pode ter entregado a mensagem
+  (`retryOn: "not_sent_only"` em `deliverToChannel`): só o limite de
+  pedidos do próprio gateway é tentado de novo. O gateway guarda a chave
+  de uma mensagem só quando ela termina, então um segundo pedido com a
+  mesma chave enquanto o primeiro ainda roda entregaria a mensagem duas
+  vezes. A IA respondendo sozinha continua com as tentativas de sempre.
+- **Gateway que não confirma:** 502 `UPSTREAM_UNAVAILABLE`, nada é
+  gravado como enviado e a resposta continua esperando. Quando não veio
+  palavra nenhuma do gateway (tempo esgotado, conexão cortada), a
+  tentativa fica em dúvida: toda decisão daquela resposta recebe
+  `APPROVAL_BEING_DECIDED` com `details.retry_after_seconds` até o gateway
+  não poder mais estar rodando o pedido (`sendInDoubtUntil`). A tentativa
+  é gravada antes de o gateway ser chamado (`execution.send_attempted`),
+  então a dúvida vale também quando o pedido que a fez morreu no caminho.
+- **Nenhum segundo envio às cegas.** Com uma tentativa não confirmada, a
+  decisão só envia quando diz que a pessoa foi avisada de que o cliente pode
+  já ter a mensagem (`send_unconfirmed_seen`); senão, 409
+  `APPROVAL_SEND_UNCONFIRMED`, julgado sob a trava e antes de qualquer ação.
+  As rotas antigas não têm como dizer isso e nunca reenviam nesse caso.
+- **Canal que recusa:** a resposta termina (`error`, com a marca
+  `not_delivered`) e a conversa passa para a fila de pessoas, na mesma
+  transação. A recusa fala só daquela tentativa: a dúvida de uma anterior
+  continua na nota (`result_payload.sending`), na leitura, na resposta da
+  decisão e no motivo da passagem (`send_unconfirmed`, `delivery_unconfirmed`).
+- **De quem é o texto.** Resposta aprovada como estava é da IA; editada, é de
+  quem editou: a mensagem é gravada com o vínculo dessa pessoa e com a
+  execução (`editedAnswerSender`), e assim aparece nas duas áreas e no
+  histórico da IA. A editada antes disso é reconhecida pelo evento
+  `execution.edited` (`editOfAnswer`).
+- **Enviada e não gravada.** Entre o envio e a gravação a mensagem já
+  está com o cliente e a resposta ainda diz que espera. O que a própria
+  entrega grava logo depois de o gateway aceitar (o evento
+  `metaapi.send.success`, ou a mensagem na conversa) é a prova: a próxima
+  decisão daquela resposta, ou a varredura de vencimento
+  (`settleSentAnswers`, antes de vencer qualquer coisa), completa o
+  registro como enviada, por quem tinha pedido, e nada é enviado de novo.
+  O mesmo quando o gateway responde que a chave daquela resposta já foi
+  usada com outro texto (`IDEMPOTENCY_CONFLICT`): a mensagem foi entregue
+  antes, com aquele texto; nunca é "o canal recusou".
+- **A marca da decisão** (`decision-record.ts`): em `result_payload`, sob
+  `decision`, o que foi decidido, como terminou, quando e quem, pelo id
+  que a auditoria usa (o vínculo do login ou a pessoa de um parceiro),
+  nunca um nome e nunca o id do login. É o que distingue uma resposta que
+  uma pessoa aprovou (`done` com a marca) de uma que a IA enviou sozinha
+  (`done` sem ela). `completed_at` não é escrito por uma decisão: continua
+  dizendo desde quando a resposta esperava. As ações feitas ficam em
+  `result_payload.proposal_execution` mesmo quando a mensagem não saiu.
+- **Auditoria** (`entity_type` `execution`, com o autor da decisão):
+  `execution.approved`, `execution.edited` (diz que foi editada, nunca o
+  texto) e `execution.rejected` (o código do motivo; o detalhe livre vai
+  para `reason_text`), mais `execution.send_attempted`. Só ids e códigos.
+- **Dinheiro:** aprovar ou editar uma resposta que cobra ou reembolsa pede
+  `admin`. Rejeitar, não.
+- **Quantos envios ao mesmo tempo:** cada envio segura uma conexão do
+  conjunto enquanto o gateway trabalha, e usa uma segunda para as próprias
+  leituras. Um processo segura no máximo `MAX_SENDS_IN_FLIGHT` (6); o
+  seguinte recebe 429 com `Retry-After`.
+- **Para onde vai a resposta** (`findExecutionDeliveryContext`): para o
+  número de onde o cliente escreveu (o do canal da conversa); sem ele, o
+  do canal principal do cliente naquele provedor; só sem nenhum dos dois,
+  o telefone digitado na ficha. Vale também para a IA respondendo
+  sozinha.
+- **`then: "take"`** (a pessoa responde no lugar da IA) pede também o
+  módulo `conversations`. A rejeição e a conversa no nome de quem rejeitou
+  são a mesma transação (`takeConversation`, seção 18): nunca uma sem a
+  outra. O que o cliente escreveu nesse meio tempo fica para a pessoa, e a
+  IA não é chamada. Conversa que já está no nome de outra pessoa continua
+  com ela.
+- **Texto:** nenhuma resposta de escrita, evento, erro ou linha de log
+  leva texto de mensagem, nome ou telefone.
+
+## 18. Conversas: escrever como pessoa e devolver para a IA
+
+Duas escritas de uma conversa que está com a equipe, em
+`src/modules/conversations/`: a mensagem que uma pessoa escreve ao cliente
+(`reply.ts`, `POST …/conversations/:id/messages`) e a conversa que volta para
+a IA (`owner.ts`, `POST …/conversations/:id/return-to-ai`). Quem tem a
+conversa muda só em `owner.ts`, e nas ações de staff.
+
+- **Uma mensagem digitada uma vez chega uma vez, ou a pessoa ouve que
+  ninguém sabe.** A tela dá um nome a cada texto (`client_message_id`) e o
+  repete em toda tentativa. A chave no gateway é esse nome dentro da
+  conversa (`buildPersonMessageKey`), com prefixo próprio: um nome escolhido
+  por uma tela nunca é a chave de uma resposta da IA. **Mensagem já gravada
+  com esse nome é a resposta, antes de qualquer outra conferência:** senão a
+  repetição de uma mensagem que chegou seria recusada como "chegou mensagem"
+  por ela mesma.
+- **O envio é o mesmo das aprovações** (`src/modules/executions/seams.ts`:
+  `deliverToChannel` para uma resposta, `deliverPersonMessage` para uma
+  pessoa), com uma tentativa por toque. A tentativa é gravada antes de sair
+  (`conversation.send_attempted`), e o fim dela é o que a entrega grava
+  (`metaapi_send`, com o id da tentativa, nunca o nome que a tela deu). O
+  tempo em dúvida é o de `sendInDoubtUntil`. Do que o gateway responde a uma
+  mensagem de pessoa só o código é guardado.
+- **Nenhuma trava fica aberta durante o envio.** A trava é da linha da
+  conversa (`lockConversation`), por milissegundos: uma transação julga e
+  grava a tentativa, o envio acontece sem conexão presa, outra transação
+  grava quem ficou com a conversa. O que segura uma segunda escrita é a
+  tentativa sem fim gravado: ela espera até `PATIENCE_MS` e depois recebe
+  429 (`conversation_writes`), ou 502 quando é a mesma mensagem.
+- **A dúvida aparece para quem abre a conversa** (`in-doubt.ts`), colega ou
+  quem escreveu e recarregou a página: `unconfirmed_messages` diz de quem é,
+  desde quando e até quando a tentativa ainda pode estar rodando, para toda
+  mensagem do último dia que o cliente pode ter e a conversa não mostra. O
+  texto não: ele não é guardado em lugar nenhum antes de o gateway aceitar.
+- **Enviada e não gravada:** a próxima tentativa da mesma mensagem acha a
+  mensagem, ou o fim da tentativa, e completa o registro em nome de quem a
+  enviou. Nada é enviado de novo. A que está na conversa e ninguém repete é
+  completada pela varredura dos tempos esgotados (`completeLeftReplies`).
+- **Quem tem a conversa.** A primeira mensagem de uma pessoa põe a conversa
+  no nome dela (`current_owner_id` é o vínculo); um colega pode escrever, e a
+  conversa continua com a primeira. **Dono e estado são gravados no mesmo
+  comando, sempre:** a lista e a contagem acham uma conversa da equipe pelos
+  dois. Se o staff deu a conversa à IA enquanto a mensagem saía, ela fica com
+  a IA, e a resposta diz.
+- **Devolver** não chama ninguém. O evento `conversation.returned_to_ai`
+  guarda a última mensagem que a pessoa viu (`last_seen_message_id`), e o
+  corte não despacha uma janela em que o cliente não escreveu nada depois
+  dela (`nothingNewSinceReturn`; janela `skipped_returned`). A devolução feita
+  pelo staff não guarda mensagem nenhuma e continua como era.
+- **A IA nunca fala numa conversa que está com uma pessoa.** O corte não
+  despacha, e a resposta autônoma que termina depois de a equipe assumir não
+  é enviada nem executa nada (`resolveComplete`, `conversation_with_people`).
+  Uma execução que pede uma pessoa ou falha depois disso também não tira a
+  conversa de quem a tem: o resultado dela diz `skipped_owner` e guarda o
+  motivo, e a auditoria não registra uma passagem que não houve.
+- **O que a IA lê depois** (`dispatch-history.ts`): cada mensagem escrita por
+  uma pessoa vem depois de um evento `system` que diz isso, porque o contrato
+  tem um papel só para toda resposta enviada. Uma mensagem de pessoa, ou uma
+  resposta da IA, que ninguém sabe se chegou não está entre as mensagens: um
+  evento diz isso no lugar em que foi enviada. O despacho nunca passa de
+  `DISPATCH_MESSAGES_MAX` entradas.
+- **Auditoria** (`entity_type` `conversation`): `conversation.person_replied`,
+  `conversation.taken_by_person`, `conversation.returned_to_ai` e
+  `conversation.send_attempted`. Só ids e códigos.
+
+## 19. Completar uma execução: uma resposta da IA é uma mensagem
+
+O `/complete` do harness é feito em `src/modules/executions/completion.ts`
+(quem faz e que é feito uma vez), `completion.repository.ts` (o que grava) e
+`complete-service.ts` (o que a resposta vira). O harness desiste dele depois
+de 10 segundos e roda tudo de novo; um gateway lento demora mais do que isso.
+
+- **O primeiro `/complete` toma a execução** (`takeCompletion`: de uma rodada
+  em curso para `completing`) e grava, no mesmo comando, o que o harness disse
+  e a posse dele (`result_payload.completion.claim`). Todo comando seguinte
+  pede essa posse. Outro `/complete`, com qualquer texto, não faz nada: 409
+  enquanto o primeiro está em curso, 200 com o estado depois.
+- **A tentativa é gravada antes de sair** (`recordSendTry`, o mesmo
+  `execution.send_attempted` das aprovações, aqui sem autor), uma por
+  execução, com a linha travada: só quem tem a posse, e só a primeira vez.
+  Nenhuma conexão fica presa durante o envio.
+- **O desfecho é uma transação** (`finishCompletion`): estado, resultado,
+  evento e soltura da conversa.
+- **Processo que morre no meio:** a varredura dos tempos esgotados (processo
+  de workers, a cada 2 minutos) toma a execução parada há mais de
+  `COMPLETION_LEASE_SECONDS` (120) e a termina (`finishInterruptedCompletions`).
+  Sem tentativa gravada, faz o que faltava com o que estava guardado, o envio
+  inclusive. Com tentativa, nunca envia: a prova da entrega
+  (`readSendEvidence`) a completa como enviada; sem prova, ela termina em
+  `error` (`delivery_failed`, `delivery_unconfirmed`) e a conversa vai para a
+  equipe. A que falha três vezes também vai (`completion_interrupted`). A que
+  a equipe trocou por outra execução termina calada (`completion_replaced`).
+- **Por que a equipe recebe a conversa:** `delivery_failed` só quando nenhuma
+  tentativa pode ter chegado; senão `delivery_unconfirmed`, que a lista de
+  conversas chama de `send_unconfirmed`. Vale a pior das tentativas de um
+  envio, não a última (`send_unconfirmed` no resultado de `deliverToChannel` e
+  no evento `metaapi.send.error`).
+- **Conversa que ficou presa** a uma execução terminada, e mensagem que chegou
+  nesse meio tempo e ninguém despachou: `settleLeftConversations`
+  (`src/modules/orchestration/leftovers.ts`), no mesmo job.
+- **Quantas vezes o servidor insiste** numa resposta que a IA envia sozinha
+  está num lugar só, `ALONE_SEND_RETRY` (`alone-send.ts`). Hoje `any`: até
+  quatro tentativas, que podem entregar até quatro cópias quando o gateway
+  entrega e não confirma. Os dois valores têm teste
+  (`test/integration/alone-sends-once.test.ts`).

@@ -330,6 +330,20 @@
       "when": 1798595777143,
       "tag": "0046_areas_in_profiles",
       "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1798625148911,
+      "tag": "0047_approvals_conversations_in_profiles",
+      "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "7",
+      "when": 1798625868862,
+      "tag": "0048_executions_waiting_approval_index",
+      "breakpoints": true
     }
   ]
 }

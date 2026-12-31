@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  MESSAGE_IN_DOUBT,
   OWNER_EVENT_ACTIONS,
   ownerEventText,
   withOwnerEvents,
+  WRITTEN_BY_PERSON,
   type OwnerEvent,
   type RecordedMessage,
 } from "@/modules/orchestration/dispatch-history.js";
@@ -13,6 +15,9 @@ const FAILED =
   "The AI assistant could not answer and the conversation was handed to the human team.";
 const RETURNED = "The human team returned the conversation to the AI assistant.";
 const TO_TEAM = "The conversation was handed to the human team.";
+const TAKEN = "A person of the human team took the conversation.";
+const BY_PERSON =
+  "The next message was written by a person of the human team, not by the AI assistant.";
 
 function message(
   content: string,
@@ -37,6 +42,7 @@ describe("ownerEventText", () => {
     expect(ownerEventText("conversation.handoff_dispatch_failed")).toBe(FAILED);
     expect(ownerEventText("conversation.handoff_timeout")).toBe(FAILED);
     expect(ownerEventText("conversation.returned_to_ai")).toBe(RETURNED);
+    expect(ownerEventText("conversation.taken_by_person")).toBe(TAKEN);
     // The organization was suspended or disabled: the AI did not answer.
     expect(ownerEventText("conversation.handoff_organization_suspended")).toBe(TO_TEAM);
   });
@@ -46,7 +52,7 @@ describe("ownerEventText", () => {
     expect(ownerEventText("staff.replay")).toBeNull();
   });
 
-  it("lists the audit actions to read, which are the six above", () => {
+  it("lists the audit actions to read, which are the seven above", () => {
     expect([...OWNER_EVENT_ACTIONS].sort()).toEqual([
       "conversation.handoff_dispatch_failed",
       "conversation.handoff_execution_failed",
@@ -54,7 +60,41 @@ describe("ownerEventText", () => {
       "conversation.handoff_request_human",
       "conversation.handoff_timeout",
       "conversation.returned_to_ai",
+      "conversation.taken_by_person",
     ]);
+  });
+
+  it("says nothing of a try at sending, nor that a person replied: the reply itself says it", () => {
+    expect(ownerEventText("conversation.send_attempted")).toBeNull();
+    expect(ownerEventText("conversation.person_replied")).toBeNull();
+  });
+});
+
+describe("what nobody knows to have arrived", () => {
+  const messages = [message("oi", 1_000), message("e domingo?", 9_000)];
+
+  it("a person's message is told where it was sent, with no word of what it said", () => {
+    expect(withOwnerEvents(messages, [event(MESSAGE_IN_DOUBT, 4_000)])).toEqual([
+      sent("oi"),
+      {
+        role: "system",
+        content:
+          "A person of the human team sent a message that does not appear here; " +
+          "it is not known whether the customer received it.",
+      },
+      sent("e domingo?"),
+    ]);
+  });
+
+  it("an answer of the AI is not told as one it could not give", () => {
+    const failed = event("conversation.handoff_execution_failed", 4_000);
+    expect(withOwnerEvents(messages, [{ ...failed, unconfirmed: true }])[1]).toEqual({
+      role: "system",
+      content:
+        "The AI assistant sent an answer that does not appear here; it is not known whether " +
+        "the customer received it. The conversation was handed to the human team.",
+    });
+    expect(withOwnerEvents(messages, [failed])[1]).toEqual({ role: "system", content: FAILED });
   });
 });
 
@@ -140,6 +180,61 @@ describe("withOwnerEvents", () => {
       sent("b"),
       sent("c"),
       { role: "system", content: RETURNED },
+    ]);
+  });
+});
+
+describe("who wrote each reply", () => {
+  const byPerson = (content: string, recordedAtMs: number): RecordedMessage => ({
+    ...message(content, recordedAtMs, "assistant"),
+    byPerson: true,
+  });
+
+  it("announces each reply a person wrote, and never one of the AI", () => {
+    const messages = [
+      message("oi", 1_000),
+      message("olá, sou o assistente", 2_000, "assistant"),
+      message("quero uma pessoa", 3_000),
+      byPerson("aqui é a recepção", 6_000),
+      byPerson("em que posso ajudar?", 7_000),
+    ];
+    const events = [
+      event("conversation.handoff_request_human", 4_000),
+      event("conversation.taken_by_person", 5_000),
+    ];
+    expect(WRITTEN_BY_PERSON).toBe(BY_PERSON);
+    expect(withOwnerEvents(messages, events)).toEqual([
+      sent("oi"),
+      sent("olá, sou o assistente", "assistant"),
+      sent("quero uma pessoa"),
+      { role: "system", content: HANDED },
+      { role: "system", content: TAKEN },
+      { role: "system", content: BY_PERSON },
+      sent("aqui é a recepção", "assistant"),
+      { role: "system", content: BY_PERSON },
+      sent("em que posso ajudar?", "assistant"),
+    ]);
+  });
+
+  it("never sends more than the harness takes, and drops the oldest, whole", () => {
+    // Fifty replies of a person, each followed by an event: 150 entries.
+    const messages = Array.from({ length: 50 }, (_, i) => byPerson(`r${i}`, (i + 1) * 1_000));
+    const events = messages.map((m) => event("conversation.returned_to_ai", m.recordedAtMs + 500));
+    const history = withOwnerEvents(messages, events);
+    expect(history).toHaveLength(99);
+    expect(history.slice(0, 3)).toEqual([
+      { role: "system", content: BY_PERSON },
+      sent("r17", "assistant"),
+      { role: "system", content: RETURNED },
+    ]);
+    expect(history.at(-2)).toEqual(sent("r49", "assistant"));
+  });
+
+  it("keeps the newest message whatever the limit", () => {
+    const messages = [message("a", 1_000), byPerson("b", 2_000)];
+    expect(withOwnerEvents(messages, [], 1)).toEqual([
+      { role: "system", content: BY_PERSON },
+      sent("b", "assistant"),
     ]);
   });
 });
