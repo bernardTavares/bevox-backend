@@ -20,6 +20,7 @@
 import { releaseGuardAndPromote } from "@/modules/orchestration/guard.js";
 import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 import { errors } from "@/shared/errors.js";
+import { readAnswerSending } from "./answer-sending.js";
 import {
   clearPipelineLease,
   findConversationForAction,
@@ -57,6 +58,17 @@ async function requireOrganizationForAi(organizationId: string): Promise<void> {
 }
 
 /**
+ * An execution is not run again as if nothing had left when its answer was
+ * sent, or may have been: the customer would receive another message, with
+ * nobody told of the first. The staff reads the conversation, which says it,
+ * and gives it back to the AI (`returnToAi`) or to a person.
+ */
+async function requireNothingSent(row: OpsExecutionRow): Promise<void> {
+  const sending = await readAnswerSending(row);
+  if (sending !== "none") throw errors.executionAnswerSent(row.id, sending);
+}
+
+/**
  * ÚLTIMO passo de toda ação (após o side-effect de domínio durável) e
  * locus da janela de falha parcial não-transacional documentada na nota
  * de módulo: se este `ledger()` falhar, a transição staff já aplicada
@@ -87,6 +99,7 @@ export async function replay(id: string, reason: string, actorStaffId: string) {
   if (!["error", "dead_letter"].includes(row.status)) {
     throw errors.conflict("Execution cannot be replayed", { execution_id: id, status: row.status });
   }
+  await requireNothingSent(row);
   const newId = await redispatchExecution(row);
   await ledger(row, "replay", reason, actorStaffId, { new_execution_id: newId });
   return { ok: true, new_execution_id: newId };
@@ -101,6 +114,7 @@ export async function deadLetterReplay(id: string, reason: string, actorStaffId:
       status: row.status,
     });
   }
+  await requireNothingSent(row);
   const newId = await redispatchExecution(row);
   await ledger(row, "dead_letter_replay", reason, actorStaffId, { new_execution_id: newId });
   return { ok: true, new_execution_id: newId };
@@ -130,6 +144,10 @@ const REPLACED_BY_OVERRIDE_AI = ["dispatching", "processing", "waiting_approval"
 export async function overrideAi(id: string, reason: string, actorStaffId: string) {
   const row = await loaded(id);
   await requireOrganizationForAi(row.organization_id);
+  // One that ended as sent is in the conversation for everybody, the AI
+  // included: asking the AI for more is a decision. One that may have been
+  // sent, or was and is not recorded so, nobody would know of.
+  if (row.status !== "done") await requireNothingSent(row);
   if (REPLACED_BY_OVERRIDE_AI.includes(row.status)) {
     await guardedSetStatus(id, REPLACED_BY_OVERRIDE_AI, "cancelled", CANCELLED);
   }

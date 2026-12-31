@@ -12,6 +12,7 @@ const ORG = "01890000-0000-7000-8000-000000000001";
 const mocks = vi.hoisted(() => ({
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(async () => "active"),
   findExecutionForAction: vi.fn(),
+  readAnswerSending: vi.fn<() => Promise<"none" | "unconfirmed" | "sent">>(async () => "none"),
   findConversationForAction: vi.fn(),
   guardedSetStatus: vi.fn(async () => true),
   redispatchExecution: vi.fn(async () => "new-exec"),
@@ -25,6 +26,9 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/modules/organizations/repository.js", () => ({
   getOrganizationStatus: mocks.getOrganizationStatus,
+}));
+vi.mock("@/modules/staff-ops/answer-sending.js", () => ({
+  readAnswerSending: mocks.readAnswerSending,
 }));
 vi.mock("@/modules/orchestration/guard.js", () => ({
   releaseGuardAndPromote: mocks.releaseGuardAndPromote,

@@ -1,4 +1,7 @@
 /**
+ * An execution whose answer was sent, or may have been, is not run again as if
+ * nothing had left.
+ *
  * Staff override-ai dispatches a new attempt for the conversation. Whatever
  * the overridden execution still had alive is closed first: work in flight
  * and a reply waiting for approval. Otherwise the old reply could still be
@@ -8,11 +11,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   findExecutionForAction: vi.fn(),
+  readAnswerSending: vi.fn<() => Promise<"none" | "unconfirmed" | "sent">>(async () => "none"),
   guardedSetStatus: vi.fn(async () => true),
   redispatchExecution: vi.fn(async () => "new-exec"),
   writeManualActionAndAudit: vi.fn(async () => undefined),
 }));
 
+vi.mock("@/modules/staff-ops/answer-sending.js", () => ({
+  readAnswerSending: mocks.readAnswerSending,
+}));
 vi.mock("@/modules/orchestration/guard.js", () => ({
   releaseGuardAndPromote: vi.fn(async () => true),
 }));
@@ -23,7 +30,7 @@ vi.mock("@/modules/staff-ops/actions.repository.js", () => ({
   writeManualActionAndAudit: mocks.writeManualActionAndAudit,
 }));
 
-import { overrideAi } from "@/modules/staff-ops/actions.service.js";
+import { deadLetterReplay, overrideAi, replay } from "@/modules/staff-ops/actions.service.js";
 
 function row(status: string) {
   return {
@@ -37,6 +44,43 @@ function row(status: string) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.readAnswerSending.mockResolvedValue("none");
+});
+
+describe("an execution whose answer left, or may have", () => {
+  const AGAIN = [
+    ["replay", replay, "error"],
+    ["replay", replay, "dead_letter"],
+    ["dead-letter replay", deadLetterReplay, "dead_letter"],
+    ["override-ai", overrideAi, "waiting_approval"],
+    ["override-ai", overrideAi, "error"],
+    ["override-ai", overrideAi, "completing"],
+  ] as const;
+
+  it.each(
+    AGAIN.flatMap(([name, run, status]) =>
+      (["sent", "unconfirmed"] as const).map((sending) => [name, status, sending, run] as const),
+    ),
+  )("%s of one in %s, %s: refused, and nothing changes", async (_name, status, sending, run) => {
+    mocks.findExecutionForAction.mockResolvedValue(row(status));
+    mocks.readAnswerSending.mockResolvedValue(sending);
+    await expect(run("ex-1", "try again", "staff-1")).rejects.toMatchObject({
+      code: "EXECUTION_ANSWER_SENT",
+      httpStatus: 409,
+      details: { execution_id: "ex-1", sending },
+    });
+    expect(mocks.guardedSetStatus).not.toHaveBeenCalled();
+    expect(mocks.redispatchExecution).not.toHaveBeenCalled();
+    expect(mocks.writeManualActionAndAudit).not.toHaveBeenCalled();
+  });
+
+  it("one that ended as sent is in the conversation: the staff may ask the AI for more", async () => {
+    mocks.findExecutionForAction.mockResolvedValue(row("done"));
+    mocks.readAnswerSending.mockResolvedValue("sent");
+    await expect(overrideAi("ex-1", "wrong answer", "staff-1")).resolves.toMatchObject({
+      ok: true,
+    });
+  });
 });
 
 describe("staff override-ai closes what the overridden execution had alive", () => {
