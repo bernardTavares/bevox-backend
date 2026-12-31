@@ -26,6 +26,7 @@ import type { FastifyInstance, FastifyPluginAsync, preHandlerHookHandler } from 
 
 import { env } from "@/config/env.js";
 import { errors } from "@/shared/errors.js";
+import { describeGuard } from "@/shared/route-guards.js";
 
 /** The one message of every refusal. */
 export const EMBED_SERVICE_REFUSAL = "A valid embed service secret is required";
@@ -53,13 +54,14 @@ const plugin: FastifyPluginAsync<EmbedServiceAuthOptions> = async (
   const readSecret = opts.secret ?? (() => env().EMBED_SERVICE_SECRET);
 
   app.decorate("requireEmbedService", (): preHandlerHookHandler => {
-    return async (req) => {
+    const guard: preHandlerHookHandler = async (req) => {
       const secret = readSecret();
       const header = req.headers.authorization;
       const match = typeof header === "string" ? BEARER.exec(header) : null;
       if (!secret || !match) throw errors.unauthenticated(EMBED_SERVICE_REFUSAL);
       if (!sameSecret(match[1]!, secret)) throw errors.unauthenticated(EMBED_SERVICE_REFUSAL);
     };
+    return describeGuard(guard, { kind: "embed_service" });
   });
 };
 

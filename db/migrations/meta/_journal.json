@@ -316,6 +316,20 @@
       "when": 1798412690202,
       "tag": "0044_account_deletion",
       "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1798595752409,
+      "tag": "0045_areas_revision_and_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "7",
+      "when": 1798595777143,
+      "tag": "0046_areas_in_profiles",
+      "breakpoints": true
     }
   ]
 }

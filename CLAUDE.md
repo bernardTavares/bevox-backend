@@ -349,15 +349,18 @@ plataforma. O escopo continua sendo a organização (regra
   guarda confere em toda rota que o vínculo dela está `active` (senão o
   mesmo 403 do guarda de papel), `req.auth` e `req.user` não são
   preenchidos, e `actor_id` é o `partner_people.id`.
-- **O guarda entra rota por rota.** Hoje nas rotas de dados, ajustes e
-  onboarding da organização (seção 14) e em `GET /api/v1/realtime`.
-  As demais rotas de organização continuam com `requireClerkAuth()`:
-  várias leem o id de login de quem chama (`req.auth.clerk_user_id`) para
-  registrar quem agiu. Os dois guardas conferem o vínculo `active` do
-  login no mesmo miolo (seção 16). Antes de trocar o guarda de uma rota,
-  o módulo deixa de ler `req.auth` no handler e no que ele chama, passa a
-  usar `req.orgActor` (`actor_id` é o que a auditoria grava) e acrescenta
-  a conferência de papel que a rota precisar.
+- **Toda rota de organização que um login alcança usa este guarda**, e
+  depois dele o de escopo e o de papel: nenhuma usa mais
+  `requireClerkAuth()` sozinho. Com os três tipos de autor: os dados,
+  ajustes e onboarding da organização (seção 14), `GET /api/v1/realtime`
+  e as tabelas da FAQ, do time e das cinco áreas. Só para o login
+  (`{ loginOnly: true }`, que passa pelo mesmo miolo e preenche
+  `req.auth`): as rotas antigas de calendário, a lista de espera, a
+  ligação com o Google, os pagamentos, os canais e as aprovações, várias
+  das quais leem o id de login de quem chama (`req.auth.clerk_user_id`)
+  para registrar quem agiu. Para abrir uma dessas aos outros autores, o
+  módulo deixa de ler `req.auth` no handler e no que ele chama e passa a
+  usar `req.orgActor` (`actor_id` é o que a auditoria grava).
 - **Papel e módulos:** o que a pessoa pode ter está guardado no vínculo
   dela (`partner_people.membership_id`, seção 16): o perfil de acesso e
   os ajustes. O parceiro **pede** um papel (guardado em
@@ -369,8 +372,9 @@ plataforma. O escopo continua sendo a organização (regra
   o módulo). O token e a resposta da troca (`EmbedAccess`, com
   `person.role` efetivo, `modules` e `hidden`) levam esse acesso efetivo,
   de modo que o parceiro só consegue pedir menos do que está guardado.
-  As rotas com `requireOrganizationRole()` (hoje, as da FAQ e as do
-  time, seções 15 e 16)
+  As rotas com `requireOrganizationRole()` (hoje, as da FAQ, as do time,
+  seções 15 e 16, e as das cinco áreas do negócio, cada uma com o módulo
+  dela: `services`, `professionals`, `customers`, `agenda` e `autonomy`)
   cruzam de novo a cada pedido, numa leitura do banco: módulo que a
   pessoa não tem mais é 403 com `details.module`, mesmo que o token o
   traga. Por isso **baixar** o acesso de alguém vale no pedido seguinte,
@@ -378,9 +382,15 @@ plataforma. O escopo continua sendo a organização (regra
   assinado antes de `hidden` existir continua lido, sem ele. O login da
   Bevox passa pelo mesmo guarda nessas rotas, julgado pelo acesso do
   vínculo dele, sem pedido nenhum a cruzar (seção 16), e na lista antiga
-  `GET …/users`, que só ele alcança. Nas demais rotas o
-  backend não confere papel nem módulo de ninguém: as da pessoa de um
-  parceiro, quem limita por módulo é o servidor de embutido. O backend não
+  `GET …/users`, que só ele alcança. **Nenhuma rota que um login alcança
+  numa organização fica sem papel**: as que não são de nenhum módulo do
+  catálogo declaram `module: null` e o menor papel (os dados da
+  organização e o tempo real, todo membro; ajustes, onboarding,
+  pagamentos e canais, `admin`; aprovações, `operator`), a lista de espera
+  pede `operator` e a ligação com o Google `admin`, as duas no módulo
+  `agenda`. `test/unit/server-route-table.test.ts` percorre a tabela
+  inteira do servidor e falha quando uma rota nova esquece o papel
+  (regra `backend-routes`, "Guarda de papel"). O backend não
   esconde parte nenhuma: só a entrega em `hidden`.
 - **Segredos:** a chave do parceiro, o código, o token de acesso e os dois
   segredos do embutido nunca vão para log, mensagem de erro, linha de
@@ -508,8 +518,10 @@ Nenhuma regra mora na porta.
   sem papel de organização). A chave é reconhecida pelo prefixo do valor;
   a organização do caminho tem de ser do parceiro, senão 404, a mesma
   resposta para alheia e inexistente. Com a chave: ler e editar dados e
-  ajustes, ler e avançar o onboarding. A pessoa embutida continua só com a
-  leitura dos dados. A resposta dessas rotas não leva `partner_id`,
+  ajustes, ler e avançar o onboarding; e as rotas da FAQ, do time e das
+  cinco áreas do negócio (regra `backend-routes`, "Guarda de papel"). Das
+  rotas desta seção, a pessoa embutida continua só com a leitura dos
+  dados. A resposta dessas rotas não leva `partner_id`,
   `external_id` nem os campos de quem mudou o estado.
 - **Registro:** toda escrita numa organização vai para `audit_events`
   (`src/modules/organizations/audit.ts`): parceiro como `actor_type`
@@ -1118,7 +1130,12 @@ dá a revisão ao vínculo e o índice único de `professionals.membership_id`;
 `team` aos perfis da plataforma Dono e Admin; `0043_people_language.sql` dá
 o idioma à pessoa; `0044_account_deletion.sql` dá à pessoa as três colunas
 da conta apagada e deixa `organizations.status_changed_by` aceitar `user` e
-`system`. Código em
+`system`; `0046_areas_in_profiles.sql` (de dados, escrita à mão) dá aos
+perfis da plataforma as áreas do negócio que o papel de cada um alcança
+(a `0045_areas_revision_and_indexes.sql`, de esquema, dá a revisão a
+`services`, `professionals`, `customers` e `autonomy_profiles` e dois
+índices: os clientes de uma organização por nome e os agendamentos de um
+cliente por horário). Código em
 `src/modules/team/` (`repository.ts`, `access.ts`, `platform-profiles.ts`,
 `clerk-sync.ts`, `clerk-client.ts`, `invitations.ts`,
 `invitations.repository.ts`, `login-link.ts`, `cli.ts`,
@@ -1164,14 +1181,15 @@ próprio login, em `src/modules/me/`.
   cada escrita, como em `faq_items`. Os quatro perfis da plataforma têm
   ids fixos, os mesmos no código e na migration `0037`
   (`PLATFORM_PROFILES` em `platform-profiles.ts`; um teste de unidade
-  prende os três juntos):
+  prende o código e as três migrations que os gravam, `0037`, `0042` e
+  `0046`):
 
   | Chave | Nome | Papel | Módulos |
   |---|---|---|---|
-  | `owner` | Dono | `owner` | `diagnostic`, `faq`, `team` |
-  | `admin` | Admin | `admin` | `diagnostic`, `faq`, `team` |
-  | `reception` | Recepção | `operator` | `diagnostic`, `faq` sem `faq.import`, `faq.evaluation`, `faq.audit`, `faq.audit.chat` e `faq.starter` |
-  | `professional` | Profissional | `professional_viewer` | `diagnostic` |
+  | `owner` | Dono | `owner` | `diagnostic`, `faq`, `team`, `services`, `professionals`, `customers`, `agenda`, `autonomy` |
+  | `admin` | Admin | `admin` | os mesmos de Dono |
+  | `reception` | Recepção | `operator` | `diagnostic`, `faq` sem `faq.import`, `faq.evaluation`, `faq.audit`, `faq.audit.chat` e `faq.starter`, `services`, `professionals`, `customers`, `agenda` |
+  | `professional` | Profissional | `professional_viewer` | `diagnostic`, `agenda` |
 
   O perfil da plataforma de cada papel está em
   `PLATFORM_PROFILE_KEY_BY_ROLE` (`operator` segue `reception`,
@@ -1181,6 +1199,13 @@ próprio login, em `src/modules/me/`.
   lista, sem nada escondido, só onde ainda falta, e sobe a revisão dos dois
   perfis; rodar de novo não muda nada. Os vínculos não precisam de nada: um
   módulo nunca muda um papel guardado. Recepção e Profissional não o têm.
+  As cinco áreas do negócio entraram pela migration `0046`, também de
+  dados e do mesmo jeito: cada perfil da plataforma, pelo id fixo, ganha no
+  fim da lista só as áreas que ainda não tem, sem nada escondido, e a
+  revisão dele sobe um; rodar de novo não muda nada. **Um perfil de uma
+  organização não é tocado:** ganha uma área só quando quem gere o time a
+  marca nele. O acesso de uma pessoa é calculado do perfil guardado, então
+  é a migration que dá a área, não a lista do código.
 - **O catálogo de módulos** (`MODULE_CATALOG`): os módulos do console, as
   partes de cada um que podem ser escondidas e o menor papel que vê cada
   um. Hoje `diagnostic` (`diagnostic.details`, `diagnostic.notify`; a
@@ -1188,7 +1213,11 @@ próprio login, em `src/modules/me/`.
   `faq.suggest`, `faq.validate`, `faq.evaluation`, `faq.audit`,
   `faq.audit.chat`, `faq.starter`; a partir de `operator`) e `team` (o
   time: `team.profiles`, os perfis de acesso, e `team.agenda`, a ligação
-  com a agenda; a partir de `admin`). Espelha as
+  com a agenda; a partir de `admin`), mais as cinco áreas do negócio, sem
+  parte para esconder: `services`, `professionals` e `customers` (a partir
+  de `operator`), `agenda` (a partir de `professional_viewer`) e `autonomy`
+  (a partir de `admin`). A parte `team.agenda` é do time, não da área
+  `agenda`. Espelha as
   definições do console à mão: módulo ou parte nova entra dos dois lados
   (`team` entrou aqui primeiro; o console o ganha depois).
   `profileModulesSchema` confere os módulos de um perfil contra o
@@ -1263,9 +1292,10 @@ próprio login, em `src/modules/me/`.
   da `organization_id` do token; o vínculo é conferido como num token de
   verdade.
 - **O papel e o módulo do login** (`requireOrganizationRole()`,
-  `src/plugins/organization-role.ts`), nas rotas da FAQ e do time e na
-  lista antiga `GET …/users` (do módulo `team`), nesta ordem: o papel
-  efetivo guardado alcança o mínimo da rota (senão 403 com
+  `src/plugins/organization-role.ts`), nas rotas da FAQ, do time e das
+  cinco áreas do negócio e na lista antiga `GET …/users` (do módulo
+  `team`), nesta ordem: o papel efetivo guardado alcança o mínimo da
+  rota (senão 403 com
   `details.required_role`); depois, o módulo da rota está no acesso
   efetivo do vínculo, o mesmo que `GET …/team/me` mostra (senão 403 com
   `details.module`). Para a pessoa de um parceiro a ordem é a outra, o
@@ -1754,7 +1784,7 @@ moram em funções puras (`team-policy.ts`); o serviço (`service.ts`,
   Nada além delas (log, erro, evento) os leva. A lista dos
   profissionais não é o time: leva só o nome do profissional, nunca o
   e-mail nem o telefone dele.
-- **Contrato:** OpenAPI 1.30.0, componentes `Team*` (e `TeamStaff*`, com
+- **Contrato:** OpenAPI 1.33.0, componentes `Team*` (e `TeamStaff*`, com
   `reason`) e `StaffPerson*`, nos dois prefixos, e `Me*`, das rotas do
   próprio login (`MeDeletion*` para apagar a conta). `test/unit/openapi-team-contract.test.ts` lê `TEAM_ROUTES` e
   `test/unit/openapi-me-contract.test.ts`, `ME_ROUTES`. `GET

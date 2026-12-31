@@ -5,9 +5,18 @@
  * names, roles and modules, and gives every membership brought from `users`
  * the profile of its role (`PLATFORM_PROFILE_KEY_BY_ROLE`). Migration
  * `0042_team_module_in_profiles` then gives `owner` and `admin` the module
- * `team`. The ids are fixed so that code and tests can name a platform
- * profile without reading the database. A unit test pins this list to the
- * two migrations and to the module catalog.
+ * `team`, and migration `0046_areas_in_profiles` gives each profile the
+ * areas of a business its role reaches: `owner` and `admin` the five,
+ * `reception` four (not `autonomy`), `professional` only `agenda`. The ids
+ * are fixed so that code and tests can name a platform profile without
+ * reading the database. A unit test pins this list to the three migrations
+ * and to the module catalog.
+ *
+ * A person's access is computed from the stored profile (the role guard and
+ * the reads of an access), so it is the migration that gives an area, and a
+ * profile of an organization gains one only from whoever manages its team.
+ * The modules of this list are read only where an invitation names a
+ * platform profile by its key, to judge the invitation before it is written.
  *
  * The names are data in the product's default language (Portuguese).
  */
@@ -36,6 +45,11 @@ export const PLATFORM_PROFILES: readonly PlatformProfile[] = [
       { module: "diagnostic", hidden: [] },
       { module: "faq", hidden: [] },
       { module: "team", hidden: [] },
+      { module: "services", hidden: [] },
+      { module: "professionals", hidden: [] },
+      { module: "customers", hidden: [] },
+      { module: "agenda", hidden: [] },
+      { module: "autonomy", hidden: [] },
     ],
   },
   {
@@ -47,6 +61,11 @@ export const PLATFORM_PROFILES: readonly PlatformProfile[] = [
       { module: "diagnostic", hidden: [] },
       { module: "faq", hidden: [] },
       { module: "team", hidden: [] },
+      { module: "services", hidden: [] },
+      { module: "professionals", hidden: [] },
+      { module: "customers", hidden: [] },
+      { module: "agenda", hidden: [] },
+      { module: "autonomy", hidden: [] },
     ],
   },
   {
@@ -60,6 +79,10 @@ export const PLATFORM_PROFILES: readonly PlatformProfile[] = [
         module: "faq",
         hidden: ["faq.import", "faq.evaluation", "faq.audit", "faq.audit.chat", "faq.starter"],
       },
+      { module: "services", hidden: [] },
+      { module: "professionals", hidden: [] },
+      { module: "customers", hidden: [] },
+      { module: "agenda", hidden: [] },
     ],
   },
   {
@@ -67,7 +90,10 @@ export const PLATFORM_PROFILES: readonly PlatformProfile[] = [
     key: "professional",
     name: "Profissional",
     role: "professional_viewer",
-    modules: [{ module: "diagnostic", hidden: [] }],
+    modules: [
+      { module: "diagnostic", hidden: [] },
+      { module: "agenda", hidden: [] },
+    ],
   },
 ];
 

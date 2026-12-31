@@ -42,6 +42,7 @@ import {
   touchCredentialLastUsed,
 } from "@/modules/partners/repository.js";
 import { errors } from "@/shared/errors.js";
+import { describeGuard } from "@/shared/route-guards.js";
 
 /** The one message of every refusal. */
 export const PARTNER_AUTH_REFUSAL = "A valid partner key is required";
@@ -144,9 +145,10 @@ const plugin: FastifyPluginAsync<PartnerAuthOptions> = async (
   app.decorateRequest("partner", undefined);
 
   app.decorate("requirePartner", (): preHandlerHookHandler => {
-    return async (req) => {
+    const guard: preHandlerHookHandler = async (req) => {
       await authenticatePartner(req, deps);
     };
+    return describeGuard(guard, { kind: "partner_key" });
   });
 };
 

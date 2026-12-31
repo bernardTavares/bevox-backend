@@ -1,4 +1,16 @@
-/** Payments endpoints P1 (canon ADR-014 / PRD §5.6) — org-scoped + Stripe redirects. */
+/**
+ * Payments endpoints P1 (canon ADR-014 / PRD §5.6) — org-scoped + Stripe redirects.
+ *
+ * Who may call the routes of an organization: a Bevox login only, with the
+ * organization role `admin` or above. Every one of them moves money or shows
+ * it (the account, its rules, a charge, a refund, a package and what a
+ * customer has left of one), so none is the reception's nor a professional's.
+ * No module is asked: the catalog has none for payments yet. Guards:
+ * `requireOrganizationActor({ loginOnly: true })`, `requireOrganizationScope()`,
+ * `requireOrganizationRole()` and, where the route always asked it,
+ * `requireIdempotency()`. The two redirects a payment provider sends a browser
+ * back to have no login to ask a role of.
+ */
 import type { FastifyInstance, FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 
@@ -48,16 +60,20 @@ const boolQuery = z
   .default("false")
   .transform((s) => s === "true");
 
+/** What every payments route of an organization asks of a login. */
+export const PAYMENTS_ACCESS = { minimum: "admin", module: null } as const;
+
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
-  const read = { preHandler: [app.requireClerkAuth(), app.requireOrganizationScope()] };
-  const write = {
-    preHandler: [app.requireClerkAuth(), app.requireOrganizationScope(), app.requireIdempotency()],
-  };
+  const actor = app.requireOrganizationActor({ loginOnly: true });
+  const scope = app.requireOrganizationScope();
+  const role = app.requireOrganizationRole(PAYMENTS_ACCESS);
+  const read = { preHandler: [actor, scope, role] };
+  const write = { preHandler: [actor, scope, role, app.requireIdempotency()] };
   // Manual-mode mutations sem idempotency-key (connect / mark-paid / expire):
   // idempotência vem da construção do service (createManualAccount ON CONFLICT,
   // applyChargePaid guarded, markChargeExpired transição guardada), não do
   // header. create-manual + refund-manual usam `write` (precisam da idem key).
-  const mutate = { preHandler: [app.requireClerkAuth(), app.requireOrganizationScope()] };
+  const mutate = { preHandler: [actor, scope, role] };
   const B = "/api/v1/organizations/:organization_id";
 
   app.post(`${B}/payment-account/connect`, write, async (req, reply) => {

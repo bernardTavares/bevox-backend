@@ -159,6 +159,9 @@ export const appointments = pgTable(
     rangeCk: check("appointments_range_check", sql`${t.endAt} > ${t.startAt}`),
     profStartIdx: index("appointments_prof_start_idx").on(t.professionalId, t.startAt),
     calStartIdx: index("appointments_calendar_start_idx").on(t.calendarId, t.startAt),
+    // The appointments of a customer by time: the history on the customer's
+    // card. Also serves as the index of the customer FK.
+    customerStartIdx: index("appointments_customer_start_idx").on(t.customerId, t.startAt),
     // Postgres trata NULL como distinto em índice único: bookings manuais com
     // idempotency_key NULL são intencionalmente NÃO deduplicados. O caminho
     // seam/automatizado DEVE sempre preencher idempotency_key (NULL ali

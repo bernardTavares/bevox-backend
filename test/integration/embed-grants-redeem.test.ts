@@ -233,7 +233,7 @@ async function grantFor(
   const body = schemas.embedGrantRequestSchema.parse({
     organization_id: opts.organizationId ?? orgA,
     person: { external_id: "u_123", name: "Test Person", role: "operator" },
-    modules: ["diagnostic", "agenda"],
+    modules: ["diagnostic", "billing"],
     ...(opts.delivery ? { delivery: opts.delivery } : {}),
   });
   const grant = await grants.createGrant(
@@ -309,7 +309,7 @@ describe("POST /api/v1/embed/grants/redeem — redeem", () => {
       organization: { id: orgA, name: "Org Alpha" },
       person: { id: row.person_id, external_id: "u_123", name: "Test Person", role: "operator" },
       partner: { id: p.partnerId, public_id: p.publicId },
-      // `agenda` is not in the catalog: dropped at the grant. The person's
+      // `billing` is not in the catalog: dropped at the grant. The person's
       // new membership follows the reception profile, which does not hide a
       // part of `diagnostic`.
       modules: ["diagnostic"],

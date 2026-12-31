@@ -1,107 +1,170 @@
 /**
- * HTTP routes — customers module (PRD §10.1).
+ * The customers' routes of an organization: every route of the table
+ * (`route-table.ts`) under `/api/v1/organizations/:organization_id/customers`,
+ * and four older routes without an organization in the path.
  *
- *  - GET/POST          /api/v1/organizations/:organization_id/customers
- *  - GET/PATCH          /api/v1/organizations/:organization_id/customers/:id
- *  - GET                /api/v1/customers/:id/profile
- *  - GET/POST           /api/v1/customers/:id/facts   (POST consumed by harness)
- *  - GET                /api/v1/customers/:id/export  (PRD §12.9 — LGPD DSR)
+ * **The routes of the table.** Who may call: a Bevox login, a person
+ * presented by a partner (embed access token) and the partner with its key.
+ * Guards, in this order, as the FAQ's and the team's:
+ * `requireOrganizationActor()`, `requireOrganizationScope()` (a disabled
+ * organization is 403 `ORGANIZATION_DISABLED`),
+ * `requireOrganizationRole({ minimum, module: "customers" })` with the
+ * route's minimum, and on writes `requireIdempotency()` (the
+ * `Idempotency-Key` header is required on the creation and on the change;
+ * the search is a read and takes none).
  *
- * ALL routes requireClerkAuth + requireOrganizationScope; mutations also
- * requireIdempotency. The `/api/v1/customers/:id/*` paths have no
- * `:organization_id` segment — organization_id comes from the
- * authenticated principal (req.organizationId), never the body.
+ * The role guard runs before the idempotency guard and before the handler: a
+ * caller its role or its modules refuse gets the 403 before a body is
+ * checked, a customer is read or a stored answer is given back.
+ *
+ * **No address of these routes is logged with its query string**
+ * (`requestWithoutQuery`). The framework's request lines carry the request's
+ * address, and a caller that wrongly puts what a person typed there (a name,
+ * a phone) would have left it in the log. These routes read nothing from a
+ * query string but the page of the list.
+ *
+ * The caller the service receives:
+ *
+ * | Actor          | Author                                   | Reaches a minimum |
+ * |----------------|------------------------------------------|-------------------|
+ * | partner        | partner, with its key's prefix           | every one         |
+ * | partner_person | partner_person (the person's `actor_id`) | by its role       |
+ * | bevox_user     | user (the login's membership id)         | by its role       |
+ *
+ * The role is the one the role guard established (`req.orgRole`), never the
+ * token's.
+ *
+ * **The four older routes**, under `/api/v1/customers/:id`, take a Bevox login
+ * only: the login's organization is its token's `organization_id` claim,
+ * never the body, and the login guard requires an active membership there
+ * (403 without the claim).
+ *
+ *  - the three reads (`/profile`, `/facts`, `/export`, the table
+ *    `CUSTOMER_LOGIN_READS`) answer the whole card or the private facts, so
+ *    they have the guards of the others: the actor guard with
+ *    `{ loginOnly: true }`, the scope and the role with the module, `admin`
+ *    for the export;
+ *  - the one write (`POST /facts`, the table `CUSTOMER_LOGIN_WRITES`) adds
+ *    to what is kept as true of a customer, so it has the same guards, with
+ *    the role `operator`, and the idempotency guard after them.
  */
+import type {
+  FastifyInstance,
+  FastifyPluginAsync,
+  FastifyRequest,
+  preHandlerHookHandler,
+} from "fastify";
 
-import type { FastifyInstance, FastifyPluginAsync } from "fastify";
-
+import type { OrgActor } from "@/plugins/organization-actor.js";
+import { type OrganizationRole, roleAtLeast } from "@/plugins/organization-role.js";
 import { errors } from "@/shared/errors.js";
 
+import { CUSTOMERS_MODULE, type CustomersCaller } from "./policy.js";
 import {
-  customerCreateSchema,
-  customerIdParamSchema,
-  customerPatchSchema,
-  factCreateSchema,
-  orgIdParamSchema,
-  orgParamSchema,
-} from "./schemas.js";
-import { addFact, create, exportData, facts, getOne, list, patch, profile } from "./service.js";
+  CUSTOMER_LOGIN_READS,
+  CUSTOMER_LOGIN_WRITES,
+  CUSTOMER_ROUTES,
+  type CustomerRoute,
+} from "./route-table.js";
+
+export const CUSTOMERS_ORGANIZATION_PREFIX = "/api/v1/organizations/:organization_id/customers";
+/** The older routes: the organization is the login's, not the path's. */
+export const CUSTOMERS_LOGIN_PREFIX = "/api/v1/customers";
+
+/** The request as these routes' log lines show it: the path, never the query string. */
+export function requestWithoutQuery(req: FastifyRequest): Record<string, unknown> {
+  return {
+    method: req.method,
+    url: (req.url ?? "").split("?")[0],
+    host: req.host,
+    remoteAddress: req.ip,
+  };
+}
+
+/** The caller of a route, from what the actor and role guards set. */
+export function organizationCustomersCaller(
+  actor: OrgActor | undefined,
+  role: OrganizationRole | "partner" | undefined,
+): CustomersCaller {
+  if (!actor || role === undefined) throw errors.unauthenticated("Authentication required");
+  // The role the guard established; a partner has none, and reaches every minimum.
+  const byRole = (minimum: "operator" | "admin") =>
+    role !== "partner" && roleAtLeast(role, minimum);
+
+  switch (actor.kind) {
+    case "partner":
+      if (!actor.partner_id || !actor.credential_prefix) {
+        throw errors.internal("customers: a partner caller without its partner or key prefix");
+      }
+      return {
+        author: {
+          kind: "partner",
+          partnerId: actor.partner_id,
+          credentialPrefix: actor.credential_prefix,
+        },
+        atLeast: () => true,
+      };
+
+    case "partner_person":
+      if (!actor.partner_id || !actor.actor_id) {
+        throw errors.internal("customers: a partner's person without its partner or id");
+      }
+      return {
+        author: { kind: "partner_person", partnerId: actor.partner_id, personId: actor.actor_id },
+        atLeast: byRole,
+      };
+
+    case "bevox_user":
+      if (!actor.actor_id) throw errors.internal("customers: a login without its membership");
+      return { author: { kind: "user", userId: actor.actor_id }, atLeast: byRole };
+  }
+}
+
+function organizationIdOf(req: FastifyRequest): string {
+  // Set by the scope guard, equal to the path's organization.
+  if (!req.organizationId) throw errors.unauthenticated("No authenticated organization principal");
+  return req.organizationId;
+}
 
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
-  const read = { preHandler: [app.requireClerkAuth(), app.requireOrganizationScope()] };
-  const write = {
-    preHandler: [app.requireClerkAuth(), app.requireOrganizationScope(), app.requireIdempotency()],
+  const scope = app.requireOrganizationScope();
+  const idempotency = app.requireIdempotency();
+
+  /** Mounts a table under its prefix, behind the actor guard given and the role of each route. */
+  const mount = (
+    prefix: string,
+    routes: readonly CustomerRoute[],
+    actor: preHandlerHookHandler,
+  ): void => {
+    for (const route of routes) {
+      const role = app.requireOrganizationRole({
+        minimum: route.minimum,
+        module: CUSTOMERS_MODULE,
+      });
+      app.route({
+        method: route.method,
+        url: `${prefix}${route.path}`,
+        preHandler: route.write ? [actor, scope, role, idempotency] : [actor, scope, role],
+        logSerializers: { req: requestWithoutQuery },
+        handler: async (req, reply) => {
+          const { status, body } = await route.handle({
+            organizationId: organizationIdOf(req),
+            params: req.params as Record<string, string>,
+            query: req.query,
+            body: req.body,
+            caller: organizationCustomersCaller(req.orgActor, req.orgRole),
+          });
+          return reply.status(status).send(body);
+        },
+      });
+    }
   };
 
-  function orgOf(req: { organizationId?: string }): string {
-    const orgId = req.organizationId;
-    if (!orgId) throw errors.unauthenticated("No authenticated organization principal");
-    return orgId;
-  }
-
-  // NOTE: POST /customers/:id/merge (PRD §10.1) is deferred — out of
-  // Marco-1 scope (§16.1 customers CRUD only); Marco 2+.
-  app.get("/api/v1/organizations/:organization_id/customers", read, async (req, reply) => {
-    const { organization_id } = orgParamSchema.parse(req.params);
-    return reply.status(200).send(await list(organization_id));
-  });
-
-  app.post("/api/v1/organizations/:organization_id/customers", write, async (req, reply) => {
-    const { organization_id } = orgParamSchema.parse(req.params);
-    const body = customerCreateSchema.parse(req.body);
-    return reply.status(201).send(await create(organization_id, body));
-  });
-
-  app.get("/api/v1/organizations/:organization_id/customers/:id", read, async (req, reply) => {
-    const { organization_id, id } = orgIdParamSchema.parse(req.params);
-    return reply.status(200).send(await getOne(organization_id, id));
-  });
-
-  app.patch("/api/v1/organizations/:organization_id/customers/:id", write, async (req, reply) => {
-    const { organization_id, id } = orgIdParamSchema.parse(req.params);
-    const body = customerPatchSchema.parse(req.body);
-    return reply.status(200).send(await patch(organization_id, id, body));
-  });
-
-  // The four routes below have no organization in the path: the login's
-  // organization is its token's `organization_id` claim, and the login guard
-  // still requires an active membership there (403 without the claim). A
-  // later change moves them under `/api/v1/organizations/:organization_id`.
-  app.get("/api/v1/customers/:id/profile", read, async (req, reply) => {
-    const { id } = customerIdParamSchema.parse(req.params);
-    return reply.status(200).send(await profile(orgOf(req), id));
-  });
-
-  app.get("/api/v1/customers/:id/facts", read, async (req, reply) => {
-    const { id } = customerIdParamSchema.parse(req.params);
-    return reply.status(200).send(await facts(orgOf(req), id));
-  });
-
-  app.post("/api/v1/customers/:id/facts", write, async (req, reply) => {
-    const { id } = customerIdParamSchema.parse(req.params);
-    const body = factCreateSchema.parse(req.body);
-    return reply.status(201).send(await addFact(orgOf(req), id, body));
-  });
-
-  /**
-   * GET /api/v1/customers/:id/export — DSR export (PRD §12.9, LGPD).
-   *
-   * POC (`no-dsr-export-endpoint`): retorna estrutura canônica do export
-   * com `customer` + `facts` reais e `messages`/`audit_events` como arrays
-   * vazios (placeholder até Marco-3 hidratar). Auth idêntica às demais
-   * rotas sem `:organization_id` na URL: the organization is the login
-   * token's claim, with an active membership there (see above).
-   *
-   * Follow-ups (Marco-3):
-   *   - query real de messages/conversations
-   *   - query real de audit_events filtrado por customer_id
-   *   - assinatura HMAC do payload + Content-Disposition: attachment
-   *   - opcional CSV export
-   */
-  app.get("/api/v1/customers/:id/export", read, async (req, reply) => {
-    const { id } = customerIdParamSchema.parse(req.params);
-    return reply.status(200).send(await exportData(orgOf(req), id));
-  });
+  mount(CUSTOMERS_ORGANIZATION_PREFIX, CUSTOMER_ROUTES, app.requireOrganizationActor());
+  // A partner key and an embed access token are not even tried here.
+  const login = app.requireOrganizationActor({ loginOnly: true });
+  mount(CUSTOMERS_LOGIN_PREFIX, CUSTOMER_LOGIN_READS, login);
+  mount(CUSTOMERS_LOGIN_PREFIX, CUSTOMER_LOGIN_WRITES, login);
 };
 
 export const customersRoutes = plugin;

@@ -13,6 +13,7 @@ import { decryptToken, encryptToken } from "@/lib/token-crypto.js";
 import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
+import { type AppointmentAction, appointmentStatusesAllowing } from "../booking.js";
 import {
   createGoogleEvent,
   deleteGoogleEvent,
@@ -355,7 +356,29 @@ export async function runIncrementalSync(connectionId: string): Promise<void> {
   await repo.setSyncToken(conn.id, res.nextSyncToken);
 }
 
-async function applyExternalEvent(conn: repo.GoogleConnection, ev: GoogleEvent): Promise<void> {
+/**
+ * The condition that holds a change from Google to the rule of statuses: the
+ * appointment is in a status the action applies from, by the booking's own
+ * rule (`booking.ts`). An appointment that is cancelled or over is not
+ * written, whatever happens to its event.
+ */
+function inStatusFor(action: AppointmentAction) {
+  return sql`status = ANY(${`{${appointmentStatusesAllowing(action).join(",")}}`}::text[])`;
+}
+
+/**
+ * Applies one event that changed in Google: deleted there, the appointment it
+ * is linked to is cancelled; moved there, the appointment moves with it; with
+ * no link, it becomes an appointment. A deletion and a move change only an
+ * appointment the rule of statuses lets be cancelled or moved, `scheduled` or
+ * `confirmed`: one that is cancelled, completed or a no-show stays as it is.
+ * The link follows the event either way: removed with a deleted event, kept
+ * up to date with a moved one.
+ */
+export async function applyExternalEvent(
+  conn: repo.GoogleConnection,
+  ev: GoogleEvent,
+): Promise<void> {
   const mapping = await repo.findMappingByEvent(conn.id, ev.id);
   const mapForEcho = mapping
     ? {
@@ -369,7 +392,7 @@ async function applyExternalEvent(conn: repo.GoogleConnection, ev: GoogleEvent):
   if (ev.status === "cancelled") {
     if (mapping) {
       await getDb().execute(
-        sql`UPDATE appointments SET status = 'cancelled', cancelled_at = now(), cancellation_reason = 'google_external_cancel', updated_at = now() WHERE id = ${mapping.appointment_id} AND organization_id = ${conn.organization_id}`,
+        sql`UPDATE appointments SET status = 'cancelled', cancelled_at = now(), cancellation_reason = 'google_external_cancel', updated_at = now() WHERE id = ${mapping.appointment_id} AND organization_id = ${conn.organization_id} AND ${inStatusFor("cancel")}`,
       );
       await repo.deleteMapping(mapping.appointment_id, conn.id);
     }
@@ -381,7 +404,7 @@ async function applyExternalEvent(conn: repo.GoogleConnection, ev: GoogleEvent):
 
   if (mapping) {
     await getDb().execute(
-      sql`UPDATE appointments SET start_at = ${startIso}::timestamptz, end_at = ${endIso}::timestamptz, updated_at = now() WHERE id = ${mapping.appointment_id} AND organization_id = ${conn.organization_id}`,
+      sql`UPDATE appointments SET start_at = ${startIso}::timestamptz, end_at = ${endIso}::timestamptz, updated_at = now() WHERE id = ${mapping.appointment_id} AND organization_id = ${conn.organization_id} AND ${inStatusFor("reschedule")}`,
     );
     await repo.upsertMapping({
       organizationId: conn.organization_id,

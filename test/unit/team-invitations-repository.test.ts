@@ -209,7 +209,16 @@ describe("resolveInviteProfile", () => {
   it("a platform key: its id, role and modules, without a read", async () => {
     const owner = await resolveInviteProfile(handle, ORG, "owner");
     expect(owner).toMatchObject({ role: "owner" });
-    expect(owner!.modules.map((entry) => entry.module)).toEqual(["diagnostic", "faq", "team"]);
+    expect(owner!.modules.map((entry) => entry.module)).toEqual([
+      "diagnostic",
+      "faq",
+      "team",
+      "services",
+      "professionals",
+      "customers",
+      "agenda",
+      "autonomy",
+    ]);
     expect(execute).not.toHaveBeenCalled();
   });
 

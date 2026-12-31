@@ -11,19 +11,28 @@
  *
  * Who may call (requireOrganizationActor, then requireOrganizationScope):
  *
- * | Route                              | Bevox login | partner's person | partner key |
- * |------------------------------------|-------------|------------------|-------------|
- * | GET the organization               | yes         | yes              | yes         |
- * | PATCH the organization             | yes         | no (403)         | yes         |
- * | GET/PATCH settings                 | yes         | no (403)         | yes         |
- * | GET onboarding, POST advance       | yes         | no (403)         | yes         |
- * | GET users                          | yes, `admin`| no (401)         | no (401)    |
+ * | Route                              | Bevox login   | partner's person | partner key |
+ * |------------------------------------|---------------|------------------|-------------|
+ * | GET the organization               | every member  | every member     | yes         |
+ * | PATCH the organization             | `admin`       | no (403)         | yes         |
+ * | GET/PATCH settings                 | `admin`       | no (403)         | yes         |
+ * | GET onboarding, POST advance       | `admin`       | no (403)         | yes         |
+ * | GET users                          | `admin`, team | no (401)         | no (401)    |
  *
  * A Bevox login and a partner's person get in only with an active membership
- * in the organization (the login guard and the actor guard check it). The
- * users list answers the team's names and e-mails, so it also asks what the
- * team's list asks: the role `admin` and the module `team`
- * (requireOrganizationRole).
+ * in the organization (the login guard and the actor guard check it), and
+ * every route asks a role of it (requireOrganizationRole, after the scope):
+ *
+ *  - the organization is read by every member, whatever it was given: the
+ *    screens need its name and its time zone. The least role is said on
+ *    purpose (`professional_viewer`), with no module;
+ *  - its data, its settings and its first steps are changed, and the last two
+ *    read, by the role `admin` or above. No module is asked: these are the
+ *    business's own, of no area;
+ *  - the users list answers the team's names and e-mails, so it asks what the
+ *    team's list asks: the role `admin` and the module `team`.
+ *
+ * The partner key has no role in the organization and passes the role guard.
  *
  * Every write passes its author (the user or the partner with its key's
  * prefix) to the service, which records it in the audit trail. The
@@ -78,15 +87,25 @@ function authorOf(req: FastifyRequest): OrganizationAuthor {
   throw errors.forbidden("This route is not open to an embedded person");
 }
 
+/** What reading the organization asks: every active member, of no module. */
+export const ORGANIZATION_READ_ACCESS = { minimum: "professional_viewer", module: null } as const;
+/** What the organization's data, settings and first steps ask: the administration, of no module. */
+export const ORGANIZATION_ADMIN_ACCESS = { minimum: "admin", module: null } as const;
+
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   const actor = app.requireOrganizationActor();
   const scope = app.requireOrganizationScope();
 
+  const everyMember = app.requireOrganizationRole(ORGANIZATION_READ_ACCESS);
+  const administration = app.requireOrganizationRole(ORGANIZATION_ADMIN_ACCESS);
+
   // The organization read: a Bevox login, a partner's person or a partner.
-  const readByAnyActor = { preHandler: [actor, scope] };
+  const readByAnyActor = { preHandler: [actor, scope, everyMember] };
   // A Bevox login or a partner; a partner's person gets 403.
-  const read = { preHandler: [actor, userOrPartnerOnly, scope] };
-  const write = { preHandler: [actor, userOrPartnerOnly, scope, app.requireIdempotency()] };
+  const read = { preHandler: [actor, userOrPartnerOnly, scope, administration] };
+  const write = {
+    preHandler: [actor, userOrPartnerOnly, scope, administration, app.requireIdempotency()],
+  };
   // The users list: a Bevox login only, with what the team's list asks.
   const teamLoginRead = {
     preHandler: [

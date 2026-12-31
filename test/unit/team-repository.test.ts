@@ -178,14 +178,14 @@ describe("readStoredAccess", () => {
   it("leaves out a stored module the catalog does not know", () => {
     const access = readStoredAccess({
       ...stored,
-      profile_modules: [{ module: "agenda", hidden: [] }, ...stored.profile_modules],
+      profile_modules: [{ module: "billing", hidden: [] }, ...stored.profile_modules],
     });
     expect(access.profile.modules).toEqual([{ module: "faq", hidden: ["faq.import"] }]);
   });
 
   it.each([
     ["adjustments that do not pass their schema", { adjustments: { unknown_key: true } }],
-    ["adjustments naming an unknown module", { adjustments: { add_modules: ["agenda"] } }],
+    ["adjustments naming an unknown module", { adjustments: { add_modules: ["billing"] } }],
     ["no adjustments", { adjustments: null }],
     ["modules that are not a list", { profile_modules: { faq: true } }],
     ["a profile role that is not a role", { profile_role: "member" }],
@@ -313,7 +313,7 @@ describe("findPartnerPersonAccess", () => {
 
   it("leaves out a stored module the catalog does not know", async () => {
     execute.mockResolvedValue({
-      rows: [accessRow({ profile_modules: [{ module: "agenda", hidden: [] }] })],
+      rows: [accessRow({ profile_modules: [{ module: "billing", hidden: [] }] })],
     });
     const access = await findPartnerPersonAccess(ORG, PARTNER_PERSON, PARTNER, handle);
     expect(access?.profile.modules).toEqual([]);

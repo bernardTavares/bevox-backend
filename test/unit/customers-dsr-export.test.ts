@@ -19,6 +19,7 @@ vi.mock("@/db/client.js", () => ({
 
 import { getDb } from "@/db/client.js";
 
+import type { CustomersCaller } from "@/modules/customers/policy.js";
 import { exportData } from "@/modules/customers/service.js";
 import { AppError } from "@/shared/errors.js";
 
@@ -41,16 +42,23 @@ function dbReturningInOrder(...rowsBatches: unknown[][]) {
 const ORG_ID = "01890000-0000-7000-8000-000000000001";
 const CUSTOMER_ID = "01890000-0000-7000-8000-0000000000aa";
 
+const ADMIN: CustomersCaller = {
+  author: { kind: "user", userId: "01890000-0000-7000-8000-0000000000cc" },
+  atLeast: () => true,
+};
+
 const customerRow = {
   id: CUSTOMER_ID,
   organization_id: ORG_ID,
   full_name: "Maria DSR",
   preferred_name: null,
   primary_phone: "+5511999999999",
+  channel_phone: null,
   primary_email: "maria@example.test",
   notes_internal: null,
   ai_opt_out: false,
   status: "active",
+  revision: 1,
 };
 
 const factRow = {
@@ -73,7 +81,7 @@ describe("customers.service.exportData (DSR export, PRD §12.9)", () => {
   it("returns canonical payload with customer + facts + empty placeholders", async () => {
     dbReturningInOrder([customerRow], [factRow]);
 
-    const out = await exportData(ORG_ID, CUSTOMER_ID);
+    const out = await exportData(ORG_ID, CUSTOMER_ID, ADMIN);
 
     // Metadados de geração
     expect(out.schema_version).toBe("1.0.0-poc");
@@ -93,7 +101,7 @@ describe("customers.service.exportData (DSR export, PRD §12.9)", () => {
   it("returns empty facts array when customer has no facts", async () => {
     dbReturningInOrder([customerRow], []);
 
-    const out = await exportData(ORG_ID, CUSTOMER_ID);
+    const out = await exportData(ORG_ID, CUSTOMER_ID, ADMIN);
 
     expect(out.customer).toEqual(customerRow);
     expect(out.facts).toEqual([]);
@@ -105,7 +113,7 @@ describe("customers.service.exportData (DSR export, PRD §12.9)", () => {
     // getCustomer retorna []  → service deve lançar antes de chamar listFacts
     dbReturningInOrder([]);
 
-    await expect(exportData(ORG_ID, CUSTOMER_ID)).rejects.toMatchObject({
+    await expect(exportData(ORG_ID, CUSTOMER_ID, ADMIN)).rejects.toMatchObject({
       code: "NOT_FOUND",
       httpStatus: 404,
     });
@@ -114,6 +122,6 @@ describe("customers.service.exportData (DSR export, PRD §12.9)", () => {
   it("error thrown for missing customer is an AppError (canonical error contract)", async () => {
     dbReturningInOrder([]);
 
-    await expect(exportData(ORG_ID, CUSTOMER_ID)).rejects.toBeInstanceOf(AppError);
+    await expect(exportData(ORG_ID, CUSTOMER_ID, ADMIN)).rejects.toBeInstanceOf(AppError);
   });
 });
