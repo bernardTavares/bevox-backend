@@ -342,7 +342,7 @@ describe("deliverToChannel — integration (M4 P2 outbound full flow)", () => {
     expect(mockSendMessage).not.toHaveBeenCalled();
   });
 
-  it("(d) failed_retryable_exhausted on persistent META_UNAVAILABLE (4 attempts)", async () => {
+  it("(d) failed_retryable_exhausted on persistent META_UNAVAILABLE (insisting, 4 attempts)", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     mockSendMessage.mockResolvedValue({
       status: "error",
@@ -359,6 +359,7 @@ describe("deliverToChannel — integration (M4 P2 outbound full flow)", () => {
       conversationId,
       responseText: "hi",
       executionId,
+      retryOn: "any",
     });
     await vi.runAllTimersAsync();
     const r = await promise;
@@ -388,6 +389,7 @@ describe("deliverToChannel — integration (M4 P2 outbound full flow)", () => {
       conversationId,
       responseText: "hi from IG",
       executionId,
+      retryOn: "any",
     });
     await vi.runAllTimersAsync();
     const r = await promise;

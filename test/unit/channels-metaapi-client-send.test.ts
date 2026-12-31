@@ -125,6 +125,24 @@ describe("client.sendMessage", () => {
     expect(r.code).toBe("IDEMPOTENCY_CONFLICT");
   });
 
+  it.each(["SEND_OUTCOME_UNKNOWN", "IDEMPOTENCY_IN_PROGRESS"])(
+    "maps HTTP 409 %s, the words of a gateway that keeps the key before it sends",
+    async (code) => {
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(JSON.stringify({ error: { code, message: "held" } }), {
+          status: 409,
+          headers: { "retry-after": "2" },
+        }),
+      );
+      const r = await sendMessage({
+        metaApiTenantId: "0193e45a-c5e4-7000-9000-000000000099",
+        body: baseBody,
+        idempotencyKey: "delivery:exec5",
+      });
+      expect(r).toEqual({ status: "error", code, message: "held" });
+    },
+  );
+
   it("maps HTTP 500 INTERNAL (IG task #20 case)", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ error: { code: "INTERNAL", message: "Instagram task #20" } }), {

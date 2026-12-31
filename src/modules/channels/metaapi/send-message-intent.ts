@@ -51,6 +51,17 @@ export function buildPersonMessageKey(conversationId: string, clientMessageId: s
   return `person:${conversationId}:${clientMessageId}`;
 }
 
+/**
+ * The gateway's key of a message a person chose to send again, over a try
+ * nobody knows the end of (`doubtId`, the id of that try's own record). The
+ * message's own key may never send again at the gateway, and that person must
+ * really send: so the choice has a name of its own. The same choice, however
+ * many times it is pressed, is the same name.
+ */
+export function buildAgainKey(messageKey: string, doubtId: string): string {
+  return `${messageKey}:again:${doubtId}`;
+}
+
 export function validateAndBuild(input: SendMessageInput | PersonMessageInput): ValidationOutcome {
   const trimmedText = input.responseText.trim();
   if (trimmedText.length === 0) {
