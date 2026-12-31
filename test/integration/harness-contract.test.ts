@@ -128,16 +128,28 @@ async function seedOpenWindow(conversationId: string, conversationKey: string): 
   return id;
 }
 
-/** Inserts `count` inbound text messages, oldest first ("message 1" … "message N"). */
+/** A UUIDv7 whose timestamp is `atMs`: a message recorded at that instant. */
+async function recordedAt(atMs: number): Promise<string> {
+  const { uuidv7 } = await import("@/shared/uuid.js");
+  const hex = atMs.toString(16).padStart(12, "0");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${uuidv7().slice(14)}`;
+}
+
+/**
+ * Inserts `count` inbound text messages, oldest first ("message 1" … "message
+ * N"), each recorded in a millisecond of its own: two ids of the same
+ * millisecond have no order between them.
+ */
 async function seedMessages(conversationKey: string, count: number): Promise<void> {
   const { uuidv7 } = await import("@/shared/uuid.js");
   for (let i = 1; i <= count; i++) {
+    const id = await recordedAt(Date.now() - (count - i));
     await pool.query(
       `INSERT INTO message_records
          (id, conversation_key, external_message_id, direction, content_text,
           message_created_at)
        VALUES ($1,$2,$3,'incoming',$4, now() - make_interval(secs => $5))`,
-      [uuidv7(), conversationKey, `wamid.${uuidv7()}`, `message ${i}`, count - i],
+      [id, conversationKey, `wamid.${uuidv7()}`, `message ${i}`, count - i],
     );
   }
 }
@@ -1883,7 +1895,13 @@ describe("dispatch history is bounded", () => {
     const { buildDispatchMessages } = await import("@/modules/orchestration/repository.js");
     const { DISPATCH_HISTORY_LIMIT } = await import("@/modules/orchestration/constants.js");
     const c = await seedConversation({ owner: "ai" });
-    await seedMessages(c.conversationKey, 120);
+    // Several rows can be written within one millisecond: hold the clock.
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    try {
+      await seedMessages(c.conversationKey, 120);
+    } finally {
+      now.mockRestore();
+    }
 
     const messages = await buildDispatchMessages(c.conversationKey, c.conversationId);
 
@@ -1926,13 +1944,6 @@ describe("dispatch history is bounded", () => {
 describe("dispatch history says who held the conversation", () => {
   const HANDED = "The AI assistant handed the conversation to the human team.";
   const RETURNED = "The human team returned the conversation to the AI assistant.";
-
-  /** A UUIDv7 whose timestamp is `atMs`: a message recorded at that instant. */
-  async function recordedAt(atMs: number): Promise<string> {
-    const { uuidv7 } = await import("@/shared/uuid.js");
-    const hex = atMs.toString(16).padStart(12, "0");
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${uuidv7().slice(14)}`;
-  }
 
   async function seedMessageAt(
     conversationKey: string,
