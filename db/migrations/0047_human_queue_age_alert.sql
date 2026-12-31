@@ -1,0 +1,2 @@
+ALTER TABLE "alert_rules" DROP CONSTRAINT "alert_rules_kind_check";--> statement-breakpoint
+ALTER TABLE "alert_rules" ADD CONSTRAINT "alert_rules_kind_check" CHECK ("alert_rules"."kind" IN ('dead_letter_spike','error_rate','harness_down','stuck_window','human_queue_age'));

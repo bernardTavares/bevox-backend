@@ -71,6 +71,19 @@ function notice(ruleKind: AlertRuleKind, kind: AlertNoticeKind): AlertNotice {
         windowMinutes: null,
         at: AT,
       };
+    case "human_queue_age":
+      return {
+        kind,
+        alertId: testing ? null : ALERT_ID,
+        ruleKind,
+        scope: "organization",
+        organization: ORG,
+        value: testing ? null : 721,
+        threshold: 720,
+        thresholdUnit: "minutes",
+        windowMinutes: null,
+        at: AT,
+      };
   }
 }
 
@@ -96,6 +109,7 @@ const EXPECTED: Record<
       error_rate: "Error rate",
       harness_down: "Harness down",
       stuck_window: "Stuck window",
+      human_queue_age: "Human queue age",
     },
     platformScope: "Scope: platform",
     orgScope: `Scope: organization Example Organization (${ORG.id})`,
@@ -104,12 +118,14 @@ const EXPECTED: Record<
       error_rate: "Value: 8.5% (threshold: 8%)",
       harness_down: "Value: 2 evaluations (threshold: 2)",
       stuck_window: "Value: 361 minutes (threshold: 360)",
+      human_queue_age: "Value: 721 minutes (threshold: 720)",
     },
     thresholdOnly: {
       dead_letter_spike: "Threshold: 5",
       error_rate: "Threshold: 8%",
       harness_down: "Threshold: 2 evaluations",
       stuck_window: "Threshold: 360 minutes",
+      human_queue_age: "Threshold: 720 minutes",
     },
     windows: { dead_letter_spike: "Window: 10 minutes", error_rate: "Window: 60 minutes" },
     at: `At: ${AT_TEXT}`,
@@ -122,6 +138,7 @@ const EXPECTED: Record<
       error_rate: "Taxa de erro",
       harness_down: "Harness fora do ar",
       stuck_window: "Janela travada",
+      human_queue_age: "Espera na fila humana",
     },
     platformScope: "Escopo: plataforma",
     orgScope: `Escopo: organização Example Organization (${ORG.id})`,
@@ -130,12 +147,14 @@ const EXPECTED: Record<
       error_rate: "Valor: 8,5% (limiar: 8%)",
       harness_down: "Valor: 2 avaliações (limiar: 2)",
       stuck_window: "Valor: 361 minutos (limiar: 360)",
+      human_queue_age: "Valor: 721 minutos (limiar: 720)",
     },
     thresholdOnly: {
       dead_letter_spike: "Limiar: 5",
       error_rate: "Limiar: 8%",
       harness_down: "Limiar: 2 avaliações",
       stuck_window: "Limiar: 360 minutos",
+      human_queue_age: "Limiar: 720 minutos",
     },
     windows: { dead_letter_spike: "Janela: 10 minutos", error_rate: "Janela: 60 minutos" },
     at: `Horário: ${AT_TEXT}`,
@@ -148,6 +167,7 @@ const RULE_KINDS: AlertRuleKind[] = [
   "error_rate",
   "harness_down",
   "stuck_window",
+  "human_queue_age",
 ];
 const NOTICE_KINDS: AlertNoticeKind[] = ["fired", "resolved", "test"];
 const LANGUAGES: AlertLanguage[] = ["en", "pt-BR"];

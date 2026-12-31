@@ -295,6 +295,52 @@ describe("deliverToChannel — the organization's status", () => {
     );
   });
 
+  it("an AI reply is checked again before every attempt, and stops once suspended", async () => {
+    vi.useFakeTimers();
+    // Step 0, first attempt, second attempt.
+    vi.spyOn(organizations, "getOrganizationStatus")
+      .mockResolvedValueOnce("active")
+      .mockResolvedValueOnce("active")
+      .mockResolvedValueOnce("suspended");
+    mockHappyContext();
+    const sendSpy = vi.spyOn(client, "sendMessage").mockResolvedValue({
+      status: "error",
+      code: "UNKNOWN",
+      message: "timeout",
+    });
+    const auditSpy = vi.spyOn(repo, "insertMessageAudit").mockResolvedValue(undefined);
+
+    try {
+      const promise = deliverToChannel({
+        organizationId: ORG_ID,
+        conversationId: CONV_ID,
+        responseText: "hello",
+        executionId: EXEC_ID,
+        aiReply: true,
+      });
+      await vi.runAllTimersAsync();
+
+      expect(await promise).toEqual({
+        status: "skipped_organization_suspended",
+        organization_id: ORG_ID,
+        attempt_count: 1,
+        last_error_code: "UNKNOWN",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(auditSpy).toHaveBeenCalledTimes(1);
+    expect(auditSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "metaapi.send.skipped",
+        errorCode: "SKIPPED",
+        reason: "organization_suspended",
+        attemptCount: 1,
+      }),
+    );
+  });
+
   it("a suspended organization still sends (a person or an approved suggestion)", async () => {
     vi.spyOn(organizations, "getOrganizationStatus").mockResolvedValue("suspended");
     mockHappyContext();

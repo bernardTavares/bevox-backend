@@ -330,6 +330,13 @@
       "when": 1798595777143,
       "tag": "0046_areas_in_profiles",
       "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1798721133081,
+      "tag": "0047_human_queue_age_alert",
+      "breakpoints": true
     }
   ]
 }

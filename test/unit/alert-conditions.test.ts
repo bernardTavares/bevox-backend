@@ -1,5 +1,5 @@
 /**
- * Unit test: the judgments of the four alert conditions
+ * Unit test: the judgments of the five alert conditions
  * (src/modules/alerts/conditions.ts), and the harness reading with an
  * injected health reader.
  *
@@ -17,6 +17,7 @@ import {
   judgeDeadLetterSpike,
   judgeErrorRate,
   judgeHarnessDown,
+  judgeHumanQueueAge,
   judgeStuckWindow,
   readHarnessDown,
 } from "@/modules/alerts/conditions.js";
@@ -133,6 +134,25 @@ describe("judgeStuckWindow", () => {
       value: 0,
       stuckWindows: 0,
     });
+  });
+});
+
+describe("judgeHumanQueueAge", () => {
+  it("does not breach at the threshold", () => {
+    expect(
+      judgeHumanQueueAge({ organizationId: ORG, oldestAgeMinutes: 720, threshold: 720 }),
+    ).toEqual({
+      scopeKey: `org:${ORG}`,
+      organizationId: ORG,
+      breached: false,
+      value: 720,
+    });
+  });
+
+  it("breaches above the threshold", () => {
+    const o = judgeHumanQueueAge({ organizationId: ORG, oldestAgeMinutes: 721, threshold: 720 });
+    expect(o.breached).toBe(true);
+    expect(o.value).toBe(721);
   });
 });
 

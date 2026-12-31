@@ -259,7 +259,7 @@ embutido.
 
 ## 12. Alertas
 
-Quatro regras, uma linha por tipo em `alert_rules`, criadas pelo próprio
+Cinco regras, uma linha por tipo em `alert_rules`, criadas pelo próprio
 código quando faltam (`ensureDefaultAlertRules`, a partir de
 `ALERT_RULE_CATALOG` em `src/modules/alerts/rules.ts`). O escopo e a
 unidade do limiar são do tipo, no código; a tabela guarda o que o staff
@@ -271,7 +271,11 @@ pode mudar.
 | `error_rate` | por organização | com o mínimo de execuções na janela, a parcela de erros acima do limiar |
 | `harness_down` | plataforma | harness `down` em avaliações seguidas (o limiar é esse número) |
 | `stuck_window` | plataforma | a janela aberta mais antiga acima do limiar, em minutos |
+| `human_queue_age` | por organização | a mensagem recebida mais antiga sem resposta, em conversa que não é da IA, acima do limiar, em minutos (a idade, não a quantidade) |
 
+- **`human_queue_age`** só conhece a resposta enviada por esta backend: a
+  conversa respondida por outro meio conta até voltar para a IA. Conversa
+  fechada e organização desligada não contam; suspensa conta.
 - **Estados** (`alert_events`): `pending` (condição verdadeira, ainda sem
   as avaliações seguidas que a regra pede; não avisa e não aparece),
   `open` e `resolved`. Um índice único parcial garante um só alerta
@@ -477,11 +481,19 @@ Nenhuma regra mora na porta.
   | chegada (`channels/metaapi/routes.ts`) | segue | 200 ao gateway, nada gravado nem enfileirado |
   | corte (`orchestration/cutoff.ts`) | não despacha; conversa para a fila; janela `skipped_organization` | idem |
   | volta do harness (`executions/complete-service.ts`) | resposta autônoma não sai; conversa para a fila | idem |
-  | envio (`deliverToChannel`) | como sempre | não envia (`skipped_organization_disabled`) |
+  | envio (`deliverToChannel`) | resposta de pessoa: como sempre; resposta autônoma (`aiReply`): não envia (`skipped_organization_suspended`) | não envia (`skipped_organization_disabled`) |
   | rotas por organização (`requireOrganizationScope()`) | abertas | 403 `ORGANIZATION_DISABLED` |
   | acesso embutido (pedido e troca) | aceito | recusado, com as respostas de sempre |
   | ações de staff que fazem a IA rodar | 409 `ORGANIZATION_NOT_ACTIVE` | idem |
 
+- **Suspensão com a resposta da IA a caminho:** `resolveComplete` lê o
+  estado antes das propostas, e `deliverToChannel` lê de novo antes de cada
+  tentativa de envio da resposta autônoma. Não há trava na linha da
+  organização: ela seguraria uma conexão do pool durante a chamada de rede e
+  as esperas, e a suspensão ficaria esperando. Sobra uma tentativa cuja
+  leitura foi feita logo antes do commit da suspensão: o que já saiu não
+  volta. O que as propostas já fizeram fica e vai no `result_payload`,
+  com a conversa na fila.
 - **Quem muda o estado** (`mayChangeStatus`, em `policy.ts`): admin e
   linha de comando, tudo; suporte suspende e reativa a partir de
   suspensa; o parceiro suspende e reativa as dele, só o que ele mesmo

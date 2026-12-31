@@ -1446,7 +1446,7 @@ export interface paths {
                 query?: {
                     /** @description Without it, open and resolved. */
                     status?: "open" | "resolved";
-                    rule_kind?: "dead_letter_spike" | "error_rate" | "harness_down" | "stuck_window";
+                    rule_kind?: "dead_letter_spike" | "error_rate" | "harness_down" | "stuck_window" | "human_queue_age";
                     organization_id?: string;
                     page?: number;
                     per_page?: number;
@@ -21493,7 +21493,7 @@ export interface components {
             /** Format: uuid */
             rule_id: string;
             /** @enum {string} */
-            rule_kind: "dead_letter_spike" | "error_rate" | "harness_down" | "stuck_window";
+            rule_kind: "dead_letter_spike" | "error_rate" | "harness_down" | "stuck_window" | "human_queue_age";
             /** @enum {string} */
             scope: "platform" | "organization";
             /**
@@ -21550,7 +21550,7 @@ export interface components {
             /** Format: uuid */
             id: string;
             /** @enum {string} */
-            kind: "dead_letter_spike" | "error_rate" | "harness_down" | "stuck_window";
+            kind: "dead_letter_spike" | "error_rate" | "harness_down" | "stuck_window" | "human_queue_age";
             /** @enum {string} */
             scope: "platform" | "organization";
             enabled: boolean;

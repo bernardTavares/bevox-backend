@@ -1,5 +1,5 @@
 /**
- * The four alert conditions. Each has a reading (a query, or the harness
+ * The five alert conditions. Each has a reading (a query, or the harness
  * health) and a pure judgment of what was read; the judgments are what the
  * unit tests cover, the readings are covered by the alerts integration test.
  *
@@ -106,6 +106,20 @@ export function judgeStuckWindow(input: {
     breached: value > input.threshold,
     value,
     stuckWindows: input.stuckWindows,
+  };
+}
+
+/** The age in whole minutes of the organization's oldest unanswered message. */
+export function judgeHumanQueueAge(input: {
+  organizationId: string;
+  oldestAgeMinutes: number;
+  threshold: number;
+}): Observation {
+  return {
+    scopeKey: scopeKeyOf(input.organizationId),
+    organizationId: input.organizationId,
+    breached: input.oldestAgeMinutes > input.threshold,
+    value: input.oldestAgeMinutes,
   };
 }
 
@@ -230,6 +244,50 @@ export async function readStuckWindows(rule: AlertRuleRow, now: Date): Promise<O
   ];
 }
 
+/**
+ * One observation per organization with a message waiting for a person: an
+ * inbound message later than the conversation's last outbound one, in a
+ * conversation the AI does not own. Closed conversations do not count, nor
+ * does a disabled organization, where nobody can answer. Only a reply sent
+ * through this backend is known here: a conversation answered elsewhere counts
+ * until it is returned to the AI.
+ */
+export async function readHumanQueueAges(rule: AlertRuleRow, now: Date): Promise<Observed> {
+  const res = await getDb().execute(
+    sql`SELECT c.organization_id,
+               GREATEST(0, floor(extract(epoch FROM
+                 (${now.toISOString()}::timestamptz - MIN(waiting.since))) / 60))::int
+                 AS oldest_age_minutes
+          FROM conversations c
+          JOIN organizations o ON o.id = c.organization_id
+                              AND o.status IN ('active','suspended')
+          JOIN conversation_pipeline_state cps ON cps.conversation_id = c.id
+         CROSS JOIN LATERAL (
+               SELECT MIN(m.message_created_at) AS since
+                 FROM message_records m
+                WHERE m.conversation_key = cps.conversation_key
+                  AND m.direction = 'incoming'
+                  AND m.message_created_at > COALESCE(
+                        (SELECT MAX(r.message_created_at)
+                           FROM message_records r
+                          WHERE r.conversation_key = cps.conversation_key
+                            AND r.direction = 'outgoing'), '-infinity')) AS waiting
+         WHERE c.current_owner_type <> 'ai'
+           AND c.status <> 'closed'
+           AND waiting.since IS NOT NULL
+         GROUP BY c.organization_id
+         ORDER BY c.organization_id`,
+  );
+  const rows = res.rows as Array<{ organization_id: string; oldest_age_minutes: number }>;
+  return rows.map((row) =>
+    judgeHumanQueueAge({
+      organizationId: row.organization_id,
+      oldestAgeMinutes: Number(row.oldest_age_minutes),
+      threshold: rule.threshold,
+    }),
+  );
+}
+
 /** The reading of the rule's kind. */
 export async function observeRule(rule: AlertRuleRow, deps: ConditionDeps): Promise<Observed> {
   switch (rule.kind) {
@@ -241,6 +299,8 @@ export async function observeRule(rule: AlertRuleRow, deps: ConditionDeps): Prom
       return readHarnessDown(rule, deps);
     case "stuck_window":
       return readStuckWindows(rule, deps.now);
+    case "human_queue_age":
+      return readHumanQueueAges(rule, deps.now);
     default: {
       const unknownKind: never = rule.kind;
       throw errors.internal(`unknown alert rule kind: ${String(unknownKind)}`);
