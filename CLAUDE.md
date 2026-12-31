@@ -40,7 +40,7 @@ Não trocar sem ADR superseding no canon.
 | ORM | Drizzle ORM + drizzle-kit |
 | Banco | PostgreSQL 16+ (dedicado) |
 | Cache/fila | Redis 7+ (dedicado) |
-| Workers | BullMQ 5 |
+| Workers | BullMQ 6 |
 | Validação | Zod 4 |
 | Logging | Pino 9 + AsyncLocalStorage |
 | Observabilidade | OpenTelemetry + Sentry |
