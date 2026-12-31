@@ -29,7 +29,8 @@
  *  5. the message can go: a text, a number, the channel connected, its
  *     window open. Asked before anything is booked. And, when an earlier try
  *     may have reached the customer, the person was told so: a second message
- *     is somebody's choice, never an accident;
+ *     is somebody's choice, never an accident, and one choice is one message
+ *     however many times it is pressed;
  *  6. each action of the answer is made, unless the person left them out;
  *  7. the message is sent, once: a failure that may have delivered it is not
  *     tried again by the server;
@@ -41,6 +42,13 @@
  * recorded right after the gateway accepted the message tells the next
  * request (or the periodic sweep) that it was sent: the record is completed
  * and nothing is sent again (`settleSentAnswer`).
+ *
+ * The name of the message at the gateway is the answer's id. A choice to send
+ * again over a doubt has a name of its own besides, since the gateway may
+ * never send again under the first (`DeliveryInput.again`): the message
+ * really goes, unless the gateway knows that one of before arrived. Then
+ * nothing is sent, and what is recorded is the text the customer has, by who
+ * wrote it.
  *
  * A try at sending is recorded before the gateway is called
  * (`execution.send_attempted`): it says who asked, and a try with no known
@@ -55,6 +63,7 @@
  * name or a phone.
  */
 import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
+import { mayStillRun } from "@/modules/channels/metaapi/send-codes.js";
 import { clockAt } from "@/modules/conversations/clock.js";
 import { requireMembership, takeConversation } from "@/modules/conversations/owner.js";
 import {
@@ -64,7 +73,11 @@ import {
 import { sendProblem } from "@/modules/conversations/reply-window.js";
 import { recordedAfter } from "@/modules/conversations/thread.js";
 import type { ConversationOwner } from "@/modules/conversations/waiting.js";
-import { deliverToChannel, executeProposals } from "@/modules/executions/seams.js";
+import {
+  deliverToChannel,
+  executeProposals,
+  type EarlierText,
+} from "@/modules/executions/seams.js";
 import { settlePendingWindow } from "@/modules/orchestration/guard.js";
 import { releaseConversationGuard } from "@/modules/orchestration/repository.js";
 import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
@@ -80,9 +93,9 @@ import {
   actionOutcomes,
   actionWord,
   deliveryCodes,
+  otherTexts,
   proposalsOf,
   sendInDoubtUntil,
-  unconfirmedEnd,
   type ActionOutcome,
   type DecisionCaller,
   type SendingNote,
@@ -100,7 +113,7 @@ import {
 } from "./decide.repository.js";
 import { decisionMark, withDecision, type DecidingAuthor } from "./decision-record.js";
 import { APPROVALS_MINIMUM, CONVERSATIONS_MODULE } from "./policy.js";
-import { gatewayTimeoutMs, readAnswerStanding, type AnswerStanding } from "./standing.js";
+import { doubtOf, gatewayTimeoutMs, readAnswerStanding, type AnswerStanding } from "./standing.js";
 
 // ---------------------------------------------------------------------------
 // What a decision is asked and what it answers
@@ -125,6 +138,11 @@ export interface SendDecisionInput {
    * over such a try.
    */
   unconfirmedSeen?: boolean;
+  /**
+   * The doubt the person was told of (`doubtOf`), when the screen names it:
+   * any other is one they were not told of.
+   */
+  unconfirmedId?: string;
   /** The older routes by execution: an execution that never waited is their 409, not a 404. */
   olderRoute?: boolean;
 }
@@ -135,7 +153,10 @@ export interface SendDecisionAnswer {
   state: "sent" | "not_delivered";
   actions: ActionOutcome[];
   conversation_owner: ConversationOwner;
-  /** Of `not_delivered`: a try before the one the channel refused may have reached the customer. */
+  /**
+   * Of `not_delivered`: a try before the one the channel refused may have
+   * reached the customer. Of `sent`: another text of this answer may have.
+   */
   send_unconfirmed: boolean;
   decided_at: string;
   decided_day: string;
@@ -207,6 +228,7 @@ async function recordSentEarlier(
   answer: LockedAnswer,
   evidence: SendEvidence,
   attempt: SendAttempt | null,
+  left: LeftInDoubt,
 ): Promise<Finish<never>> {
   const edited = attempt?.edited ?? false;
   const by: DecidingAuthor | null = attempt?.author ?? null;
@@ -214,8 +236,13 @@ async function recordSentEarlier(
   const payload = withDecision(
     {
       ...kept,
-      // The text that went, when the conversation kept it.
-      ...(evidence.text !== null ? { response_text: evidence.text } : {}),
+      // The text that went, when it is known. Never the AI's for one that was edited.
+      ...(evidence.text !== null
+        ? { response_text: evidence.text }
+        : edited
+          ? { response_text: null }
+          : {}),
+      ...notedWith(left),
       delivery: { status: "sent", recovered: true },
     },
     decisionMark({
@@ -251,6 +278,37 @@ async function recordSentEarlier(
   };
 }
 
+/** What is still not known of an answer that was sent. */
+interface LeftInDoubt {
+  /** The newest try of all. */
+  newest: { id: string } | null;
+  /** The tries that may have delivered a text, the one that was sent aside. */
+  tries: AnswerStanding["doubtful"];
+}
+
+/**
+ * The note an answer that was sent keeps when more than one try may have
+ * delivered it: a text the customer may have besides the one that was sent is
+ * still told. Nothing when every try is accounted for.
+ */
+function notedWith({ newest, tries }: LeftInDoubt): Record<string, SendingNote> {
+  if (tries.length === 0 || newest === null) return {};
+  return {
+    [SENDING_KEY]: {
+      attempt_id: newest.id,
+      in_doubt: false,
+      unconfirmed: true,
+      tries: Object.fromEntries(tries.map((one) => [one.id, one.text])),
+    },
+  };
+}
+
+/** Of an answer found sent: the try that left is proven, whatever was noted of it. */
+const leftBesides = ({ attempts, doubtful, sentBy }: AnswerStanding): LeftInDoubt => ({
+  newest: attempts[0] ?? null,
+  tries: doubtful.filter((one) => one.id !== sentBy?.id),
+});
+
 /**
  * The first steps of every decision, under the lock: the execution is an
  * answer, nothing of it reached the channel already, and it still waits.
@@ -275,7 +333,8 @@ async function openDecision(
         tx,
         answer,
         standing.sentUnrecorded,
-        standing.attempts[0] ?? null,
+        standing.sentBy,
+        leftBesides(standing),
       ),
     };
   }
@@ -361,6 +420,30 @@ export async function sendAnswer(input: SendDecisionInput): Promise<SendDecision
   return { ...finish.answer, decided_day: local.day, decided_time: local.time };
 }
 
+/** The doubts over which this answer was already sent again by choice, the oldest first. */
+const choicesOf = (attempts: readonly SendAttempt[]): string[] => [
+  ...new Set(attempts.flatMap((one) => (one.again === null ? [] : [one.again])).reverse()),
+];
+
+/** The other texts of the answer that may have reached the customer, each with who wrote it. */
+async function earlierTexts(
+  tx: DecideTx,
+  organizationId: string,
+  { doubtful, attempts }: AnswerStanding,
+  text: string,
+): Promise<EarlierText[]> {
+  const found: EarlierText[] = [];
+  for (const one of otherTexts(doubtful, text)) {
+    const tried = attempts.find((attempt) => attempt.id === one.tryId);
+    found.push(
+      tried?.edited && tried.author
+        ? { ...one, writtenBy: await requireMembership(tx, organizationId, tried.author) }
+        : one,
+    );
+  }
+  return found;
+}
+
 async function sendUnderLock(
   tx: DecideTx,
   answer: LockedAnswer,
@@ -407,9 +490,12 @@ async function sendUnderLock(
   if (notSendable) return refuse(errors.messageCannotBeSent(notSendable, answer.conversationId));
   // Under the lock, so that a doubt that began after the person's screen was
   // read is asked about too. Last, so that who says yes is not then refused.
-  if (standing.sendUnconfirmed && input.unconfirmedSeen !== true) {
-    return refuse(errors.approvalSendUnconfirmed(approvalId));
-  }
+  const doubt = doubtOf(standing);
+  const told =
+    input.unconfirmedId === undefined
+      ? input.unconfirmedSeen === true
+      : input.unconfirmedId === doubt?.id;
+  if (doubt && !told) return refuse(errors.approvalSendUnconfirmed(approvalId));
   // An edited text is its writer's, and the conversation keeps it as theirs.
   const writtenBy = edited ? await requireMembership(tx, organizationId, caller.author) : undefined;
 
@@ -445,8 +531,9 @@ async function sendUnderLock(
     approvalId,
     action: "execution.send_attempted",
     author: caller.author,
-    after: { edited, actions: input.actions },
+    after: { edited, actions: input.actions, ...(doubt?.id ? { again: doubt.id } : {}) },
   });
+  const earlier = await earlierTexts(tx, organizationId, standing, text);
   const delivery = await deliverToChannel({
     organizationId,
     conversationId: answer.conversationId,
@@ -454,31 +541,53 @@ async function sendUnderLock(
     executionId: approvalId,
     retryOn: "not_sent_only",
     ...(writtenBy === undefined ? {} : { writtenBy }),
+    // The choices before this one, and this one: each has its own name.
+    ...(doubt?.id ? { again: [...choicesOf(attempts), doubt.id] } : {}),
+    ...(earlier.length > 0 ? { earlier } : {}),
   });
-  // What is not known of an earlier try stays not known when this one sends nothing.
-  const noteOf = (end: Omit<SendingNote, "attempt_id">): SendingNote => ({
+  // What is not known of an earlier try stays not known when this one sends
+  // nothing. `left` is the text this try may have delivered; null for one
+  // that is not known.
+  const noteOf = (end: { in_doubt: boolean; left?: string | null }): SendingNote => ({
     attempt_id: attempt.id,
     in_doubt: end.in_doubt,
-    unconfirmed: end.unconfirmed || standing.sendUnconfirmed,
+    unconfirmed: end.left !== undefined || standing.sendUnconfirmed,
+    tries: Object.fromEntries([
+      ...standing.doubtful.map((one) => [one.id, one.text] as const),
+      ...(end.left === undefined ? [] : [[attempt.id, end.left] as const]),
+    ]),
   });
 
-  if (delivery.status === "failed_rejected" && delivery.error_code === "IDEMPOTENCY_CONFLICT") {
-    // The gateway holds this answer's key with another text: an earlier try
-    // was delivered, with that text. Nothing was sent now, and nothing more
-    // will be: the answer is recorded as sent, by who asked for that try.
+  if (delivery.status === "sent" && delivery.earlier_try_id !== undefined) {
+    // The gateway knows that an earlier try arrived, with another text: that
+    // is what the customer has, and nothing was sent now. The answer is
+    // recorded as sent, by who asked for that try.
+    const left = attempts.find((one) => one.id === delivery.earlier_try_id) ?? null;
+    const arrived = standing.doubtful.find((one) => one.id === left?.id)?.text ?? null;
     return recordSentEarlier(
       tx,
       { ...answer, resultPayload: payload },
-      { sentAt: attempts[0]?.at ?? answer.now, text: null },
-      attempts[0] ?? null,
+      { sentAt: left?.at ?? answer.now, text: arrived },
+      left,
+      { newest: attempt, tries: standing.doubtful.filter((one) => one.text !== arrived) },
     );
   }
 
-  if (delivery.status === "failed_retryable_exhausted") {
+  // The gateway holds every name of this answer with a text that is not known
+  // here: this one did not go, and whether the other did cannot be told.
+  const nameHeld =
+    delivery.status === "failed_rejected" && delivery.error_code === "IDEMPOTENCY_CONFLICT";
+  if (
+    delivery.status === "failed_retryable_exhausted" ||
+    (delivery.status === "failed_rejected" && nameHeld)
+  ) {
     // The gateway did not confirm the message. Nothing is recorded as sent
     // and the answer keeps waiting, with what is not known of it: whether the
     // request may still be running there, and whether the message left.
-    const note = noteOf(unconfirmedEnd(delivery.error_code));
+    const note = noteOf({
+      in_doubt: delivery.send_unconfirmed === true && mayStillRun(delivery.error_code),
+      ...(nameHeld ? { left: null } : delivery.send_unconfirmed ? { left: text } : {}),
+    });
     await saveWaitingPayload(tx, approvalId, { ...payload, [SENDING_KEY]: note });
     const until = sendInDoubtUntil({
       lastAttempt: attempt,
@@ -501,7 +610,7 @@ async function sendUnderLock(
     // The delivery found, after step 5, that the message cannot go.
     await saveWaitingPayload(tx, approvalId, {
       ...payload,
-      [SENDING_KEY]: noteOf({ in_doubt: false, unconfirmed: false }),
+      [SENDING_KEY]: noteOf({ in_doubt: false }),
     });
     if (delivery.status === "skipped_organization_disabled") {
       return refuse(errors.organizationDisabled(organizationId));
@@ -521,15 +630,19 @@ async function sendUnderLock(
   // Step 8: sent, or refused by the channel. Either way the answer is over.
   const sent = delivery.status === "sent";
   const decidedAt = new Date();
-  // This try was refused; one before it may have arrived, and is not forgotten.
-  const unconfirmed = !sent && standing.sendUnconfirmed;
+  // One before this may have arrived, and is not forgotten: when this one was
+  // refused, any; when it was sent, one with another text.
+  const besides = standing.doubtful.filter((one) => one.text !== text);
+  const unconfirmed = sent ? besides.length > 0 : standing.sendUnconfirmed;
   const { [SENDING_KEY]: _note, ...kept } = payload;
   const finalPayload = withDecision(
     {
       ...kept,
       response_text: text,
       delivery: deliveryCodes(delivery),
-      ...(sent ? {} : { [SENDING_KEY]: noteOf({ in_doubt: false, unconfirmed: false }) }),
+      ...(sent
+        ? notedWith({ newest: attempt, tries: standing.doubtful })
+        : { [SENDING_KEY]: noteOf({ in_doubt: false }) }),
     },
     decisionMark({
       action: edited ? "edited" : "approved",
@@ -721,7 +834,13 @@ export async function settleSentAnswer(
       if (answer.status !== "waiting_approval") return null;
       const standing = await readAnswerStanding(tx, organizationId, approvalId, answer.now);
       if (!standing?.sentUnrecorded) return null;
-      return recordSentEarlier(tx, answer, standing.sentUnrecorded, standing.attempts[0] ?? null);
+      return recordSentEarlier(
+        tx,
+        answer,
+        standing.sentUnrecorded,
+        standing.sentBy,
+        leftBesides(standing),
+      );
     });
   } catch (err) {
     // Being decided at this instant: whoever decides it completes the record.

@@ -56,7 +56,7 @@ import { errors } from "@/shared/errors.js";
 
 import { readAnswerActions, type AnswerAction } from "./actions.js";
 import { decisionAuthorOf } from "./decision-record.js";
-import { readAnswerStanding, type AnswerStanding } from "./standing.js";
+import { doubtOf, readAnswerStanding, type AnswerStanding } from "./standing.js";
 import {
   actionsKnown,
   approvalCan,
@@ -205,7 +205,7 @@ function decidedByCaller(standing: AnswerStanding, caller: ApprovalsCaller): boo
   const { row } = standing;
   if (standing.sentUnrecorded) {
     // Who asked for the try that left.
-    const by = standing.attempts[0]?.author ?? null;
+    const by = standing.sentBy?.author ?? null;
     return by !== null && markedBy(decisionAuthorOf(by), caller.author);
   }
   if (row.mark !== null) return markedBy(row.mark.by, caller.author);
@@ -302,6 +302,7 @@ export async function readApproval(
     standing.lastOfCustomer,
     clock.timezone,
   );
+  const doubt = doubtOf(standing);
   const decidedAt = decidedAtOf(standing);
   const decided = localDayTimeOrNull(decidedAt, clock.timezone);
 
@@ -311,6 +312,8 @@ export async function readApproval(
       state,
       channel,
       text,
+      send_unconfirmed_id: doubt?.id ?? null,
+      unconfirmed_text: doubt?.text ?? null,
       actions: actions.map((action) => actionView(action, row.action_results, state)),
       decided_at: decidedAt?.toISOString() ?? null,
       decided_day: decided.day,

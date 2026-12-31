@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bevox-backend
-  version: 1.34.0
+  version: 1.35.0
   description: |
     API de domínio Bevox — monolito Fastify, Marco 1.
 
@@ -235,7 +235,11 @@ tags:
         nothing was sent. Next: read the answer again, which says it
         (`send_unconfirmed`), tell the person that the customer may receive
         two messages, and only after a yes send again with
-        `send_unconfirmed_seen` true. A rejection is never refused for it.
+        `send_unconfirmed_id`, the doubt the read named. It is refused too
+        when that is no longer the doubt: another try, of anybody, is in doubt
+        since. A caller from before 1.35.0 sends `send_unconfirmed_seen` true
+        instead, which speaks of whatever doubt there is. A rejection is never
+        refused for it.
       - `APPROVAL_ACTION_FAILED` (`details.approval_id`, `details.action`,
         `details.reason`, `details.partial`): an action of the answer was not
         done, so nothing was sent and the answer keeps waiting.
@@ -263,9 +267,14 @@ tags:
         send the same request again, with the same `Idempotency-Key` or
         another, after `details.retry_after_seconds` when it is there (before
         that it is `APPROVAL_BEING_DECIDED`), and with
-        `send_unconfirmed_seen` true once the person was told. Every try names the message to
-        the gateway by the answer's id, so that the gateway can refuse to
-        deliver it twice.
+        `send_unconfirmed_id` once the person was told. The first sending
+        names the message to the gateway by the answer's id, so that the
+        gateway can refuse to deliver it twice; each choice to send again has
+        a name of its own besides, so that it really goes, once however many
+        times it is pressed. When the gateway knows that an earlier try
+        arrived, nothing is sent again: with the same text the answer is
+        `sent`, and with another it is `APPROVAL_NOT_WAITING` with
+        `details.state` `sent`, and the read shows the text the customer has.
       - 429 `RATE_LIMITED` (`details.scope` `approval_sends`,
         `details.retry_after_seconds`): the server already holds as many
         sendings as it takes at once. Nothing was done. Next: send the same
@@ -359,6 +368,15 @@ tags:
         `details.send_unconfirmed` is true: a try of the same message before
         this one may have arrived. Next: the text stays with the person, who may change it and
         send it again.
+      - `CONVERSATION_SEND_UNCONFIRMED` (`details.conversation_id`,
+        `details.untold_messages`): the customer may have messages the
+        conversation does not show (`unconfirmed_messages` of the read), and
+        the request does not name every one of them in `unconfirmed_seen`.
+        Nothing was sent. One of them may be this very message, by a try
+        before. Next: read the conversation again, show them, and only after a
+        yes send again with their ids. A caller that never sends
+        `unconfirmed_seen` is refused this way whenever there is one, and
+        never otherwise.
       - 502 `UPSTREAM_UNAVAILABLE` (`details.send_unconfirmed` and
         `details.retry_after_seconds`, each only when it applies): the
         channel's gateway did not confirm the message. No message is recorded
@@ -366,9 +384,12 @@ tags:
         customer received it; without it, the gateway said that it did not
         send it. The server does not try again by itself, since a
         second try could deliver it twice; only the gateway's own rate limit is
-        waited for. Next: send the same request again with the same
-        `client_message_id`: it names the message to the gateway, so that the
-        gateway can refuse to deliver it twice. With
+        waited for. Next: read the conversation, which lists the message in
+        `unconfirmed_messages`, tell the person, and after a yes send the same
+        text again with the same `client_message_id` and its id in
+        `unconfirmed_seen`. The name is what the gateway knows the message by:
+        one it knows to have arrived is not delivered twice, and one nobody
+        knows of really goes, once for each choice. With
         `details.retry_after_seconds` the first try may still be running at
         the gateway: until then the same message is answered this same way,
         and nothing is sent.
@@ -889,6 +910,8 @@ components:
                 - APPROVAL_CONVERSATION_MOVED
                 - APPROVAL_ACTION_FAILED
                 - APPROVAL_SEND_UNCONFIRMED
+                - CONVERSATION_SEND_UNCONFIRMED
+                - EXECUTION_ANSWER_SENT
                 - MESSAGE_CANNOT_BE_SENT
                 - MESSAGE_REFUSED_BY_CHANNEL
                 - CONVERSATION_NOT_WITH_PEOPLE
@@ -7864,6 +7887,8 @@ components:
         - customer_wrote_after
         - text
         - send_unconfirmed
+        - send_unconfirmed_id
+        - unconfirmed_text
         - actions
         - decided_at
         - decided_day
@@ -7896,7 +7921,8 @@ components:
             The customer has nothing, unless `send_unconfirmed` says that a
             try before that one may have arrived. `cancelled`: the Bevox staff
             cancelled it; nothing more is sent. In every state but `sent`,
-            `send_unconfirmed` says whether the customer may have the message.
+            `send_unconfirmed` says whether the customer may have the message;
+            in `sent`, whether they may have another text of it besides.
         customer:
           $ref: "#/components/schemas/ConversationCustomer"
         channel:
@@ -7939,7 +7965,9 @@ components:
           type: [string, "null"]
           description: |
             The text the AI prepared; for an answer sent after an edit, the
-            text that was sent. Null when the AI prepared none.
+            text that was sent, which is what the customer has. Null when the
+            AI prepared none, and for an edited answer that was sent and whose
+            text could not be kept: it is not the AI's.
         send_unconfirmed:
           type: boolean
           description: |
@@ -7947,8 +7975,23 @@ components:
             channel's gateway and nothing has cleared it up since: the
             customer may have received the message, although the answer is not
             `sent`. It stays true on an answer that is then rejected, expires
-            or ends as `not_delivered`. A person should know it before sending again, rejecting
+            or ends as `not_delivered`. On one that is `sent` it says that the
+            customer may have another text of it besides (`unconfirmed_text`).
+            A person should know it before sending again, rejecting
             or writing to the customer.
+        send_unconfirmed_id:
+          type: [string, "null"]
+          format: uuid
+          description: |
+            Which doubt `send_unconfirmed` speaks of; null when there is none.
+            What a request to send again carries once the person was told of
+            it. Another try that ends in doubt is another id.
+        unconfirmed_text:
+          type: [string, "null"]
+          description: |
+            The text of that doubt: what the customer may have received, the
+            AI's or the one a person wrote in its place. Null when there is no
+            doubt, and when that text is not known.
         actions:
           type: array
           description: |
@@ -8022,7 +8065,18 @@ components:
             True when the person was told that the customer may have this
             answer already (`send_unconfirmed`) and chose to send it all the
             same. Without it, or false, an answer in that doubt is refused
-            (`APPROVAL_SEND_UNCONFIRMED`). It changes nothing for any other.
+            (`APPROVAL_SEND_UNCONFIRMED`), unless `send_unconfirmed_id` says
+            it. It changes nothing for any other. Since 1.35.0 a screen sends
+            `send_unconfirmed_id`, which counts alone when both are there.
+        send_unconfirmed_id:
+          type: string
+          format: uuid
+          description: |
+            The doubt the person was told of (`send_unconfirmed_id` of the
+            read) and chose to send over. The same id is one choice: pressed
+            again, it never sends a second message. One that is not the
+            answer's doubt now is refused (`APPROVAL_SEND_UNCONFIRMED`). It
+            changes nothing for an answer in no doubt.
       examples:
         - last_seen_message_id: 0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f21
     ApprovalEditRequest:
@@ -8052,6 +8106,10 @@ components:
           description: As in `ApprovalApproveRequest`.
         send_unconfirmed_seen:
           type: boolean
+          description: As in `ApprovalApproveRequest`.
+        send_unconfirmed_id:
+          type: string
+          format: uuid
           description: As in `ApprovalApproveRequest`.
     ApprovalRejectRequest:
       type: object
@@ -8151,9 +8209,10 @@ components:
         send_unconfirmed:
           type: boolean
           description: |
-            True only with `not_delivered`, when a try before the refused one
+            True with `not_delivered` when a try before the refused one
             was not confirmed: the customer may have the message all the same.
-            The read of the answer goes on saying it.
+            With `sent`, when a try before it with another text was not: the
+            customer may have both. The read of the answer goes on saying it.
         decided_at: { type: string, format: date-time }
         decided_day:
           type: string
@@ -8265,8 +8324,9 @@ components:
         send_unconfirmed:
           type: boolean
           description: |
-            Whether the customer may have received a message a person wrote
-            that the conversation does not show, as in `ConversationDetail`.
+            Whether the customer may have received a message, a person's or
+            the AI's, that the conversation does not show, as in
+            `ConversationDetail`.
       examples:
         - id: 0193b2f0-5c1e-7a31-8d0f-3f6a1c2b4f10
           customer:
@@ -8404,20 +8464,39 @@ components:
     ConversationMessageInDoubt:
       type: object
       description: |
-        A message a person of the team wrote that the customer may have
-        received and that the conversation does not show: the channel's
-        gateway did not confirm it, or it was confirmed and could not be
-        recorded. Its text is not here: until the gateway takes a message it
-        is kept nowhere on the server.
-      required: [by_me, person_name, at, day, time, running_until]
+        A message that the customer may have received and that the
+        conversation does not show: the channel's gateway did not confirm it,
+        or it was confirmed and could not be recorded. One a person of the
+        team wrote in the conversation, or an answer of the AI, as it was or
+        edited, also when it was then rejected for a person to answer in its
+        place.
+      required: [id, from, text, by_me, person_name, at, day, time, running_until]
       additionalProperties: false
       properties:
+        id:
+          type: string
+          format: uuid
+          description: |
+            The name of this doubt: what `unconfirmed_seen` carries once the
+            person was told of it. When the same message is tried again and
+            ends in doubt too, it is another id.
+        from:
+          type: string
+          enum: [ai, person]
+          description: "Whose words they are: the AI's, or a person's of the team, who may have written them in the place of the AI's."
+        text:
+          type: [string, "null"]
+          description: |
+            What the customer may have received, for an answer of the AI or an
+            edited one. Null for a message a person wrote in the conversation,
+            which is kept nowhere on the server until the gateway takes it,
+            and for a text that is not known.
         by_me:
           type: boolean
           description: Whether whoever reads is the member of the team who wrote it.
         person_name:
           type: [string, "null"]
-          description: The first name of who wrote it; null as in `ConversationMessage`.
+          description: The first name of who wrote it; null for the AI, and as in `ConversationMessage`.
         at:
           type: string
           format: date-time
@@ -8508,11 +8587,10 @@ components:
         send_unconfirmed:
           type: boolean
           description: |
-            Whether the customer may have received a message a person of the
-            team wrote that is not among these, whoever wrote it: whether
-            `unconfirmed_messages` has any. A person should know it before
-            writing. An answer of the AI in the same doubt is told by the
-            `why` of its event.
+            Whether the customer may have received a message that is not
+            among these, a person's of the team or the AI's: whether
+            `unconfirmed_messages` has any. A person has to be told of it
+            before writing.
         unconfirmed_messages:
           type: array
           description: |
@@ -8608,7 +8686,8 @@ components:
           description: |
             An id the screen makes once for each text and sends again on every
             retry of that text. It names the message to the channel's gateway,
-            so that a retry is not delivered twice; a text the person changed
+            so that a retry is not delivered twice (`unconfirmed_seen` says
+            when a person chose that it may be); a text the person changed
             gets a new one. One the gateway already delivered with another
             text is 400 (`details.field` `client_message_id`), and nothing is
             sent.
@@ -8618,6 +8697,18 @@ components:
           description: |
             The id of the newest message of the conversation the screen had
             shown. An id that is no message of this conversation is 400.
+        unconfirmed_seen:
+          type: array
+          maxItems: 200
+          items: { type: string, format: uuid }
+          description: |
+            The `id` of each of the conversation's `unconfirmed_messages` the
+            person was told of, and writes all the same. One that is not here
+            refuses the message (`CONVERSATION_SEND_UNCONFIRMED`); an id that
+            is no longer in doubt changes nothing. When one of them is an
+            earlier try of this very `client_message_id`, naming it is the
+            choice to send it again: one choice, one message, however many
+            times it is pressed. Absent is none.
       examples:
         - text: Bom dia, Marina! Abrimos no sábado das 9h às 13h.
           client_message_id: 7c1f3f52-0c0b-4f6e-9a55-1c2b3d4e5f60
@@ -9514,6 +9605,11 @@ paths:
     post:
       tags: [staff-ops]
       summary: Replay de execução (status error|dead_letter)
+      description: |
+        409 `EXECUTION_ANSWER_SENT` (`details.execution_id`, `details.sending`)
+        when the execution's answer was sent (`sent`) or may have reached the
+        customer (`unconfirmed`): nothing is run again. The conversation says
+        what is known of it; give it back to the AI, or to a person, instead.
       security:
         - staffBearer: []
       parameters:
@@ -9569,7 +9665,10 @@ paths:
       description: >-
         A execução informada é cancelada quando está em dispatching, processing
         ou waiting_approval. Uma resposta que aguardava aprovação deixa de poder
-        ser aprovada: a nova tentativa a substitui.
+        ser aprovada: a nova tentativa a substitui. 409 `EXECUTION_ANSWER_SENT`,
+        como no replay, quando a resposta dela pode ter chegado ao cliente e a
+        execução não terminou como enviada (`done`): nada é cancelado nem
+        despachado.
       security:
         - staffBearer: []
       parameters:
@@ -9678,6 +9777,8 @@ paths:
     post:
       tags: [staff-ops]
       summary: Replay de dead-letter (status dead_letter)
+      description: |
+        409 `EXECUTION_ANSWER_SENT` as in `POST …/executions/{id}/replay`.
       security:
         - staffBearer: []
       parameters:
@@ -13526,7 +13627,7 @@ paths:
         `last_seen_message_id` (`APPROVAL_CONVERSATION_MOVED`); the message must be able to go, with
         a text, a number of the customer, the business's channel connected and the channel's window
         open (`MESSAGE_CANNOT_BE_SENT`); when an earlier try may have reached the customer, the
-        request must say that the person was told (`send_unconfirmed_seen`,
+        request must say that the person was told of it (`send_unconfirmed_id`,
         `APPROVAL_SEND_UNCONFIRMED`); each action of the agenda is done, unless `actions` is
         `skip` (`APPROVAL_ACTION_FAILED`); the message is sent. So nothing is booked when it is
         already known that the message cannot go, and the customer is told nothing when what the
@@ -14095,8 +14196,10 @@ paths:
         the customer sees the business, and the conversation shows the writer's first name. It is
         refused, with nothing sent, when the AI has the conversation
         (`CONVERSATION_NOT_WITH_PEOPLE`), when a message arrived after `last_seen_message_id`, the
-        customer's or somebody else's of the team (`CONVERSATION_MOVED`), and when the message
-        cannot go (`MESSAGE_CANNOT_BE_SENT`). Then it is sent, once, and
+        customer's or somebody else's of the team (`CONVERSATION_MOVED`), when the message
+        cannot go (`MESSAGE_CANNOT_BE_SENT`), and when the customer may have a message the
+        conversation does not show and `unconfirmed_seen` does not name
+        (`CONVERSATION_SEND_UNCONFIRMED`). Then it is sent, once, and
         recorded in the conversation with its author's membership. A conversation that was in the
         queue passes to the writer's name; one in another person's name stays there. The AI is not
         called: it reads this message as an answer already given if the conversation goes back to
@@ -14179,7 +14282,10 @@ paths:
             MESSAGE_CANNOT_BE_SENT: the message cannot go (`details.reason`: `window_closed`,
             `no_recipient` or `channel_not_connected`). MESSAGE_REFUSED_BY_CHANNEL: the channel
             refused the message; nothing was recorded, and nothing reached the customer unless
-            `details.send_unconfirmed` is true (a try before this one may have arrived)
+            `details.send_unconfirmed` is true (a try before this one may have arrived).
+            CONVERSATION_SEND_UNCONFIRMED: the customer may have messages the person was not told of
+            (`details.untold_messages`, how many); read the conversation again, show them, and send
+            again with their ids in `unconfirmed_seen` after a yes
           content:
             application/json:
               schema:
@@ -14200,7 +14306,8 @@ paths:
           description: |
             UPSTREAM_UNAVAILABLE: the channel's gateway did not confirm the message. No message is
             recorded as sent: the same request may be sent again, with the same
-            `client_message_id`, after `details.retry_after_seconds` when it is there.
+            `client_message_id`, after `details.retry_after_seconds` when it is there, and with its
+            id in `unconfirmed_seen` once the person was told.
             `details.send_unconfirmed` is true when nobody knows whether the customer received it
           content:
             application/json:

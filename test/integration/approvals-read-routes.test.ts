@@ -242,7 +242,9 @@ const DETAIL_KEYS = [
   "decided_time",
   "now",
   "state",
+  "send_unconfirmed_id",
   "text",
+  "unconfirmed_text",
   "timezone",
   "today",
 ].sort();

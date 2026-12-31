@@ -171,9 +171,12 @@ export interface SendAttempt {
   author: DecidingAuthor | null;
   edited: boolean;
   actions: "run" | "skip";
+  /** The doubt over which a person chose to send again; null for a try that was no such choice. */
+  again: string | null;
 }
 
-function attemptAuthor(row: Raw): DecidingAuthor | null {
+/** Who asked for a try at sending an answer, from its record; null when it names nobody that decides. */
+export function attemptAuthor(row: Raw): DecidingAuthor | null {
   const actorId = typeof row["actor_id"] === "string" ? row["actor_id"] : null;
   const after = (row["after_json"] ?? {}) as Raw;
   if (row["actor_type"] === "user" && actorId !== null) return { kind: "user", userId: actorId };
@@ -184,7 +187,10 @@ function attemptAuthor(row: Raw): DecidingAuthor | null {
   return null;
 }
 
-/** The last tries at sending an answer, the newest first, at most two. */
+/** More tries than a person ever makes at one answer. */
+const ATTEMPTS_READ = 50;
+
+/** The last tries at sending an answer, the newest first. */
 export async function readSendAttempts(
   db: DecideDb,
   organizationId: string,
@@ -198,7 +204,7 @@ export async function readSendAttempts(
            AND a.entity_type = 'execution' AND a.entity_id = ${approvalId}
            AND a.action = 'execution.send_attempted'
          ORDER BY a.created_at DESC, a.id DESC
-         LIMIT 2`,
+         LIMIT ${ATTEMPTS_READ}`,
   );
   return (res.rows as Raw[]).map((row) => {
     const after = (row["after_json"] ?? {}) as Raw;
@@ -208,6 +214,7 @@ export async function readSendAttempts(
       author: attemptAuthor(row),
       edited: after["edited"] === true,
       actions: after["actions"] === "skip" ? "skip" : "run",
+      again: typeof after["again"] === "string" ? after["again"] : null,
     };
   });
 }

@@ -26,6 +26,7 @@ const tryOf = (end: TryEnd | null, over: Partial<SendTry> = {}): SendTry => ({
   ageMs: 0,
   author: { kind: "user", userId: "m-1" },
   clientMessageId: "name-1",
+  again: null,
   end,
   ...over,
 });

@@ -20,6 +20,7 @@ import { uuidv7, uuidv7Timestamp } from "@/shared/uuid.js";
 
 import { DEFAULT_SYSTEM_PROMPT, DISPATCH_HISTORY_LIMIT } from "./constants.js";
 import {
+  ANSWER_IN_DOUBT,
   MESSAGE_IN_DOUBT,
   OWNER_EVENT_ACTIONS,
   withOwnerEvents,
@@ -666,9 +667,14 @@ export async function buildDispatchMessages(
   // From the oldest message shown on, however long ago: what is told of one
   // stays true for as long as the messages around it are read.
   const oldest = new Date(Math.min(...messages.map((message) => message.recordedAtMs)));
-  const inDoubt = await messagesInDoubt(getDb(), organizationId, [conversationId], oldest);
-  for (const { at } of inDoubt.get(conversationId) ?? []) {
-    events.push({ action: MESSAGE_IN_DOUBT, atMs: at.getTime() });
+  const inDoubt = await messagesInDoubt(getDb(), organizationId, [conversationId], {
+    since: oldest,
+  });
+  for (const { at, from } of inDoubt.get(conversationId) ?? []) {
+    events.push({
+      action: from === "ai" ? ANSWER_IN_DOUBT : MESSAGE_IN_DOUBT,
+      atMs: at.getTime(),
+    });
   }
   return withOwnerEvents(messages, events);
 }

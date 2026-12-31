@@ -22,8 +22,9 @@
  *    (`findExecutionDeliveryContext`), so that what is judged is where the
  *    message would really go;
  *  - what is known of the tries at sending it: whether the customer may have
- *    received the message although nothing records it as sent, and until
- *    when the last one may still be running at the gateway.
+ *    received the message although nothing records it as sent, which text
+ *    each of them had, and until when the last one may still be running at
+ *    the gateway.
  *
  * Every read is made with the handle given, never through another connection:
  * a decision reads on the transaction that holds its lock, and decisions
@@ -47,6 +48,7 @@ import { lastCustomerMessages, type LastCustomerMessage } from "@/modules/conver
 import { conversationOwner, type ConversationOwner } from "@/modules/conversations/waiting.js";
 
 import {
+  doubtfulTries,
   endedUnconfirmed,
   readSendingNote,
   sendInDoubtUntil,
@@ -107,14 +109,38 @@ export interface AnswerStanding {
   delivery: DeliveryFacts;
   /** The last tries at sending it, the newest first. */
   attempts: SendAttempt[];
+  /** Of `sentUnrecorded`, the try by which its message left; null when none was recorded. */
+  sentBy: SendAttempt | null;
   /**
    * Whether a try at sending it was not confirmed, and nothing cleared it up
    * since: the customer may have received the message. Also of an answer that
    * ended as not delivered: a later try was refused, and that clears nothing.
+   * And of one that was sent, when the customer may have another text of it
+   * besides the one that was.
    */
   sendUnconfirmed: boolean;
+  /**
+   * The tries that may have delivered a text the customer is not known to
+   * have, the newest first, each with its text; null for one not known.
+   */
+  doubtful: Array<{ id: string; text: string | null }>;
   /** Until when that try may still be running at the gateway; null when it cannot be. */
   sendInDoubtUntil: Date | null;
+}
+
+/**
+ * What nobody knows of an answer's sending, as a person is told of it: the
+ * newest try that may have reached the customer, by its id, and the text it
+ * had. The id is what a choice to send again names: a try after it that ends
+ * in doubt too is another doubt, which the person was not told of. Null when
+ * nothing is in doubt; an id is null only for an answer from before the
+ * tries were noted.
+ */
+export function doubtOf(
+  standing: Pick<AnswerStanding, "sendUnconfirmed" | "doubtful" | "attempts">,
+): { id: string | null; text: string | null } | null {
+  if (!standing.sendUnconfirmed) return null;
+  return standing.doubtful[0] ?? { id: standing.attempts[0]?.id ?? null, text: null };
 }
 
 /**
@@ -161,11 +187,19 @@ export async function readAnswerStanding(
       : null;
   const state: ApprovalState = sentUnrecorded ? "sent" : stored;
 
-  // A try matters to whoever reads an answer that was not sent: it may have left.
+  // A try matters to whoever reads an answer that was not sent: it may have
+  // left. Of one that was, or was refused, the note says whether another did.
   const ended = state === "sent" || state === "not_delivered";
-  const attempts = ended && !sentUnrecorded ? [] : await readSendAttempts(db, organizationId, id);
-  const lastAttempt = attempts[0] ?? null;
   const note = readSendingNote({ sending: row.sending_note });
+  const attempts =
+    ended && !sentUnrecorded && note === null ? [] : await readSendAttempts(db, organizationId, id);
+  const lastAttempt = attempts[0] ?? null;
+  const maybe = doubtfulTries({ newest: lastAttempt, tries: attempts, note, aiText: row.text });
+  const sentBy = sentUnrecorded
+    ? (attempts.find((one) =>
+        maybe.some(({ id: tried, text: of }) => tried === one.id && of === sentUnrecorded.text),
+      ) ?? lastAttempt)
+    : null;
   const doubtUntil =
     state === "waiting"
       ? sendInDoubtUntil({ lastAttempt, note, gatewayTimeoutMs: gatewayTimeoutMs() })
@@ -177,7 +211,9 @@ export async function readAnswerStanding(
   const lastOfCustomer = (
     await lastCustomerMessages(db, organizationId, [row.conversation_id])
   ).get(row.conversation_id);
-  const text = sentUnrecorded?.text ?? row.text;
+  // An edited text that was sent and could not be kept is not the AI's.
+  const text = sentUnrecorded?.text ?? (sentBy?.edited ? null : row.text);
+  const doubtful = state === "sent" ? maybe.filter((one) => one.text !== text) : maybe;
 
   return {
     row,
@@ -201,14 +237,18 @@ export async function readAnswerStanding(
       now,
     },
     attempts,
+    sentBy,
+    doubtful,
     sendUnconfirmed:
-      state === "not_delivered"
-        ? endedUnconfirmed({
-            note,
-            deliveryStatus: row.delivery_status,
-            deliveryErrorCode: row.delivery_error_code,
-          })
-        : !ended && sendUnconfirmed({ lastAttempt, note }),
+      state === "sent"
+        ? !sentUnrecorded && doubtful.length > 0
+        : state === "not_delivered"
+          ? endedUnconfirmed({
+              note,
+              deliveryStatus: row.delivery_status,
+              deliveryErrorCode: row.delivery_error_code,
+            })
+          : sendUnconfirmed({ lastAttempt, note }),
     sendInDoubtUntil:
       doubtUntil !== null && doubtUntil.getTime() > now.getTime() ? doubtUntil : null,
   };

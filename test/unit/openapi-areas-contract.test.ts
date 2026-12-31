@@ -217,10 +217,10 @@ const AREA_COMPONENTS = yamlLines
   .filter((name): name is string => name !== undefined);
 
 describe("openapi contract — the four areas", () => {
-  it("has the thirty-six routes of the areas, and is contract 1.34.0", () => {
+  it("has the thirty-six routes of the areas, and is contract 1.35.0", () => {
     expect(ROUTES).toHaveLength(36);
     expect(new Set(ROUTES.map(label)).size).toBe(36);
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.34\.0$/m);
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.35\.0$/m);
   });
 
   it("declares every route with its method", () => {

@@ -117,6 +117,7 @@ const WRITES: readonly ConversationRoute[] = [
         text: message.text,
         clientMessageId: message.client_message_id,
         lastSeenMessageId: message.last_seen_message_id,
+        unconfirmedSeen: message.unconfirmed_seen,
         caller,
       });
       return { status: 201, body: sent };

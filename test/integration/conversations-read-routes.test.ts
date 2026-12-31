@@ -1946,6 +1946,34 @@ describe("measured", () => {
           WHERE cps.conversation_id = $1`,
         [longest],
       );
+      // A busy day: 2,000 answers of the AI sent today all over the business, and one in
+      // each conversation that waits whose sending nobody confirmed.
+      await pool.query(
+        `WITH made AS (
+           INSERT INTO executions
+             (id, organization_id, conversation_id, execution_mode, status, execution_token_hash,
+              processing_endpoint_url, processing_timeout_ms, result_payload, completed_at)
+           SELECT gen_uuid_v7(), $1, c.id, 'manual_assisted', 'done', 'measure_' || c.id,
+                  'http://localhost', 30000, '{"response_text":"synthetic answer"}', now()
+             FROM (SELECT id FROM conversations WHERE organization_id = $1
+                    ORDER BY (current_owner_type <> 'ai') DESC, id LIMIT 2000) c
+           RETURNING id, conversation_id
+         )
+         INSERT INTO audit_events
+           (id, organization_id, entity_type, entity_id, action, actor_type, after_json, created_at)
+         SELECT gen_uuid_v7(), $1, step.entity, made.id, step.action, 'system',
+                CASE WHEN co.current_owner_type = 'ai' THEN '{}'::jsonb
+                     ELSE '{"send_unconfirmed":true,"error_code":"META_UNAVAILABLE"}'::jsonb END,
+                now() - interval '3 hours' + step.n * interval '1 second'
+           FROM made
+           JOIN conversations co ON co.id = made.conversation_id
+           CROSS JOIN (VALUES (1, 'execution', 'execution.dispatched'),
+                              (2, 'execution', 'execution.complete.waiting_approval'),
+                              (3, 'execution', 'execution.send_attempted'),
+                              (4, 'metaapi_send', 'metaapi.send.error'),
+                              (5, 'execution', 'execution.approved')) AS step(n, entity, action)`,
+        [org],
+      );
       await pool.query(`ANALYZE`);
 
       const time = async (url: string) => {

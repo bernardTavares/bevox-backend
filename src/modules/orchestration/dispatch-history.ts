@@ -15,8 +15,9 @@
  *
  * What the history cannot show. A message a person sent, or an answer of the
  * AI, that nobody knows to have arrived is not among the messages. An event
- * says so where it was sent, so that the model neither denies it nor takes
- * the customer's words about it for a mistake.
+ * says so where it was sent, whatever became of the answer since (a person
+ * may have rejected it to answer in its place), so that the model neither
+ * denies it nor takes the customer's words about it for a mistake.
  */
 
 import { DISPATCH_MESSAGES_MAX } from "./constants.js";
@@ -39,8 +40,9 @@ export interface OwnerEvent {
   unconfirmed?: boolean;
 }
 
-/** Not an action of the trail: a person's message that the customer may have and the history lacks. */
+/** Not actions of the trail: what the customer may have and the history lacks, a person's or the AI's. */
 export const MESSAGE_IN_DOUBT = "conversation.message_in_doubt";
+export const ANSWER_IN_DOUBT = "conversation.answer_in_doubt";
 
 export type DispatchHistoryMessage =
   | { role: "user" | "assistant"; content: string; message_id: string }
@@ -61,9 +63,9 @@ export const WRITTEN_BY_PERSON =
 const PERSON_IN_DOUBT =
   "A person of the human team sent a message that does not appear here; " +
   "it is not known whether the customer received it.";
-const ANSWER_IN_DOUBT =
-  "The AI assistant sent an answer that does not appear here; it is not known whether " +
-  "the customer received it. The conversation was handed to the human team.";
+const AI_IN_DOUBT =
+  "The AI assistant sent an answer that does not appear here; " +
+  "it is not known whether the customer received it.";
 
 const OWNER_EVENT_TEXT: Record<string, string> = {
   "conversation.handoff_request_human": HANDED_TO_TEAM,
@@ -85,8 +87,10 @@ export function ownerEventText(action: string): string | null {
 /** The sentence of one event; null for one the model is not told of. */
 function eventText(event: OwnerEvent): string | null {
   if (event.action === MESSAGE_IN_DOUBT) return PERSON_IN_DOUBT;
+  if (event.action === ANSWER_IN_DOUBT) return AI_IN_DOUBT;
+  // Not "could not answer": the answer itself is told where it was sent.
   if (event.unconfirmed && event.action === "conversation.handoff_execution_failed") {
-    return ANSWER_IN_DOUBT;
+    return TO_TEAM;
   }
   return ownerEventText(event.action);
 }

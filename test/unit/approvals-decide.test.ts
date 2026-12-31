@@ -383,6 +383,7 @@ describe("what stops an approval, with nothing sent", () => {
       author: null,
       edited: false,
       actions: "run" as const,
+      again: null,
     };
     beforeEach(() => {
       withProposals(BOOKING);
@@ -576,6 +577,8 @@ describe("how a sending may end", () => {
     error_code,
     last_error_message: "a sentence of the gateway",
     attempt_count: 1,
+    // As the delivery says it: only the gateway's own limit sends nothing for sure.
+    ...(error_code === "RATE_LIMITED" ? {} : { send_unconfirmed: true as const }),
   });
 
   it("no word from the gateway: 502, the answer waits, and the try stays in doubt", async () => {
@@ -595,7 +598,13 @@ describe("how a sending may end", () => {
       TX,
       ANSWER_ID,
       expect.objectContaining({
-        sending: { attempt_id: "attempt-9", in_doubt: true, unconfirmed: true },
+        // With the text that may have arrived, by the try that sent it.
+        sending: {
+          attempt_id: "attempt-9",
+          in_doubt: true,
+          unconfirmed: true,
+          tries: { "attempt-9": "ok" },
+        },
       }),
     );
     expect(eventOf("execution.approved")).toBeNull();
@@ -620,7 +629,12 @@ describe("how a sending may end", () => {
         TX,
         ANSWER_ID,
         expect.objectContaining({
-          sending: { attempt_id: "attempt-9", in_doubt: false, unconfirmed },
+          sending: {
+            attempt_id: "attempt-9",
+            in_doubt: false,
+            unconfirmed,
+            tries: unconfirmed ? { "attempt-9": "ok" } : {},
+          },
         }),
       );
     },
@@ -634,6 +648,7 @@ describe("how a sending may end", () => {
         author: null,
         edited: false,
         actions: "run",
+        again: null,
       },
     ]);
     doubles.insertAnswerEvent.mockResolvedValue({ id: "attempt-2", at: new Date() });
@@ -647,6 +662,7 @@ describe("how a sending may end", () => {
         attempt_id: "attempt-2",
         in_doubt: false,
         unconfirmed: true,
+        tries: { "attempt-1": "ok" },
       });
     }
     expect(doubles.saveWaitingPayload).toHaveBeenCalledTimes(2);
@@ -719,6 +735,7 @@ describe("how a sending may end", () => {
         author: null,
         edited: false,
         actions: "run",
+        again: null,
       },
     ]);
     doubles.insertAnswerEvent.mockResolvedValue({ id: "attempt-2", at: new Date() });
@@ -730,6 +747,7 @@ describe("how a sending may end", () => {
       attempt_id: "attempt-2",
       in_doubt: false,
       unconfirmed: true,
+      tries: { "attempt-1": "ok" },
     });
     expect(eventOf("execution.approved")!.input["after"]).toMatchObject({
       outcome: "not_delivered",
@@ -789,6 +807,7 @@ describe("an answer that is already with the channel is never sent again", () =>
     author: { kind: "user" as const, userId: "membership-of-who-sent" },
     edited: true,
     actions: "skip" as const,
+    again: null,
   };
   const evidence = { sentAt: new Date("2027-01-05T17:44:03.000Z"), text: "what was sent" };
 
@@ -846,30 +865,135 @@ describe("an answer that is already with the channel is never sent again", () =>
     expect(eventOf("execution.approved")!.input["author"]).toEqual({ kind: "system" });
   });
 
-  it("the gateway holds this answer's key with another text: it was sent before, so it is recorded as sent, not as refused", async () => {
-    doubles.readSendAttempts.mockResolvedValue([earlier]);
-    doubles.deliverToChannel.mockResolvedValue({
-      status: "failed_rejected",
-      channel: "whatsapp",
-      error_code: "IDEMPOTENCY_CONFLICT",
-      error_message: "x",
+  /** An answer whose earlier try, an edit, was noted with its words. */
+  const noted = () =>
+    waitingAnswer({
+      resultPayload: {
+        response_text: "ok",
+        sending: {
+          attempt_id: "attempt-1",
+          in_doubt: false,
+          unconfirmed: true,
+          tries: { "attempt-1": "the first edit" },
+        },
+      },
     });
+  const later = { text: "a later edit", unconfirmedId: "attempt-1" };
 
-    const later = { text: "a later edit", unconfirmedSeen: true };
+  it("the gateway knows that an earlier text arrived: that is what is recorded, by who wrote it", async () => {
+    scene.answer = noted();
+    doubles.readSendAttempts.mockResolvedValue([earlier]);
+    doubles.insertAnswerEvent.mockResolvedValue({ id: "attempt-2", at: new Date() });
+    doubles.deliverToChannel.mockResolvedValue({ ...SENT, earlier_try_id: "attempt-1" } as never);
+
     expect(await refusal(approve(later))).toMatchObject({
       code: "APPROVAL_NOT_WAITING",
       details: { state: "sent" },
     });
+    // The delivery was told which other text may have gone, and whose it was.
+    expect(doubles.deliverToChannel).toHaveBeenCalledWith(
+      expect.objectContaining({
+        responseText: "a later edit",
+        again: ["attempt-1"],
+        earlier: [{ tryId: "attempt-1", text: "the first edit", writtenBy: MEMBERSHIP }],
+      }),
+    );
     expect(finished()).toMatchObject({ status: "done" });
-    // The later edit never left: it is not the answer's text.
-    expect(finished()!.resultPayload["response_text"]).toBe("ok");
+    // The words the customer has: not the AI's, and not the ones that never left.
+    expect(finished()!.resultPayload["response_text"]).toBe("the first edit");
+    expect(finished()!.resultPayload).not.toHaveProperty("sending");
     expect(readDecision(finished()!.resultPayload)).toMatchObject({
+      action: "edited",
       outcome: "sent",
       by: { kind: "user", id: "membership-of-who-sent" },
       recovered: true,
     });
     expect(doubles.handoffAiConversationToQueue).not.toHaveBeenCalled();
     expect(doubles.releaseConversationGuard).toHaveBeenCalledWith(ANSWER_ID, "done", TX);
+  });
+
+  it("another text goes while the first may have arrived: sent, and the first is still in doubt with its words", async () => {
+    scene.answer = noted();
+    doubles.readSendAttempts.mockResolvedValue([earlier]);
+    doubles.insertAnswerEvent.mockResolvedValue({ id: "attempt-2", at: new Date() });
+    expect(await approve(later)).toMatchObject({ state: "sent", send_unconfirmed: true });
+    expect(finished()!.resultPayload).toMatchObject({
+      response_text: "a later edit",
+      sending: {
+        attempt_id: "attempt-2",
+        unconfirmed: true,
+        tries: { "attempt-1": "the first edit" },
+      },
+    });
+    // The same words again leave nothing in doubt: the customer has them.
+    resetDecideDoubles();
+    scene.answer = noted();
+    doubles.readSendAttempts.mockResolvedValue([earlier]);
+    expect(await approve({ ...later, text: "the first edit" })).toMatchObject({
+      state: "sent",
+      send_unconfirmed: false,
+    });
+  });
+
+  it("every name held with a text nobody knows: nothing is recorded as sent, and the person is told", async () => {
+    doubles.readSendAttempts.mockResolvedValue([earlier]);
+    doubles.insertAnswerEvent.mockResolvedValue({ id: "attempt-2", at: new Date() });
+    doubles.deliverToChannel.mockResolvedValue({
+      status: "failed_rejected",
+      channel: "whatsapp",
+      error_code: "IDEMPOTENCY_CONFLICT",
+      error_message: "x",
+      send_unconfirmed: true,
+    });
+    expect(await refusal(approve(later))).toEqual({
+      code: "UPSTREAM_UNAVAILABLE",
+      status: 502,
+      details: { send_unconfirmed: true },
+    });
+    expect(doubles.finishAnswer).not.toHaveBeenCalled();
+    // Of the text of a request that died, and of this one's name, nothing is made up.
+    expect(doubles.saveWaitingPayload.mock.calls[0]![2]["sending"]).toEqual({
+      attempt_id: "attempt-2",
+      in_doubt: false,
+      unconfirmed: true,
+      tries: { "attempt-1": null, "attempt-2": null },
+    });
+  });
+
+  it("an edit that was sent and whose words were not kept never shows the AI's in their place", async () => {
+    doubles.readSendEvidence.mockResolvedValue({ ...evidence, text: null });
+    doubles.readSendAttempts.mockResolvedValue([earlier]);
+    await refusal(approve());
+    expect(finished()!.resultPayload["response_text"]).toBeNull();
+  });
+
+  it("one choice is one sending: the doubt it named is no longer the doubt once it was tried", async () => {
+    const second = { ...earlier, id: "attempt-2", again: "attempt-1" };
+    doubles.readSendAttempts.mockResolvedValue([second, earlier]);
+    for (const over of [{ unconfirmedId: "attempt-1" }, { unconfirmedId: "attempt-x" }]) {
+      // The older way of saying it does not make up for the wrong name.
+      expect(await refusal(approve({ ...over, unconfirmedSeen: true }))).toMatchObject({
+        code: "APPROVAL_SEND_UNCONFIRMED",
+      });
+    }
+    expect(doubles.deliverToChannel).not.toHaveBeenCalled();
+    // A new choice goes on from the names of the ones before.
+    expect(await approve({ unconfirmedId: "attempt-2" })).toMatchObject({ state: "sent" });
+    expect(doubles.deliverToChannel).toHaveBeenCalledWith(
+      expect.objectContaining({ again: ["attempt-1", "attempt-2"] }),
+    );
+    expect(eventOf("execution.send_attempted")!.input["after"]).toEqual({
+      edited: false,
+      actions: "run",
+      again: "attempt-2",
+    });
+  });
+
+  it("a first sending has the answer's own name and no other", async () => {
+    await approve();
+    const [input] = doubles.deliverToChannel.mock.calls[0]!;
+    expect(input).not.toHaveProperty("again");
+    expect(input).not.toHaveProperty("earlier");
   });
 
   it("a try with no known end holds every decision until the gateway cannot still be running it", async () => {
@@ -986,6 +1110,7 @@ describe("a rejection", () => {
         author: null,
         edited: false,
         actions: "run",
+        again: null,
       },
     ]);
     scene.answer = waitingAnswer({

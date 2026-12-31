@@ -297,7 +297,15 @@ describe("what the writes take", () => {
 
   it("a message with its text as written, its name and what was seen, and nothing else", () => {
     const spaced = { ...message, text: " two\nlines " };
-    expect(conversationMessageBodySchema.parse(spaced)).toEqual(spaced);
+    // A screen that does not say what it told the person told them of nothing.
+    expect(conversationMessageBodySchema.parse(spaced)).toEqual({
+      ...spaced,
+      unconfirmed_seen: [],
+    });
+    expect(
+      conversationMessageBodySchema.parse({ ...message, unconfirmed_seen: [id.toUpperCase()] })
+        .unconfirmed_seen,
+    ).toEqual([id]);
     const takes = (body: object) => conversationMessageBodySchema.safeParse(body).success;
     expect(takes({ ...message, text: "a".repeat(4096) })).toBe(true);
     for (const wrong of [
@@ -307,6 +315,9 @@ describe("what the writes take", () => {
       { ...message, client_message_id: "one" },
       { ...message, last_seen_message_id: undefined },
       { ...message, sender: id },
+      { ...message, unconfirmed_seen: true },
+      { ...message, unconfirmed_seen: ["one"] },
+      { ...message, unconfirmed_seen: Array.from({ length: 201 }, () => id) },
     ]) {
       expect(takes(wrong)).toBe(false);
     }
@@ -434,9 +445,7 @@ export type ConversationsContractAssertions = [
   Expect<Same<Api["ConversationCan"], z.infer<typeof ConversationCanSchema>>>,
   Expect<Same<Api["ConversationEvent"], z.infer<typeof ConversationEventSchema>>>,
   Expect<Same<Api["ConversationMessageInDoubt"], z.infer<typeof ConversationMessageInDoubtSchema>>>,
-  Expect<
-    Without<Api["ConversationMessageInDoubt"], "text" | "client_message_id" | "membership_id">
-  >,
+  Expect<Without<Api["ConversationMessageInDoubt"], "client_message_id" | "membership_id">>,
   Expect<Same<Api["ConversationDetail"], z.infer<typeof ConversationDetailSchema>>>,
   Expect<Same<Api["ConversationMessagePage"], z.infer<typeof ConversationMessagePageSchema>>>,
   // Each read answers its own.

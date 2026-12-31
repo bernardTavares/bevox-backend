@@ -178,6 +178,8 @@ export interface SendTry {
   ageMs: number;
   author: PersonAuthor | null;
   clientMessageId: string;
+  /** The doubt over which a person chose to send it again; null for a try that was no such choice. */
+  again: string | null;
   /** Null while it runs, and for one whose request died. */
   end: TryEnd | null;
 }
@@ -201,6 +203,7 @@ function toSendTry(row: Raw): SendTry {
     ageMs: Number(row["age_ms"]),
     author: personAuthorOf(row),
     clientMessageId: String(row["client_message_id"]),
+    again: textOrNull(row["again"]),
     end:
       ended === null
         ? null
@@ -244,6 +247,7 @@ export async function readSendTriesOf(
     sql`SELECT a.id, a.entity_id AS conversation_id, a.actor_type, a.actor_id::text AS actor_id,
                a.after_json->>'partner_person_id' AS partner_person_id,
                a.after_json->>'client_message_id' AS client_message_id,
+               a.after_json->>'again' AS again,
                (extract(epoch FROM a.created_at) * 1000)::float8 AS at_ms,
                (extract(epoch FROM clock_timestamp() - a.created_at) * 1000)::float8 AS age_ms,
                ended.action AS end_action, ended.error_code, ended.provider_message_id,

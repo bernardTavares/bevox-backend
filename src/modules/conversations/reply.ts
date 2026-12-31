@@ -12,6 +12,16 @@
  * name on every try of it. The name goes to the channel's gateway, inside the
  * conversation's own, and is kept with the message.
  *
+ * What the customer may have without the conversation showing it
+ * (`in-doubt.ts`), whoever sent it, is something the person has to be told of
+ * before anything of theirs leaves: the request names each one they were told
+ * of (`unconfirmed_seen`), and one it does not name refuses it. That is so of
+ * this very message too. A repeat of it that a machine made names no doubt
+ * and sends nothing; a person who was told that the customer may have it, and
+ * sends it again, names that doubt, and the message really goes: under a name
+ * of that choice at the gateway (`DeliveryInput.again`), once however many
+ * times the choice is pressed.
+ *
  * The steps, in this order:
  *
  *  1. under the conversation's lock (`open`), in a few milliseconds:
@@ -21,7 +31,8 @@
  *     b. a try at this message that may still be running at the gateway:
  *        nothing is sent, and the person is told that it is not known yet;
  *     c. the conversation is the team's; no other message of it is on its
- *        way; the person saw its last message; the message can go;
+ *        way; the person saw its last message; the message can go; the
+ *        person was told of every message in doubt;
  *     d. the try is recorded, by who asks. It outlives the request;
  *  2. with no lock and no connection held, the message is handed to the
  *     gateway, once: a failure that may have delivered it is not tried again
@@ -35,7 +46,7 @@
  * | Dies                              | Customer has it  | Next try                                        |
  * |-----------------------------------|------------------|-------------------------------------------------|
  * | before the try is recorded        | no               | starts over                                     |
- * | with the message on its way       | nobody knows     | held until the gateway cannot be running it, then asked of the gateway by the same name, which delivers nothing if it had taken it |
+ * | with the message on its way       | nobody knows     | held until the gateway cannot be running it, then refused until the person is told. Who chooses to send again asks the gateway by the same name first, which delivers nothing if it knows that it arrived |
  * | taken, the message not recorded   | yes              | the end of the try says so: it is recorded now, and nothing is sent |
  * | taken, step 3 not done            | yes              | the message is found: step 3 is done, and nothing is sent |
  * | after step 3                      | yes              | the message is found and answered               |
@@ -58,11 +69,12 @@ import { errors, type AppError } from "@/shared/errors.js";
 import { logger } from "@/shared/logger.js";
 
 import { clockAt } from "./clock.js";
+import { messagesInDoubt } from "./in-doubt.js";
 import { requireMembership, takeConversation } from "./owner.js";
 import type { PersonAuthor } from "./person-routes.js";
 import { requireConversationsMinimum, type ConversationsCaller } from "./policy.js";
 import { toConversationMessageSent, type ConversationMessageSent } from "./schemas.js";
-import { hasUnconfirmed, inDoubtForMs, secondsOf } from "./send-tries.js";
+import { inDoubtForMs, newestUnconfirmed, secondsOf } from "./send-tries.js";
 import { readConversationStanding } from "./standing.js";
 import { personMessageSender } from "./thread.js";
 import { conversationOwner, type ConversationOwner } from "./waiting.js";
@@ -90,6 +102,8 @@ export interface PersonMessageInput {
   clientMessageId: string;
   /** The newest message the person had seen. */
   lastSeenMessageId: string;
+  /** The messages in doubt the person was told of (`MessageInDoubt.id`). */
+  unconfirmedSeen: readonly string[];
   caller: ConversationsCaller;
 }
 
@@ -107,6 +121,8 @@ type Opened =
       tried: { id: string; at: Date };
       /** Whether a try before it, at this same message, may have delivered it. */
       unsure: boolean;
+      /** The doubts over which it was chosen to send it again, the oldest first; none for a first sending. */
+      again: string[];
     };
 
 /** A message a person sent, by the name its screen gave it. */
@@ -137,7 +153,7 @@ export async function sendPersonMessage(
   const opened = await patiently(() => getDb().transaction((tx) => open(tx, input, membershipId)));
   if (opened.sent) return answerOf(organizationId, opened.sent);
 
-  const { tried, unsure } = opened;
+  const { tried, unsure, again } = opened;
   const startedAt = Date.now();
   const delivery = await deliverPersonMessage({
     organizationId,
@@ -146,6 +162,7 @@ export async function sendPersonMessage(
     tryId: tried.id,
     clientMessageId,
     membershipId,
+    again,
   });
   if (delivery.status !== "sent") {
     throw notSent(delivery, input, { ...tried, ageMs: Date.now() - startedAt, unsure });
@@ -197,12 +214,18 @@ async function open(
   // c.
   const { because } = standing.can.reply;
   if (because === "with_ai") throw errors.conversationNotWithPeople(conversationId, "ai");
-  const others = longest(tries.filter((one) => one.end === null));
-  if (others.ms > 0) {
+  // Also an answer of the AI: one that was being sent when the team took the conversation.
+  const inDoubt =
+    (await messagesInDoubt(tx, organizationId, [conversationId])).get(conversationId) ?? [];
+  const others = Math.max(
+    longest(tries.filter((one) => one.end === null)).ms,
+    ...inDoubt.map((one) => one.onItsWayMs),
+  );
+  if (others > 0) {
     // The person has to see it before writing, and it cannot be shown yet.
     return {
       busy: true,
-      refusal: errors.rateLimited(secondsOf(others.ms), "conversation_writes"),
+      refusal: errors.rateLimited(secondsOf(others), "conversation_writes"),
     };
   }
   await requireSeen(tx, input);
@@ -210,16 +233,30 @@ async function open(
     throw errors.internal("conversations: a reply refused for the business's status");
   }
   if (because !== null) throw errors.messageCannotBeSent(because, conversationId);
+  // Under the lock, so that one that fell into doubt after the person's screen
+  // was read is asked about too. Last, so that who says yes is not then refused.
+  const told = new Set(input.unconfirmedSeen);
+  const untold = inDoubt.filter((one) => !told.has(one.id)).length;
+  if (untold > 0) throw errors.conversationSendUnconfirmed(conversationId, untold);
 
   // d.
+  const unsure = newestUnconfirmed(own);
   const tried = await insertConversationEvent(tx, {
     organizationId,
     conversationId,
     action: SEND_ATTEMPTED,
     author: caller.author,
-    after: { client_message_id: clientMessageId },
+    after: { client_message_id: clientMessageId, ...(unsure ? { again: unsure.id } : {}) },
   });
-  return { busy: false, result: { tried, unsure: hasUnconfirmed(own) } };
+  const chosenBefore = own.flatMap((one) => (one.again === null ? [] : [one.again])).reverse();
+  return {
+    busy: false,
+    result: {
+      tried,
+      unsure: unsure !== null,
+      again: unsure ? [...new Set([...chosenBefore, unsure.id])] : [],
+    },
+  };
 }
 
 /** For how long the tries given may still be running, and whether one of them has no end yet. */
