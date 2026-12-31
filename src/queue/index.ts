@@ -86,6 +86,8 @@ import { logger } from "@/shared/logger.js";
 import { captureException, shutdownTelemetry } from "@/shared/telemetry.js";
 import { errorForLog } from "@/shared/error-log.js";
 
+import { scheduleCron } from "./schedule.js";
+
 const TIMEOUT_QUEUE = "bevox.timeout.scan";
 const EXPIRY_QUEUE = "bevox.approval.expiry";
 
@@ -208,123 +210,76 @@ async function main(): Promise<void> {
     }),
   ];
 
+  // The crons. Idempotent across restarts: each one is the single scheduler
+  // of its queue, under the job's name (see scheduleCron).
   const timeoutQueue = new Queue(TIMEOUT_QUEUE, {
     connection: createBullMQConnection(),
   });
-  // Idempotent across restarts: BullMQ keys the repeatable by
-  // (name, pattern), not jobId — re-adding upserts the single scheduler.
-  await timeoutQueue.add(
-    TIMEOUT_SCAN_JOB_NAME,
-    {},
-    {
-      repeat: { pattern: TIMEOUT_SCAN_REPEAT_CRON },
-    },
-  );
+  await scheduleCron(timeoutQueue, TIMEOUT_SCAN_JOB_NAME, TIMEOUT_SCAN_REPEAT_CRON);
 
   const expiryQueue = new Queue(EXPIRY_QUEUE, {
     connection: createBullMQConnection(),
   });
-  // Idempotent across restarts: BullMQ keys the repeatable by
-  // (name, pattern), not jobId — re-adding upserts the single scheduler.
-  await expiryQueue.add(
-    EXPIRY_SCAN_JOB_NAME,
-    {},
-    {
-      repeat: { pattern: EXPIRY_SCAN_REPEAT_CRON },
-    },
-  );
+  await scheduleCron(expiryQueue, EXPIRY_SCAN_JOB_NAME, EXPIRY_SCAN_REPEAT_CRON);
 
-  // C2 Google — repeatables. Idempotente across restarts: BullMQ keia o
-  // repeatable por (name, pattern). O incremental-safety enfileira SEM
-  // connectionId → o worker varre todas as conexões (sweep).
+  // C2 Google — crons. O incremental-safety enfileira SEM connectionId → o
+  // worker varre todas as conexões (sweep).
   const googlePushQueue = new Queue(GOOGLE_PUSH_QUEUE, {
     connection: createBullMQConnection(),
   });
-  await googlePushQueue.add(
-    GOOGLE_PUSH_JOB_NAME,
-    {},
-    {
-      repeat: { pattern: GOOGLE_PUSH_REPEAT_CRON },
-    },
-  );
+  await scheduleCron(googlePushQueue, GOOGLE_PUSH_JOB_NAME, GOOGLE_PUSH_REPEAT_CRON);
 
   const googleWatchRenewalQueue = new Queue(GOOGLE_WATCH_RENEWAL_QUEUE, {
     connection: createBullMQConnection(),
   });
-  await googleWatchRenewalQueue.add(
+  await scheduleCron(
+    googleWatchRenewalQueue,
     GOOGLE_WATCH_RENEWAL_JOB_NAME,
-    {},
-    {
-      repeat: { pattern: GOOGLE_WATCH_RENEWAL_CRON },
-    },
+    GOOGLE_WATCH_RENEWAL_CRON,
   );
 
   const googleIncrementalQueue = new Queue(GOOGLE_INCREMENTAL_SYNC_QUEUE, {
     connection: createBullMQConnection(),
   });
-  await googleIncrementalQueue.add(
+  await scheduleCron(
+    googleIncrementalQueue,
     GOOGLE_INCREMENTAL_SAFETY_JOB_NAME,
-    {},
-    {
-      repeat: { pattern: GOOGLE_INCREMENTAL_SAFETY_CRON },
-    },
+    GOOGLE_INCREMENTAL_SAFETY_CRON,
   );
 
   const waitlistMatchQueue = new Queue(WAITLIST_MATCH_QUEUE, {
     connection: createBullMQConnection(),
   });
-  // Idempotente across restarts: BullMQ keia o repeatable por (name, pattern).
-  await waitlistMatchQueue.add(
-    WAITLIST_MATCH_SWEEP_JOB_NAME,
-    {},
-    {
-      repeat: { pattern: cfg.WAITLIST_MATCH_CRON },
-    },
-  );
+  await scheduleCron(waitlistMatchQueue, WAITLIST_MATCH_SWEEP_JOB_NAME, cfg.WAITLIST_MATCH_CRON);
 
   // P4 Payments — repeatable cron de expiry de CustomerPackage.
   const packageExpiryQueue = new Queue(PACKAGE_EXPIRY_QUEUE, {
     connection: createBullMQConnection(),
   });
-  await packageExpiryQueue.add(
-    PACKAGE_EXPIRY_JOB_NAME,
-    {},
-    {
-      repeat: { pattern: cfg.PACKAGE_EXPIRY_CRON },
-    },
-  );
+  await scheduleCron(packageExpiryQueue, PACKAGE_EXPIRY_JOB_NAME, cfg.PACKAGE_EXPIRY_CRON);
 
   // M5-P2a Item 5a — repeatable payment-intent reconcile cron.
-  // Idempotente across restarts: BullMQ keia o repeatable por (name, pattern).
   const paymentsReconcileIntentQueue = new Queue(PAYMENTS_RECONCILE_INTENT_QUEUE, {
     connection: createBullMQConnection(),
   });
-  await paymentsReconcileIntentQueue.add(
+  await scheduleCron(
+    paymentsReconcileIntentQueue,
     PAYMENTS_RECONCILE_INTENT_JOB_NAME,
-    {},
-    {
-      repeat: { pattern: cfg.PAYMENTS_RECONCILE_INTENT_CRON },
-    },
+    cfg.PAYMENTS_RECONCILE_INTENT_CRON,
   );
 
   // M5-P2a Item 5b — repeatable refund.requested reconcile cron.
-  // Idempotente across restarts: BullMQ keia o repeatable por (name, pattern).
   const paymentsReconcileRefundQueue = new Queue(PAYMENTS_RECONCILE_REFUND_QUEUE, {
     connection: createBullMQConnection(),
   });
-  await paymentsReconcileRefundQueue.add(
+  await scheduleCron(
+    paymentsReconcileRefundQueue,
     PAYMENTS_RECONCILE_REFUND_JOB_NAME,
-    {},
-    {
-      repeat: { pattern: cfg.PAYMENTS_RECONCILE_REFUND_CRON },
-    },
+    cfg.PAYMENTS_RECONCILE_REFUND_CRON,
   );
 
-  // Alerts — the evaluation schedule. This one uses the job scheduler API
-  // with a fixed id instead of `add(..., { repeat })`: a repeatable is keyed
-  // by (name, pattern), so changing ALERT_EVALUATION_CRON would leave the old
-  // schedule running next to the new one; upserting the scheduler by id
-  // replaces it.
+  // Alerts — the evaluation schedule, with a fixed id: changing
+  // ALERT_EVALUATION_CRON replaces the schedule.
   const alertEvaluationQueue = new Queue(ALERT_EVALUATION_QUEUE, {
     connection: createBullMQConnection(),
   });

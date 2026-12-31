@@ -51,7 +51,7 @@
     "@opentelemetry/semantic-conventions": "^1.45.0",
     "@sentry/node": "^10.78.0",
     "bcrypt": "^6.0.0",
-    "bullmq": "^5.76.9",
+    "bullmq": "^6.7.14",
     "dotenv": "^17.4.2",
     "drizzle-orm": "^0.45.2",
     "fastify": "^5.12.8",
@@ -91,12 +91,12 @@
   "pnpm": {
     "overrides": {
       "vite": "^6.4.6",
-      "archiver-utils>glob": "^15.0.2",
-      "rimraf>glob": "^15.0.2",
+      "archiver-utils>glob": "^15.0.14",
+      "rimraf>glob": "^15.0.14",
+      "@fastify/static>glob": "^15.0.14",
       "dockerode>uuid": "^11.1.1",
       "@esbuild-kit/core-utils>esbuild": "^0.25.12",
-      "@redocly/openapi-core>js-yaml": "^4.3.3",
-      "bullmq>semver": "^7.8.6"
+      "@redocly/openapi-core>js-yaml": "^4.3.3"
     }
   }
 }
