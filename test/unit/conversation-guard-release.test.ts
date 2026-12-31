@@ -30,6 +30,8 @@ vi.mock("@/modules/orchestration/guard.js", () => ({
 vi.mock("@/modules/staff-ops/actions.repository.js", () => ({
   findExecutionForAction: mocks.findExecutionForAction,
   guardedSetStatus: mocks.guardedSetStatus,
+  findReplacement: async () => null,
+  underReplacementLock: async (_id: string, work: () => Promise<unknown>) => work(),
   clearPipelineLease: mocks.clearPipelineLease,
   setConversationWaitingHuman: mocks.setConversationWaitingHuman,
   redispatchExecution: mocks.redispatchExecution,

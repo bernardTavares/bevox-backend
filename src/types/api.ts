@@ -1105,6 +1105,12 @@ export interface paths {
          *     when the execution's answer was sent (`sent`) or may have reached the
          *     customer (`unconfirmed`): nothing is run again. The conversation says
          *     what is known of it; give it back to the AI, or to a person, instead.
+         *
+         *     One new execution takes the place of an execution, once, for this
+         *     route, the dead-letter replay and override-ai together. A second press,
+         *     at the same instant or later, answers 409 `CONFLICT` with
+         *     `details.execution_id` and `details.replaced_by_execution_id`, the one
+         *     that took its place; nothing is run. If that one failed, replay it.
          */
         post: {
             parameters: {
@@ -1201,7 +1207,7 @@ export interface paths {
         put?: never;
         /**
          * Override AI — cancela ativo (se houver) e re-dispatcha
-         * @description A execução informada é cancelada quando está em dispatching, processing ou waiting_approval. Uma resposta que aguardava aprovação deixa de poder ser aprovada: a nova tentativa a substitui. 409 `EXECUTION_ANSWER_SENT`, como no replay, quando a resposta dela pode ter chegado ao cliente e a execução não terminou como enviada (`done`): nada é cancelado nem despachado.
+         * @description A execução informada é cancelada quando está em dispatching, processing ou waiting_approval. Uma resposta que aguardava aprovação deixa de poder ser aprovada: a nova tentativa a substitui. 409 `EXECUTION_ANSWER_SENT`, como no replay, quando a resposta dela pode ter chegado ao cliente e a execução não terminou como enviada (`done`): nada é cancelado nem despachado. Uma execução ganha uma só substituta, somando esta rota, o replay e o replay de dead-letter: um segundo pedido, junto ou depois, responde 409 `CONFLICT` com `details.replaced_by_execution_id`.
          */
         post: {
             parameters: {
@@ -1397,7 +1403,9 @@ export interface paths {
         put?: never;
         /**
          * Replay de dead-letter (status dead_letter)
-         * @description 409 `EXECUTION_ANSWER_SENT` as in `POST …/executions/{id}/replay`.
+         * @description 409 `EXECUTION_ANSWER_SENT` as in `POST …/executions/{id}/replay`. A
+         *     second press answers 409 `CONFLICT` with
+         *     `details.replaced_by_execution_id`, as there.
          */
         post: {
             parameters: {

@@ -48,6 +48,47 @@ export async function findExecutionForAction(id: string): Promise<OpsExecutionRo
   return (r.rows[0] as OpsExecutionRow | undefined) ?? null;
 }
 
+/** The staff actions that put a new execution in the place of one. */
+export const REPLACING_ACTIONS = ["replay", "dead_letter_replay", "override_ai"] as const;
+
+/**
+ * Runs `work` while holding a lock of the database on one execution, so that
+ * two presses of an action that replaces it, at the same instant, on this
+ * process or another, run one after the other and the second can see what the
+ * first did. The lock is the transaction's own and goes with it, however
+ * `work` ends. `work` uses the usual connection: only the lock is held here.
+ */
+export async function underReplacementLock<T>(
+  executionId: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  return getDb().transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${`staff_replace|${executionId}`}))`,
+    );
+    return work();
+  });
+}
+
+/**
+ * The execution a staff action put in the place of this one, when one did: the
+ * first, if there were ever more. The ledger line is written last by the
+ * action, still under the lock, so it is what a second press finds.
+ */
+export async function findReplacement(executionId: string): Promise<string | null> {
+  const r = await getDb().execute(sql`
+    SELECT result_snapshot_json->>'new_execution_id' AS new_execution_id
+      FROM staff_manual_actions
+     WHERE execution_id = ${executionId}
+       AND action_type IN (${sql.join(
+         REPLACING_ACTIONS.map((a) => sql`${a}`),
+         sql`, `,
+       )})
+       AND result_snapshot_json->>'new_execution_id' IS NOT NULL
+     ORDER BY created_at, id LIMIT 1`);
+  return (r.rows[0] as { new_execution_id: string } | undefined)?.new_execution_id ?? null;
+}
+
 /** How a staff status change ends the execution's open attempt. */
 export interface AttemptClose {
   outcome: AttemptCloseOutcome;

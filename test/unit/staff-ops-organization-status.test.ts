@@ -38,6 +38,8 @@ vi.mock("@/modules/staff-ops/actions.repository.js", () => ({
   findConversationForAction: mocks.findConversationForAction,
   findExecutionForAction: mocks.findExecutionForAction,
   guardedSetStatus: mocks.guardedSetStatus,
+  findReplacement: async () => null,
+  underReplacementLock: async (_id: string, work: () => Promise<unknown>) => work(),
   redispatchExecution: mocks.redispatchExecution,
   returnConversationToAi: mocks.returnConversationToAi,
   setConversationWaitingHuman: mocks.setConversationWaitingHuman,

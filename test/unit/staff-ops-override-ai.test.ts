@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   findExecutionForAction: vi.fn(),
   readAnswerSending: vi.fn<() => Promise<"none" | "unconfirmed" | "sent">>(async () => "none"),
   guardedSetStatus: vi.fn(async () => true),
+  findReplacement: vi.fn<() => Promise<string | null>>(async () => null),
   redispatchExecution: vi.fn(async () => "new-exec"),
   writeManualActionAndAudit: vi.fn(async () => undefined),
 }));
@@ -25,6 +26,8 @@ vi.mock("@/modules/orchestration/guard.js", () => ({
 }));
 vi.mock("@/modules/staff-ops/actions.repository.js", () => ({
   findExecutionForAction: mocks.findExecutionForAction,
+  findReplacement: mocks.findReplacement,
+  underReplacementLock: async (_id: string, work: () => Promise<unknown>) => work(),
   guardedSetStatus: mocks.guardedSetStatus,
   redispatchExecution: mocks.redispatchExecution,
   writeManualActionAndAudit: mocks.writeManualActionAndAudit,
@@ -45,6 +48,31 @@ function row(status: string) {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.readAnswerSending.mockResolvedValue("none");
+  mocks.findReplacement.mockResolvedValue(null);
+});
+
+describe("an execution that was already replaced", () => {
+  it.each([
+    ["replay", replay, "error"],
+    ["dead-letter replay", deadLetterReplay, "dead_letter"],
+    ["override-ai", overrideAi, "error"],
+    ["override-ai", overrideAi, "cancelled"],
+  ] as const)(
+    "%s of one in %s is refused, says which took its place, and changes nothing",
+    async (_name, run, status) => {
+      mocks.findExecutionForAction.mockResolvedValue(row(status));
+      mocks.findReplacement.mockResolvedValue("new-exec-1");
+      await expect(run("ex-1", "again", "staff-1")).rejects.toMatchObject({
+        code: "CONFLICT",
+        httpStatus: 409,
+        details: { execution_id: "ex-1", replaced_by_execution_id: "new-exec-1" },
+      });
+      expect(mocks.readAnswerSending).not.toHaveBeenCalled();
+      expect(mocks.guardedSetStatus).not.toHaveBeenCalled();
+      expect(mocks.redispatchExecution).not.toHaveBeenCalled();
+      expect(mocks.writeManualActionAndAudit).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("an execution whose answer left, or may have", () => {

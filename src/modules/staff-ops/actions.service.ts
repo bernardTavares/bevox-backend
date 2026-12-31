@@ -25,10 +25,12 @@ import {
   clearPipelineLease,
   findConversationForAction,
   findExecutionForAction,
+  findReplacement,
   guardedSetStatus,
   redispatchExecution,
   returnConversationToAi,
   setConversationWaitingHuman,
+  underReplacementLock,
   writeConversationActionAndAudit,
   writeManualActionAndAudit,
   type AttemptClose,
@@ -55,6 +57,36 @@ async function requireOrganizationForAi(organizationId: string): Promise<void> {
   if (status === "suspended" || status === "disabled") {
     throw errors.organizationNotActive(organizationId, status);
   }
+}
+
+/**
+ * One new execution takes the place of an execution, once. A second press of
+ * the replay, of the dead-letter replay or of override-ai on it, at the same
+ * instant or later, would make another execution and the customer could
+ * receive two answers, so it is refused and told which execution took its
+ * place. The database decides, under a lock held until the ledger line is
+ * written. One whose new execution failed may be replayed from the new one.
+ */
+async function requireNotReplaced(id: string): Promise<void> {
+  const replacedBy = await findReplacement(id);
+  if (replacedBy) {
+    throw errors.conflict("Execution was already replaced by a new one", {
+      execution_id: id,
+      replaced_by_execution_id: replacedBy,
+    });
+  }
+}
+
+/**
+ * Takes the lock of the execution, then reads it as it is now: what an action
+ * that replaces it decides is decided on what the first press left.
+ */
+async function replacing<T>(id: string, action: (row: OpsExecutionRow) => Promise<T>): Promise<T> {
+  return underReplacementLock(id, async () => {
+    const row = await loaded(id);
+    await requireNotReplaced(id);
+    return action(row);
+  });
 }
 
 /**
@@ -94,30 +126,35 @@ async function ledger(
 }
 
 export async function replay(id: string, reason: string, actorStaffId: string) {
-  const row = await loaded(id);
-  await requireOrganizationForAi(row.organization_id);
-  if (!["error", "dead_letter"].includes(row.status)) {
-    throw errors.conflict("Execution cannot be replayed", { execution_id: id, status: row.status });
-  }
-  await requireNothingSent(row);
-  const newId = await redispatchExecution(row);
-  await ledger(row, "replay", reason, actorStaffId, { new_execution_id: newId });
-  return { ok: true, new_execution_id: newId };
+  return replacing(id, async (row) => {
+    await requireOrganizationForAi(row.organization_id);
+    if (!["error", "dead_letter"].includes(row.status)) {
+      throw errors.conflict("Execution cannot be replayed", {
+        execution_id: id,
+        status: row.status,
+      });
+    }
+    await requireNothingSent(row);
+    const newId = await redispatchExecution(row);
+    await ledger(row, "replay", reason, actorStaffId, { new_execution_id: newId });
+    return { ok: true, new_execution_id: newId };
+  });
 }
 
 export async function deadLetterReplay(id: string, reason: string, actorStaffId: string) {
-  const row = await loaded(id);
-  await requireOrganizationForAi(row.organization_id);
-  if (row.status !== "dead_letter") {
-    throw errors.conflict("Execution is not a dead letter", {
-      execution_id: id,
-      status: row.status,
-    });
-  }
-  await requireNothingSent(row);
-  const newId = await redispatchExecution(row);
-  await ledger(row, "dead_letter_replay", reason, actorStaffId, { new_execution_id: newId });
-  return { ok: true, new_execution_id: newId };
+  return replacing(id, async (row) => {
+    await requireOrganizationForAi(row.organization_id);
+    if (row.status !== "dead_letter") {
+      throw errors.conflict("Execution is not a dead letter", {
+        execution_id: id,
+        status: row.status,
+      });
+    }
+    await requireNothingSent(row);
+    const newId = await redispatchExecution(row);
+    await ledger(row, "dead_letter_replay", reason, actorStaffId, { new_execution_id: newId });
+    return { ok: true, new_execution_id: newId };
+  });
 }
 
 export async function cancel(id: string, reason: string, actorStaffId: string) {
@@ -142,18 +179,19 @@ const REPLACED_BY_OVERRIDE_AI = ["dispatching", "processing", "waiting_approval"
 // answer of the new attempt. The guard is not released here: the re-dispatch
 // points it at the new execution.
 export async function overrideAi(id: string, reason: string, actorStaffId: string) {
-  const row = await loaded(id);
-  await requireOrganizationForAi(row.organization_id);
-  // One that ended as sent is in the conversation for everybody, the AI
-  // included: asking the AI for more is a decision. One that may have been
-  // sent, or was and is not recorded so, nobody would know of.
-  if (row.status !== "done") await requireNothingSent(row);
-  if (REPLACED_BY_OVERRIDE_AI.includes(row.status)) {
-    await guardedSetStatus(id, REPLACED_BY_OVERRIDE_AI, "cancelled", CANCELLED);
-  }
-  const newId = await redispatchExecution(row);
-  await ledger(row, "override_ai", reason, actorStaffId, { new_execution_id: newId });
-  return { ok: true, new_execution_id: newId };
+  return replacing(id, async (row) => {
+    await requireOrganizationForAi(row.organization_id);
+    // One that ended as sent is in the conversation for everybody, the AI
+    // included: asking the AI for more is a decision. One that may have been
+    // sent, or was and is not recorded so, nobody would know of.
+    if (row.status !== "done") await requireNothingSent(row);
+    if (REPLACED_BY_OVERRIDE_AI.includes(row.status)) {
+      await guardedSetStatus(id, REPLACED_BY_OVERRIDE_AI, "cancelled", CANCELLED);
+    }
+    const newId = await redispatchExecution(row);
+    await ledger(row, "override_ai", reason, actorStaffId, { new_execution_id: newId });
+    return { ok: true, new_execution_id: newId };
+  });
 }
 
 // Human handoff: the conversation owner ('user') is what keeps the AI quiet
