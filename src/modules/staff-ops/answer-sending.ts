@@ -16,12 +16,11 @@ import { mayHaveArrived } from "@/modules/channels/metaapi/send-codes.js";
 
 export type AnswerSending = "none" | "unconfirmed" | "sent";
 
-export async function readAnswerSending(execution: {
-  id: string;
-  organization_id: string;
-  conversation_key: string | null;
-}): Promise<AnswerSending> {
-  const db = getDb();
+export async function readAnswerSending(
+  execution: { id: string; organization_id: string; conversation_key: string | null },
+  // The caller's transaction, when it decides under a lock.
+  db: Pick<ReturnType<typeof getDb>, "execute"> = getDb(),
+): Promise<AnswerSending> {
   const evidence = await readSendEvidence(db, {
     organizationId: execution.organization_id,
     approvalId: execution.id,

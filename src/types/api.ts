@@ -1111,6 +1111,8 @@ export interface paths {
          *     at the same instant or later, answers 409 `CONFLICT` with
          *     `details.execution_id` and `details.replaced_by_execution_id`, the one
          *     that took its place; nothing is run. If that one failed, replay it.
+         *     While another press is still at it after some seconds, the 409 comes
+         *     without `replaced_by_execution_id`: read the execution, then try again.
          */
         post: {
             parameters: {

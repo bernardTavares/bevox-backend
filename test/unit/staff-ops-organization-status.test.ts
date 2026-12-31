@@ -15,7 +15,13 @@ const mocks = vi.hoisted(() => ({
   readAnswerSending: vi.fn<() => Promise<"none" | "unconfirmed" | "sent">>(async () => "none"),
   findConversationForAction: vi.fn(),
   guardedSetStatus: vi.fn(async () => true),
-  redispatchExecution: vi.fn(async () => "new-exec"),
+  setStatusFrom: vi.fn(async () => true),
+  statusChanged: vi.fn(async () => undefined),
+  prepareRedispatch: vi.fn(async () => ({ executionId: "new-exec" })),
+  insertRedispatch: vi.fn(async () => ({ execution_id: "new-exec" })),
+  insertManualActionAndAudit: vi.fn(async () => undefined),
+  setConversationOwnerAi: vi.fn(async () => undefined),
+  enqueueDispatch: vi.fn(async () => undefined),
   returnConversationToAi: vi.fn(async () => true),
   setConversationWaitingHuman: vi.fn(async () => undefined),
   clearPipelineLease: vi.fn(async () => undefined),
@@ -30,6 +36,12 @@ vi.mock("@/modules/organizations/repository.js", () => ({
 vi.mock("@/modules/staff-ops/answer-sending.js", () => ({
   readAnswerSending: mocks.readAnswerSending,
 }));
+vi.mock("@/integration/harness-dispatcher.js", () => ({
+  enqueueDispatch: mocks.enqueueDispatch,
+}));
+vi.mock("@/modules/realtime/publish.js", () => ({
+  publishExecutionUpdated: vi.fn(async () => undefined),
+}));
 vi.mock("@/modules/orchestration/guard.js", () => ({
   releaseGuardAndPromote: mocks.releaseGuardAndPromote,
 }));
@@ -39,8 +51,14 @@ vi.mock("@/modules/staff-ops/actions.repository.js", () => ({
   findExecutionForAction: mocks.findExecutionForAction,
   guardedSetStatus: mocks.guardedSetStatus,
   findReplacement: async () => null,
-  underReplacementLock: async (_id: string, work: () => Promise<unknown>) => work(),
-  redispatchExecution: mocks.redispatchExecution,
+  underReplacementLock: async (_id: string, work: (tx: unknown) => Promise<unknown>) => work({}),
+  prepareRedispatch: mocks.prepareRedispatch,
+  insertRedispatch: mocks.insertRedispatch,
+  insertManualActionAndAudit: mocks.insertManualActionAndAudit,
+  publishManualAction: vi.fn(async () => undefined),
+  setConversationOwnerAi: mocks.setConversationOwnerAi,
+  setStatusFrom: mocks.setStatusFrom,
+  statusChanged: mocks.statusChanged,
   returnConversationToAi: mocks.returnConversationToAi,
   setConversationWaitingHuman: mocks.setConversationWaitingHuman,
   writeConversationActionAndAudit: mocks.writeConversationActionAndAudit,
@@ -107,7 +125,10 @@ describe("staff actions that make the AI run — the organization's status", () 
 
       expect(mocks.getOrganizationStatus).toHaveBeenCalledWith(ORG);
       expect(mocks.guardedSetStatus).not.toHaveBeenCalled();
-      expect(mocks.redispatchExecution).not.toHaveBeenCalled();
+      expect(mocks.setStatusFrom).not.toHaveBeenCalled();
+      expect(mocks.insertRedispatch).not.toHaveBeenCalled();
+      expect(mocks.insertManualActionAndAudit).not.toHaveBeenCalled();
+      expect(mocks.enqueueDispatch).not.toHaveBeenCalled();
       expect(mocks.returnConversationToAi).not.toHaveBeenCalled();
       expect(mocks.writeManualActionAndAudit).not.toHaveBeenCalled();
       expect(mocks.writeConversationActionAndAudit).not.toHaveBeenCalled();

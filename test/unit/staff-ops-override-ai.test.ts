@@ -9,28 +9,54 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({
-  findExecutionForAction: vi.fn(),
-  readAnswerSending: vi.fn<() => Promise<"none" | "unconfirmed" | "sent">>(async () => "none"),
-  guardedSetStatus: vi.fn(async () => true),
-  findReplacement: vi.fn<() => Promise<string | null>>(async () => null),
-  redispatchExecution: vi.fn(async () => "new-exec"),
-  writeManualActionAndAudit: vi.fn(async () => undefined),
-}));
+const { TX, ...mocks } = vi.hoisted(() => {
+  const TX = { name: "the transaction of the lock" };
+  return {
+    TX,
+    findExecutionForAction: vi.fn(),
+    readAnswerSending: vi.fn<() => Promise<"none" | "unconfirmed" | "sent">>(async () => "none"),
+    guardedSetStatus: vi.fn(async () => true),
+    releaseGuardAndPromote: vi.fn(async () => true),
+    findReplacement: vi.fn<() => Promise<string | null>>(async () => null),
+    setStatusFrom: vi.fn(async () => true),
+    statusChanged: vi.fn(async () => undefined),
+    prepareRedispatch: vi.fn(async () => ({ executionId: "new-exec" })),
+    insertRedispatch: vi.fn(async () => ({ execution_id: "new-exec" })),
+    insertManualActionAndAudit: vi.fn(async () => undefined),
+    setConversationOwnerAi: vi.fn(async () => undefined),
+    enqueueDispatch: vi.fn(async () => undefined),
+    /** The transaction of the lock; null when another press has it. */
+    lock: vi.fn<() => unknown>(() => TX),
+  };
+});
 
 vi.mock("@/modules/staff-ops/answer-sending.js", () => ({
   readAnswerSending: mocks.readAnswerSending,
 }));
+vi.mock("@/integration/harness-dispatcher.js", () => ({
+  enqueueDispatch: mocks.enqueueDispatch,
+}));
+vi.mock("@/modules/realtime/publish.js", () => ({
+  publishExecutionUpdated: vi.fn(async () => undefined),
+}));
 vi.mock("@/modules/orchestration/guard.js", () => ({
-  releaseGuardAndPromote: vi.fn(async () => true),
+  releaseGuardAndPromote: mocks.releaseGuardAndPromote,
 }));
 vi.mock("@/modules/staff-ops/actions.repository.js", () => ({
   findExecutionForAction: mocks.findExecutionForAction,
   findReplacement: mocks.findReplacement,
-  underReplacementLock: async (_id: string, work: () => Promise<unknown>) => work(),
+  underReplacementLock: async (_id: string, work: (tx: unknown) => Promise<unknown>) => {
+    const tx = mocks.lock();
+    return tx === null ? null : work(tx);
+  },
   guardedSetStatus: mocks.guardedSetStatus,
-  redispatchExecution: mocks.redispatchExecution,
-  writeManualActionAndAudit: mocks.writeManualActionAndAudit,
+  prepareRedispatch: mocks.prepareRedispatch,
+  insertRedispatch: mocks.insertRedispatch,
+  insertManualActionAndAudit: mocks.insertManualActionAndAudit,
+  publishManualAction: vi.fn(async () => undefined),
+  setConversationOwnerAi: mocks.setConversationOwnerAi,
+  setStatusFrom: mocks.setStatusFrom,
+  statusChanged: mocks.statusChanged,
 }));
 
 import { deadLetterReplay, overrideAi, replay } from "@/modules/staff-ops/actions.service.js";
@@ -51,6 +77,59 @@ beforeEach(() => {
   mocks.findReplacement.mockResolvedValue(null);
 });
 
+function expectNothingWritten() {
+  expect(mocks.setStatusFrom).not.toHaveBeenCalled();
+  expect(mocks.insertRedispatch).not.toHaveBeenCalled();
+  expect(mocks.insertManualActionAndAudit).not.toHaveBeenCalled();
+  expect(mocks.enqueueDispatch).not.toHaveBeenCalled();
+}
+
+describe("what is decided and written under the lock", () => {
+  it("uses the transaction of the lock and nothing else, and the queue comes after it", async () => {
+    mocks.findExecutionForAction.mockResolvedValue(row("waiting_approval"));
+    await overrideAi("ex-1", "wrong answer", "staff-1");
+    expect(mocks.findExecutionForAction).toHaveBeenLastCalledWith("ex-1", TX);
+    expect(mocks.findReplacement).toHaveBeenLastCalledWith("ex-1", TX);
+    expect(mocks.readAnswerSending).toHaveBeenLastCalledWith(expect.anything(), TX);
+    expect(mocks.insertRedispatch).toHaveBeenCalledWith(expect.anything(), expect.anything(), TX);
+    expect(mocks.insertManualActionAndAudit).toHaveBeenCalledWith(
+      expect.objectContaining({ resultSnapshot: { new_execution_id: "new-exec" } }),
+      TX,
+    );
+    expect(mocks.insertManualActionAndAudit.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.enqueueDispatch.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("a press that finds the lock taken looks again, and is told what took the place", async () => {
+    mocks.findExecutionForAction.mockResolvedValue(row("error"));
+    mocks.lock.mockReturnValueOnce(null);
+    mocks.findReplacement.mockResolvedValueOnce(null).mockResolvedValue("new-exec-1");
+    await expect(replay("ex-1", "again", "staff-1")).rejects.toMatchObject({
+      code: "CONFLICT",
+      details: { replaced_by_execution_id: "new-exec-1" },
+    });
+    expectNothingWritten();
+  });
+
+  it("one that moved while it was being cancelled is decided again, as it is now", async () => {
+    mocks.findExecutionForAction
+      .mockResolvedValueOnce(row("waiting_approval"))
+      .mockResolvedValueOnce(row("waiting_approval"))
+      .mockResolvedValue(row("error"));
+    mocks.setStatusFrom.mockResolvedValueOnce(false);
+    mocks.readAnswerSending
+      .mockResolvedValueOnce("none")
+      .mockResolvedValueOnce("none")
+      .mockResolvedValue("unconfirmed");
+    await expect(overrideAi("ex-1", "again", "staff-1")).rejects.toMatchObject({
+      code: "EXECUTION_ANSWER_SENT",
+    });
+    expect(mocks.insertRedispatch).not.toHaveBeenCalled();
+    expect(mocks.enqueueDispatch).not.toHaveBeenCalled();
+  });
+});
+
 describe("an execution that was already replaced", () => {
   it.each([
     ["replay", replay, "error"],
@@ -68,9 +147,7 @@ describe("an execution that was already replaced", () => {
         details: { execution_id: "ex-1", replaced_by_execution_id: "new-exec-1" },
       });
       expect(mocks.readAnswerSending).not.toHaveBeenCalled();
-      expect(mocks.guardedSetStatus).not.toHaveBeenCalled();
-      expect(mocks.redispatchExecution).not.toHaveBeenCalled();
-      expect(mocks.writeManualActionAndAudit).not.toHaveBeenCalled();
+      expectNothingWritten();
     },
   );
 });
@@ -97,9 +174,7 @@ describe("an execution whose answer left, or may have", () => {
       httpStatus: 409,
       details: { execution_id: "ex-1", sending },
     });
-    expect(mocks.guardedSetStatus).not.toHaveBeenCalled();
-    expect(mocks.redispatchExecution).not.toHaveBeenCalled();
-    expect(mocks.writeManualActionAndAudit).not.toHaveBeenCalled();
+    expectNothingWritten();
   });
 
   it("one that ended as sent is in the conversation: the staff may ask the AI for more", async () => {
@@ -118,17 +193,15 @@ describe("staff override-ai closes what the overridden execution had alive", () 
     const result = await overrideAi("ex-1", "wrong suggestion, try again", "staff-1");
 
     expect(result).toEqual({ ok: true, new_execution_id: "new-exec" });
-    expect(mocks.guardedSetStatus).toHaveBeenCalledTimes(1);
-    const [id, from, to] = mocks.guardedSetStatus.mock.calls[0] as unknown as [
-      string,
-      string[],
-      string,
-    ];
-    expect(id).toBe("ex-1");
-    expect(from).toContain("waiting_approval");
-    expect(to).toBe("cancelled");
-    expect(mocks.guardedSetStatus.mock.invocationCallOrder[0]).toBeLessThan(
-      mocks.redispatchExecution.mock.invocationCallOrder[0]!,
+    expect(mocks.setStatusFrom).toHaveBeenCalledTimes(1);
+    expect(mocks.setStatusFrom).toHaveBeenCalledWith(
+      "ex-1",
+      expect.arrayContaining(["waiting_approval"]),
+      "cancelled",
+      TX,
+    );
+    expect(mocks.setStatusFrom.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.insertRedispatch.mock.invocationCallOrder[0]!,
     );
   });
 
@@ -137,11 +210,11 @@ describe("staff override-ai closes what the overridden execution had alive", () 
 
     await overrideAi("ex-1", "stuck", "staff-1");
 
-    expect(mocks.guardedSetStatus).toHaveBeenCalledTimes(1);
-    expect(mocks.guardedSetStatus.mock.calls[0]).toEqual(
+    expect(mocks.setStatusFrom).toHaveBeenCalledTimes(1);
+    expect(mocks.setStatusFrom.mock.calls[0]).toEqual(
       expect.arrayContaining(["ex-1", "cancelled"]),
     );
-    expect(mocks.redispatchExecution).toHaveBeenCalledTimes(1);
+    expect(mocks.insertRedispatch).toHaveBeenCalledTimes(1);
   });
 
   it.each(["done", "error", "dead_letter", "rejected", "expired"])(
@@ -151,8 +224,8 @@ describe("staff override-ai closes what the overridden execution had alive", () 
 
       await overrideAi("ex-1", "have the AI answer again", "staff-1");
 
-      expect(mocks.guardedSetStatus).not.toHaveBeenCalled();
-      expect(mocks.redispatchExecution).toHaveBeenCalledTimes(1);
+      expect(mocks.setStatusFrom).not.toHaveBeenCalled();
+      expect(mocks.insertRedispatch).toHaveBeenCalledTimes(1);
     },
   );
 });

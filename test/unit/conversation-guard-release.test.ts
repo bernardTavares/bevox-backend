@@ -20,7 +20,6 @@ const mocks = vi.hoisted(() => ({
   guardedSetStatus: vi.fn(async () => true),
   clearPipelineLease: vi.fn(async () => undefined),
   setConversationWaitingHuman: vi.fn(async () => undefined),
-  redispatchExecution: vi.fn(async () => "new-exec"),
   writeManualActionAndAudit: vi.fn(async () => undefined),
 }));
 
@@ -30,11 +29,8 @@ vi.mock("@/modules/orchestration/guard.js", () => ({
 vi.mock("@/modules/staff-ops/actions.repository.js", () => ({
   findExecutionForAction: mocks.findExecutionForAction,
   guardedSetStatus: mocks.guardedSetStatus,
-  findReplacement: async () => null,
-  underReplacementLock: async (_id: string, work: () => Promise<unknown>) => work(),
   clearPipelineLease: mocks.clearPipelineLease,
   setConversationWaitingHuman: mocks.setConversationWaitingHuman,
-  redispatchExecution: mocks.redispatchExecution,
   writeManualActionAndAudit: mocks.writeManualActionAndAudit,
 }));
 

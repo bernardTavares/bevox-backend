@@ -9,6 +9,10 @@
  * place. A replay whose new execution itself failed may be replayed, from the
  * new one.
  *
+ * Many presses at once do not hold the server either: the pool has 20
+ * connections, and no press keeps one while it waits for another press or
+ * needs a second one.
+ *
  * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
  * ephemeral ports and drives the real HTTP module through `app.inject`. Every
  * value is synthetic.
@@ -22,7 +26,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
@@ -357,5 +361,196 @@ describe("the three ways share one place", () => {
     await setStatus(e.executionId, "error");
     const next = await press(`/api/v1/staff/executions/${e.executionId}/replay`);
     expect(next.statusCode, next.body).toBe(200);
+  });
+});
+
+describe("more presses at once than the pool has connections (30, and 20)", () => {
+  const PRESSES = 30;
+  /** Far under the 10 s a request waits for a connection of the pool, and above a slow machine. */
+  const QUICK_MS = 2_500;
+
+  const many = (url: (n: number) => string) =>
+    Promise.all(Array.from({ length: PRESSES }, (_, n) => press(url(n))));
+
+  /** Another person's read, asked while the presses run: how long it took. */
+  async function readMeanwhile(executionId: string): Promise<number> {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const startedAt = Date.now();
+    const read = await app.inject({
+      method: "GET",
+      url: `/api/v1/staff/executions/${executionId}`,
+      headers: { authorization: `Bearer ${await staffToken()}` },
+    });
+    expect(read.statusCode, read.body).toBe(200);
+    return Date.now() - startedAt;
+  }
+
+  async function jobsOf(executionIds: string[]): Promise<number> {
+    const { getExecutionDispatchQueue } = await import("@/lib/queues.js");
+    const jobs = await Promise.all(
+      executionIds.map((id) => getExecutionDispatchQueue().getJob(id)),
+    );
+    return jobs.filter(Boolean).length;
+  }
+
+  async function newExecutionsOf(conversationId: string, old: string): Promise<string[]> {
+    const r = await pool.query<{ id: string }>(
+      `SELECT id FROM executions WHERE conversation_id = $1 AND id <> $2`,
+      [conversationId, old],
+    );
+    return r.rows.map((row) => row.id);
+  }
+
+  it.each(ROUTES)(
+    "%s of one execution in %s: one new execution, the others name it, a read is quick",
+    async (_name, status, url) => {
+      const org = await seedOrganization();
+      const e = await seedDeliverableExecution(org, { owner: "queue", status });
+
+      const [answers, readMs] = await Promise.all([
+        many(() => url(e.executionId)),
+        readMeanwhile(e.executionId),
+      ]);
+
+      const won = answers.filter((a) => a.statusCode === 200);
+      const lost = answers.filter((a) => a.statusCode === 409);
+      expect([won.length, lost.length], answers.map((a) => a.statusCode).join(" ")).toEqual([
+        1,
+        PRESSES - 1,
+      ]);
+      const created = (won[0]!.json() as Won).new_execution_id;
+      for (const refusal of lost) {
+        expect((refusal.json() as Refused).error).toMatchObject({
+          code: "CONFLICT",
+          details: { execution_id: e.executionId, replaced_by_execution_id: created },
+        });
+      }
+      expect(await newExecutionsOf(e.conversationId, e.executionId)).toEqual([created]);
+      expect(await jobsOf([created])).toBe(1);
+      expect(await ledgerOf(e.executionId)).toBe(1);
+      expect(readMs).toBeLessThan(QUICK_MS);
+    },
+  );
+
+  it("of as many different executions: each makes its own, and a read is quick", async () => {
+    const org = await seedOrganization();
+    const seeded: Array<{ conversationId: string; executionId: string }> = [];
+    for (let n = 0; n < PRESSES; n++) {
+      seeded.push(await seedDeliverableExecution(org, { owner: "queue", status: "error" }));
+    }
+
+    const [answers, readMs] = await Promise.all([
+      many((n) => `/api/v1/staff/executions/${seeded[n]!.executionId}/replay`),
+      readMeanwhile(seeded[0]!.executionId),
+    ]);
+
+    expect(answers.map((a) => a.statusCode)).toEqual(Array(PRESSES).fill(200));
+    expect(await jobsOf(answers.map((a) => (a.json() as Won).new_execution_id))).toBe(PRESSES);
+    expect(readMs).toBeLessThan(QUICK_MS);
+  });
+
+  it("while another process holds the execution: refused after a moment, holding nothing", async () => {
+    const org = await seedOrganization();
+    const e = await seedDeliverableExecution(org, { owner: "queue", status: "error" });
+    const other = await pool.connect();
+    try {
+      await other.query("BEGIN");
+      await other.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
+        `staff_replace|${e.executionId}`,
+      ]);
+
+      const [answers, readMs] = await Promise.all([
+        many(() => `/api/v1/staff/executions/${e.executionId}/replay`),
+        readMeanwhile(e.executionId),
+      ]);
+
+      expect(answers.map((a) => a.statusCode)).toEqual(Array(PRESSES).fill(409));
+      const { error } = answers[0]!.json() as Refused;
+      expect(error).toMatchObject({ code: "CONFLICT", details: { execution_id: e.executionId } });
+      expect(error.details).not.toHaveProperty("replaced_by_execution_id");
+      expect(readMs).toBeLessThan(QUICK_MS);
+    } finally {
+      await other.query("ROLLBACK");
+      other.release();
+    }
+    expect(await executionsOf(e.conversationId)).toBe(1);
+    const next = await press(`/api/v1/staff/executions/${e.executionId}/replay`);
+    expect(next.statusCode, next.body).toBe(200);
+  });
+});
+
+describe("the new execution is handed to the AI service once all of it is written", () => {
+  interface Written {
+    status: string;
+    guard: string | null;
+    ledger: number;
+  }
+
+  async function writtenOf(executionId: string, replaced: string): Promise<Written> {
+    const r = await pool.query<Written>(
+      `SELECT e.status, ps.active_execution_id AS guard,
+              (SELECT count(*)::int FROM staff_manual_actions
+                WHERE execution_id = $2
+                  AND result_snapshot_json->>'new_execution_id' = $1::text) AS ledger
+         FROM executions e
+         LEFT JOIN conversation_pipeline_state ps ON ps.conversation_id = e.conversation_id
+        WHERE e.id = $1::uuid`,
+      [executionId, replaced],
+    );
+    return r.rows[0]!;
+  }
+
+  it("the queue is asked after the commit, with the timeout already able to end it", async () => {
+    const { getExecutionDispatchQueue } = await import("@/lib/queues.js");
+    const org = await seedOrganization();
+    const e = await seedDeliverableExecution(org, { owner: "queue", status: "error" });
+    const queue = getExecutionDispatchQueue();
+    const add = queue.add.bind(queue);
+    const seen: Written[] = [];
+    const spy = vi.spyOn(queue, "add").mockImplementation(async (name, payload, options) => {
+      seen.push(await writtenOf(payload.execution_id, e.executionId));
+      return add(name, payload, options);
+    });
+    try {
+      const answer = await press(`/api/v1/staff/executions/${e.executionId}/replay`);
+      expect(answer.statusCode, answer.body).toBe(200);
+      const created = (answer.json() as Won).new_execution_id;
+      expect(seen).toEqual([{ status: "dispatching", guard: created, ledger: 1 }]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("when the queue refuses it, it ends in error, frees the conversation and may be replayed", async () => {
+    const { getExecutionDispatchQueue } = await import("@/lib/queues.js");
+    const org = await seedOrganization();
+    const e = await seedDeliverableExecution(org, { owner: "queue", status: "error" });
+    const spy = vi
+      .spyOn(getExecutionDispatchQueue(), "add")
+      .mockRejectedValueOnce(new Error("queue unavailable"));
+    let failed: LightMyRequestResponse;
+    try {
+      failed = await press(`/api/v1/staff/executions/${e.executionId}/replay`);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(failed.statusCode, failed.body).toBe(500);
+
+    const again = await press(`/api/v1/staff/executions/${e.executionId}/replay`);
+    expect(again.statusCode, again.body).toBe(409);
+    const created = (again.json() as Refused).error.details!["replaced_by_execution_id"] as string;
+    expect(await writtenOf(created, e.executionId)).toEqual({
+      status: "error",
+      guard: null,
+      ledger: 1,
+    });
+    const owner = await pool.query<{ current_owner_type: string }>(
+      `SELECT current_owner_type FROM conversations WHERE id = $1`,
+      [e.conversationId],
+    );
+    expect(owner.rows[0]!.current_owner_type).toBe("queue");
+
+    const fromNew = await press(`/api/v1/staff/executions/${created}/replay`);
+    expect(fromNew.statusCode, fromNew.body).toBe(200);
   });
 });
