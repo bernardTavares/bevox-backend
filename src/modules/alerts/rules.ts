@@ -14,7 +14,10 @@
  *  - `harness_down` (platform): the harness reported down in this many
  *    evaluations in a row (evaluations);
  *  - `stuck_window` (platform): the oldest open window older than the
- *    threshold (minutes).
+ *    threshold (minutes);
+ *  - `human_queue_age` (per organization): the oldest inbound message with no
+ *    reply, in a conversation a person or the human queue owns, older than
+ *    the threshold (minutes). The age, not how many are waiting.
  */
 
 export const ALERT_RULE_KINDS = [
@@ -22,6 +25,7 @@ export const ALERT_RULE_KINDS = [
   "error_rate",
   "harness_down",
   "stuck_window",
+  "human_queue_age",
 ] as const;
 
 export type AlertRuleKind = (typeof ALERT_RULE_KINDS)[number];
@@ -93,6 +97,18 @@ export const ALERT_RULE_CATALOG: Readonly<Record<AlertRuleKind, AlertRuleCatalog
     thresholdUnit: "minutes",
     defaults: {
       threshold: 360,
+      windowMinutes: null,
+      minSample: null,
+      channels: DEFAULT_CHANNELS,
+      minIntervalMinutes: DEFAULT_MIN_INTERVAL_MINUTES,
+    },
+  },
+  human_queue_age: {
+    scope: "organization",
+    thresholdUnit: "minutes",
+    defaults: {
+      // 12 hours: a message of the night does not fire before the morning.
+      threshold: 720,
       windowMinutes: null,
       minSample: null,
       channels: DEFAULT_CHANNELS,

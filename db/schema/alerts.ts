@@ -42,7 +42,7 @@ export const alertRules = pgTable(
   "alert_rules",
   {
     id: uuidv7PrimaryKey(),
-    // dead_letter_spike | error_rate | harness_down | stuck_window
+    // dead_letter_spike | error_rate | harness_down | stuck_window | human_queue_age
     kind: text("kind").notNull(),
     enabled: boolean("enabled").notNull().default(true),
     // The unit depends on the kind: count, percent, evaluations or minutes.
@@ -63,7 +63,7 @@ export const alertRules = pgTable(
   (t) => ({
     kindCk: check(
       "alert_rules_kind_check",
-      sql`${t.kind} IN ('dead_letter_spike','error_rate','harness_down','stuck_window')`,
+      sql`${t.kind} IN ('dead_letter_spike','error_rate','harness_down','stuck_window','human_queue_age')`,
     ),
     kindUniq: uniqueIndex("alert_rules_kind_uniq").on(t.kind),
   }),

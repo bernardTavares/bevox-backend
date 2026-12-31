@@ -592,10 +592,46 @@ describe("an answer of an organization that is not active is not sent", () => {
     expect(mocks.deliverToChannel).not.toHaveBeenCalled();
   });
 
-  it("an active organization's answer is sent as before", async () => {
+  it("suspended while the answer was being sent: to the queue, with what already ran", async () => {
+    const delivery: DeliveryResult = {
+      status: "skipped_organization_suspended",
+      organization_id: "org-1",
+      attempt_count: 1,
+      last_error_code: "UNKNOWN",
+    };
+    mocks.deliverToChannel.mockResolvedValueOnce(delivery);
+
+    const outcome = await complete();
+
+    expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledTimes(1);
+    expect(mocks.handoffAiConversationToQueue).toHaveBeenCalledWith({
+      organizationId: "org-1",
+      conversationId: "conv-1",
+      executionId: "ex-1",
+      action: "conversation.handoff_organization_suspended",
+      reason: "organization_suspended",
+    });
+    expect(outcome).toEqual({
+      finalStatus: "error",
+      suggestionType: "reply",
+      resultPayloadExtra: {
+        suggestion_type: "reply",
+        proposal_execution: { status: "executed", results: [] },
+        delivery,
+        escalated: "organization_not_active",
+        failure_reason: "organization_not_active",
+        organization_status: "suspended",
+      },
+      releaseConversationGuard: true,
+    });
+  });
+
+  it("an active organization's answer is sent as before, marked as the AI's", async () => {
     mocks.deliverToChannel.mockResolvedValueOnce(SENT);
 
     const outcome = await complete();
+
+    expect(mocks.deliverToChannel).toHaveBeenCalledWith(expect.objectContaining({ aiReply: true }));
 
     expect(outcome.finalStatus).toBe("done");
     expect(mocks.deliverToChannel).toHaveBeenCalledTimes(1);

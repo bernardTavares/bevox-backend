@@ -112,7 +112,9 @@ const FAILURE_STRATEGIES = new Set(["failed", "aborted_timeout", "aborted_cost"]
  *    'done'. When the delivery fails: 'error' and conversation to the queue,
  *    the same rule as a failed run. When the organization is suspended or
  *    disabled: nothing runs or is sent, 'error' and conversation to the
- *    queue.
+ *    queue. Suspended after that check: the seam stops before its next
+ *    attempt, with the same outcome; what the proposals already did stays
+ *    and is in the payload for whoever takes over.
  *  - otherwise                            → 'waiting_approval'. In every
  *    mode, what touches the agenda or money waits for a person, and so does
  *    an action this server does not know.
@@ -142,6 +144,38 @@ export async function resolveComplete(input: {
       reason,
     });
     return true;
+  };
+
+  // The organization is not active: a person takes the conversation, as after
+  // a failed delivery, but only while the AI still owns it.
+  const organizationNotActive = async (
+    suggestionType: SuggestionType,
+    organizationStatus: string,
+    alreadyDone: Record<string, unknown> = {},
+  ): Promise<CompleteOutcome> => {
+    let escalated = "skipped_no_conversation";
+    if (conversationId) {
+      const handedOff = await handoffAiConversationToQueue({
+        organizationId: input.organizationId,
+        conversationId,
+        executionId: input.executionId,
+        action: "conversation.handoff_organization_suspended",
+        reason: `organization_${organizationStatus}`,
+      });
+      escalated = handedOff ? "organization_not_active" : "skipped_owner";
+    }
+    return {
+      finalStatus: "error",
+      suggestionType,
+      resultPayloadExtra: {
+        suggestion_type: suggestionType,
+        ...alreadyDone,
+        escalated,
+        failure_reason: "organization_not_active",
+        organization_status: organizationStatus,
+      },
+      releaseConversationGuard: true,
+    };
   };
 
   if (input.strategy === "request-human") {
@@ -183,32 +217,10 @@ export async function resolveComplete(input: {
     runsWithoutApproval(input.proposals)
   ) {
     // The organization was suspended or disabled while the harness worked:
-    // the AI's answer is not sent and its proposals do not run. A person
-    // takes the conversation, as after a failed delivery.
+    // the AI's answer is not sent and its proposals do not run.
     const organizationStatus = await getOrganizationStatus(input.organizationId);
     if (organizationStatus === "suspended" || organizationStatus === "disabled") {
-      let escalated = "skipped_no_conversation";
-      if (conversationId) {
-        const handedOff = await handoffAiConversationToQueue({
-          organizationId: input.organizationId,
-          conversationId,
-          executionId: input.executionId,
-          action: "conversation.handoff_organization_suspended",
-          reason: `organization_${organizationStatus}`,
-        });
-        escalated = handedOff ? "organization_not_active" : "skipped_owner";
-      }
-      return {
-        finalStatus: "error",
-        suggestionType,
-        resultPayloadExtra: {
-          suggestion_type: suggestionType,
-          escalated,
-          failure_reason: "organization_not_active",
-          organization_status: organizationStatus,
-        },
-        releaseConversationGuard: true,
-      };
+      return organizationNotActive(suggestionType, organizationStatus);
     }
 
     const proposalExecution = await executeProposals({
@@ -222,7 +234,15 @@ export async function resolveComplete(input: {
       conversationId,
       responseText: input.responseText,
       executionId: input.executionId,
+      aiReply: true,
     });
+    // Suspended while the answer was on its way out.
+    if (delivery.status === "skipped_organization_suspended") {
+      return organizationNotActive(suggestionType, "suspended", {
+        proposal_execution: proposalExecution,
+        delivery,
+      });
+    }
     // PRD §8.1: a failed delivery (META rejected / retries exhausted) makes
     // the execution 'error', not 'done'. Skips (missing recipient / tenant)
     // are an intentional no-op and keep 'done'; they are audited in the seam.

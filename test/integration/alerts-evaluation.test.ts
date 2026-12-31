@@ -180,6 +180,13 @@ afterEach(async () => {
   await pool.query(`DELETE FROM alert_rules`);
   await pool.query(`DELETE FROM executions`);
   await pool.query(`DELETE FROM buffer_windows`);
+  await pool.query(`DELETE FROM message_records`);
+  await pool.query(`DELETE FROM conversation_pipeline_state`);
+  await pool.query(`DELETE FROM conversations WHERE id NOT IN ($1::uuid, $2::uuid)`, [
+    orgA.conversationId,
+    orgB.conversationId,
+  ]);
+  await pool.query(`UPDATE organizations SET status = 'active'`);
 });
 
 afterAll(async () => {
@@ -272,6 +279,42 @@ async function closeWindow(id: string): Promise<void> {
   ]);
 }
 
+/** A conversation with the given owner and its messages, each with its own time. */
+async function insertConversation(
+  org: SeededOrg,
+  owner: "ai" | "queue" | "user",
+  messages: Array<{ direction: "incoming" | "outgoing"; at: Date }>,
+  status = owner === "ai" ? "open" : "waiting_human",
+): Promise<{ id: string; key: string }> {
+  const id = newId();
+  const key = `test-key-${id}`;
+  await pool.query(
+    `INSERT INTO conversations (id, organization_id, customer_id, status, current_owner_type)
+     SELECT $1, organization_id, customer_id, $3, $4 FROM conversations WHERE id = $2`,
+    [id, org.conversationId, status, owner],
+  );
+  await pool.query(
+    `INSERT INTO conversation_pipeline_state (id, organization_id, conversation_id, conversation_key)
+     VALUES ($1,$2,$3,$4)`,
+    [newId(), org.id, id, key],
+  );
+  for (const m of messages) await insertMessage(key, m.direction, m.at);
+  return { id, key };
+}
+
+async function insertMessage(
+  conversationKey: string,
+  direction: "incoming" | "outgoing",
+  at: Date,
+): Promise<void> {
+  await pool.query(
+    `INSERT INTO message_records
+       (id, conversation_key, external_message_id, direction, content_text, message_created_at)
+     VALUES ($1,$2,$3,$4,'test message',$5)`,
+    [newId(), conversationKey, `test-msg-${newId()}`, direction, at.toISOString()],
+  );
+}
+
 async function alertsOf(kind: string): Promise<AlertRow[]> {
   const res = await pool.query<AlertRow>(
     `SELECT e.id, e.rule_id, e.scope_key, e.organization_id, e.status, e.breach_count, e.value,
@@ -319,7 +362,7 @@ async function waitFor(check: () => boolean, timeoutMs = 3_000): Promise<void> {
 }
 
 describe("alert evaluation", () => {
-  it("creates the four rules on the first evaluation and does not duplicate them", async () => {
+  it("creates the five rules on the first evaluation and does not duplicate them", async () => {
     await evaluate();
     const first = await pool.query<{ id: string; kind: string }>(
       `SELECT id, kind FROM alert_rules ORDER BY kind`,
@@ -328,6 +371,7 @@ describe("alert evaluation", () => {
       "dead_letter_spike",
       "error_rate",
       "harness_down",
+      "human_queue_age",
       "stuck_window",
     ]);
 
@@ -516,6 +560,66 @@ describe("alert evaluation", () => {
     expect(closed.resolved).toEqual([alert!.id]);
     const [resolved] = await alertsOf("stuck_window");
     expect(resolved).toMatchObject({ status: "resolved", resolved_value: 0 });
+  });
+
+  it("opens a human-queue alert per organization by the age of the oldest unanswered message, and resolves it once answered", async () => {
+    // A suspended organization stores every message and answers none.
+    await pool.query(`UPDATE organizations SET status = 'suspended' WHERE id = $1`, [orgA.id]);
+    const waiting = await insertConversation(orgA, "queue", [
+      // Answered: the reply came after it.
+      { direction: "incoming", at: minutesAgo(3_000) },
+      { direction: "outgoing", at: minutesAgo(2_999) },
+      // The oldest with no reply, and a later one that does not count.
+      { direction: "incoming", at: minutesAgo(720) },
+      { direction: "incoming", at: minutesAgo(5) },
+    ]);
+    // Many messages, all recent: the depth of the queue is not the measure.
+    for (let i = 0; i < 10; i++) {
+      await insertConversation(orgB, "user", [{ direction: "incoming", at: minutesAgo(700) }]);
+    }
+
+    const atThreshold = await evaluate();
+    expect(atThreshold.opened).toEqual([]);
+    expect(await alertsOf("human_queue_age")).toEqual([]);
+
+    advance(1);
+    const above = await evaluate();
+    expect(above.opened).toHaveLength(1);
+    const alerts = await alertsOf("human_queue_age");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({
+      scope_key: `org:${orgA.id}`,
+      organization_id: orgA.id,
+      status: "open",
+      value: 721,
+      threshold: 720,
+      window_minutes: null,
+    });
+    expect(telegram.calls[0]?.notice.organization).toEqual({ id: orgA.id, name: "Org Alpha" });
+
+    await insertMessage(waiting.key, "outgoing", now());
+    advance(1);
+    const answered = await evaluate();
+    expect(answered.resolved).toEqual([alerts[0]!.id]);
+    const [resolved] = await alertsOf("human_queue_age");
+    expect(resolved).toMatchObject({ status: "resolved", resolution: "condition_cleared" });
+  });
+
+  it("does not count conversations the AI owns, closed ones, or those of a disabled organization", async () => {
+    const old = [{ direction: "incoming" as const, at: minutesAgo(5_000) }];
+    await insertConversation(orgA, "ai", old);
+    await insertConversation(orgA, "user", old, "closed");
+    await insertConversation(orgB, "queue", old);
+    await pool.query(`UPDATE organizations SET status = 'disabled' WHERE id = $1`, [orgB.id]);
+
+    const disabled = await evaluate();
+    expect(disabled.opened).toEqual([]);
+
+    // Control: the same conversation counts once the organization is not disabled.
+    await pool.query(`UPDATE organizations SET status = 'suspended' WHERE id = $1`, [orgB.id]);
+    const suspended = await evaluate();
+    expect(suspended.opened).toHaveLength(1);
+    expect((await alertsOf("human_queue_age"))[0]?.organization_id).toBe(orgB.id);
   });
 
   it("keeps one open alert and one notice per channel while the condition stays true", async () => {

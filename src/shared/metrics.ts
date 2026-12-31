@@ -92,7 +92,7 @@ export const metaapiOutboundMessagesTotal = new Counter({
   labelNames: ["channel", "status"],
   // status ∈ sent | failed_retryable_exhausted | failed_rejected |
   //   skipped_empty_text | skipped_missing_recipient | skipped_missing_tenant |
-  //   skipped_organization_disabled
+  //   skipped_organization_disabled | skipped_organization_suspended
   registers: [registry],
 });
 

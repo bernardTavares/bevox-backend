@@ -97,7 +97,12 @@ const RULE_KEYS = [
 ];
 
 type Role = "admin" | "support" | "observer";
-type Kind = "dead_letter_spike" | "error_rate" | "harness_down" | "stuck_window";
+type Kind =
+  | "dead_letter_spike"
+  | "error_rate"
+  | "harness_down"
+  | "stuck_window"
+  | "human_queue_age";
 
 interface Delivery {
   id: string;
@@ -291,7 +296,7 @@ async function readRules(): Promise<RuleList> {
   return res.json() as RuleList;
 }
 
-/** Creates the four rules (through the route) and returns their ids by kind. */
+/** Creates the five rules (through the route) and returns their ids by kind. */
 async function ruleIds(): Promise<Record<Kind, string>> {
   const list = await readRules();
   return Object.fromEntries(list.rules.map((r) => [r.kind, r.id])) as Record<Kind, string>;
@@ -435,7 +440,7 @@ async function storedText(): Promise<string> {
 // ----- GET /alert-rules -----
 
 describe("GET /api/v1/staff/alert-rules", () => {
-  it("lists the four rules with their defaults, scope and unit", async () => {
+  it("lists the five rules with their defaults, scope and unit", async () => {
     const list = await readRules();
     expect(Object.keys(list).sort()).toEqual(["channels", "rules"]);
     expect(list.rules.map((r) => r.kind)).toEqual([
@@ -443,6 +448,7 @@ describe("GET /api/v1/staff/alert-rules", () => {
       "error_rate",
       "harness_down",
       "stuck_window",
+      "human_queue_age",
     ]);
     for (const rule of list.rules) {
       expect(Object.keys(rule).sort(), rule.kind).toEqual(RULE_KEYS);
@@ -476,6 +482,13 @@ describe("GET /api/v1/staff/alert-rules", () => {
     expect(byKind["stuck_window"]).toMatchObject({
       scope: "platform",
       threshold: 360,
+      threshold_unit: "minutes",
+      window_minutes: null,
+      min_sample: null,
+    });
+    expect(byKind["human_queue_age"]).toMatchObject({
+      scope: "organization",
+      threshold: 720,
       threshold_unit: "minutes",
       window_minutes: null,
       min_sample: null,

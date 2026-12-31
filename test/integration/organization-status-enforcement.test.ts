@@ -32,6 +32,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 
+import type * as MetaApiRepository from "@/modules/channels/metaapi/repository.js";
 import type * as Seams from "@/modules/executions/seams.js";
 
 import { seedMember } from "./helpers/team.js";
@@ -60,6 +61,22 @@ vi.mock("@/modules/channels/metaapi/client.js", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   sendMessage: mockSendMessage,
 }));
+
+// Runs once deliverToChannel has read the status and what it needs to send,
+// just before its first attempt: the last point where a test can commit a
+// change that the send has not seen. The lookup itself is the real one.
+const beforeFirstAttempt = vi.hoisted(() => ({ run: null as (() => Promise<void>) | null }));
+vi.mock("@/modules/channels/metaapi/repository.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof MetaApiRepository>();
+  return {
+    ...actual,
+    findMetaApiTenant: async (organizationId: string) => {
+      const tenantId = await actual.findMetaApiTenant(organizationId);
+      await beforeFirstAttempt.run?.();
+      return tenantId;
+    },
+  };
+});
 
 type Status = "active" | "suspended" | "disabled";
 
@@ -154,6 +171,7 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
+  beforeFirstAttempt.run = null;
   mockSendMessage.mockReset();
   mockSendMessage.mockImplementation(async () => ({
     status: "sent",
@@ -561,6 +579,178 @@ describe("a completion callback after the organization stopped being active", ()
     expect(mockSendMessage).toHaveBeenCalledTimes(1);
     expect(await ownerOf(e.conversationId)).toEqual({ status: "open", owner: "ai" });
     expect(await handoffActions(e.conversationId)).toEqual([]);
+  });
+});
+
+// ----- Suspended between the check and the send -----
+
+describe("the organization is suspended after /complete checked its status", () => {
+  const RATE_LIMITED = { status: "error", code: "RATE_LIMITED", message: "slow down" };
+
+  /** The real suspend route: it commits, and answers, while the reply is on its way. */
+  async function suspend(organizationId: string): Promise<void> {
+    const { signStaffAccessToken } = await import("@/plugins/staff-auth.js");
+    const token = await signStaffAccessToken({ staff_id: "staff-test-1", role: "bevox_support" });
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/staff/organizations/${organizationId}/suspend`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { reason: "billing" },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+  }
+
+  function complete(e: { executionId: string; token: string }, proposals: unknown[] = []) {
+    return app.inject({
+      method: "POST",
+      url: `/api/v1/executions/${e.executionId}/complete`,
+      headers: { "x-execution-token": e.token },
+      payload: {
+        strategy: "react",
+        response_text: "We open at 10am.",
+        sentiment: "neutral",
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+        proposals,
+      },
+    });
+  }
+
+  async function executionRow(
+    executionId: string,
+  ): Promise<{ status: string; payload: Record<string, unknown> }> {
+    const r = await pool.query<{ status: string; payload: Record<string, unknown> }>(
+      `SELECT status, result_payload AS payload FROM executions WHERE id = $1`,
+      [executionId],
+    );
+    return r.rows[0]!;
+  }
+
+  async function sendAudits(executionId: string): Promise<unknown[]> {
+    const r = await pool.query(
+      `SELECT action, after_json->>'reason' AS reason,
+              (after_json->>'attempt_count')::int AS attempts
+         FROM audit_events WHERE entity_type = 'metaapi_send' AND entity_id = $1`,
+      [executionId],
+    );
+    return r.rows;
+  }
+
+  it("before the first attempt: nothing is sent and the conversation goes to the queue", async () => {
+    const org = await seedOrganization("active");
+    const e = await seedDeliverableExecution(org, { status: "processing" });
+    beforeFirstAttempt.run = () => suspend(org.id);
+
+    const res = await complete(e);
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    expect(res.json()).toEqual({ ok: true, status: "error" });
+    expect(await executionRow(e.executionId)).toMatchObject({
+      status: "error",
+      payload: {
+        failure_reason: "organization_not_active",
+        escalated: "organization_not_active",
+        organization_status: "suspended",
+        delivery: {
+          status: "skipped_organization_suspended",
+          attempt_count: 0,
+          last_error_code: null,
+        },
+      },
+    });
+    expect(await ownerOf(e.conversationId)).toEqual({ status: "waiting_human", owner: "queue" });
+    expect(await handoffActions(e.conversationId)).toEqual([
+      { action: "conversation.handoff_organization_suspended", reason: "organization_suspended" },
+    ]);
+    expect(await sendAudits(e.executionId)).toEqual([
+      { action: "metaapi.send.skipped", reason: "organization_suspended", attempts: 0 },
+    ]);
+  });
+
+  it("between two attempts: the reply is not tried again, and the record says one was made", async () => {
+    const org = await seedOrganization("active");
+    const e = await seedDeliverableExecution(org, { status: "processing" });
+    mockSendMessage.mockImplementationOnce(async () => {
+      await suspend(org.id);
+      return RATE_LIMITED;
+    });
+
+    const res = await complete(e);
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    expect(await executionRow(e.executionId)).toMatchObject({
+      status: "error",
+      payload: {
+        failure_reason: "organization_not_active",
+        delivery: {
+          status: "skipped_organization_suspended",
+          attempt_count: 1,
+          last_error_code: "RATE_LIMITED",
+        },
+      },
+    });
+    expect(await ownerOf(e.conversationId)).toEqual({ status: "waiting_human", owner: "queue" });
+    expect(await sendAudits(e.executionId)).toEqual([
+      { action: "metaapi.send.skipped", reason: "organization_suspended", attempts: 1 },
+    ]);
+  });
+
+  it("what the proposals answered before the suspension is in the record for the person who takes over", async () => {
+    const org = await seedOrganization("active");
+    const e = await seedDeliverableExecution(org, { status: "processing" });
+    beforeFirstAttempt.run = () => suspend(org.id);
+
+    // Only replies run with no person; what touches the agenda or money waits.
+    const res = await complete(e, [
+      { action: "send-message", params: {}, idempotency_key: `p1-${e.executionId}` },
+    ]);
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    const { payload } = await executionRow(e.executionId);
+    expect(payload).toMatchObject({
+      failure_reason: "organization_not_active",
+      proposal_execution: {
+        results: [{ action: "send-message", status: "deferred" }],
+      },
+      delivery: { status: "skipped_organization_suspended", attempt_count: 0 },
+    });
+    expect(await ownerOf(e.conversationId)).toEqual({ status: "waiting_human", owner: "queue" });
+  });
+
+  it("a reply a person wrote still goes out, its retries included", async () => {
+    const org = await seedOrganization("active");
+    await seedMember(pool, { organizationId: org.id, role: "admin" });
+    const e = await seedDeliverableExecution(org, {
+      status: "waiting_approval",
+      mode: "manual_assisted",
+    });
+    beforeFirstAttempt.run = () => suspend(org.id);
+    mockSendMessage.mockResolvedValueOnce(RATE_LIMITED);
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${org.id}/executions/${e.executionId}/edit`,
+      headers: {
+        "x-test-clerk-organization": org.id,
+        "idempotency-key": `edit-${e.executionId}`,
+      },
+      payload: { response_text: "A person answers." },
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toMatchObject({ status: "done" });
+    expect(mockSendMessage).toHaveBeenCalledTimes(2);
+    expect(mockSendMessage.mock.calls[1]![0]).toMatchObject({
+      body: { content: { body: "A person answers." } },
+    });
+    expect(
+      await count(
+        `SELECT count(*)::int AS n FROM organizations WHERE id = $1 AND status = 'suspended'`,
+        [org.id],
+      ),
+    ).toBe(1);
   });
 });
 

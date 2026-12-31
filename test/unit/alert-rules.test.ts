@@ -1,7 +1,7 @@
 /**
  * Unit test: the alert rule catalog (src/modules/alerts/rules.ts).
  *
- *  - exactly four kinds, each with its scope, threshold unit and defaults;
+ *  - exactly five kinds, each with its scope, threshold unit and defaults;
  *  - only `error_rate` has a minimum sample; only `dead_letter_spike` and
  *    `error_rate` have a counting window;
  *  - how many true evaluations in a row open an alert;
@@ -18,12 +18,13 @@ import {
 } from "@/modules/alerts/rules.js";
 
 describe("alert rule catalog", () => {
-  it("has exactly the four kinds, in order", () => {
+  it("has exactly the five kinds, in order", () => {
     expect(ALERT_RULE_KINDS).toEqual([
       "dead_letter_spike",
       "error_rate",
       "harness_down",
       "stuck_window",
+      "human_queue_age",
     ]);
     expect(Object.keys(ALERT_RULE_CATALOG).sort()).toEqual([...ALERT_RULE_KINDS].sort());
   });
@@ -78,6 +79,17 @@ describe("alert rule catalog", () => {
         minIntervalMinutes: 15,
       },
     });
+    expect(ALERT_RULE_CATALOG.human_queue_age).toEqual({
+      scope: "organization",
+      thresholdUnit: "minutes",
+      defaults: {
+        threshold: 720,
+        windowMinutes: null,
+        minSample: null,
+        channels,
+        minIntervalMinutes: 15,
+      },
+    });
   });
 
   it("gives a minimum sample to error_rate only", () => {
@@ -112,6 +124,7 @@ describe("confirmationsOf", () => {
     expect(confirmationsOf({ kind: "dead_letter_spike", threshold: 5 })).toBe(1);
     expect(confirmationsOf({ kind: "error_rate", threshold: 8 })).toBe(1);
     expect(confirmationsOf({ kind: "stuck_window", threshold: 360 })).toBe(1);
+    expect(confirmationsOf({ kind: "human_queue_age", threshold: 720 })).toBe(1);
   });
 });
 

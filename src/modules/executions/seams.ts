@@ -111,7 +111,16 @@ export type DeliveryResult =
   | { status: "skipped_empty_text" }
   | { status: "skipped_missing_recipient" }
   | { status: "skipped_missing_tenant"; organization_id: string }
-  | { status: "skipped_organization_disabled"; organization_id: string };
+  | { status: "skipped_organization_disabled"; organization_id: string }
+  | {
+      // An AI reply only: the organization was suspended before this attempt.
+      status: "skipped_organization_suspended";
+      organization_id: string;
+      // Attempts made before it. With one or more, the gateway may have taken
+      // the message without its answer reaching us (`UNKNOWN`: a timeout).
+      attempt_count: number;
+      last_error_code: string | null;
+    };
 
 /**
  * PRD §8.1: outbound delivery failure → execution.status='error'.
@@ -337,6 +346,11 @@ export async function deliverToChannel(input: {
   // preserved). Quando true + signal provided, retry sleeps são abortable
   // (graceful shutdown vs. up to 7s hang per retry cycle).
   signal?: AbortSignal;
+  /**
+   * The AI answers on its own: nobody wrote or approved this text. Such a
+   * reply is not sent while the organization is suspended; a person's is.
+   */
+  aiReply?: boolean;
 }): Promise<DeliveryResult> {
   // Step 0: a disabled organization sends nothing, whoever asks (the AI, a
   // person, an approved suggestion). A suspended one still sends.
@@ -481,6 +495,37 @@ export async function deliverToChannel(input: {
     message: "no attempt yet",
   };
   while (true) {
+    // The caller checked the status before the proposals, and an attempt with
+    // its wait can take many seconds: an AI reply is checked again before each
+    // one. No lock is held on the organization's row, on purpose: it would keep
+    // a pool connection for the whole send, and make the suspension wait for
+    // it. What remains is one attempt whose check was read just before the
+    // suspension committed: a request already on its way cannot be recalled.
+    if (
+      input.aiReply === true &&
+      (await getOrganizationStatus(input.organizationId)) === "suspended"
+    ) {
+      await insertMessageAudit({
+        organizationId: input.organizationId,
+        executionId: input.executionId,
+        conversationId: input.conversationId,
+        action: "metaapi.send.skipped",
+        channel: ctx.provider,
+        errorCode: "SKIPPED",
+        reason: "organization_suspended",
+        attemptCount: attempt,
+      });
+      metaapiOutboundMessagesTotal.inc({
+        channel: ctx.provider,
+        status: "skipped_organization_suspended",
+      });
+      return {
+        status: "skipped_organization_suspended",
+        organization_id: input.organizationId,
+        attempt_count: attempt,
+        last_error_code: attempt > 0 && lastResult.status === "error" ? lastResult.code : null,
+      };
+    }
     const start = Date.now();
     lastResult = await sendMessage({
       metaApiTenantId: tenantId,

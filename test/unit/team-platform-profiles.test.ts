@@ -29,6 +29,7 @@ const MOVE_TAG = "0037_team_move_people";
 const TEAM_MODULE_TAG = "0042_team_module_in_profiles";
 const AREAS_SCHEMA_TAG = "0045_areas_revision_and_indexes";
 const AREAS_TAG = "0046_areas_in_profiles";
+const HUMAN_QUEUE_ALERT_TAG = "0047_human_queue_age_alert";
 /** The areas of a business, in the catalog's order. */
 const AREAS = ["services", "professionals", "customers", "agenda", "autonomy"] as const;
 /** Which platform profiles hold each area: no other profile does. */
@@ -321,14 +322,14 @@ describe("the platform profiles", () => {
     }
   });
 
-  it("the journal applies 0042 after 0037, and 0045 and 0046 last, each later than the one before", () => {
+  it("the journal applies 0042 after 0037, and 0045 to 0047 last, each later than the one before", () => {
     const journal = JSON.parse(
       readFileSync(resolve(root, "db/migrations/meta/_journal.json"), "utf8"),
     ) as { entries: Array<{ idx: number; tag: string; when: number }> };
     const tags = journal.entries.map((e) => e.tag);
     expect(tags.indexOf(MOVE_TAG)).toBeGreaterThanOrEqual(0);
     expect(tags.indexOf(TEAM_MODULE_TAG)).toBeGreaterThan(tags.indexOf(MOVE_TAG));
-    expect(tags.slice(-3)).toEqual(["0044_account_deletion", AREAS_SCHEMA_TAG, AREAS_TAG]);
+    expect(tags.slice(-3)).toEqual([AREAS_SCHEMA_TAG, AREAS_TAG, HUMAN_QUEUE_ALERT_TAG]);
     expect(journal.entries.map((e) => e.idx)).toEqual(journal.entries.map((_, index) => index));
     // The migrator applies an entry only when it is later than the last one
     // it applied: a time out of order would be skipped in silence.

@@ -1381,7 +1381,7 @@ components:
         rule_id: { type: string, format: uuid }
         rule_kind:
           type: string
-          enum: [dead_letter_spike, error_rate, harness_down, stuck_window]
+          enum: [dead_letter_spike, error_rate, harness_down, stuck_window, human_queue_age]
         scope:
           type: string
           enum: [platform, organization]
@@ -1465,7 +1465,7 @@ components:
         id: { type: string, format: uuid }
         kind:
           type: string
-          enum: [dead_letter_spike, error_rate, harness_down, stuck_window]
+          enum: [dead_letter_spike, error_rate, harness_down, stuck_window, human_queue_age]
         scope:
           type: string
           enum: [platform, organization]
@@ -8092,7 +8092,7 @@ paths:
           required: false
           schema:
             type: string
-            enum: [dead_letter_spike, error_rate, harness_down, stuck_window]
+            enum: [dead_letter_spike, error_rate, harness_down, stuck_window, human_queue_age]
         - name: organization_id
           in: query
           required: false
