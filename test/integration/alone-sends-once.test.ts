@@ -25,7 +25,12 @@
  * each wait twice the one before; at the end it says `dead_letter`.
  *
  * The stand-in for the gateway behaves as the real one was read to: it keeps
- * the key of a message only when its request ends well.
+ * the key of a message only when its request ends well, and after a sending
+ * that failed the next one under the same key is delivered and answered 500,
+ * since its record collides with the first's. As `newer` it keeps the key
+ * before it calls the channel: it answers one that is running, or whose end
+ * nobody knows, with a code of its own, the request it happens in included,
+ * and frees the key of one that surely was not sent.
  *
  * The times are shortened. With ALONE_REAL_TIME=1 the table of the slow
  * gateway runs with the real ones (some six minutes) and prints its counts.
@@ -43,7 +48,7 @@ import type { AddressInfo } from "node:net";
 import { vi } from "vitest";
 
 /** The choice of `alone-send.ts`, which a case may turn. */
-const choice = vi.hoisted(() => ({ retry: "any" as "any" | "not_sent_only" }));
+const choice = vi.hoisted(() => ({ retry: "not_sent_only" as "any" | "not_sent_only" }));
 vi.mock("@/modules/executions/alone-send.js", () => ({
   get ALONE_SEND_RETRY() {
     return choice.retry;
@@ -112,6 +117,8 @@ type Mode =
   | "lost"
   /** The channel refuses the message. */
   | "refuses"
+  /** The business has no active account or number there: nothing is sent. */
+  | "inactive"
   /** Holds the request until `open()`, then delivers. */
   | "held";
 
@@ -120,6 +127,11 @@ const gateway = {
   delivered: [] as string[],
   asked: [] as string[],
   kept: new Map<string, { text: string; answer: unknown }>(),
+  /** The keys a failed sending was recorded under, by today's. */
+  failed: new Set<string>(),
+  newer: false,
+  /** Of a newer one: the keys with a request running, or that ended with nobody knowing. */
+  held: new Map<string, { text: string; running: boolean }>(),
   /** Conversation → what the gateway does with its next requests (`left`: how many; none for always). */
   modes: new Map<string, { mode: Mode; left: number | null }>(),
   open: () => undefined as void,
@@ -154,8 +166,21 @@ async function gatewayHandles(req: IncomingMessage, res: ServerResponse): Promis
   if (known) {
     return known.text === text ? reply(200, known.answer) : refuse(422, "IDEMPOTENCY_CONFLICT");
   }
-  if (mode === "down") return refuse(502, "META_UNAVAILABLE");
-  if (mode === "refuses") return refuse(422, "META_REJECTED");
+  const held = gateway.held.get(key);
+  if (held) {
+    if (held.text !== text) return refuse(422, "IDEMPOTENCY_CONFLICT");
+    return refuse(409, held.running ? "IDEMPOTENCY_IN_PROGRESS" : "SEND_OUTCOME_UNKNOWN");
+  }
+  if (!gateway.newer && gateway.failed.has(key)) {
+    gateway.delivered.push(text);
+    return refuse(500, "INTERNAL");
+  }
+  if (mode === "inactive") return refuse(409, "CONFLICT");
+  if (mode === "down" || mode === "refuses") {
+    gateway.failed.add(key);
+    return mode === "down" ? refuse(502, "META_UNAVAILABLE") : refuse(422, "META_REJECTED");
+  }
+  if (gateway.newer) gateway.held.set(key, { text, running: true });
   if (mode === "held") await gateway.opened;
 
   gateway.delivered.push(text);
@@ -163,6 +188,11 @@ async function gatewayHandles(req: IncomingMessage, res: ServerResponse): Promis
   if (mode === "late") await sleep(T.late);
   if (mode === "lost") {
     await sleep(T.lost);
+    if (gateway.newer) {
+      gateway.held.set(key, { text, running: false });
+      return refuse(409, "SEND_OUTCOME_UNKNOWN");
+    }
+    gateway.failed.add(key);
     return refuse(502, "META_UNAVAILABLE");
   }
   const answer = {
@@ -172,6 +202,7 @@ async function gatewayHandles(req: IncomingMessage, res: ServerResponse): Promis
     provider_message_id: `wamid.test.${n}`,
   };
   if (!gateway.kept.has(key)) gateway.kept.set(key, { text, answer });
+  gateway.held.delete(key);
   reply(200, answer);
 }
 
@@ -253,7 +284,8 @@ afterAll(async () => {
 });
 
 afterEach(() => {
-  choice.retry = "any";
+  choice.retry = "not_sent_only";
+  gateway.newer = false;
   gateway.open();
 });
 
@@ -414,7 +446,7 @@ describe("a gateway that fails or is slow, and the service that runs its job aga
   }> = [
     { name: "answers well", mode: null, times: null, any: [1, "sent"], notSentOnly: [1, "sent"] },
     { name: "silent once", mode: "silent", times: 1, any: [1, "sent"], notSentOnly: [0, "person"] },
-    { name: "down once", mode: "down", times: 1, any: [1, "sent"], notSentOnly: [0, "person"] },
+    { name: "down once", mode: "down", times: 1, any: [3, "person"], notSentOnly: [0, "person"] },
     { name: "busy once", mode: "limit", times: 1, any: [1, "sent"], notSentOnly: [1, "sent"] },
     {
       name: "delivers, answers late, once",
@@ -434,7 +466,7 @@ describe("a gateway that fails or is slow, and the service that runs its job aga
       name: "delivers, the channel's answer is lost, once",
       mode: "lost",
       times: 1,
-      any: [2, "sent"],
+      any: [4, "person"],
       notSentOnly: [1, "person"],
     },
     {
@@ -447,12 +479,14 @@ describe("a gateway that fails or is slow, and the service that runs its job aga
   ];
 
   it.each([
-    ["any", "any"],
-    ["not_sent_only", "notSentOnly"],
+    ["not_sent_only", "notSentOnly", "today's gateway", false],
+    ["not_sent_only", "notSentOnly", "one that keeps the key before it sends", true],
+    ["any", "any", "today's gateway", false],
   ] as const)(
-    "with `%s`: the customer receives what one run of tries sends, and the model is asked once",
-    async (retry, column) => {
+    "with `%s` (%s), %s: what one run of tries sends, and the model is asked once",
+    async (retry, column, _gateway, newer) => {
       choice.retry = retry;
+      gateway.newer = newer;
       const seen = await Promise.all(
         CASES.map(async (c) => {
           const run = await aRun({ status: "dispatching" });
@@ -474,9 +508,8 @@ describe("a gateway that fails or is slow, and the service that runs its job aga
       );
       for (const [i, s] of seen.entries()) {
         const sent = CASES[i]![column][1] === "sent";
-        // The service that never heard the end says `dead_letter` over an error.
-        expect(["done", "error", "dead_letter"], s.name).toContain(s.status);
-        expect(s.status === "done", s.name).toBe(sent);
+        // Also when the service that never heard the end said `dead_letter`.
+        expect(s.status, s.name).toBe(sent ? "done" : "error");
         expect([s.owner, s.held], s.name).toEqual([sent ? "ai" : "queue", false]);
         // Every failure of the table may have delivered it: never "a message failed".
         expect(s.why, s.name).toBe(sent ? null : "send_unconfirmed");
@@ -485,11 +518,110 @@ describe("a gateway that fails or is slow, and the service that runs its job aga
     REAL ? 900_000 : 90_000,
   );
 
-  it("today's choice is `any`", async () => {
+  it("the AI does not insist: the choice is `not_sent_only`", async () => {
     const real = await vi.importActual<{ ALONE_SEND_RETRY: string }>(
       "@/modules/executions/alone-send.js",
     );
-    expect(real.ALONE_SEND_RETRY).toBe("any");
+    expect(real.ALONE_SEND_RETRY).toBe("not_sent_only");
+  });
+
+  it.each([
+    ["200", null, 1, 1, "sent"],
+    ["409 SEND_OUTCOME_UNKNOWN", "lost", 1, 1, "send_unconfirmed"],
+    ["409 IDEMPOTENCY_IN_PROGRESS", "running", 0, 4, "send_unconfirmed"],
+    ["409 CONFLICT", "inactive", 0, 1, "send_failed"],
+    ["422 META_REJECTED", "refuses", 0, 1, "send_failed"],
+    ["422 IDEMPOTENCY_CONFLICT", "other_text", 0, 1, "send_unconfirmed"],
+    ["429 RATE_LIMITED, every time", "limit", 0, 4, "send_failed"],
+    // Nothing was sent, but today's gateway says the same of what may have been.
+    ["502 META_UNAVAILABLE", "down", 0, 1, "send_unconfirmed"],
+  ] as const)(
+    "the newer gateway's %s, to the AI: copies, requests under one key, and what the team is told",
+    { timeout: 30_000 },
+    async (_answer, what, delivered, asked, why) => {
+      gateway.newer = true;
+      const run = await aRun();
+      const key = `delivery:${run.executionId}`;
+      if (what === "running" || what === "other_text") {
+        const text = what === "running" ? answerFor(run.talk) : "another text";
+        gateway.held.set(key, { text, running: true });
+      } else if (what) gatewayWill(run.talk, what);
+      await callback(run, "complete", completion(answerFor(run.talk)));
+      expect([copies(run.talk), requests(run.talk)]).toEqual([delivered, asked]);
+      const { status, owner, reason } = await shortState(run);
+      if (why === "sent") expect([status, owner, reason]).toEqual(["done", "ai", null]);
+      else {
+        expect([status, owner]).toEqual(["error", "queue"]);
+        expect(await whyOf(run)).toBe(why);
+      }
+    },
+  );
+
+  it("a message still running at the gateway is asked for by its name, never sent twice", async () => {
+    gateway.newer = true;
+    const run = await aRun();
+    const key = `delivery:${run.executionId}`;
+    // As left by a request this server lost: it ends well while this one waits.
+    gateway.held.set(key, { text: answerFor(run.talk), running: true });
+    setTimeout(() => {
+      gateway.held.delete(key);
+      gateway.delivered.push(answerFor(run.talk));
+      gateway.kept.set(key, {
+        text: answerFor(run.talk),
+        answer: {
+          status: "sent",
+          channel: "whatsapp",
+          message_id: "msg_test_running",
+          provider_message_id: `wamid.test.running.${run.executionId}`,
+        },
+      });
+    }, 500);
+    await callback(run, "complete", completion(answerFor(run.talk)));
+    expect(await shortState(run)).toEqual(SENT_BY_ITSELF);
+    expect(copies(run.talk)).toBe(1);
+  });
+
+  it("a sending that failed stays an `error`: the service's late `dead_letter` says nothing of it", async () => {
+    for (const [mode, reason] of [
+      ["lost", "delivery_unconfirmed"],
+      ["refuses", "delivery_failed"],
+    ] as const) {
+      const run = await aRun();
+      gatewayWill(run.talk, mode);
+      await callback(run, "complete", completion(answerFor(run.talk)));
+      const before = await stateOf(run);
+      expect((await callback(run, "status", { status: "dead_letter" }))!.body).toEqual({
+        ok: true,
+        outcome: "noop_idempotent",
+      });
+      expect(await stateOf(run)).toEqual(before);
+      expect(before).toMatchObject({ status: "error", reason });
+      expect(await eventsOf(run, "retry_exhausted")).toEqual([]);
+    }
+    // A run that gave nothing is still the service's to declare lost.
+    const run = await aRun();
+    await callback(run, "complete", failed);
+    await callback(run, "status", { status: "dead_letter" });
+    expect((await stateOf(run)).status).toBe("dead_letter");
+  });
+
+  it("the staff's replay is refused where the customer may have the answer, and allowed where nothing left", async () => {
+    const { replay } = await import("@/modules/staff-ops/actions.service.js");
+    for (const [mode, sending] of [
+      ["lost", "unconfirmed"],
+      ["refuses", null],
+    ] as const) {
+      const run = await aRun();
+      gatewayWill(run.talk, mode);
+      await callback(run, "complete", completion(answerFor(run.talk)));
+      const again = replay(run.executionId, "try again", newId());
+      if (sending) {
+        await expect(again).rejects.toMatchObject({
+          code: "EXECUTION_ANSWER_SENT",
+          details: { execution_id: run.executionId, sending },
+        });
+      } else await expect(again).resolves.toMatchObject({ ok: true });
+    }
   });
 });
 

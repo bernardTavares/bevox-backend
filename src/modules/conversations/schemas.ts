@@ -11,8 +11,8 @@
  * to come before that is no id is refused.
  *
  * What the writes take is a closed body: what the person had seen
- * (`last_seen_message_id`) and, for a message, its text and the name its
- * screen gave it. An unknown field is refused, and no refusal repeats a text.
+ * (`last_seen_message_id`) and, for a message, its text, the name its screen
+ * gave it and the messages in doubt the person was told of. An unknown field is refused, and no refusal repeats a text.
  * What they answer carries none either: it is kept for a day to answer a
  * repeat of the same `Idempotency-Key`.
  *
@@ -85,6 +85,9 @@ const givenId = z
   .uuid()
   .transform((id) => id.toLowerCase());
 
+/** How many messages in doubt a write names, at most: more than a conversation ever has. */
+const UNCONFIRMED_SEEN_MAX = 200;
+
 /** A message a person writes. */
 export const conversationMessageBodySchema = z
   .object({
@@ -96,6 +99,9 @@ export const conversationMessageBodySchema = z
       .refine((text) => text.trim().length > 0, "text must not be blank"),
     client_message_id: givenId,
     last_seen_message_id: givenId,
+    // What the person was told the customer may have. A screen that does not
+    // say it told them of nothing.
+    unconfirmed_seen: z.array(givenId).max(UNCONFIRMED_SEEN_MAX).default([]),
   })
   .strict();
 
@@ -213,8 +219,11 @@ export const ConversationEventSchema = z.strictObject({
 });
 export type ConversationEventView = z.infer<typeof ConversationEventSchema>;
 
-/** A message the customer may have and the conversation does not show. Never its text. */
+/** A message the customer may have and the conversation does not show. */
 export const ConversationMessageInDoubtSchema = z.strictObject({
+  id: z.string(),
+  from: z.enum(["ai", "person"]),
+  text: z.string().nullable(),
   by_me: z.boolean(),
   person_name: z.string().nullable(),
   at: instant,

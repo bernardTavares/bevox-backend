@@ -2,8 +2,8 @@
  * Actions ops (B4 — Módulo 17). UPDATE guardado idempotente (precedente
  * E+B3: RETURNING → 409 se perdeu) + ledger staff_manual_actions + audit
  * (padrão E+B3 insertApprovalAudit: actor_id NULL literal, staff id em
- * after_json) + publishRealtime. redispatchExecution reusa o seam B2
- * dispatchExecution + os builders de cutoff (orchestration/repository).
+ * after_json) + publishRealtime. O redispatch reusa o seam B2
+ * (harness-dispatcher) + os builders de cutoff (orchestration/repository).
  * Reconciliação: guard/lease/version em conversation_pipeline_state.
  *
  * Nota id: staff_manual_actions.id é uuid PRIMARY KEY NOT NULL SEM default
@@ -15,13 +15,21 @@
 import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
-import { dispatchExecution } from "@/integration/harness-dispatcher.js";
+import type { DispatchPayload } from "@/integration/harness-dispatch.schema.js";
+import {
+  insertExecution,
+  prepareDispatch,
+  type PreparedDispatch,
+} from "@/integration/harness-dispatcher.js";
 import { resolveExecutionMode } from "@/modules/autonomy/resolver.js";
 import { closeAttempt, type AttemptCloseOutcome } from "@/modules/executions/attempts.js";
 import { getAgentDispatchConfig } from "@/modules/orchestration/agent-profiles.js";
 import { buildDispatchMessages, getOrgContext } from "@/modules/orchestration/repository.js";
 import { publishExecutionUpdated, publishRealtime } from "@/modules/realtime/publish.js";
 import { uuidv7 } from "@/shared/uuid.js";
+
+/** The pool, or the transaction of a caller that has one. */
+type OpsDb = Pick<ReturnType<typeof getDb>, "execute">;
 
 export interface OpsExecutionRow {
   id: string;
@@ -36,8 +44,11 @@ export interface OpsExecutionRow {
   original_execution_id: string | null;
 }
 
-export async function findExecutionForAction(id: string): Promise<OpsExecutionRow | null> {
-  const r = await getDb().execute(sql`
+export async function findExecutionForAction(
+  id: string,
+  db: OpsDb = getDb(),
+): Promise<OpsExecutionRow | null> {
+  const r = await db.execute(sql`
     SELECT e.id, e.organization_id, e.conversation_id, e.buffer_window_id, e.status,
            e.original_execution_id,
            c.channel_connection_id, ps.conversation_key
@@ -48,10 +59,89 @@ export async function findExecutionForAction(id: string): Promise<OpsExecutionRo
   return (r.rows[0] as OpsExecutionRow | undefined) ?? null;
 }
 
+/** The staff actions that put a new execution in the place of one. */
+export const REPLACING_ACTIONS = ["replay", "dead_letter_replay", "override_ai"] as const;
+
+/**
+ * Runs `work` in one transaction that holds a lock of the database on one
+ * execution, so that of the presses of an action that replaces it, on this
+ * process or another, one writes at a time and the next sees what it wrote.
+ *
+ * Null, at once, when another press has the lock: waiting for it here would
+ * keep a connection of the pool. For the same reason `work` uses only the
+ * transaction it is given: asking the pool for a second connection while
+ * holding one stops the whole server as soon as enough presses do it.
+ */
+export async function underReplacementLock<T>(
+  executionId: string,
+  work: (tx: OpsDb) => Promise<T>,
+): Promise<T | null> {
+  return getDb().transaction(async (tx) => {
+    const r = await tx.execute(
+      sql`SELECT pg_try_advisory_xact_lock(hashtext(${`staff_replace|${executionId}`})) AS acquired`,
+    );
+    if (!(r.rows[0] as { acquired: boolean }).acquired) return null;
+    return work(tx);
+  });
+}
+
+/**
+ * The execution a staff action put in the place of this one, when one did: the
+ * first, if there were ever more. The ledger line is written with the new
+ * execution, in one transaction, so it is what a second press finds.
+ */
+export async function findReplacement(
+  executionId: string,
+  db: OpsDb = getDb(),
+): Promise<string | null> {
+  const r = await db.execute(sql`
+    SELECT result_snapshot_json->>'new_execution_id' AS new_execution_id
+      FROM staff_manual_actions
+     WHERE execution_id = ${executionId}
+       AND action_type IN (${sql.join(
+         REPLACING_ACTIONS.map((a) => sql`${a}`),
+         sql`, `,
+       )})
+       AND result_snapshot_json->>'new_execution_id' IS NOT NULL
+     ORDER BY created_at, id LIMIT 1`);
+  return (r.rows[0] as { new_execution_id: string } | undefined)?.new_execution_id ?? null;
+}
+
 /** How a staff status change ends the execution's open attempt. */
 export interface AttemptClose {
   outcome: AttemptCloseOutcome;
   errorSummary?: string;
+}
+
+/** The guarded UPDATE alone; false when the execution was in none of `fromStatuses`. */
+export async function setStatusFrom(
+  id: string,
+  fromStatuses: readonly string[],
+  toStatus: string,
+  db: OpsDb = getDb(),
+): Promise<boolean> {
+  const r = await db.execute(sql`
+    UPDATE executions SET status = ${toStatus}, updated_at = now()
+    WHERE id = ${id} AND status IN (${sql.join(
+      fromStatuses.map((s) => sql`${s}`),
+      sql`, `,
+    )})
+    RETURNING id`);
+  return r.rows.length > 0;
+}
+
+/**
+ * What follows a status change, once it is committed: `execution.updated`
+ * and the end of the open attempt. The attempt is closed in a transaction of
+ * its own, which locks the execution: never call it from inside another.
+ */
+export async function statusChanged(
+  row: { id: string; organization_id: string },
+  toStatus: string,
+  attempt: AttemptClose,
+): Promise<void> {
+  void publishExecutionUpdated(row.organization_id, row.id, toStatus);
+  await closeAttempt(row.id, attempt.outcome, attempt.errorSummary ?? null);
 }
 
 /**
@@ -61,22 +151,13 @@ export interface AttemptClose {
  * names the action and carries no status. A lost race changes nothing.
  */
 export async function guardedSetStatus(
-  id: string,
-  fromStatuses: string[],
+  row: { id: string; organization_id: string },
+  fromStatuses: readonly string[],
   toStatus: string,
   attempt: AttemptClose,
 ): Promise<boolean> {
-  const r = await getDb().execute(sql`
-    UPDATE executions SET status = ${toStatus}, updated_at = now()
-    WHERE id = ${id} AND status IN (${sql.join(
-      fromStatuses.map((s) => sql`${s}`),
-      sql`, `,
-    )})
-    RETURNING id, organization_id`);
-  const updated = r.rows[0] as { id: string; organization_id: string } | undefined;
-  if (!updated) return false;
-  void publishExecutionUpdated(updated.organization_id, id, toStatus);
-  await closeAttempt(id, attempt.outcome, attempt.errorSummary ?? null);
+  if (!(await setStatusFrom(row.id, fromStatuses, toStatus))) return false;
+  await statusChanged(row, toStatus, attempt);
   return true;
 }
 
@@ -177,8 +258,9 @@ export async function clearPipelineLease(conversationId: string): Promise<void> 
 export async function repointPipeline(
   conversationId: string,
   newExecutionId: string,
+  db: OpsDb = getDb(),
 ): Promise<void> {
-  await getDb().execute(sql`
+  await db.execute(sql`
     UPDATE conversation_pipeline_state
        SET active_execution_id = ${newExecutionId},
            version = (CAST(version AS bigint) + 1)::text,
@@ -187,25 +269,10 @@ export async function repointPipeline(
 }
 
 /**
- * Replay/dead-letter-replay/override-ai: NOVA tentativa via seam B2
- * (dispatchExecution) + repoint do guard. Reusa os builders de cutoff;
- * NÃO reconstrói dispatch. A execução antiga permanece como histórico
- * (status terminal error/dead_letter/cancelled — fora do select-set de
- * todo worker status-scanner e excluída por findExecutionIdByTokenHash;
- * nenhum worker re-atua nela).
- *
- * Janela de falha parcial NÃO-transacional (sem tx helper no codebase —
- * mesmo padrão de handoffConversationOnTimeout): dispatchExecution
- * (nova execução + job harness enfileirado) e repointPipeline são 2
- * statements separados. Se repointPipeline falhar após o dispatch, a
- * nova execução está viva/enfileirada mas o guard ainda aponta p/ a
- * antiga — limitado: a nova execução segue o ciclo normal de
- * timeout/dead-letter pelo scan, e o alvo antigo do guard é terminal.
- * Follow-on: envolver em transação quando existir tx helper compartilhado
- * (paridade com a nota de handoffConversationOnTimeout). Retorna o novo
- * execution_id.
+ * Reads what a new attempt at an execution is dispatched with (the builders
+ * of the cutoff) and validates it. Writes nothing of the execution.
  */
-export async function redispatchExecution(row: OpsExecutionRow): Promise<string> {
+export async function prepareRedispatch(row: OpsExecutionRow): Promise<PreparedDispatch> {
   const executionMode = await resolveExecutionMode({
     organizationId: row.organization_id,
     channelConnectionId: row.channel_connection_id,
@@ -213,7 +280,7 @@ export async function redispatchExecution(row: OpsExecutionRow): Promise<string>
   const agentConfig = await getAgentDispatchConfig(row.organization_id);
   const messages = await buildDispatchMessages(row.conversation_key ?? "", row.conversation_id);
   const orgCtx = await getOrgContext(row.organization_id);
-  const result = await dispatchExecution({
+  return prepareDispatch({
     organizationId: row.organization_id,
     executionMode,
     conversation: {
@@ -232,15 +299,26 @@ export async function redispatchExecution(row: OpsExecutionRow): Promise<string>
     // A replay answers the same window as the execution it replays.
     bufferWindowId: row.buffer_window_id ?? undefined,
   });
-  await repointPipeline(row.conversation_id, result.execution_id);
-  // A staff re-dispatch is an explicit decision to have the AI act on this
-  // conversation, so the AI owns it again (it may have been handed to the
-  // queue when the original execution failed).
-  await setConversationOwnerAi(row.conversation_id);
-  return result.execution_id;
 }
 
-export async function writeManualActionAndAudit(input: {
+/**
+ * Writes the new attempt and points the conversation's guard at it, in the
+ * caller's transaction. The old execution stays as history. The payload is
+ * for `enqueueDispatch`, after the commit: the harness must never hear of an
+ * execution that is not there. It is written as `dispatching`, not `pending`:
+ * if the process dies before the queue has it, the timeout sweep ends it.
+ */
+export async function insertRedispatch(
+  row: OpsExecutionRow,
+  prepared: PreparedDispatch,
+  db: OpsDb,
+): Promise<DispatchPayload> {
+  const payload = await insertExecution(prepared, "dispatching", db);
+  await repointPipeline(row.conversation_id, prepared.executionId, db);
+  return payload;
+}
+
+export interface ManualAction {
   organizationId: string;
   executionId: string;
   bufferWindowId: string | null;
@@ -249,8 +327,28 @@ export async function writeManualActionAndAudit(input: {
   actorStaffId: string;
   requestPayload: Record<string, unknown>;
   resultSnapshot: Record<string, unknown>;
-}): Promise<void> {
-  const db = getDb();
+}
+
+export async function writeManualActionAndAudit(input: ManualAction): Promise<void> {
+  await insertManualActionAndAudit(input);
+  await publishManualAction(input);
+}
+
+/** Tells the live readers which action was taken; carries no status. */
+export async function publishManualAction(
+  input: Pick<ManualAction, "organizationId" | "executionId" | "actionType">,
+): Promise<void> {
+  await publishRealtime(input.organizationId, "execution.updated", {
+    execution_id: input.executionId,
+    action: input.actionType,
+  });
+}
+
+/** The ledger line and the audit event of a staff action. */
+export async function insertManualActionAndAudit(
+  input: ManualAction,
+  db: OpsDb = getDb(),
+): Promise<void> {
   await db.execute(sql`
     INSERT INTO staff_manual_actions
       (id, organization_id, execution_id, buffer_window_id, action_type, reason,
@@ -270,8 +368,4 @@ export async function writeManualActionAndAudit(input: {
               actor_staff_id: input.actorStaffId,
               request: input.requestPayload,
             })}::jsonb)`);
-  await publishRealtime(input.organizationId, "execution.updated", {
-    execution_id: input.executionId,
-    action: input.actionType,
-  });
 }

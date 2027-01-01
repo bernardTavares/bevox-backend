@@ -2,26 +2,33 @@
  * Cutoff handler — fires when a buffer window's delay elapses. Idempotent
  * (debounce: stale job sees non-open window → no-op). Claims the
  * per-conversation guard (CAS), resolves execution_mode (D) +
- * agent_config, builds messages, calls the Marco-1 dispatchExecution,
- * fills the guard with the new execution, closes the window. On dispatch
- * failure releases the claim. D provides resolveExecutionMode; B2 never
- * stamps Execution or publishes the harness queue itself.
+ * agent_config and builds the messages; then one transaction
+ * (`dispatchWindow`) writes the execution, gives it the guard and closes the
+ * window, and the harness's job is queued after it. Before that transaction
+ * nothing exists, and the job may run again; after it the window is closed,
+ * and running again does nothing.
  */
 
 import type { Job } from "bullmq";
+import { ZodError } from "zod";
 
 import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
-import { dispatchExecution } from "@/integration/harness-dispatcher.js";
+import type { DispatchPayload } from "@/integration/harness-dispatch.schema.js";
+import { enqueueDispatch, prepareDispatch } from "@/integration/harness-dispatcher.js";
 import { resolveExecutionMode } from "@/modules/autonomy/resolver.js";
 import { getOrganizationStatus } from "@/modules/organizations/repository.js";
+import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
+import { errorForLog } from "@/shared/error-log.js";
+import { logger } from "@/shared/logger.js";
 
 import { AgentProfilesError, getAgentDispatchConfig } from "./agent-profiles.js";
 import { CUTOFF_CLAIM_LEASE_MS } from "./constants.js";
+import { dispatchWindow } from "./intake.repository.js";
 import {
+  EmptyDispatchMessagesError,
   buildDispatchMessages,
   claimPipelineForCutoff,
   closeBufferWindow,
-  fillPipelineActiveExecution,
   getConversationOwner,
   getOrgContext,
   getPromotableWindow,
@@ -87,14 +94,15 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
     return;
   }
 
+  const leaseOwner = `cutoff:${buffer_window_id}`;
   const claim = await claimPipelineForCutoff({
     conversationId: conversation_id,
-    leaseOwner: `cutoff:${buffer_window_id}`,
+    leaseOwner,
     leaseMs: CUTOFF_CLAIM_LEASE_MS,
   });
   if (!claim.claimed) return; // active execution OR concurrent cutoff won
 
-  let dispatched: { execution_id: string } | null = null;
+  let payload: DispatchPayload | null;
   try {
     const executionMode = await resolveExecutionMode({
       organizationId: claim.organizationId,
@@ -104,7 +112,7 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
     const messages = await buildDispatchMessages(win.conversationKey, conversation_id);
     const orgCtx = await getOrgContext(claim.organizationId);
 
-    const result = await dispatchExecution({
+    const prepared = prepareDispatch({
       organizationId: claim.organizationId,
       executionMode,
       conversation: {
@@ -122,48 +130,42 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
       skills: [],
       bufferWindowId: buffer_window_id,
     });
-    dispatched = { execution_id: result.execution_id };
-
-    await fillPipelineActiveExecution({
-      conversationId: conversation_id,
-      executionId: result.execution_id,
-    });
-    await closeBufferWindow({
+    payload = await dispatchWindow(prepared, {
       bufferWindowId: buffer_window_id,
-      executionId: result.execution_id,
-      status: "dispatching",
+      conversationKey: win.conversationKey,
+      leaseOwner,
+      messageIds: messages.flatMap((m) => (m.role === "system" ? [] : [m.message_id])),
     });
   } catch (err) {
-    if (dispatched) {
-      // Dispatch already created the execution + enqueued the harness job
-      // (it WILL run). Only post-dispatch bookkeeping failed. Do NOT
-      // release the guard (a live execution exists → releasing risks
-      // double-dispatch) and do NOT error-close the window. Best-effort
-      // re-apply the bookkeeping; rethrow so BullMQ retries. The residual
-      // (fill never lands → lease-expiry could re-dispatch) collapses into
-      // the documented claimPipelineForCutoff lease-recovery residual race.
-      try {
-        await fillPipelineActiveExecution({
-          conversationId: conversation_id,
-          executionId: dispatched.execution_id,
-        });
-        await closeBufferWindow({
-          bufferWindowId: buffer_window_id,
-          executionId: dispatched.execution_id,
-          status: "dispatching",
-        });
-      } catch {
-        // swallow; original error is rethrown below
-      }
-      throw err;
-    }
-    // Pre-dispatch failure: no execution exists. Release the claim so a
-    // future inbound message can re-promote; error-close the window.
-    // (The rethrow records the failure for observability; recovery is via
-    // a subsequent inbound — buildDispatchMessages keys by conversation_key
-    // so re-buffered messages are not lost. BullMQ retry itself no-ops
-    // because the window is now closed.)
-    await releasePipelineClaim(conversation_id);
+    await notDispatched(err, claim.organizationId, job.data, leaseOwner);
+    throw err;
+  }
+  if (payload === null) return; // overtaken: another claimant has the conversation
+
+  void publishExecutionUpdated(claim.organizationId, payload.execution_id, "dispatching");
+  // Written before it is queued. If the queue never has it, the execution
+  // passes its time and the timeout sweep gives the conversation to a person.
+  await enqueueDispatch(payload);
+}
+
+/**
+ * Nothing was written: no execution exists. What failed for a moment (the
+ * database) leaves the window open, and the job's next run dispatches it. What
+ * would fail the same way every time closes it: the customer's next message
+ * opens another, with the history.
+ */
+async function notDispatched(
+  err: unknown,
+  organizationId: string,
+  { buffer_window_id, conversation_id }: CutoffJob,
+  leaseOwner: string,
+): Promise<void> {
+  const invalidProfiles = err instanceof AgentProfilesError;
+  const forGood =
+    invalidProfiles || err instanceof EmptyDispatchMessagesError || err instanceof ZodError;
+  try {
+    await releasePipelineClaim(conversation_id, leaseOwner);
+    if (!forGood) return;
     await closeBufferWindow({
       bufferWindowId: buffer_window_id,
       executionId: null,
@@ -172,15 +174,20 @@ export async function handleCutoff(job: Job<CutoffJob>): Promise<void> {
     // Stored agent profiles the contract does not accept fail every dispatch
     // of the organization the same way. A person takes the conversation
     // instead of the customer waiting for a reply that cannot come.
-    if (err instanceof AgentProfilesError) {
+    if (invalidProfiles) {
       await handoffAiConversationToQueue({
-        organizationId: claim.organizationId,
+        organizationId,
         conversationId: conversation_id,
         executionId: null,
         action: "conversation.handoff_dispatch_failed",
         reason: "invalid_agent_profiles",
       });
     }
-    throw err;
+  } catch (why) {
+    // The job fails with what went wrong first, and runs again.
+    logger().error(
+      { err: errorForLog(why), conversation_id },
+      "cutoff: a dispatch that failed could not be put away",
+    );
   }
 }

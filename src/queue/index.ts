@@ -101,6 +101,13 @@ const PAYMENTS_RECONCILE_INTENT_JOB_NAME = "payments-reconcile-intent";
 const PAYMENTS_RECONCILE_REFUND_QUEUE = "bevox.payments.reconcile.refund";
 const PAYMENTS_RECONCILE_REFUND_JOB_NAME = "payments-reconcile-refund";
 
+/**
+ * How many times a job with a customer's message may lose its worker (a
+ * deploy, a crash) and be taken by another. BullMQ's default is one: a second
+ * death gave the message up. Both handlers may run again at any point.
+ */
+const MAX_LOST_WORKERS = 10;
+
 async function main(): Promise<void> {
   env(); // valida env cedo (igual a src/index.ts)
 
@@ -112,10 +119,11 @@ async function main(): Promise<void> {
     new Worker(
       INGESTION_EVENT_QUEUE,
       async (job: Job) => handleIngestionEvent(job as Job<IngestionEventJob>),
-      { connection: createBullMQConnection() },
+      { connection: createBullMQConnection(), maxStalledCount: MAX_LOST_WORKERS },
     ),
     new Worker(BUFFER_CUTOFF_QUEUE, async (job: Job) => handleCutoff(job as Job<CutoffJob>), {
       connection: createBullMQConnection(),
+      maxStalledCount: MAX_LOST_WORKERS,
     }),
     new Worker(TIMEOUT_QUEUE, async () => handleTimeoutScan(), {
       connection: createBullMQConnection(),

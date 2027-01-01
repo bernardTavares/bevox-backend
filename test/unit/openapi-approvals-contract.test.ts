@@ -77,7 +77,7 @@ GET  /conversations/waiting           conversations 200 ConversationPage
 GET  /conversations/summary           conversations 200 ConversationCounts
 GET  /conversations/{id}              conversations 200 ConversationDetail
 GET  /conversations/{id}/messages     conversations 200 ConversationMessagePage
-POST /conversations/{id}/messages     conversations 201 ConversationMessageSent body=ConversationMessageCreate 409=CONVERSATION_NOT_WITH_PEOPLE,CONVERSATION_MOVED,MESSAGE_CANNOT_BE_SENT,MESSAGE_REFUSED_BY_CHANNEL sends
+POST /conversations/{id}/messages     conversations 201 ConversationMessageSent body=ConversationMessageCreate 409=CONVERSATION_NOT_WITH_PEOPLE,CONVERSATION_MOVED,MESSAGE_CANNOT_BE_SENT,MESSAGE_REFUSED_BY_CHANNEL,CONVERSATION_SEND_UNCONFIRMED sends
 POST /conversations/{id}/return-to-ai conversations 200 ConversationReturned    body=ConversationReturnRequest 409=CONVERSATION_NOT_WITH_PEOPLE,CONVERSATION_MOVED,ORGANIZATION_NOT_ACTIVE
 `;
 
@@ -263,13 +263,15 @@ const NEW_CODES = [
   "MESSAGE_REFUSED_BY_CHANNEL",
   "CONVERSATION_NOT_WITH_PEOPLE",
   "CONVERSATION_MOVED",
+  "CONVERSATION_SEND_UNCONFIRMED",
+  "EXECUTION_ANSWER_SENT",
 ];
 
 describe("openapi contract — approvals and the conversations that wait for a person", () => {
-  it("has the twelve routes of the two areas, and is contract 1.34.0", () => {
+  it("has the twelve routes of the two areas, and is contract 1.35.0", () => {
     expect(ROUTES).toHaveLength(12);
     expect(new Set(ROUTES.map(label)).size).toBe(12);
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.34\.0$/m);
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.35\.0$/m);
   });
 
   it("declares every route with its method", () => {
@@ -663,6 +665,7 @@ describe("openapi contract — approvals and the conversations that wait for a p
       "ApprovalEditRequest",
       "ConversationMessage",
       "ConversationMessageCreate",
+      "ConversationMessageInDoubt",
     ]);
     // A message is in the two reads of a conversation and beside one answer, nowhere else.
     const withMessages = AREA_COMPONENTS.filter((name) =>
@@ -980,8 +983,11 @@ describe("openapi contract — approvals and the conversations that wait for a p
     }
   });
 
-  it("a message in doubt says whose it is, since when and until when it may be on its way, not its text", () => {
+  it("a message in doubt has a name, says whose it is, since when and until when it may be on its way", () => {
     expect(propertiesOf("ConversationMessageInDoubt")).toEqual([
+      "id",
+      "from",
+      "text",
       "by_me",
       "person_name",
       "at",
@@ -993,6 +999,9 @@ describe("openapi contract — approvals and the conversations that wait for a p
       propertiesOf("ConversationMessageInDoubt"),
     );
     expect(text(componentBlock("ConversationMessageInDoubt"))).toContain("is kept nowhere");
+    // The name is what a write says the person was told of; it may be left out.
+    expect(propertiesOf("ConversationMessageCreate")).toContain("unconfirmed_seen");
+    expect(requiredOf("ConversationMessageCreate")).not.toContain("unconfirmed_seen");
     // Of one conversation only: a line of the list has the boolean and nothing else of it.
     expect(propertiesOf("ConversationSummary")).not.toContain("unconfirmed_messages");
   });
@@ -1004,6 +1013,12 @@ describe("openapi contract — approvals and the conversations that wait for a p
       );
       // It may be left out: only an answer with such a try asks for it.
       expect(requiredOf(name), name).not.toContain("send_unconfirmed_seen");
+      expect(propertiesOf(name), name).toContain("send_unconfirmed_id");
+      expect(requiredOf(name), name).not.toContain("send_unconfirmed_id");
+    }
+    for (const field of ["send_unconfirmed_id", "unconfirmed_text"]) {
+      expect(requiredOf("ApprovalDetail")).toContain(field);
+      expect(propertiesOf("ApprovalSummary")).not.toContain(field);
     }
     expect(propertiesOf("ApprovalRejectRequest")).not.toContain("send_unconfirmed_seen");
     // The older routes cannot say it, and say that they are refused.

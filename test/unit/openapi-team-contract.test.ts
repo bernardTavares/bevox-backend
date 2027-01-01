@@ -19,7 +19,7 @@
  *    staff token only, and no `Idempotency-Key`;
  *  - the refusals of the writes, the list's filters, the professionals'
  *    filter and their answer without an e-mail or a phone, the contract's
- *    version 1.34.0 and the legacy list of users, deprecated;
+ *    version 1.35.0 and the legacy list of users, deprecated;
  *  - compile time: the zod wire formats of src/modules/team/schemas.ts and
  *    the contract's components describe the same types.
  *
@@ -137,8 +137,8 @@ describe("openapi contract — team routes", () => {
     expect(TEAM_ROUTES.filter((r) => r.organizationOnly).map(label)).toEqual(["GET /me"]);
   });
 
-  it("is contract 1.34.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.34\.0$/m);
+  it("is contract 1.35.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.35\.0$/m);
   });
 
   it("declares nothing under the staff prefix that only the organization has", () => {

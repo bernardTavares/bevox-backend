@@ -17,8 +17,8 @@ const TIMEOUT = 12_000;
 /** The server's limit for a request, and the approvals' margin after it. */
 const DOUBT = 42_000;
 
-const sent: TryEnd = { kind: "sent", providerMessageId: "wamid.1", at: new Date() };
-const failed = (code: string): TryEnd => ({ kind: "not_sent", code });
+const sent: TryEnd = { kind: "sent", providerMessageId: "wamid.1", at: new Date(), name: null };
+const failed = (code: string): TryEnd => ({ kind: "not_sent", code, name: null });
 
 const tryOf = (end: TryEnd | null, over: Partial<SendTry> = {}): SendTry => ({
   id: "try-1",
@@ -26,6 +26,7 @@ const tryOf = (end: TryEnd | null, over: Partial<SendTry> = {}): SendTry => ({
   ageMs: 0,
   author: { kind: "user", userId: "m-1" },
   clientMessageId: "name-1",
+  again: null,
   end,
   ...over,
 });

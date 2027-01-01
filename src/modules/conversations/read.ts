@@ -219,7 +219,10 @@ async function eventsBeside(
   return eventsOf(changes, timezone);
 }
 
-/** The messages in doubt as a route answers them: whose, since when, never a text or an id. */
+/**
+ * The messages in doubt as a route answers them: whose, since when, the text
+ * where the server has it, and never a membership's id.
+ */
 async function inDoubtViews(
   organizationId: string,
   messages: readonly MessageInDoubt[],
@@ -236,6 +239,9 @@ async function inDoubtViews(
   return messages.map((message, i) => {
     const writer = writers[i] ?? null;
     return {
+      id: message.id,
+      from: message.from,
+      text: message.text,
       by_me: writer !== null && writer === reader,
       person_name: writer === null ? null : (names.get(writer) ?? null),
       at: message.at.toISOString(),
@@ -265,7 +271,8 @@ export async function readConversation(
   const clock = await clockAt(organizationId, now);
   // Before the messages: one that arrives between the two reads is shown and
   // still in doubt, never missing with nothing said of it.
-  const inDoubt = (await messagesInDoubt(db, organizationId, [id])).get(id) ?? [];
+  const inDoubt =
+    (await messagesInDoubt(db, organizationId, [id], { withText: true })).get(id) ?? [];
   const thread = await readThread(db, { organizationId, conversationId: id });
   const reader = await membershipOf(db, organizationId, caller.author);
   const unconfirmed = await inDoubtViews(organizationId, inDoubt, reader, clock.timezone);

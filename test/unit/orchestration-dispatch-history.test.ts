@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  ANSWER_IN_DOUBT,
   MESSAGE_IN_DOUBT,
   OWNER_EVENT_ACTIONS,
   ownerEventText,
@@ -86,14 +87,29 @@ describe("what nobody knows to have arrived", () => {
     ]);
   });
 
-  it("an answer of the AI is not told as one it could not give", () => {
+  it("an answer of the AI is told where it was sent, and not as one it could not give", () => {
     const failed = event("conversation.handoff_execution_failed", 4_000);
-    expect(withOwnerEvents(messages, [{ ...failed, unconfirmed: true }])[1]).toEqual({
-      role: "system",
-      content:
-        "The AI assistant sent an answer that does not appear here; it is not known whether " +
-        "the customer received it. The conversation was handed to the human team.",
-    });
+    expect(
+      withOwnerEvents(messages, [
+        event(ANSWER_IN_DOUBT, 3_000),
+        { ...failed, unconfirmed: true },
+      ]).slice(1, 3),
+    ).toEqual([
+      {
+        role: "system",
+        content:
+          "The AI assistant sent an answer that does not appear here; " +
+          "it is not known whether the customer received it.",
+      },
+      { role: "system", content: "The conversation was handed to the human team." },
+    ]);
+    // The same when a person took the conversation to answer in its place.
+    expect(
+      withOwnerEvents(messages, [
+        event(ANSWER_IN_DOUBT, 3_000),
+        event("conversation.taken_by_person", 4_000),
+      ]).map((entry) => entry.role),
+    ).toEqual(["user", "system", "system", "user"]);
     expect(withOwnerEvents(messages, [failed])[1]).toEqual({ role: "system", content: FAILED });
   });
 });

@@ -51,9 +51,10 @@ import {
 
 /**
  * How long a completion may go untouched before whoever had it is taken as
- * gone. The longest a live one takes: four tries of twelve seconds and the
- * seven of the pauses between them, and then thirty more in which the
- * gateway may still be working on the last. Longer than that on purpose, so
+ * gone. The longest a live one takes, whatever `ALONE_SEND_RETRY` says: four
+ * tries of twelve seconds and the seven of the pauses between them, and then
+ * thirty more in which the gateway may still be working on the last. Longer
+ * than that on purpose, so
  * that the delivery's own record is read only when it can say everything.
  *
  * Taking one that is alive after all does no harm: it finds that it lost the

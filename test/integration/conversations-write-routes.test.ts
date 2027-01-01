@@ -29,8 +29,10 @@
  * The gateway is replaced by one that behaves as the real one was read to:
  * it keeps the key of a message only once the message is accepted, answers a
  * repeat of the same key and text with what it answered first and delivers
- * nothing more, and refuses the same key with another text. What it
- * delivered is what the customer received.
+ * nothing more, and refuses the same key with another text. After a sending
+ * that failed, the next one under the same key is delivered and answered as a
+ * failure. As `newer` it keeps the key before it sends, with the codes that
+ * says it by. What it delivered is what the customer received.
  *
  * Starts Postgres (pg_uuidv7) and Redis with testcontainers on their own
  * ephemeral ports. Every value is synthetic.
@@ -55,6 +57,12 @@ const gateway = vi.hoisted(() => {
     kept: new Map<string, { text: string; answer: unknown }>(),
     /** What it does with the next requests, in order; then it accepts. */
     script: [] as unknown[],
+    /** Of today's gateway, the names a failed sending was recorded under: the next one collides. */
+    failed: new Set<string>(),
+    /** A newer gateway: it keeps a message's name before it calls the channel. */
+    newer: false,
+    /** Of a newer one, the names with a request running, or that ended with nobody knowing. */
+    held: new Map<string, { text: string; running: boolean }>(),
     n: 0,
   };
   const send = async (input: {
@@ -74,6 +82,16 @@ const gateway = vi.hoisted(() => {
       if (known.text === call.text) return known.answer;
       return { status: "error", code: "IDEMPOTENCY_CONFLICT", message: "key reused" };
     }
+    const held = state.held.get(call.key);
+    if (held) {
+      const code =
+        held.text !== call.text
+          ? "IDEMPOTENCY_CONFLICT"
+          : held.running
+            ? "IDEMPOTENCY_IN_PROGRESS"
+            : "SEND_OUTCOME_UNKNOWN";
+      return { status: "error", code, message: "held" };
+    }
     const accept = () => {
       state.n++;
       const answer = {
@@ -87,7 +105,27 @@ const gateway = vi.hoisted(() => {
       return answer;
     };
     const step = state.script.shift() as ((accept: () => unknown) => unknown) | undefined;
-    if (step) return step(accept);
+    if (state.newer) {
+      state.held.set(call.key, { text: call.text, running: true });
+      const answer = (await (step ? step(accept) : accept())) as { code?: string };
+      if (state.kept.has(call.key) || /REJECTED|RATE_LIMITED/.test(answer.code ?? "")) {
+        state.held.delete(call.key);
+      } else state.held.set(call.key, { text: call.text, running: false });
+      return answer;
+    }
+    if (state.failed.has(call.key)) {
+      // Delivered, and its record collides with the one of the first: answered as a failure.
+      accept();
+      state.kept.delete(call.key);
+      return { status: "error", code: "INTERNAL", message: "collided" };
+    }
+    if (step) {
+      const answer = (await step(accept)) as { code?: string };
+      if (/META_|INTERNAL/.test(answer.code ?? "") && !state.kept.has(call.key)) {
+        state.failed.add(call.key);
+      }
+      return answer;
+    }
     // The key is kept only when the request ends: two requests with the same
     // key that overlap are both delivered.
     await new Promise((resolve) => setTimeout(resolve, 15));
@@ -257,6 +295,9 @@ beforeEach(() => {
   gateway.state.delivered.length = 0;
   gateway.state.kept.clear();
   gateway.state.script.length = 0;
+  gateway.state.held.clear();
+  gateway.state.failed.clear();
+  gateway.state.newer = false;
   logLines.length = 0;
 });
 
@@ -275,6 +316,15 @@ const silent: Step = () => failure("UNKNOWN");
 const deliveredThenSilent: Step = (accept) => {
   accept();
   return failure("UNKNOWN");
+};
+/**
+ * The channel takes the message and its answer to the gateway is lost:
+ * delivered, and nobody knows. A newer gateway says so with a word of its own.
+ */
+const lost: Step = (accept) => {
+  accept();
+  gateway.state.kept.delete(gateway.state.delivered.at(-1)!.key);
+  return failure(gateway.state.newer ? "SEND_OUTCOME_UNKNOWN" : "META_UNAVAILABLE");
 };
 const answers =
   (code: string): Step =>
@@ -509,6 +559,9 @@ interface Detail {
   pending_approval_id: string | null;
   send_unconfirmed: boolean;
   unconfirmed_messages: Array<{
+    id: string;
+    from: string;
+    text: string | null;
     by_me: boolean;
     person_name: string | null;
     at: string;
@@ -527,6 +580,17 @@ async function detailOf(c: Pick<Case, "org" | "id" | "helena">): Promise<Detail>
   expect(res.statusCode, res.body).toBe(200);
   return res.json() as Detail;
 }
+
+/** The messages in doubt a person reads in the conversation now, by their names. */
+const doubtsOf = async (c: Pick<Case, "org" | "id" | "helena">) =>
+  (await detailOf(c)).unconfirmed_messages.map((one) => one.id);
+
+/** The same message, by a person who read what is in doubt and chose to send all the same. */
+const replyTold = async (
+  c: Pick<Case, "org" | "id" | "helena">,
+  body: Record<string, unknown>,
+  headers = c.helena.headers,
+) => reply(c, { ...body, unconfirmed_seen: await doubtsOf(c) }, headers);
 
 async function waitingOf(c: Pick<Case, "org" | "helena">) {
   const res = await app.inject({
@@ -845,8 +909,8 @@ describe("the gateway does not confirm the message", () => {
       details: { send_unconfirmed: true, retry_after_seconds: expect.any(Number) as number },
     });
     expect(gateway.state.calls).toHaveLength(1);
-    // Another message is not held: the person was told, and it is another message.
-    sentOf(await reply(c, messageOf(c, { text: OTHER_ANSWER })));
+    // Another message is not held, once the person was told: it is another message.
+    sentOf(await replyTold(c, messageOf(c, { text: OTHER_ANSWER })));
   });
 
   it("the message had arrived and its answer was lost: the retry delivers nothing more and records it", async () => {
@@ -855,7 +919,7 @@ describe("the gateway does not confirm the message", () => {
     script(deliveredThenSilent);
     expect((await reply(c, body)).statusCode).toBe(502);
     await ageTheTries(c.id);
-    sentOf(await reply(c, body));
+    sentOf(await replyTold(c, body));
     expect(gateway.state.calls).toHaveLength(2);
     expect(new Set(gateway.state.calls.map((call) => call.key)).size).toBe(1);
     expect(gateway.state.delivered).toHaveLength(1);
@@ -896,7 +960,7 @@ describe("the gateway does not confirm the message", () => {
     expect(mine.unconfirmed_messages).toMatchObject([
       { by_me: true, person_name: "Helena", running_until: null },
     ]);
-    // Neither its text, which is kept nowhere, nor any id.
+    // Neither its text, which is kept nowhere, nor an id but its own.
     expect(JSON.stringify(mine)).not.toContain(ANSWER);
     for (const id of [body.client_message_id, c.helena.membershipId]) {
       expect(JSON.stringify(mine)).not.toContain(id);
@@ -905,11 +969,11 @@ describe("the gateway does not confirm the message", () => {
     expect((await detailOf({ ...c, id: other.conversationId })).send_unconfirmed).toBe(false);
 
     // Another message that arrives says nothing of the first one.
-    const another = sentOf(await reply(c, messageOf(c, { text: OTHER_ANSWER }), rui.headers));
+    const another = sentOf(await replyTold(c, messageOf(c, { text: OTHER_ANSWER }), rui.headers));
     expect(await told()).toBe(true);
 
     // The message itself, sent again by its name: known.
-    sentOf(await reply(c, { ...body, last_seen_message_id: another.message.id }));
+    sentOf(await replyTold(c, { ...body, last_seen_message_id: another.message.id }));
     expect(await told()).toBe(false);
   });
 
@@ -921,8 +985,8 @@ describe("the gateway does not confirm the message", () => {
     script(answers("META_UNAVAILABLE"), answers("META_UNAVAILABLE"), answers("INTERNAL"));
     await reply(c, first, theirs.headers);
     // Tried again by somebody else: still the message of who wrote it.
-    await reply(c, first);
-    await reply(c, messageOf(c, { text: OTHER_ANSWER }));
+    await replyTold(c, first);
+    await replyTold(c, messageOf(c, { text: OTHER_ANSWER }));
     const names = async (headers: Record<string, string>) =>
       (await detailOf({ ...c, helena: { ...c.helena, headers } })).unconfirmed_messages.map((m) => [
         m.person_name,
@@ -962,7 +1026,7 @@ describe("the gateway does not confirm the message", () => {
     const body = messageOf(c);
     script(answers("META_UNAVAILABLE"), answers("META_REJECTED"));
     expect((await reply(c, body)).statusCode).toBe(502);
-    expect(refusalOf(await reply(c, body))).toEqual({
+    expect(refusalOf(await replyTold(c, body))).toEqual({
       status: 409,
       code: "MESSAGE_REFUSED_BY_CHANNEL",
       details: { conversation_id: c.id, send_unconfirmed: true },
@@ -976,14 +1040,14 @@ describe("the gateway does not confirm the message", () => {
     script(deliveredThenSilent);
     await reply(c, body);
     await ageTheTries(c.id);
-    expect(refusalOf(await reply(c, { ...body, text: OTHER_ANSWER }))).toEqual({
+    expect(refusalOf(await replyTold(c, { ...body, text: OTHER_ANSWER }))).toEqual({
       status: 400,
       code: "INVALID_INPUT",
       details: { field: "client_message_id" },
     });
     expect(gateway.state.delivered).toHaveLength(1);
     // The words that arrived, sent again, are found.
-    sentOf(await reply(c, body));
+    sentOf(await replyTold(c, body));
     expect(gateway.state.delivered).toHaveLength(1);
   });
 
@@ -999,7 +1063,7 @@ describe("the gateway does not confirm the message", () => {
       details: { send_unconfirmed: true },
     });
     expect(gateway.state.calls).toHaveLength(1);
-    sentOf(await reply(c, body));
+    sentOf(await replyTold(c, body));
     expect(gateway.state.delivered).toHaveLength(1);
   });
 
@@ -1023,7 +1087,7 @@ describe("the gateway does not confirm the message", () => {
     script(answers("META_UNAVAILABLE"));
     await reply(c, body);
     limited();
-    expect(refusalOf(await reply(c, body)).details).toEqual({ send_unconfirmed: true });
+    expect(refusalOf(await replyTold(c, body)).details).toEqual({ send_unconfirmed: true });
     expect(gateway.state.delivered).toEqual([]);
   });
 
@@ -1259,7 +1323,10 @@ describe("sent, and the request dies before its record", () => {
     expect(refusalOf(await reply(c, body))).toMatchObject({ status: 502 });
     expect(gateway.state.calls).toHaveLength(1);
     await ageTheTries(c.id);
-    sentOf(await reply(c, body));
+    // A machine's repeat does not send over it; a person who was told does.
+    expect(refusalOf(await reply(c, body)).code).toBe("CONVERSATION_SEND_UNCONFIRMED");
+    expect(gateway.state.calls).toHaveLength(1);
+    sentOf(await replyTold(c, body));
     expect(gateway.state.delivered).toHaveLength(1);
     expect(await outgoingOf(c.talk)).toHaveLength(1);
   });
@@ -1545,7 +1612,7 @@ describe("giving a conversation back to the AI", () => {
     script(silent);
     await reply(c, body);
     await ageTheTries(c.id);
-    const sent = sentOf(await reply(c, body));
+    const sent = sentOf(await replyTold(c, body));
     expect((await giveBack(c, sent.message.id)).statusCode).toBe(200);
     expect((await auditOf(c.org, "conversation.returned_to_ai"))[0]!.after_json).toEqual({
       last_seen_message_id: sent.message.id,
@@ -1863,6 +1930,440 @@ describe("answering in the AI's place", () => {
   });
 });
 
+describe("a message nobody confirmed, and whoever writes after it", () => {
+  /** What the customer received, whichever name each went by. */
+  const received = () => gateway.state.delivered.map((one) => one.text);
+
+  it("a colleague's message that fell into doubt after the screen was read: refused before anything leaves", async () => {
+    const c = await seedCase();
+    const rui = await seedPerson(c.org, "operator", RUI);
+    // Rui's screen was read here, with nothing in doubt.
+    const before = await doubtsOf({ ...c, helena: rui });
+    expect(before).toEqual([]);
+    script(lost);
+    expect((await reply(c, messageOf(c))).statusCode).toBe(502);
+
+    const mine = messageOf(c, { text: OTHER_ANSWER });
+    const asked = refusalOf(await reply(c, { ...mine, unconfirmed_seen: before }, rui.headers));
+    expect(asked).toEqual({
+      status: 409,
+      code: "CONVERSATION_SEND_UNCONFIRMED",
+      details: { conversation_id: c.id, untold_messages: 1 },
+    });
+    // A screen from before the field says nothing, and is refused the same way.
+    expect(refusalOf(await reply(c, mine, rui.headers))).toEqual(asked);
+    // An id that is no doubt of this conversation tells the person of none.
+    expect(
+      refusalOf(await reply(c, { ...mine, unconfirmed_seen: [newId()] }, rui.headers)).code,
+    ).toBe("CONVERSATION_SEND_UNCONFIRMED");
+    expect(gateway.state.calls).toHaveLength(1);
+    expect(await auditOf(c.org, "conversation.send_attempted")).toHaveLength(1);
+
+    // Told, and it goes, once.
+    sentOf(await replyTold(c, mine, rui.headers));
+    expect(received()).toEqual([ANSWER, OTHER_ANSWER]);
+  });
+
+  it("two messages in doubt: being told of one is not being told of both", async () => {
+    const c = await seedCase();
+    script(lost);
+    await reply(c, messageOf(c));
+    const [first] = await doubtsOf(c);
+    script(lost);
+    await reply(c, messageOf(c, { text: OTHER_ANSWER, unconfirmed_seen: [first] }));
+    const both = await doubtsOf(c);
+    expect(both).toHaveLength(2);
+    expect(both[0]).toBe(first);
+    const third = messageOf(c, { text: AI_TEXT });
+    expect(refusalOf(await reply(c, { ...third, unconfirmed_seen: [first] })).details).toEqual({
+      conversation_id: c.id,
+      untold_messages: 1,
+    });
+    sentOf(await reply(c, { ...third, unconfirmed_seen: both }));
+  });
+
+  it("a doubt is asked about last: what stops the message anyway is said first", async () => {
+    const c = await seedCase();
+    script(lost);
+    await reply(c, messageOf(c));
+    await say(c.talk, "customer", CUSTOMER_SAID_AGAIN, 0);
+    expect(refusalOf(await reply(c, messageOf(c))).code).toBe("CONVERSATION_MOVED");
+  });
+
+  describe.each([
+    ["of today", false],
+    ["that keeps the name before it calls the channel", true],
+  ])("with a gateway %s", (_name, newer) => {
+    it("a machine's repeat never sends again; a person's choice really does, once however often it is pressed", async () => {
+      gateway.state.newer = newer;
+      const c = await seedCase();
+      const body = messageOf(c);
+      script(lost);
+      expect((await reply(c, body)).statusCode).toBe(502);
+      for (let n = 0; n < 3; n++) {
+        expect(refusalOf(await reply(c, body)).code).toBe("CONVERSATION_SEND_UNCONFIRMED");
+      }
+      expect(received()).toEqual([ANSWER]);
+
+      // The person is told, and chooses to send it again: it goes, and is lost again.
+      const told = await doubtsOf(c);
+      const chosen = { ...body, unconfirmed_seen: told };
+      script(lost);
+      expect((await reply(c, chosen)).statusCode).toBe(502);
+      expect(received()).toEqual([ANSWER, ANSWER]);
+      // The same choice pressed again, by whoever: nothing.
+      for (let n = 0; n < 3; n++) {
+        expect(refusalOf(await reply(c, chosen)).code).toBe("CONVERSATION_SEND_UNCONFIRMED");
+      }
+      expect(received()).toEqual([ANSWER, ANSWER]);
+
+      // Another choice, over the new doubt: sent, and nothing is in doubt any more.
+      const again = await doubtsOf(c);
+      expect(again).toHaveLength(1);
+      expect(again).not.toEqual(told);
+      sentOf(await reply(c, { ...body, unconfirmed_seen: again }));
+      expect(received()).toEqual([ANSWER, ANSWER, ANSWER]);
+      expect(await doubtsOf(c)).toEqual([]);
+
+      const own = `person:${c.id}:${body.client_message_id}`;
+      const names = [...new Set(gateway.state.delivered.map((one) => one.key))];
+      // By either gateway: the first name is spent, and each choice has its own.
+      expect(names).toEqual([own, `${own}:again:${told[0]}`, `${own}:again:${again[0]}`]);
+      expect(gateway.state.calls).toHaveLength(3);
+      for (const { key } of gateway.state.calls)
+        expect(key).toMatch(/^[A-Za-z0-9._\-:/=+]{1,128}$/);
+    });
+
+    it("chosen again, when the gateway knows that it had arrived: found, and not sent", async () => {
+      gateway.state.newer = newer;
+      const c = await seedCase();
+      const body = messageOf(c);
+      script(deliveredThenSilent);
+      await reply(c, body);
+      await ageTheTries(c.id);
+      sentOf(await replyTold(c, body));
+      expect(received()).toEqual([ANSWER]);
+      expect((await outgoingOf(c.talk)).map((m) => m.content_text)).toEqual([ANSWER]);
+    });
+
+    it("a request still running at the gateway is waited for, and never told as not sent", async () => {
+      gateway.state.newer = newer;
+      const c = await seedCase();
+      const inside = gate();
+      script(async (accept) => {
+        void inside.step(accept);
+        return failure("UNKNOWN");
+      });
+      const body = messageOf(c);
+      const res = refusalOf(await reply(c, body));
+      expect(res.details).toMatchObject({ send_unconfirmed: true });
+      inside.open();
+    });
+  });
+
+  it.each([
+    // Code, status and code of the answer, whether anything stays in doubt, how many requests.
+    ["SEND_OUTCOME_UNKNOWN", 502, "UPSTREAM_UNAVAILABLE", true, 1],
+    ["IDEMPOTENCY_IN_PROGRESS", 502, "UPSTREAM_UNAVAILABLE", true, 4],
+    ["META_UNAVAILABLE", 502, "UPSTREAM_UNAVAILABLE", true, 1],
+    ["RATE_LIMITED", 502, "UPSTREAM_UNAVAILABLE", false, 4],
+    ["META_REJECTED", 409, "MESSAGE_REFUSED_BY_CHANNEL", false, 1],
+    ["CONFLICT", 409, "MESSAGE_CANNOT_BE_SENT", false, 1],
+    ["IDEMPOTENCY_CONFLICT", 400, "INVALID_INPUT", false, 1],
+  ])(
+    "the newer gateway's %s, to a person's message: %s %s, in doubt %s, %s requests",
+    async (code, status, said, doubt, requests) => {
+      const c = await seedCase();
+      script(...Array.from({ length: requests }, () => answers(code)));
+      const res = refusalOf(await reply(c, messageOf(c)));
+      expect([res.status, res.code]).toEqual([status, said]);
+      expect(res.details?.["send_unconfirmed"] === true).toBe(doubt);
+      expect((await detailOf(c)).send_unconfirmed).toBe(doubt);
+      expect(gateway.state.calls).toHaveLength(requests);
+      expect(new Set(gateway.state.calls.map((call) => call.key)).size).toBe(1);
+      expect(gateway.state.delivered).toEqual([]);
+    },
+  );
+
+  it("refused by the channel and sent again: under a name of its own, since the first is spent", async () => {
+    for (const newer of [false, true]) {
+      gateway.state.newer = newer;
+      gateway.state.calls.length = 0;
+      gateway.state.delivered.length = 0;
+      const c = await seedCase();
+      const body = messageOf(c);
+      script(answers("META_REJECTED"));
+      expect((await reply(c, body)).statusCode).toBe(409);
+      sentOf(await reply(c, body));
+      sentOf(await reply(c, body));
+      expect(received()).toEqual([ANSWER]);
+      expect(new Set(gateway.state.calls.map((call) => call.key)).size).toBe(2);
+    }
+  });
+
+  it("the gateway says that the message is still running: the person is told that nobody knows", async () => {
+    const c = await seedCase();
+    script(...Array.from({ length: 4 }, () => answers("IDEMPOTENCY_IN_PROGRESS")));
+    const res = refusalOf(await reply(c, messageOf(c)));
+    expect(res).toMatchObject({
+      status: 502,
+      code: "UPSTREAM_UNAVAILABLE",
+      details: { send_unconfirmed: true, retry_after_seconds: expect.any(Number) as number },
+    });
+    expect((await detailOf(c)).unconfirmed_messages).toHaveLength(1);
+    expect(new Set(gateway.state.calls.map((call) => call.key)).size).toBe(1);
+  });
+});
+
+describe("an answer of the AI nobody confirmed, given up to a person", () => {
+  /** An answer that waits, tried once by an approval or an edit, whose message may have arrived. */
+  async function seedDoubt(over: { text?: string; step?: Step } = {}) {
+    const c = await seedCase({ owner: "ai" });
+    const approval = await seeds.seedExecution(c.talk, { text: AI_TEXT });
+    const decide = (what: string, body: Record<string, unknown>, headers = c.helena.headers) =>
+      post(`/api/v1/organizations/${c.org}/approvals/${approval}/${what}`, headers, {
+        last_seen_message_id: c.seen,
+        ...body,
+      });
+    const read = async () => {
+      const res = await app.inject({
+        method: "GET",
+        url: `/api/v1/organizations/${c.org}/approvals/${approval}`,
+        headers: c.helena.headers,
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      return res.json() as {
+        state: string;
+        text: string | null;
+        send_unconfirmed: boolean;
+        send_unconfirmed_id: string | null;
+        unconfirmed_text: string | null;
+      };
+    };
+    script(over.step ?? lost);
+    const first =
+      over.text === undefined ? decide("approve", {}) : decide("edit", { text: over.text });
+    expect((await first).statusCode).toBe(502);
+    return { ...c, approval, decide, read };
+  }
+  const take = (c: Awaited<ReturnType<typeof seedDoubt>>) =>
+    c.decide("reject", { reason_code: "answer_myself", then: "take" });
+
+  it("is told to whoever opens the conversation, with its text, and in the list with none", async () => {
+    const c = await seedDoubt();
+    const rui = await seedPerson(c.org, "operator", RUI);
+    expect((await take(c)).json()).toMatchObject({ next: "with_me" });
+    for (const reader of [c.helena, rui]) {
+      const detail = await detailOf({ ...c, helena: reader });
+      expect(detail.send_unconfirmed).toBe(true);
+      expect(detail.unconfirmed_messages).toMatchObject([
+        { from: "ai", text: AI_TEXT, by_me: false, person_name: null, running_until: null },
+      ]);
+    }
+    const line = (await waitingOf(c)).find((one) => one.id === c.id);
+    expect(line?.send_unconfirmed).toBe(true);
+    expect(JSON.stringify(line)).not.toContain(AI_TEXT);
+
+    // Whoever writes has to have been told of it, the person who took it included.
+    const mine = messageOf(c);
+    expect(refusalOf(await reply(c, mine)).code).toBe("CONVERSATION_SEND_UNCONFIRMED");
+    expect(gateway.state.delivered).toHaveLength(1);
+    sentOf(await replyTold(c, mine, rui.headers));
+    // A message that arrives says nothing of the answer: it is still not known.
+    expect((await detailOf(c)).send_unconfirmed).toBe(true);
+    // In no other conversation of the business.
+    const other = await seedTalk(c.org, { owner: "queue" });
+    expect((await detailOf({ ...c, id: other.conversationId })).send_unconfirmed).toBe(false);
+    expect(logLines.join("\n")).not.toContain("Topazio");
+  });
+
+  it("an edited one is its writer's, with their words", async () => {
+    const c = await seedDoubt({ text: OTHER_ANSWER });
+    await take(c);
+    const rui = await seedPerson(c.org, "operator", RUI);
+    expect((await detailOf(c)).unconfirmed_messages).toMatchObject([
+      { from: "person", text: OTHER_ANSWER, by_me: true, person_name: "Helena" },
+    ]);
+    expect((await detailOf({ ...c, helena: rui })).unconfirmed_messages).toMatchObject([
+      { by_me: false, person_name: "Helena" },
+    ]);
+  });
+
+  it("the AI reads it too, where it was sent, also days later and with none of its words", async () => {
+    const c = await seedDoubt();
+    await take(c);
+    expect((await giveBack(c)).statusCode).toBe(200);
+    await say(c.talk, "customer", CUSTOMER_SAID_AGAIN, 0);
+    const history = async () =>
+      (await orchestration.buildDispatchMessages(c.talk.key, c.id)).map((m) => m.content);
+    const told =
+      "The AI assistant sent an answer that does not appear here; " +
+      "it is not known whether the customer received it.";
+    expect(await history()).toEqual([
+      CUSTOMER_SAID,
+      told,
+      "A person of the human team took the conversation.",
+      "The human team returned the conversation to the AI assistant.",
+      CUSTOMER_SAID_AGAIN,
+    ]);
+    await pool.query(`UPDATE message_records SET id = $2 WHERE id = $1`, [
+      c.seen,
+      idAt(Date.now() - 50 * HOUR),
+    ]);
+    await pool.query(
+      `UPDATE audit_events SET created_at = created_at - interval '49 hours' WHERE organization_id = $1`,
+      [c.org],
+    );
+    expect(await history()).toContain(told);
+    // The screens say it for a day.
+    expect((await detailOf(c)).send_unconfirmed).toBe(false);
+  });
+
+  it("one the AI sent by itself is told the same, and one that surely did not leave is not", async () => {
+    for (const [step, unconfirmed] of [
+      [lost, true],
+      [answers("META_REJECTED"), false],
+    ] as const) {
+      const c = await seedCase({ owner: "ai" });
+      const execution = await seeds.seedExecution(c.talk, { status: "processing", text: "" });
+      await pool.query(
+        `UPDATE executions SET execution_mode = 'autonomous_supervised' WHERE id = $1`,
+        [execution],
+      );
+      const { completeExecution } = await import("@/modules/executions/completion.js");
+      gateway.state.calls.length = 0;
+      script(step);
+      await completeExecution(execution, {
+        response_text: AI_TEXT,
+        sentiment: "neutral",
+        strategy: "react",
+        usage: {},
+        proposals: [],
+      });
+      // One request: the AI does not insist.
+      expect(gateway.state.calls).toHaveLength(1);
+      expect((await ownerOf(c.id)).owner).toBe("queue");
+      expect((await detailOf(c)).unconfirmed_messages.map((one) => [one.from, one.text])).toEqual(
+        unconfirmed ? [["ai", AI_TEXT]] : [],
+      );
+    }
+  });
+
+  it("another text sent over it: both are told, what arrived and what may have", async () => {
+    gateway.state.newer = true;
+    const c = await seedDoubt({ text: OTHER_ANSWER });
+    const doubt = await c.read();
+    expect(doubt).toMatchObject({
+      state: "waiting",
+      text: AI_TEXT,
+      send_unconfirmed: true,
+      unconfirmed_text: OTHER_ANSWER,
+    });
+    // The same name the conversation gives it.
+    expect(await doubtsOf(c)).toEqual([doubt.send_unconfirmed_id]);
+
+    const sent = await c.decide("edit", {
+      text: ANSWER,
+      send_unconfirmed_id: doubt.send_unconfirmed_id,
+    });
+    expect(sent.json()).toMatchObject({ state: "sent", send_unconfirmed: true });
+    expect(gateway.state.delivered.map((one) => one.text)).toEqual([OTHER_ANSWER, ANSWER]);
+    expect(await c.read()).toMatchObject({
+      state: "sent",
+      text: ANSWER,
+      send_unconfirmed: true,
+      send_unconfirmed_id: doubt.send_unconfirmed_id,
+      unconfirmed_text: OTHER_ANSWER,
+    });
+    const detail = await detailOf(c);
+    expect(detail.messages.at(-1)).toMatchObject({ text: ANSWER, person_name: "Helena" });
+    expect(detail.unconfirmed_messages).toMatchObject([{ text: OTHER_ANSWER, from: "person" }]);
+  });
+
+  it("the gateway knows that the first text arrived: it is what everybody reads, and the second never leaves", async () => {
+    for (const newer of [false, true]) {
+      gateway.state.newer = newer;
+      const c = await seedDoubt({
+        text: OTHER_ANSWER,
+        // The gateway ended well and its answer was lost on the way here.
+        step: (accept) => {
+          accept();
+          return failure("UNKNOWN");
+        },
+      });
+      await pool.query(
+        `UPDATE audit_events SET created_at = created_at - interval '5 minutes'
+          WHERE entity_id = $1`,
+        [c.approval],
+      );
+      gateway.state.delivered.length = 0;
+      const rui = await seedPerson(c.org, "operator", RUI);
+      const { send_unconfirmed_id } = await c.read();
+      const second = await c.decide("edit", { text: ANSWER, send_unconfirmed_id }, rui.headers);
+      expect(refusalOf(second)).toMatchObject({
+        code: "APPROVAL_NOT_WAITING",
+        details: { state: "sent" },
+      });
+      expect(gateway.state.delivered).toEqual([]);
+      expect(await c.read()).toMatchObject({
+        state: "sent",
+        text: OTHER_ANSWER,
+        send_unconfirmed: false,
+        unconfirmed_text: null,
+      });
+      const detail = await detailOf(c);
+      expect(detail.messages.at(-1)).toMatchObject({
+        text: OTHER_ANSWER,
+        from: "person",
+        person_name: "Helena",
+      });
+      expect(detail.unconfirmed_messages).toEqual([]);
+    }
+  });
+
+  it("the same text chosen again really goes, once a choice, and leaves nothing in doubt", async () => {
+    gateway.state.newer = true;
+    const c = await seedDoubt();
+    const { send_unconfirmed_id: told } = await c.read();
+    script(lost);
+    expect((await c.decide("approve", { send_unconfirmed_id: told })).statusCode).toBe(502);
+    for (let n = 0; n < 3; n++) {
+      expect(refusalOf(await c.decide("approve", { send_unconfirmed_id: told })).code).toBe(
+        "APPROVAL_SEND_UNCONFIRMED",
+      );
+    }
+    expect(gateway.state.delivered).toHaveLength(2);
+    const { send_unconfirmed_id: next } = await c.read();
+    expect(next).not.toBe(told);
+    const done = await c.decide("approve", { send_unconfirmed_id: next });
+    expect(done.json()).toMatchObject({ state: "sent", send_unconfirmed: false });
+    expect(gateway.state.delivered.map((one) => one.key)).toEqual([
+      `delivery:${c.approval}`,
+      `delivery:${c.approval}:again:${told}`,
+      `delivery:${c.approval}:again:${next}`,
+    ]);
+    expect((await detailOf(c)).unconfirmed_messages).toEqual([]);
+  });
+
+  it("the staff does not run again an execution whose answer left, or may have", async () => {
+    const c = await seedDoubt();
+    await take(c);
+    await pool.query(`UPDATE executions SET status = 'error' WHERE id = $1`, [c.approval]);
+    for (const run of [staff.replay, staff.overrideAi]) {
+      await expect(run(c.approval, "try again", newId())).rejects.toMatchObject({
+        code: "EXECUTION_ANSWER_SENT",
+        details: { sending: "unconfirmed" },
+      });
+    }
+    await pool.query(`UPDATE executions SET status = 'dead_letter' WHERE id = $1`, [c.approval]);
+    await expect(staff.deadLetterReplay(c.approval, "again", newId())).rejects.toMatchObject({
+      code: "EXECUTION_ANSWER_SENT",
+    });
+    expect(await executionsOf(c.id)).toHaveLength(1);
+    expect((await ownerOf(c.id)).owner).toBe("user");
+  });
+});
+
 describe("who writes nothing", () => {
   const TABLES = [
     "conversations",
@@ -1970,13 +2471,15 @@ describe("what a write leaves behind", () => {
     };
     script(silent, answers("META_REJECTED"), answers("META_UNAVAILABLE"));
     await keep(reply(c, messageOf(c)));
+    // Refused over the one in doubt, and then told of it.
     await keep(reply(c, messageOf(c)));
-    await keep(reply(c, messageOf(c)));
-    const sent = sentOf(await keep(reply(c, messageOf(c))));
+    await keep(replyTold(c, messageOf(c)));
+    await keep(replyTold(c, messageOf(c)));
+    const sent = sentOf(await keep(replyTold(c, messageOf(c))));
     await keep(reply(c, messageOf(c)));
     await keep(reply(c, messageOf(c, { text: `Ametista${"a".repeat(4096)}` })));
     script(deliveredThenWithout("message_records"));
-    await keep(reply(c, messageOf(c, { last_seen_message_id: sent.message.id })));
+    await keep(replyTold(c, messageOf(c, { last_seen_message_id: sent.message.id })));
     await bringBack("message_records");
     await keep(giveBack(c));
     const last = (await detailOf(c)).messages.at(-1)!.id;

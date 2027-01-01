@@ -16,6 +16,11 @@
  *   4. Enqueue to `EXECUTION_DISPATCH_QUEUE` with jobId = execution_id
  *      (idempotent enqueue; UUIDv7 from src/shared/uuid.ts).
  *
+ * `dispatchExecution` does the four. A caller that writes more than the
+ * execution in one transaction (a staff replay) does them apart:
+ * `prepareDispatch` (1, 2), `insertExecution` in its transaction (3) and
+ * `enqueueDispatch` after the commit (4).
+ *
  * Runtime SQL via getDb() (no static @db import — preserves the flat-dist
  * alias gate, R3).
  */
@@ -55,6 +60,15 @@ export interface DispatchInput {
   bufferWindowId?: string;
 }
 
+/** A dispatch that was validated and of which nothing is written yet. */
+export interface PreparedDispatch {
+  executionId: string;
+  input: DispatchInput;
+  tokenHash: string;
+  /** Without `deadline_ms`, which comes from the clock of the INSERT. */
+  wirePayload: DispatchPayload;
+}
+
 export interface DispatchResult {
   execution_id: string;
   payload: DispatchPayload;
@@ -79,17 +93,14 @@ function sha256(s: string): string {
 }
 
 /**
- * Creates an execution + enqueues its dispatch job. Returns the wire
- * payload (already schema-validated) and the execution_id. The plaintext
- * token leaves only on the wire payload; the DB stores only the hash.
+ * Names the execution, mints its token and builds the wire payload, already
+ * schema-validated. Writes nothing. The plaintext token leaves only on the
+ * wire payload; the DB stores only the hash.
  */
-export async function dispatchExecution(input: DispatchInput): Promise<DispatchResult> {
+export function prepareDispatch(input: DispatchInput): PreparedDispatch {
   const cfg = env();
   const executionId = uuidv7();
   const token = randomBytes(32).toString("hex"); // 64 hex chars
-  const tokenHash = sha256(token);
-
-  const db = getDb();
 
   // 2. Validate the wire payload BEFORE persisting anything. A payload the
   //    contract rejects must not leave an executions row behind: a 'pending'
@@ -111,9 +122,19 @@ export async function dispatchExecution(input: DispatchInput): Promise<DispatchR
     skills: input.skills ?? [],
     original_execution_id: input.originalExecutionId,
   });
+  return { executionId, input, tokenHash: sha256(token), wirePayload };
+}
 
-  // 3. Create the executions row (pending) then mark dispatching.
-  //    RETURNING dispatched_at so the absolute wall-clock deadline is
+/**
+ * Writes the executions row in `status` and returns the complete wire payload.
+ * `db` is the caller's transaction when the row belongs to a write of its own.
+ */
+export async function insertExecution(
+  { executionId, input, tokenHash, wirePayload }: PreparedDispatch,
+  status: "pending" | "dispatching",
+  db: Pick<ReturnType<typeof getDb>, "execute"> = getDb(),
+): Promise<DispatchPayload> {
+  // 3. RETURNING dispatched_at so the absolute wall-clock deadline is
   //    derived from the DB clock (the same clock the timeout-scan compares
   //    against), avoiding app-vs-DB skew.
   const insRes = await db.execute(
@@ -123,8 +144,8 @@ export async function dispatchExecution(input: DispatchInput): Promise<DispatchR
            dispatched_at, original_execution_id)
         VALUES (${executionId}, ${input.organizationId}, ${input.conversation.id},
                 ${input.bufferWindowId ?? null},
-                ${input.executionMode}, 'pending', ${tokenHash},
-                ${cfg.HARNESS_CALLBACK_BASE_URL}, ${PROCESSING_TIMEOUT_MS}, now(),
+                ${input.executionMode}, ${status}, ${tokenHash},
+                ${env().HARNESS_CALLBACK_BASE_URL}, ${PROCESSING_TIMEOUT_MS}, now(),
                 ${input.originalExecutionId ?? null})
         RETURNING dispatched_at`,
   );
@@ -135,14 +156,25 @@ export async function dispatchExecution(input: DispatchInput): Promise<DispatchR
   //    epoch ms) + original_execution_id are the dispatch-contract
   //    amendment fields (PRD §10.4, aceito 2026-06-03). deadline_ms is a
   //    positive integer by construction (DB timestamptz + constant).
-  const payload: DispatchPayload = { ...wirePayload, deadline_ms: deadlineMs };
+  return { ...wirePayload, deadline_ms: deadlineMs };
+}
 
-  // 4. Enqueue (jobId = execution_id → idempotent enqueue).
+/** 4. Enqueue (jobId = execution_id → idempotent enqueue). */
+export async function enqueueDispatch(payload: DispatchPayload): Promise<void> {
   await getExecutionDispatchQueue().add(EXECUTION_DISPATCH_QUEUE, payload, {
-    jobId: executionId,
+    jobId: payload.execution_id,
   });
+}
 
-  const dispatching = await db.execute(
+/** Creates an execution + enqueues its dispatch job. */
+export async function dispatchExecution(input: DispatchInput): Promise<DispatchResult> {
+  const prepared = prepareDispatch(input);
+  const { executionId } = prepared;
+  // Pending until the queue has it, then dispatching.
+  const payload = await insertExecution(prepared, "pending");
+  await enqueueDispatch(payload);
+
+  const dispatching = await getDb().execute(
     sql`UPDATE executions SET status = 'dispatching', updated_at = now()
          WHERE id = ${executionId} AND status = 'pending'
          RETURNING id`,

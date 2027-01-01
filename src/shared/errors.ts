@@ -51,6 +51,10 @@ export const ERROR_CODES = [
   "CONVERSATION_MOVED",
   "MESSAGE_REFUSED_BY_CHANNEL",
   "APPROVAL_SEND_UNCONFIRMED",
+  // The same of a person's message: the customer may have one the person was not told of.
+  "CONVERSATION_SEND_UNCONFIRMED",
+  // Staff asked to run again an execution whose answer was, or may have been, sent.
+  "EXECUTION_ANSWER_SENT",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -95,6 +99,8 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   APPROVAL_CONVERSATION_NOT_WITH_AI: 409,
   APPROVAL_CONVERSATION_MOVED: 409,
   APPROVAL_SEND_UNCONFIRMED: 409,
+  CONVERSATION_SEND_UNCONFIRMED: 409,
+  EXECUTION_ANSWER_SENT: 409,
   APPROVAL_ACTION_FAILED: 409,
   MESSAGE_CANNOT_BE_SENT: 409,
   CONVERSATION_NOT_WITH_PEOPLE: 409,
@@ -673,6 +679,32 @@ export const errors = {
       code: "CONVERSATION_MOVED",
       message: "A message arrived after the last one seen",
       details: { conversation_id: conversationId, newer_messages: newerMessages },
+    }),
+
+  /**
+   * The customer may have messages the conversation does not show, and the
+   * request does not name every one of them as told to the person. How many it
+   * leaves out; nothing was sent.
+   */
+  conversationSendUnconfirmed: (conversationId: string, untold: number) =>
+    new AppError({
+      code: "CONVERSATION_SEND_UNCONFIRMED",
+      message: "The customer may have a message the person was not told of",
+      details: { conversation_id: conversationId, untold_messages: untold },
+    }),
+
+  /**
+   * The answer of the execution was sent, or may have been: running it again
+   * would send another message as if nothing had left.
+   */
+  executionAnswerSent: (executionId: string, sending: "sent" | "unconfirmed") =>
+    new AppError({
+      code: "EXECUTION_ANSWER_SENT",
+      message:
+        sending === "sent"
+          ? "The answer of this execution was already sent to the customer"
+          : "The answer of this execution may have reached the customer",
+      details: { execution_id: executionId, sending },
     }),
 
   /**

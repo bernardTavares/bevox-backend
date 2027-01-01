@@ -3,7 +3,8 @@
  * convention; no static @db import). Pure DB ops driven by the 3
  * workers. Concurrency guard = conversation_pipeline_state `version`
  * (text optimistic lock) + lease_owner/lease_expires_at claim, then
- * active_execution_id fill (A's table; no new column).
+ * active_execution_id (A's table; no new column), written by
+ * `dispatchWindow` in `intake.repository.ts`.
  */
 
 import { sql } from "drizzle-orm";
@@ -20,6 +21,7 @@ import { uuidv7, uuidv7Timestamp } from "@/shared/uuid.js";
 
 import { DEFAULT_SYSTEM_PROMPT, DISPATCH_HISTORY_LIMIT } from "./constants.js";
 import {
+  ANSWER_IN_DOUBT,
   MESSAGE_IN_DOUBT,
   OWNER_EVENT_ACTIONS,
   withOwnerEvents,
@@ -27,6 +29,7 @@ import {
   type OwnerEvent,
   type RecordedMessage,
 } from "./dispatch-history.js";
+import type { IntakeDb } from "./intake-mark.js";
 
 /** incoming → user; outgoing → assistant; anything else → user. */
 export function directionToRole(direction: string): "user" | "assistant" {
@@ -55,15 +58,18 @@ export interface ConversationContext {
   locale: string;
 }
 
-export async function upsertConversationAndPipeline(input: {
-  conversationKey: string;
-  organizationId: string;
-  channelConnectionId: string | null;
-  externalConversationId: string | null;
-  customerId: string;
-  customerChannelId: string;
-}): Promise<ConversationContext> {
-  const db = getDb();
+export async function upsertConversationAndPipeline(
+  input: {
+    conversationKey: string;
+    organizationId: string;
+    channelConnectionId: string | null;
+    externalConversationId: string | null;
+    customerId: string;
+    customerChannelId: string;
+  },
+  // The intake's transaction, which holds the conversation.
+  db: IntakeDb = getDb(),
+): Promise<ConversationContext> {
   const existing = await db.execute(
     sql`SELECT cps.conversation_id, cps.version
         FROM conversation_pipeline_state cps
@@ -125,30 +131,33 @@ export async function upsertConversationAndPipeline(input: {
   };
 }
 
-export async function openOrExtendBufferWindow(input: {
-  conversationId: string;
-  conversationKey: string;
-  organizationId: string;
-  channelConnectionId: string | null;
-  bufferSeconds: number;
-}): Promise<{ bufferWindowId: string; isNew: boolean; messageCount: number }> {
-  const db = getDb();
-  const open = await db.execute(
-    sql`SELECT id FROM buffer_windows
-        WHERE conversation_id = ${input.conversationId} AND state = 'open'
-        ORDER BY window_sequence DESC LIMIT 1`,
+export async function openOrExtendBufferWindow(
+  input: {
+    conversationId: string;
+    conversationKey: string;
+    organizationId: string;
+    channelConnectionId: string | null;
+    bufferSeconds: number;
+  },
+  // The intake's transaction, which holds the conversation: without it, two
+  // messages at the same instant could open a window each.
+  db: IntakeDb = getDb(),
+): Promise<{ bufferWindowId: string; isNew: boolean; messageCount: number }> {
+  // Still open when it is written: a window that closed meanwhile was read
+  // already, and a message counted in it would never be answered.
+  const extended = await db.execute(
+    sql`UPDATE buffer_windows
+        SET message_count = message_count + 1,
+            cutoff_at = now() + (${input.bufferSeconds} * interval '1 second')
+        WHERE state = 'open'
+          AND id = (SELECT id FROM buffer_windows
+                     WHERE conversation_id = ${input.conversationId} AND state = 'open'
+                     ORDER BY window_sequence DESC LIMIT 1)
+        RETURNING id, message_count`,
   );
-  const openRow = open.rows[0] as { id: string } | undefined;
-  if (openRow) {
-    const upd = await db.execute(
-      sql`UPDATE buffer_windows
-          SET message_count = message_count + 1,
-              cutoff_at = now() + (${input.bufferSeconds} * interval '1 second')
-          WHERE id = ${openRow.id}
-          RETURNING message_count`,
-    );
-    const messageCount = Number((upd.rows[0] as { message_count: number }).message_count);
-    return { bufferWindowId: openRow.id, isNew: false, messageCount };
+  const open = extended.rows[0] as { id: string; message_count: number } | undefined;
+  if (open) {
+    return { bufferWindowId: open.id, isNew: false, messageCount: Number(open.message_count) };
   }
   const seqRow = await db.execute(
     sql`SELECT COALESCE(MAX(window_sequence), 0) + 1 AS next_seq
@@ -231,12 +240,12 @@ export async function nothingNewSinceReturn(
  * single atomic UPDATE (the prior SELECT only seeds the expected version);
  * it guarantees exactly one of two concurrent same-conversation cutoffs
  * wins. The lease-expiry predicate (lease_expires_at < now()) is intended
- * stuck-conversation recovery.
+ * stuck-conversation recovery; the same window claims again at once, for a
+ * job that runs again after its process died.
  *
- * RESIDUAL RACE (V1-accepted, follow-on): a slow-but-alive first worker
- * whose lease expired before fillPipelineActiveExecution can be overtaken
- * by a new claimant → rare double-dispatch; bounded by CUTOFF_CLAIM_LEASE_MS;
- * fencing-token hardening is a tracked follow-on.
+ * A claim is not yet a turn of the AI: `dispatchWindow` checks that it is
+ * still held when it writes one, so a slow claimant that was overtaken
+ * dispatches nothing.
  */
 export async function claimPipelineForCutoff(input: {
   conversationId: string;
@@ -258,7 +267,8 @@ export async function claimPipelineForCutoff(input: {
         WHERE conversation_id = ${input.conversationId}
           AND version = ${c.version}
           AND active_execution_id IS NULL
-          AND (lease_expires_at IS NULL OR lease_expires_at < now())
+          AND (lease_expires_at IS NULL OR lease_expires_at < now()
+               OR lease_owner = ${input.leaseOwner})
           -- Ownership gate, inside the same atomic statement as the claim: a
           -- handoff that lands between the cutoff's owner read and this
           -- UPDATE still wins.
@@ -283,28 +293,18 @@ export async function claimPipelineForCutoff(input: {
   };
 }
 
-export async function fillPipelineActiveExecution(input: {
-  conversationId: string;
-  executionId: string;
-}): Promise<void> {
+/** Lets go of a claim that made no turn, if it is still the caller's. */
+export async function releasePipelineClaim(
+  conversationId: string,
+  leaseOwner: string,
+): Promise<void> {
   await getDb().execute(
     sql`UPDATE conversation_pipeline_state
-        SET active_execution_id = ${input.executionId},
-            version = (CAST(version AS bigint) + 1)::text,
-            lease_owner = NULL, lease_expires_at = NULL,
-            pipeline_status = 'processing', updated_at = now()
-        WHERE conversation_id = ${input.conversationId}`,
-  );
-}
-
-export async function releasePipelineClaim(conversationId: string): Promise<void> {
-  await getDb().execute(
-    sql`UPDATE conversation_pipeline_state
-        SET active_execution_id = NULL,
-            version = (CAST(version AS bigint) + 1)::text,
+        SET version = (CAST(version AS bigint) + 1)::text,
             lease_owner = NULL, lease_expires_at = NULL,
             pipeline_status = 'error', updated_at = now()
-        WHERE conversation_id = ${conversationId}`,
+        WHERE conversation_id = ${conversationId} AND lease_owner = ${leaseOwner}
+          AND active_execution_id IS NULL`,
   );
 }
 
@@ -420,6 +420,31 @@ export async function findHeldByEnded(afterSeconds: number, limit: number): Prom
     conversationId: row.conversation_id,
     status: row.status,
   }));
+}
+
+/**
+ * The windows still open past their time in a conversation nobody holds, when
+ * that time was recent: their cutoff was lost, or given up. The handler
+ * decides what becomes of each, as at any cutoff.
+ */
+export async function findWindowsPastCutoff(input: {
+  afterSeconds: number;
+  withinSeconds: number;
+  limit: number;
+}): Promise<Array<{ buffer_window_id: string; conversation_id: string }>> {
+  const res = await getDb().execute(
+    sql`SELECT bw.id AS buffer_window_id, bw.conversation_id
+          FROM buffer_windows bw
+          JOIN conversation_pipeline_state cps ON cps.conversation_id = bw.conversation_id
+         WHERE bw.state = 'open'
+           AND bw.cutoff_at < now() - make_interval(secs => ${input.afterSeconds}::int)
+           AND bw.cutoff_at > now() - make_interval(secs => ${input.withinSeconds}::int)
+           AND cps.active_execution_id IS NULL
+           AND (cps.lease_expires_at IS NULL OR cps.lease_expires_at < now())
+         ORDER BY bw.cutoff_at
+         LIMIT ${input.limit}`,
+  );
+  return res.rows as Array<{ buffer_window_id: string; conversation_id: string }>;
 }
 
 /**
@@ -546,8 +571,11 @@ export function parseSenderSnapshot(
   return null;
 }
 
-export async function getSenderSnapshot(receivedEventId: string): Promise<SenderSnapshot | null> {
-  const res = await getDb().execute(
+export async function getSenderSnapshot(
+  receivedEventId: string,
+  db: IntakeDb = getDb(),
+): Promise<SenderSnapshot | null> {
+  const res = await db.execute(
     sql`SELECT sender_snapshot_json AS snapshot
         FROM message_records
         WHERE received_event_id = ${receivedEventId}
@@ -666,9 +694,14 @@ export async function buildDispatchMessages(
   // From the oldest message shown on, however long ago: what is told of one
   // stays true for as long as the messages around it are read.
   const oldest = new Date(Math.min(...messages.map((message) => message.recordedAtMs)));
-  const inDoubt = await messagesInDoubt(getDb(), organizationId, [conversationId], oldest);
-  for (const { at } of inDoubt.get(conversationId) ?? []) {
-    events.push({ action: MESSAGE_IN_DOUBT, atMs: at.getTime() });
+  const inDoubt = await messagesInDoubt(getDb(), organizationId, [conversationId], {
+    since: oldest,
+  });
+  for (const { at, from } of inDoubt.get(conversationId) ?? []) {
+    events.push({
+      action: from === "ai" ? ANSWER_IN_DOUBT : MESSAGE_IN_DOUBT,
+      atMs: at.getTime(),
+    });
   }
   return withOwnerEvents(messages, events);
 }

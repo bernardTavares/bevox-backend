@@ -13,6 +13,9 @@ import { uuidv7 } from "@/shared/uuid.js";
 const CHCONN_CACHE_NAMESPACE = "channel-connection";
 const CHCONN_CACHE_TTL_SECONDS = 30;
 
+/** The database, or the caller's transaction. */
+type ChannelsDb = Pick<ReturnType<typeof getDb>, "execute">;
+
 export interface ChannelConnectionRow {
   id: string;
   organization_id: string;
@@ -60,20 +63,24 @@ export async function findChannelConnectionById(id: string): Promise<ChannelConn
  * message, knows nothing of it. The channel's own AI mode is kept there, and
  * erasing it would let the AI answer by itself where a person must approve.
  */
-export async function upsertChannelConnection(input: {
-  organizationId: string;
-  provider: string;
-  externalAccountId: string;
-  displayName?: string | null;
-  status?: string;
-  routingConfigJson?: unknown;
-}): Promise<string> {
+export async function upsertChannelConnection(
+  input: {
+    organizationId: string;
+    provider: string;
+    externalAccountId: string;
+    displayName?: string | null;
+    status?: string;
+    routingConfigJson?: unknown;
+  },
+  // The caller's transaction. Whoever gives it forgets the cached row after the commit.
+  tx?: ChannelsDb,
+): Promise<string> {
   const id = uuidv7();
   const routingConfig =
     input.routingConfigJson === undefined
       ? sql`channel_connections.routing_config_json`
       : sql`EXCLUDED.routing_config_json`;
-  const res = await getDb().execute(
+  const res = await (tx ?? getDb()).execute(
     sql`INSERT INTO channel_connections
           (id, organization_id, provider, external_account_id, display_name,
            status, routing_config_json)
@@ -89,27 +96,31 @@ export async function upsertChannelConnection(input: {
         RETURNING id`,
   );
   const returnedId = (res.rows[0] as { id: string }).id;
-  await cacheInvalidate(CHCONN_CACHE_NAMESPACE, returnedId);
+  if (tx === undefined) await forgetChannelConnection(returnedId);
   return returnedId;
+}
+
+/** Drops the cached row of a connection that was written. */
+export async function forgetChannelConnection(id: string): Promise<void> {
+  await cacheInvalidate(CHCONN_CACHE_NAMESPACE, id);
 }
 
 /**
  * SEV-M-07 (V1): exact `external_user_id` match within (org, provider);
- * if absent, creates the Customer then the CustomerChannel in TWO
- * non-transactional inserts (no tx helper exists in the codebase yet).
- * B2 MUST wrap this in a transaction when wiring §8.1.3 inbound — there is
- * a partial-failure window (orphan Customer if the CustomerChannel insert
- * fails) until then. Phone-OTP match is a follow-on. C provides; B2
- * orchestrates.
+ * if absent, creates the Customer then the CustomerChannel, in two inserts.
+ * The intake gives its transaction, so that a failure between the two leaves
+ * no customer without a channel. Phone-OTP match is a follow-on.
  */
-export async function resolveOrCreateCustomerChannel(input: {
-  organizationId: string;
-  provider: string;
-  externalUserId: string;
-  displayName?: string | null;
-  phoneNumber?: string | null;
-}): Promise<{ customerId: string; customerChannelId: string }> {
-  const db = getDb();
+export async function resolveOrCreateCustomerChannel(
+  input: {
+    organizationId: string;
+    provider: string;
+    externalUserId: string;
+    displayName?: string | null;
+    phoneNumber?: string | null;
+  },
+  db: ChannelsDb = getDb(),
+): Promise<{ customerId: string; customerChannelId: string }> {
   const existing = await db.execute(
     sql`SELECT id, customer_id FROM customer_channels
         WHERE organization_id = ${input.organizationId}
@@ -142,9 +153,8 @@ export async function resolveOrCreateCustomerChannel(input: {
   if (insertedRow) return { customerId, customerChannelId };
 
   // Concurrent insert won the race (UNIQUE on org/provider/external_user_id).
-  // Re-select the winner's row so the caller gets the winner's customer, not
-  // the orphan Customer just inserted above (orphan = the documented
-  // partial-failure window the docstring describes; B2's tx removes it).
+  // The customer just made has no channel and goes; the caller gets the winner's.
+  await db.execute(sql`DELETE FROM customers WHERE id = ${customerId}`);
   const winner = await db.execute(
     sql`SELECT id, customer_id FROM customer_channels
         WHERE organization_id = ${input.organizationId}

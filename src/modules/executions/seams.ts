@@ -8,7 +8,7 @@
  */
 
 import { env } from "@/config/env.js";
-import { sendMessage } from "@/modules/channels/metaapi/client.js";
+import { sendMessage, type MetaApiSendResult } from "@/modules/channels/metaapi/client.js";
 import {
   findConversationDeliveryContext,
   findMetaApiTenant,
@@ -16,7 +16,18 @@ import {
   insertMessageAudit,
   insertMessageRecord,
 } from "@/modules/channels/metaapi/repository.js";
-import { validateAndBuild } from "@/modules/channels/metaapi/send-message-intent.js";
+import {
+  endedOpen,
+  mayHaveArrived,
+  notConfirmed,
+  safeToAskAgain,
+} from "@/modules/channels/metaapi/send-codes.js";
+import {
+  buildAgainKey,
+  validateAndBuild,
+  type MetaApiSendBody,
+} from "@/modules/channels/metaapi/send-message-intent.js";
+import type { SendName } from "@/modules/channels/metaapi/send-names.js";
 import { editedAnswerSender, personMessageSender } from "@/modules/conversations/thread.js";
 import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 import { logger } from "@/shared/logger.js";
@@ -32,22 +43,6 @@ import type { AgendaAction, AgendaProblem } from "@/modules/calendar/seam-contex
 import type { AuditAuthor } from "@/shared/audit-trail.js";
 
 const RETRY_DELAYS_MS = [1000, 2000, 4000];
-const RETRYABLE_CODES = new Set(["META_UNAVAILABLE", "RATE_LIMITED", "INTERNAL", "UNKNOWN"]);
-/**
- * The codes after which the customer may have the message all the same: no
- * word of how the request ended, or a gateway that already holds the
- * message's key with another text, which it took before.
- */
-const MAY_HAVE_ARRIVED = new Set([
-  "META_UNAVAILABLE",
-  "INTERNAL",
-  "UNKNOWN",
-  "IDEMPOTENCY_CONFLICT",
-]);
-
-/** Whether a try that ended with this code of the gateway may have reached the customer. */
-export const mayHaveArrived = (code: string): boolean => MAY_HAVE_ARRIVED.has(code);
-
 async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -141,6 +136,12 @@ export type DeliveryResult =
       message_id: string;
       provider_message_id: string;
       attempt_count: number;
+      /**
+       * There when the gateway said that the customer already has another text
+       * of this answer, by an earlier try (its id): that is what was recorded,
+       * and this delivery's own text was not sent.
+       */
+      earlier_try_id?: string;
     }
   | {
       status: "failed_retryable_exhausted";
@@ -148,6 +149,7 @@ export type DeliveryResult =
       error_code: string;
       last_error_message: string;
       attempt_count: number;
+      /** There when this delivery's text may have reached the customer. */
       send_unconfirmed?: true;
     }
   | {
@@ -474,6 +476,14 @@ type Outgoing =
 /** Which failed tries a delivery repeats: see `DeliveryInput.retryOn`. */
 export type SendRetry = "any" | "not_sent_only";
 
+/** Another text of the same answer, which an earlier try may have delivered. */
+export interface EarlierText {
+  tryId: string;
+  text: string;
+  /** The membership of who wrote it; absent for the AI's own. */
+  writtenBy?: string;
+}
+
 interface DeliveryInput {
   organizationId: string;
   conversationId: string;
@@ -484,31 +494,54 @@ interface DeliveryInput {
   // (graceful shutdown vs. up to 7s hang per retry cycle).
   signal?: AbortSignal;
   /**
-   * Which failed tries are tried again. `any` (the default, the AI sending by
-   * itself): every code that may pass on another try. `not_sent_only` (a
-   * person approving or writing, who can press again): only the gateway's
-   * rate limit, the one failure that says nothing was sent. After any other,
-   * the message may have reached the channel, or the request may still be
-   * running at the gateway, which records a message's key only when it ends:
-   * a second request then would deliver the message twice.
+   * Which failed tries are tried again, always under the same name.
+   * `not_sent_only` (the default): only what cannot deliver a second copy,
+   * the gateway's rate limit and a request with this name still running
+   * there. After any other failure the message may have reached the channel,
+   * and an older gateway, which keeps a message's name only when its request
+   * ends well, would deliver it again. `any`: every failure another try may
+   * pass, at the price of those copies.
    */
   retryOn?: SendRetry;
+  /**
+   * The names to hand the message over under, in order, when a person chose
+   * to send it again (`namesToSendAgain`): the choice's own is the last.
+   * Absent for a message nobody chose to send again: it has one name, its own.
+   *
+   * The next name is asked only when the gateway says that it will never send
+   * under the one before. So a message it knows to have arrived is found and
+   * not sent again, and one nobody knows of really goes, once.
+   */
+  names?: readonly SendName[];
 }
 
 /**
  * Sends the answer of an execution to its customer. With `writtenBy` (a
  * membership) the text is that person's, who edited the AI's: the
  * conversation keeps it as a message that person wrote.
+ *
+ * `earlier` are the other texts of this answer that earlier tries may have
+ * delivered, the newest first. A gateway that holds the answer's name with
+ * another text is asked which of them it was: one that arrived is recorded as
+ * what it is, by who wrote it, and nothing is sent (`earlier_try_id`).
  */
 export async function deliverToChannel(
-  input: DeliveryInput & { executionId: string; writtenBy?: string },
+  input: DeliveryInput & {
+    executionId: string;
+    writtenBy?: string;
+    earlier?: readonly EarlierText[];
+  },
 ): Promise<DeliveryResult> {
-  const { executionId, writtenBy, ...delivery } = input;
-  return deliver(delivery, {
-    kind: "answer",
-    executionId,
-    ...(writtenBy === undefined ? {} : { writtenBy }),
-  });
+  const { executionId, writtenBy, earlier, ...delivery } = input;
+  return deliver(
+    delivery,
+    {
+      kind: "answer",
+      executionId,
+      ...(writtenBy === undefined ? {} : { writtenBy }),
+    },
+    earlier,
+  );
 }
 
 /**
@@ -524,15 +557,76 @@ export async function deliverPersonMessage(input: {
   tryId: string;
   clientMessageId: string;
   membershipId: string;
+  names?: readonly SendName[];
 }): Promise<DeliveryResult> {
-  const { organizationId, conversationId, tryId, clientMessageId, membershipId } = input;
+  const { organizationId, conversationId, tryId, clientMessageId, membershipId, names } = input;
   return deliver(
-    { organizationId, conversationId, responseText: input.text, retryOn: "not_sent_only" },
+    {
+      organizationId,
+      conversationId,
+      responseText: input.text,
+      retryOn: "not_sent_only",
+      ...(names === undefined ? {} : { names }),
+    },
     { kind: "person", tryId, clientMessageId, membershipId },
   );
 }
 
-async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<DeliveryResult> {
+/** What asking the gateway for one message ended with, over the tries it took. */
+interface Asked {
+  result: MetaApiSendResult;
+  requests: number;
+  /** Whether one of the requests may have delivered it. */
+  unconfirmed: boolean;
+}
+
+/** Hands a message to the gateway under one name, with the tries `retryOn` allows. */
+async function askGateway(
+  input: DeliveryInput,
+  request: { tenantId: string; payload: MetaApiSendBody; key: string; requestId: string },
+): Promise<Asked> {
+  const { payload } = request;
+  let requests = 0;
+  let unconfirmed = false;
+  while (true) {
+    const start = Date.now();
+    const result = await sendMessage({
+      metaApiTenantId: request.tenantId,
+      body: payload,
+      idempotencyKey: request.key,
+      requestId: request.requestId,
+    });
+    requests++;
+    metaapiOutboundLatencySeconds.observe(
+      { channel: payload.channel, status: result.status === "sent" ? "sent" : result.code },
+      (Date.now() - start) / 1000,
+    );
+    if (result.status === "sent") return { result, requests, unconfirmed: false };
+    unconfirmed ||= mayHaveArrived(result.code);
+    // Never again under a name the gateway will not send under any more.
+    const again =
+      result.code !== "SEND_OUTCOME_UNKNOWN" &&
+      (safeToAskAgain(result.code) || (input.retryOn === "any" && notConfirmed(result.code)));
+    if (!again || requests > RETRY_DELAYS_MS.length) return { result, requests, unconfirmed };
+    metaapiOutboundRetriesTotal.inc({ channel: payload.channel });
+    const delayMs = RETRY_DELAYS_MS[requests - 1]!;
+    // Short-circuit: input.signal undefined em todos callers V1 → branch
+    // legado preservado, env() não é tocada (Marco 4 baseline gate).
+    // Quando algum caller começa a passar signal, env().RETRY_ABORTABLE
+    // governa o opt-in real (staging-first per spec §4.6 cutover).
+    if (input.signal && env().RETRY_ABORTABLE) {
+      await abortableSleep(delayMs, input.signal);
+    } else {
+      await sleep(delayMs);
+    }
+  }
+}
+
+async function deliver(
+  input: DeliveryInput,
+  outgoing: Outgoing,
+  earlier: readonly EarlierText[] = [],
+): Promise<DeliveryResult> {
   /** What the delivery is recorded under, and what the gateway's own log names it by. */
   const recordedAs = outgoing.kind === "answer" ? outgoing.executionId : outgoing.tryId;
   const sentence = (text: string): { reason?: string } =>
@@ -678,45 +772,55 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
       : { status: "skipped_missing_recipient" };
   }
 
-  // Step 5: retry loop (1 initial + up to 3 retries on retryable codes)
+  // Step 5: the gateway, under each name the message has (`DeliveryInput.names`).
   let attempt = 0;
-  let unconfirmed = false;
-  let lastResult: Awaited<ReturnType<typeof sendMessage>> = {
-    status: "error",
-    code: "UNKNOWN",
-    message: "no attempt yet",
-  };
-  while (true) {
-    const start = Date.now();
-    lastResult = await sendMessage({
-      metaApiTenantId: tenantId,
-      body: built.payload,
-      idempotencyKey: built.idempotencyKey,
+  const ask = async (key: string, text?: string): Promise<Asked> => {
+    const asked = await askGateway(input, {
+      tenantId,
+      payload:
+        text === undefined ? built.payload : { ...built.payload, content: { body: text.trim() } },
+      key,
       requestId: recordedAs,
     });
-    const latencyS = (Date.now() - start) / 1000;
-    attempt++;
-    const latencyStatus = lastResult.status === "sent" ? "sent" : lastResult.code;
-    metaapiOutboundLatencySeconds.observe(
-      { channel: ctx.provider, status: latencyStatus },
-      latencyS,
-    );
+    attempt += asked.requests;
+    return asked;
+  };
+  const names = input.names ?? [null];
+  const keyOf = (name: SendName) =>
+    name === null ? built.idempotencyKey : buildAgainKey(built.idempotencyKey, name);
+  let lastName: SendName = null;
+  let lastResult!: MetaApiSendResult;
+  /** Whether this delivery's own text may have reached the customer. */
+  let unconfirmed = false;
+  /** The earlier text the gateway says the customer has, when it is that one. */
+  let arrived: EarlierText | undefined;
+  for (const [i, name] of names.entries()) {
+    lastName = name;
+    ({ result: lastResult, unconfirmed } = await ask(keyOf(name)));
     if (lastResult.status === "sent") break;
-    unconfirmed ||= mayHaveArrived(lastResult.code);
-    if (!RETRYABLE_CODES.has(lastResult.code)) break;
-    if (input.retryOn === "not_sent_only" && lastResult.code !== "RATE_LIMITED") break;
-    if (attempt > RETRY_DELAYS_MS.length) break;
-    metaapiOutboundRetriesTotal.inc({ channel: ctx.provider });
-    const delayMs = RETRY_DELAYS_MS[attempt - 1]!;
-    // Short-circuit: input.signal undefined em todos callers V1 → branch
-    // legado preservado, env() não é tocada (Marco 4 baseline gate).
-    // Quando algum caller começa a passar signal, env().RETRY_ABORTABLE
-    // governa o opt-in real (staging-first per spec §4.6 cutover).
-    if (input.signal && env().RETRY_ABORTABLE) {
-      await abortableSleep(delayMs, input.signal);
-    } else {
-      await sleep(delayMs);
-    }
+    // A person's name for a text is that text's only: another one is refused.
+    if (lastResult.code === "IDEMPOTENCY_CONFLICT" && outgoing.kind === "answer") {
+      // Held with another text. Asked for with each one that may have gone:
+      // the gateway holds the name, so that delivers nothing.
+      let end: MetaApiSendResult = lastResult;
+      for (const one of earlier) {
+        end = (await ask(keyOf(name), one.text)).result;
+        if (end.status === "sent") arrived = one;
+        if (end.status === "sent" || end.code !== "IDEMPOTENCY_CONFLICT") break;
+      }
+      if (
+        end.status === "sent" ||
+        (end.code !== "SEND_OUTCOME_UNKNOWN" && end.code !== "IDEMPOTENCY_CONFLICT")
+      ) {
+        // It arrived, or the gateway could not say now: this text did not go.
+        lastResult = end;
+        unconfirmed = false;
+        break;
+      }
+    } else if (lastResult.code !== "SEND_OUTCOME_UNKNOWN") break;
+    // Nothing goes under this name any more. What may have gone by it is the
+    // earlier try's to say, unless this is the only name there is.
+    if (i < names.length - 1) unconfirmed = false;
   }
 
   // Step 6: map outcome
@@ -738,6 +842,8 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
     // ConversationKey null = conversa sem conversation_pipeline_state row
     // (synthetic test conversations ou conversa criada fora do inbound flow).
     // Skip honesto — não fabrica chave.
+    const writer = arrived ?? outgoing;
+    const writtenBy = "writtenBy" in writer ? writer.writtenBy : undefined;
     if (ctx.conversationKey) {
       try {
         await insertMessageRecord({
@@ -747,14 +853,14 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
           conversationKey: ctx.conversationKey,
           externalMessageId: lastResult.provider_message_id,
           direction: "outgoing",
-          contentText: input.responseText,
+          contentText: arrived?.text ?? input.responseText,
           messageCreatedAt: new Date().toISOString(),
           senderSnapshotJson:
             outgoing.kind === "person"
               ? personMessageSender(outgoing.membershipId, outgoing.clientMessageId)
-              : outgoing.writtenBy === undefined
+              : writtenBy === undefined
                 ? { actor: "ai", execution_id: outgoing.executionId }
-                : editedAnswerSender(outgoing.writtenBy, outgoing.executionId),
+                : editedAnswerSender(writtenBy, outgoing.executionId),
         });
       } catch (err) {
         logger().warn(
@@ -781,6 +887,7 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
       messageId: lastResult.message_id,
       providerMessageId: lastResult.provider_message_id,
       attemptCount: attempt,
+      name: lastName,
     });
     metaapiOutboundMessagesTotal.inc({ channel: ctx.provider, status: "sent" });
     return {
@@ -789,12 +896,12 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
       message_id: lastResult.message_id,
       provider_message_id: lastResult.provider_message_id,
       attempt_count: attempt,
+      ...(arrived === undefined ? {} : { earlier_try_id: arrived.tryId }),
     };
   }
 
   // lastResult.status === "error"
-  const retryable = RETRYABLE_CODES.has(lastResult.code);
-  if (retryable) {
+  if (endedOpen(lastResult.code)) {
     await insertMessageAudit({
       organizationId: input.organizationId,
       executionId: recordedAs,
@@ -805,6 +912,7 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
       ...sentence(lastResult.message),
       attemptCount: attempt,
       sendUnconfirmed: unconfirmed,
+      name: lastName,
     });
     metaapiOutboundMessagesTotal.inc({
       channel: ctx.provider,
@@ -820,7 +928,7 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
     };
   }
 
-  // Non-retryable: META_REJECTED / IDEMPOTENCY_CONFLICT / INVALID_INPUT /
+  // A refusal: META_REJECTED / IDEMPOTENCY_CONFLICT / INVALID_INPUT /
   // UNAUTHENTICATED / FORBIDDEN / NOT_FOUND / CONFLICT
   await insertMessageAudit({
     organizationId: input.organizationId,
@@ -832,6 +940,7 @@ async function deliver(input: DeliveryInput, outgoing: Outgoing): Promise<Delive
     ...sentence(lastResult.message),
     attemptCount: attempt,
     sendUnconfirmed: unconfirmed,
+    name: lastName,
   });
   metaapiOutboundMessagesTotal.inc({ channel: ctx.provider, status: "failed_rejected" });
   return {

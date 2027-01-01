@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   validateAndBuild,
+  buildAgainKey,
   buildIdempotencyKey,
   buildPersonMessageKey,
   type SendMessageInput,
@@ -128,6 +129,17 @@ describe("a message a person wrote", () => {
     expect(key).toMatch(/^[A-Za-z0-9._\-:/=+]{1,128}$/);
     expect(keyOf({ ...person, conversationId: NAME })).not.toBe(key);
     expect(keyOf({ ...person, responseText: "other words" })).toBe(key);
+  });
+
+  it("chosen again has a name of the choice, in the form the gateway takes, for either", () => {
+    const doubt = "0193e45a-c5e4-7000-9000-000000000077";
+    for (const key of [keyOf(person), keyOf(baseInput)]) {
+      const again = buildAgainKey(key, doubt);
+      expect(again).toMatch(/^[A-Za-z0-9._\-:/=+]{1,128}$/);
+      expect(again).not.toBe(key);
+      expect(buildAgainKey(key, doubt)).toBe(again);
+      expect(buildAgainKey(key, NAME)).not.toBe(again);
+    }
   });
 
   it("is never the key of an AI's answer, whatever name a screen chose", () => {

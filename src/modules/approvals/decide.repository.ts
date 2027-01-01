@@ -25,6 +25,7 @@
 import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
+import type { NamedTry } from "@/modules/channels/metaapi/send-names.js";
 import { toAuditRow, type AuditAuthor } from "@/shared/audit-trail.js";
 import { errors } from "@/shared/errors.js";
 import { sqlStateOf } from "@/shared/sqlstate.js";
@@ -171,9 +172,14 @@ export interface SendAttempt {
   author: DecidingAuthor | null;
   edited: boolean;
   actions: "run" | "skip";
+  /** The doubt over which a person chose to send again; null for a try that was no such choice. */
+  again: string | null;
+  /** How it ended, as the delivery recorded it; null while it runs, and for one whose request died. */
+  end: NamedTry["end"];
 }
 
-function attemptAuthor(row: Raw): DecidingAuthor | null {
+/** Who asked for a try at sending an answer, from its record; null when it names nobody that decides. */
+export function attemptAuthor(row: Raw): DecidingAuthor | null {
   const actorId = typeof row["actor_id"] === "string" ? row["actor_id"] : null;
   const after = (row["after_json"] ?? {}) as Raw;
   if (row["actor_type"] === "user" && actorId !== null) return { kind: "user", userId: actorId };
@@ -184,21 +190,39 @@ function attemptAuthor(row: Raw): DecidingAuthor | null {
   return null;
 }
 
-/** The last tries at sending an answer, the newest first, at most two. */
+/** More tries than a person ever makes at one answer. */
+const ATTEMPTS_READ = 50;
+
+/** The last tries at sending an answer, the newest first. */
 export async function readSendAttempts(
   db: DecideDb,
   organizationId: string,
   approvalId: string,
 ): Promise<SendAttempt[]> {
   const res = await db.execute(
+    // The delivery's record is under the answer's id, so a try's end is the last
+    // one written between it and the next try.
     sql`SELECT a.id, (extract(epoch FROM a.created_at) * 1000)::float8 AS at_ms,
-               a.actor_type, a.actor_id, a.after_json
-          FROM audit_events a
-         WHERE a.organization_id = ${organizationId}
-           AND a.entity_type = 'execution' AND a.entity_id = ${approvalId}
-           AND a.action = 'execution.send_attempted'
+               a.actor_type, a.actor_id, a.after_json,
+               ended.action AS end_action, ended.error_code, ended.name AS end_name
+          FROM (SELECT t.*, lead(t.created_at) OVER (ORDER BY t.created_at, t.id) AS next_at
+                  FROM audit_events t
+                 WHERE t.organization_id = ${organizationId}
+                   AND t.entity_type = 'execution' AND t.entity_id = ${approvalId}
+                   AND t.action = 'execution.send_attempted') a
+          LEFT JOIN LATERAL (
+                 SELECT s.action, s.after_json->>'error_code' AS error_code,
+                        s.after_json->>'name' AS name
+                   FROM audit_events s
+                  WHERE s.organization_id = ${organizationId}
+                    AND s.entity_type = 'metaapi_send' AND s.entity_id = ${approvalId}
+                    AND s.created_at >= a.created_at
+                    AND (a.next_at IS NULL OR s.created_at < a.next_at)
+                  ORDER BY s.created_at DESC
+                  LIMIT 1
+               ) ended ON TRUE
          ORDER BY a.created_at DESC, a.id DESC
-         LIMIT 2`,
+         LIMIT ${ATTEMPTS_READ}`,
   );
   return (res.rows as Raw[]).map((row) => {
     const after = (row["after_json"] ?? {}) as Raw;
@@ -208,6 +232,17 @@ export async function readSendAttempts(
       author: attemptAuthor(row),
       edited: after["edited"] === true,
       actions: after["actions"] === "skip" ? "skip" : "run",
+      again: typeof after["again"] === "string" ? after["again"] : null,
+      end:
+        typeof row["end_action"] !== "string"
+          ? null
+          : {
+              code:
+                row["end_action"] === "metaapi.send.success"
+                  ? null
+                  : String(row["error_code"] ?? "UNKNOWN"),
+              name: typeof row["end_name"] === "string" ? row["end_name"] : null,
+            },
     };
   });
 }

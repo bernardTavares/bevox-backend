@@ -19,6 +19,12 @@ const lastSeenMessageId = z.string().uuid();
 const actions = z.enum(["run", "skip"]).default("run");
 /** Said by a screen that told the person the customer may have the answer already. */
 const sendUnconfirmedSeen = z.boolean().default(false);
+/** Which doubt the screen told the person of (`send_unconfirmed_id` of the read). */
+const sendUnconfirmedId = z
+  .string()
+  .uuid()
+  .transform((id) => id.toLowerCase())
+  .optional();
 
 /** The longest text of one message of the channel. */
 export const MESSAGE_TEXT_MAX = 4096;
@@ -28,6 +34,7 @@ export const approveBodySchema = z
     last_seen_message_id: lastSeenMessageId,
     actions,
     send_unconfirmed_seen: sendUnconfirmedSeen,
+    send_unconfirmed_id: sendUnconfirmedId,
   })
   .strict();
 
@@ -42,6 +49,7 @@ export const editBodySchema = z
       .refine((text) => text.trim().length > 0, "text must not be blank"),
     actions,
     send_unconfirmed_seen: sendUnconfirmedSeen,
+    send_unconfirmed_id: sendUnconfirmedId,
   })
   .strict();
 

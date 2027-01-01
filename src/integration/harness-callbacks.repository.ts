@@ -145,14 +145,32 @@ export type DeadLetterOutcome =
   | "not_found";
 
 /**
+ * Why an execution whose run did give its answer ended in `error`: what this
+ * server did with the answer, or found of its conversation. The other reasons
+ * (`failed`, `aborted_*`, `empty_response`) are the run's own.
+ */
+const FAILED_AFTER_THE_ANSWER = [
+  "delivery_failed",
+  "delivery_unconfirmed",
+  "completion_interrupted",
+  "completion_replaced",
+  "organization_not_active",
+  "conversation_with_people",
+];
+
+/**
  * /status='dead_letter' — authoritative, idempotent terminal transition
  * (ADR-019 Amendment 1, aceito 2026-06-03). Wins over `error` and any state of
  * a run that gave no answer; idempotent no-op over `dead_letter`/`cancelled`;
  * NEVER overwrites a successful `done` (records an anomaly AuditEvent instead),
  * nor an answer: one this server is still working on (`completing`), one that
  * waits for a person or one a person or the clock ended (`waiting_approval`,
- * `rejected`, `expired`). The harness that did not hear the answer of its
- * /complete runs out of attempts all the same, and says so here. Emits
+ * `rejected`, `expired`), or one whose sending failed (an `error` of
+ * `FAILED_AFTER_THE_ANSWER`, or of an answer a person decided): the run was not
+ * lost, and `dead_letter` would say that nothing of it is known. The harness
+ * that did not hear the answer of its /complete, because the gateway was slower
+ * than its patience, runs out of attempts all the same some minutes later, and
+ * says so here. Emits
  * `action='retry_exhausted'` on a real transition. Order-independent vs a prior
  * `/complete('failed')`: a late `/complete` does nothing once the row is
  * `dead_letter`.
@@ -171,6 +189,12 @@ export async function markExecutionDeadLetter(
          WHERE id = ${id}
            AND status NOT IN ('done','cancelled','dead_letter',
                               'completing','waiting_approval','rejected','expired')
+           AND NOT (status = 'error' AND (
+                 result_payload->>'failure_reason' IN (${sql.join(
+                   FAILED_AFTER_THE_ANSWER.map((reason) => sql`${reason}`),
+                   sql`, `,
+                 )})
+                 OR jsonb_typeof(result_payload->'decision') = 'object') IS TRUE)
          RETURNING id, organization_id`,
   );
   const updated = upd.rows[0] as { id: string; organization_id: string } | undefined;

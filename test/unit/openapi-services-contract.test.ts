@@ -141,8 +141,8 @@ describe("openapi contract — services routes", () => {
     expect(contractPath(SERVICES_ORGANIZATION_PREFIX)).toBe(PREFIX);
   });
 
-  it("is contract 1.34.0", () => {
-    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.34\.0$/m);
+  it("is contract 1.35.0", () => {
+    expect(yaml).toMatch(/^info:\n {2}title: bevox-backend\n {2}version: 1\.35\.0$/m);
   });
 
   it("declares every route with its method", () => {

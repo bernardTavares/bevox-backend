@@ -6,7 +6,7 @@
  *   (b) envelope canon + HMAC válido → 200 {status:accepted} +
  *       received_events row + audit_events row (entity_type='metaapi_event').
  *   (c) HMAC mismatch → 401.
- *   (d) replay (mesmo event_id) → 200 {status:replayed} (Redis SETNX 24h).
+ *   (d) replay (mesmo event_id) → 200 {status:replayed} (o banco reconhece o evento).
  *   (e) tenant_id sem mapeamento → 404 TENANT_NOT_MAPPED.
  *   (f) audit_events row escrita com action='metaapi.event.accepted'.
  *
@@ -167,8 +167,7 @@ afterAll(async () => {
 });
 
 afterEach(async () => {
-  // Limpa entre os testes — dedupe é Redis-based (TTL 24h) e usa
-  // event_id fresh por chamada, então não precisa flush Redis aqui.
+  // Limpa entre os testes; cada chamada usa um event_id novo.
   await pool.query(`DELETE FROM received_events WHERE source = 'metaapi'`);
   await pool.query(`DELETE FROM audit_events WHERE entity_type = 'metaapi_event'`);
 });
@@ -244,7 +243,7 @@ describe("POST /api/v1/webhooks/metaapi/events — full inbound flow", () => {
     expect(r1.json()).toMatchObject({ status: "accepted" });
 
     // Mesmo event_id, signing válido (HMAC novo mas sobre mesmo body) →
-    // Redis SETNX detecta replay.
+    // o evento já está guardado, e nada falta dele.
     const sig2 = sign(rawBody);
     const r2 = await app.inject({
       method: "POST",

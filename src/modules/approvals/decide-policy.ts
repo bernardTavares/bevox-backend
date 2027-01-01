@@ -13,7 +13,8 @@
  *
  * This file holds no SQL and logs nothing.
  */
-import type { DeliveryResult } from "@/modules/executions/seams.js";
+import { mayStillRun, notConfirmed } from "@/modules/channels/metaapi/send-codes.js";
+import type { DeliveryResult, EarlierText } from "@/modules/executions/seams.js";
 
 import { approvalActionType, type ApprovalActionType } from "./actions.js";
 import { madeActions } from "./decision-record.js";
@@ -52,9 +53,9 @@ export function proposalsOf(
 
 /**
  * How long after the gateway's own time limit a sending is still taken as
- * possibly running there. The gateway records the key of a message only when
- * it ends: a second request with the same key while the first still runs
- * would deliver the message twice.
+ * possibly running there. A gateway that records the key of a message only
+ * when it ends would, asked a second time with the same key while the first
+ * request still runs, deliver the message twice.
  */
 export const SEND_DOUBT_MARGIN_SECONDS = 30;
 
@@ -75,6 +76,13 @@ export interface SendingNote {
    * channel did not answer it, or that it failed, may have sent it.
    */
   unconfirmed: boolean;
+  /**
+   * Every try that may have delivered its text, by its id, with that text:
+   * the words of who edited the answer are kept nowhere else until the
+   * gateway takes them. Null for a text that is not known (the request died
+   * before it could note it). Absent on a note from before it was kept.
+   */
+  tries?: Record<string, string | null>;
 }
 
 export const SENDING_KEY = "sending";
@@ -90,18 +98,80 @@ export function readSendingNote(resultPayload: Record<string, unknown>): Sending
     in_doubt: note["in_doubt"],
     // A note that does not say it leaves the worse of the two to be believed.
     unconfirmed: typeof unconfirmed === "boolean" ? unconfirmed : true,
+    ...triesOf(note["tries"]),
+  };
+}
+
+function triesOf(raw: unknown): Pick<SendingNote, "tries"> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
+  return {
+    tries: Object.fromEntries(
+      Object.entries(raw).map(([id, text]) => [id, typeof text === "string" ? text : null]),
+    ),
   };
 }
 
 /**
  * How a try that the gateway did not confirm ended, by its code. Only its
- * own rate limit says that nothing was sent. `UNKNOWN` is no word at all: the
- * request may still be running there. Anything else is the gateway's word
- * that it could not tell, or that it failed: it is over there, and the
- * channel may have taken the message.
+ * own rate limit says that nothing was sent. After no word at all, or the
+ * word that a request with the message's name is running, one may still be
+ * running there. Anything else is the gateway's word that it could not tell,
+ * or that it failed: it is over there, and the channel may have taken the
+ * message.
  */
-export function unconfirmedEnd(errorCode: string): Omit<SendingNote, "attempt_id"> {
-  return { in_doubt: errorCode === "UNKNOWN", unconfirmed: errorCode !== "RATE_LIMITED" };
+export function unconfirmedEnd(errorCode: string): Pick<SendingNote, "in_doubt" | "unconfirmed"> {
+  return { in_doubt: mayStillRun(errorCode), unconfirmed: notConfirmed(errorCode) };
+}
+
+/** A try at sending an answer, as far as what is not known of it needs. */
+export interface DoubtfulTry {
+  id: string;
+  edited: boolean;
+}
+
+/**
+ * The tries at an answer that may have delivered their text and that nothing
+ * cleared up, the newest first. `newest` is the newest try of all: its end is
+ * in the note only when the request that made it lived to write it, so one
+ * the note does not speak of is one of these too. `aiText` is what a try that
+ * edited nothing sent.
+ */
+export function doubtfulTries(input: {
+  newest: DoubtfulTry | null;
+  tries: readonly DoubtfulTry[];
+  note: SendingNote | null;
+  aiText: string | null;
+}): Array<{ id: string; text: string | null }> {
+  const { newest, note, aiText } = input;
+  const own = (one: DoubtfulTry) => (one.edited ? null : aiText);
+  const known = note?.tries;
+  const found = input.tries.flatMap((one) =>
+    known !== undefined && Object.hasOwn(known, one.id)
+      ? [{ id: one.id, text: known[one.id] ?? null }]
+      : one.id === newest?.id && note?.attempt_id !== one.id
+        ? [{ id: one.id, text: own(one) }]
+        : known === undefined && note?.unconfirmed && note.attempt_id === one.id
+          ? [{ id: one.id, text: own(one) }]
+          : [],
+  );
+  return found;
+}
+
+/**
+ * The other texts of an answer that its doubtful tries may have delivered,
+ * the newest first, each once: what a gateway that holds the answer's name
+ * with another text is asked about.
+ */
+export function otherTexts(
+  tries: ReadonlyArray<{ id: string; text: string | null }>,
+  text: string,
+): Array<Pick<EarlierText, "tryId" | "text">> {
+  const seen = new Set([text]);
+  return tries.flatMap((one) => {
+    if (one.text === null || seen.has(one.text)) return [];
+    seen.add(one.text);
+    return [{ tryId: one.id, text: one.text }];
+  });
 }
 
 /**
@@ -143,8 +213,8 @@ export function endedUnconfirmed(input: {
 /**
  * Until when the last try at sending this answer may still be running at the
  * gateway, or null when it is known to have ended there. While it may, every
- * decision of the answer is held: the gateway keeps the key of a message only
- * when the request ends.
+ * decision of the answer is held: an older gateway keeps the key of a message
+ * only when the request ends.
  */
 export function sendInDoubtUntil(input: {
   lastAttempt: { id: string; at: Date } | null;

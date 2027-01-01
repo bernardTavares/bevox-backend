@@ -18,6 +18,7 @@ import {
 import { uuidv7 } from "@/shared/uuid.js";
 
 import { toMetaApiChannel, type MetaApiChannel } from "./provider-vocabulary.js";
+import type { SendName } from "./send-names.js";
 
 /** A database handle or a transaction. Whoever already holds a transaction reads on it. */
 type DbOrTx = Pick<ReturnType<typeof getDb>, "execute">;
@@ -263,6 +264,8 @@ export interface MessageAuditInput {
   attemptCount: number;
   /** Of an error: whether the customer may have the message all the same. Kept only when true. */
   sendUnconfirmed?: boolean;
+  /** The name it was last asked under at the gateway, when it was not the message's own. */
+  name?: SendName;
 }
 
 /**
@@ -288,6 +291,7 @@ export async function insertMessageAudit(input: MessageAuditInput): Promise<void
     attempt_count: input.attemptCount,
     conversation_id: input.conversationId,
     ...(input.sendUnconfirmed ? { send_unconfirmed: true } : {}),
+    ...(input.name ? { name: input.name } : {}),
   };
   await getDb().execute(
     sql`INSERT INTO audit_events
@@ -330,14 +334,16 @@ export interface MessageRecordInsert {
  * seam `deliverToChannel` pós-send sucesso, com `receivedEventId=null` +
  * `direction='outgoing'`. Idempotency garantida pela mesma unique constraint.
  *
+ * Returns whether it was inserted: false when the message was there already.
+ *
  * Marco 4 P4 / Marco 5 P3c.
  */
 export async function insertMessageRecord(
   input: MessageRecordInsert,
   // The caller's transaction, when the record belongs to a write of its own.
   db: DbOrTx = getDb(),
-): Promise<void> {
-  await db.execute(
+): Promise<boolean> {
+  const res = await db.execute(
     sql`INSERT INTO message_records
           (id, received_event_id, conversation_key, external_message_id,
            direction, content_text, message_created_at, sender_snapshot_json,
@@ -347,6 +353,8 @@ export async function insertMessageRecord(
                 ${input.contentText}, ${input.messageCreatedAt},
                 ${JSON.stringify(input.senderSnapshotJson)}::jsonb,
                 ${input.mediaJson === undefined || input.mediaJson === null ? null : JSON.stringify(input.mediaJson)}::jsonb)
-        ON CONFLICT (conversation_key, external_message_id) DO NOTHING`,
+        ON CONFLICT (conversation_key, external_message_id) DO NOTHING
+        RETURNING id`,
   );
+  return res.rows.length > 0;
 }

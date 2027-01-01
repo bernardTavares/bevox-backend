@@ -19,11 +19,12 @@ import { sql } from "drizzle-orm";
 import { getDb } from "@/db/client.js";
 import { insertExecutionAudit } from "@/integration/harness-callbacks.repository.js";
 import { readSendEvidence } from "@/modules/approvals/decide.repository.js";
+import { mayHaveArrived } from "@/modules/channels/metaapi/send-codes.js";
 import { releaseConversationGuard } from "@/modules/orchestration/repository.js";
 import { publishExecutionUpdated } from "@/modules/realtime/publish.js";
 
 import { closeAttempt } from "./attempts.js";
-import { mayHaveArrived, type Proposal } from "./seams.js";
+import type { Proposal } from "./seams.js";
 
 type ExecutionMode = "manual_assisted" | "copilot" | "autonomous_supervised";
 

@@ -20,7 +20,6 @@ const mocks = vi.hoisted(() => ({
   guardedSetStatus: vi.fn(async () => true),
   clearPipelineLease: vi.fn(async () => undefined),
   setConversationWaitingHuman: vi.fn(async () => undefined),
-  redispatchExecution: vi.fn(async () => "new-exec"),
   writeManualActionAndAudit: vi.fn(async () => undefined),
 }));
 
@@ -32,7 +31,6 @@ vi.mock("@/modules/staff-ops/actions.repository.js", () => ({
   guardedSetStatus: mocks.guardedSetStatus,
   clearPipelineLease: mocks.clearPipelineLease,
   setConversationWaitingHuman: mocks.setConversationWaitingHuman,
-  redispatchExecution: mocks.redispatchExecution,
   writeManualActionAndAudit: mocks.writeManualActionAndAudit,
 }));
 

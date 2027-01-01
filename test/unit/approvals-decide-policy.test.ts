@@ -16,6 +16,8 @@ import {
   actionOutcomes,
   actionWord,
   deliveryCodes,
+  doubtfulTries,
+  otherTexts,
   readSendingNote,
   sendInDoubtUntil,
   sendUnconfirmed,
@@ -83,6 +85,12 @@ describe("a sending with no known end", () => {
       expect(unconfirmedEnd(code), code).toEqual({ in_doubt: false, unconfirmed: true });
     }
     expect(unconfirmedEnd("UNKNOWN")).toEqual({ in_doubt: true, unconfirmed: true });
+    // The two words of a gateway that keeps a message's name before it sends.
+    expect(unconfirmedEnd("SEND_OUTCOME_UNKNOWN")).toEqual({ in_doubt: false, unconfirmed: true });
+    expect(unconfirmedEnd("IDEMPOTENCY_IN_PROGRESS")).toEqual({
+      in_doubt: true,
+      unconfirmed: true,
+    });
   });
 
   it("is told as unconfirmed by its own note, and with none", () => {
@@ -112,6 +120,42 @@ describe("a sending with no known end", () => {
     for (const payload of [{}, { sending: null }, { sending: "x" }, { sending: { in_doubt: 1 } }]) {
       expect(readSendingNote(payload)).toBeNull();
     }
+  });
+
+  it("which tries may have delivered what: the noted ones, and a newest one nobody noted", () => {
+    const tries = [
+      { id: "t-3", edited: true },
+      { id: "t-2", edited: true },
+      { id: "t-1", edited: false },
+    ];
+    const read = (note: Parameters<typeof doubtfulTries>[0]["note"], of = tries) =>
+      doubtfulTries({ newest: of[0] ?? null, tries: of, note, aiText: "the AI's" });
+    const note = { attempt_id: "t-3", in_doubt: false, unconfirmed: true };
+    expect(read({ ...note, tries: { "t-1": "the AI's", "t-2": "words" } })).toEqual([
+      { id: "t-2", text: "words" },
+      { id: "t-1", text: "the AI's" },
+    ]);
+    // The request that made the newest died: an edit's words are not known, the AI's are.
+    expect(read({ ...note, attempt_id: "t-2", tries: {} })).toEqual([{ id: "t-3", text: null }]);
+    expect(read(null, tries.slice(2))).toEqual([{ id: "t-1", text: "the AI's" }]);
+    // A note from before the texts were kept.
+    expect(read(note)).toEqual([{ id: "t-3", text: null }]);
+    expect(read({ ...note, unconfirmed: false })).toEqual([]);
+    expect(read(null, [])).toEqual([]);
+  });
+
+  it("the other texts a gateway is asked about: each once, never the one being sent", () => {
+    const tries = [
+      { id: "t-4", text: "b" },
+      { id: "t-3", text: null },
+      { id: "t-2", text: "b" },
+      { id: "t-1", text: "a" },
+    ];
+    expect(otherTexts(tries, "c")).toEqual([
+      { tryId: "t-4", text: "b" },
+      { tryId: "t-1", text: "a" },
+    ]);
+    expect(otherTexts(tries, "b")).toEqual([{ tryId: "t-1", text: "a" }]);
   });
 
   it("a process holds fewer sendings than half the pool", () => {
@@ -241,6 +285,10 @@ describe("the bodies of the three decisions", () => {
         schema.safeParse({ last_seen_message_id: SEEN, ...rest, ...over });
       expect(parsed({}).data?.send_unconfirmed_seen).toBe(false);
       expect(parsed({ send_unconfirmed_seen: true }).data?.send_unconfirmed_seen).toBe(true);
+      expect(parsed({ send_unconfirmed_id: SEEN.toUpperCase() }).data?.send_unconfirmed_id).toBe(
+        SEEN.toLowerCase(),
+      );
+      expect(parsed({ send_unconfirmed_id: "one" }).success).toBe(false);
       // Only the word itself: nothing that looks like a yes.
       for (const other of ["true", 1, null]) {
         expect(parsed({ send_unconfirmed_seen: other }).success).toBe(false);

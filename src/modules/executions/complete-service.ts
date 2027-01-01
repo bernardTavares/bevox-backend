@@ -278,7 +278,7 @@ export async function resolveComplete(input: {
       executionId: input.executionId,
       retryOn: ALONE_SEND_RETRY,
     });
-    // PRD §8.1: a failed delivery (META rejected / retries exhausted) makes
+    // PRD §8.1: a failed delivery (META rejected / not confirmed) makes
     // the execution 'error', not 'done'. Skips (missing recipient / tenant)
     // are an intentional no-op and keep 'done'; they are audited in the seam.
     if (!isDeliveryFailure(delivery)) {
