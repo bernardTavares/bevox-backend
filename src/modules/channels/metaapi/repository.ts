@@ -334,14 +334,16 @@ export interface MessageRecordInsert {
  * seam `deliverToChannel` pós-send sucesso, com `receivedEventId=null` +
  * `direction='outgoing'`. Idempotency garantida pela mesma unique constraint.
  *
+ * Returns whether it was inserted: false when the message was there already.
+ *
  * Marco 4 P4 / Marco 5 P3c.
  */
 export async function insertMessageRecord(
   input: MessageRecordInsert,
   // The caller's transaction, when the record belongs to a write of its own.
   db: DbOrTx = getDb(),
-): Promise<void> {
-  await db.execute(
+): Promise<boolean> {
+  const res = await db.execute(
     sql`INSERT INTO message_records
           (id, received_event_id, conversation_key, external_message_id,
            direction, content_text, message_created_at, sender_snapshot_json,
@@ -351,6 +353,8 @@ export async function insertMessageRecord(
                 ${input.contentText}, ${input.messageCreatedAt},
                 ${JSON.stringify(input.senderSnapshotJson)}::jsonb,
                 ${input.mediaJson === undefined || input.mediaJson === null ? null : JSON.stringify(input.mediaJson)}::jsonb)
-        ON CONFLICT (conversation_key, external_message_id) DO NOTHING`,
+        ON CONFLICT (conversation_key, external_message_id) DO NOTHING
+        RETURNING id`,
   );
+  return res.rows.length > 0;
 }

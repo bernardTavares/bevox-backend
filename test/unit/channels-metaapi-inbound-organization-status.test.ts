@@ -3,8 +3,9 @@
  * organization takes nothing in: the gateway gets 200 (so it does not retry)
  * and nothing is stored or queued; one log line says an event was discarded,
  * with the organization id and the event type only. A suspended organization
- * goes on as today (the cutoff decides). The signature and replay checks
- * stay first. No database or Redis: every collaborator is mocked.
+ * goes on as today (the cutoff decides). The signature is checked first. No
+ * database or Redis: every collaborator is mocked; what is kept of an event
+ * is in `test/integration/channels-metaapi-inbound-once.test.ts`.
  */
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,17 +13,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const ORG = "0193e45a-c5e4-7000-b000-000000000001";
 const TENANT = "0193e45a-c5e4-7000-b000-000000000002";
 const EVENT = "0193e45a-c5e4-7000-b000-000000000003";
+const OWED = { received_event_id: "0193e45a-c5e4-7000-b000-000000000004" };
 const CUSTOMER_TEXT = "a private message from the customer";
 
 const mocks = vi.hoisted(() => ({
   execute: vi.fn(async (): Promise<{ rows: unknown[] }> => ({ rows: [] })),
-  redisSet: vi.fn(async (): Promise<string | null> => "OK"),
-  redisDel: vi.fn(async () => 1),
-  queueAdd: vi.fn(async () => undefined),
+  keepInboundEvent: vi.fn(),
+  queueIntake: vi.fn(async () => undefined),
   findSubscriptionById: vi.fn(),
   findOrgByMetaApiTenant: vi.fn(async (): Promise<string | null> => null),
-  insertMessageRecord: vi.fn(async () => undefined),
-  upsertChannelConnection: vi.fn(async () => undefined),
   validateBevoxSignature: vi.fn(() => ({ valid: true })),
   getOrganizationStatus: vi.fn<(id: string) => Promise<string | null>>(async () => "active"),
   logInfo: vi.fn(),
@@ -30,20 +29,15 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/db/client.js", () => ({ getDb: () => ({ execute: mocks.execute }) }));
-vi.mock("@/lib/redis.js", () => ({
-  getRedis: () => ({ set: mocks.redisSet, del: mocks.redisDel }),
-}));
-vi.mock("@/lib/queues.js", () => ({
-  INGESTION_EVENT_QUEUE: "bevox.ingestion.event",
-  getIngestionEventQueue: () => ({ add: mocks.queueAdd }),
-}));
-vi.mock("@/modules/channels/repository.js", () => ({
-  upsertChannelConnection: mocks.upsertChannelConnection,
+vi.mock("@/lib/queues.js", () => ({ whenQueued: (adding: Promise<unknown>) => adding }));
+vi.mock("@/modules/orchestration/intake-queue.js", () => ({ queueIntake: mocks.queueIntake }));
+vi.mock("@/modules/channels/repository.js", () => ({ forgetChannelConnection: vi.fn() }));
+vi.mock("@/modules/channels/metaapi/inbound.repository.js", () => ({
+  keepInboundEvent: mocks.keepInboundEvent,
 }));
 vi.mock("@/modules/channels/metaapi/repository.js", () => ({
   findOrgByMetaApiTenant: mocks.findOrgByMetaApiTenant,
   findSubscriptionById: mocks.findSubscriptionById,
-  insertMessageRecord: mocks.insertMessageRecord,
   listOrgsMissingMetaApiTenant: vi.fn(async () => []),
 }));
 vi.mock("@/modules/channels/metaapi/service.js", () => ({
@@ -66,7 +60,7 @@ let app: FastifyInstance;
 beforeEach(async () => {
   vi.clearAllMocks();
   mocks.execute.mockImplementation(async () => ({ rows: [{ subscription_id: "sub-1" }] }));
-  mocks.redisSet.mockResolvedValue("OK");
+  mocks.keepInboundEvent.mockResolvedValue({ isNew: true, owed: OWED, connectionChanged: null });
   mocks.findSubscriptionById.mockResolvedValue({
     subscriptionId: "sub-1",
     signingSecret: "test-signing-secret",
@@ -115,14 +109,6 @@ function post(tenantId: string | null = TENANT) {
   });
 }
 
-/** The SQL text of every statement the route ran. */
-function statements(): string[] {
-  return mocks.execute.mock.calls.map((call) => {
-    const query = (call as unknown[])[0] as { queryChunks?: Array<{ value?: string[] }> };
-    return (query.queryChunks ?? []).flatMap((chunk) => chunk.value ?? []).join("");
-  });
-}
-
 describe("POST /api/v1/webhooks/metaapi/events — the organization's status", () => {
   it("a disabled organization: 200, nothing stored or queued, one log line without content", async () => {
     mocks.getOrganizationStatus.mockResolvedValue("disabled");
@@ -132,11 +118,8 @@ describe("POST /api/v1/webhooks/metaapi/events — the organization's status", (
     expect(res.statusCode, res.body).toBe(200);
     expect(res.json()).toEqual({ status: "discarded", event_id: EVENT });
     expect(mocks.getOrganizationStatus).toHaveBeenCalledWith(ORG);
-    // Only the subscription lookup ran: no received_events, no audit event.
-    expect(statements().some((q) => q.includes("INSERT"))).toBe(false);
-    expect(mocks.insertMessageRecord).not.toHaveBeenCalled();
-    expect(mocks.upsertChannelConnection).not.toHaveBeenCalled();
-    expect(mocks.queueAdd).not.toHaveBeenCalled();
+    expect(mocks.keepInboundEvent).not.toHaveBeenCalled();
+    expect(mocks.queueIntake).not.toHaveBeenCalled();
 
     expect(mocks.logInfo).toHaveBeenCalledTimes(1);
     const [fields, message] = mocks.logInfo.mock.calls[0] as unknown as [unknown, string];
@@ -153,9 +136,14 @@ describe("POST /api/v1/webhooks/metaapi/events — the organization's status", (
 
     expect(res.statusCode, res.body).toBe(200);
     expect(res.json()).toEqual({ status: "accepted", event_id: EVENT });
-    expect(statements().filter((q) => q.includes("INSERT"))).toHaveLength(2);
-    expect(mocks.insertMessageRecord).toHaveBeenCalledTimes(1);
-    expect(mocks.queueAdd).toHaveBeenCalledTimes(1);
+    expect(mocks.keepInboundEvent).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        organizationId: ORG,
+        externalAccountId: "wa_acc_test",
+        message: expect.objectContaining({ provider: "wa" }) as unknown,
+      }),
+    );
+    expect(mocks.queueIntake).toHaveBeenCalledExactlyOnceWith(OWED);
   });
 
   it("the signature is checked first: a bad one is 401 and the status is not read", async () => {
@@ -167,13 +155,19 @@ describe("POST /api/v1/webhooks/metaapi/events — the organization's status", (
     expect(mocks.getOrganizationStatus).not.toHaveBeenCalled();
   });
 
-  it("a replay is answered before the status is read", async () => {
-    mocks.redisSet.mockResolvedValue(null);
+  it("a repeat with nothing left to do is replayed, and queues nothing", async () => {
+    mocks.keepInboundEvent.mockResolvedValue({ isNew: false, owed: null, connectionChanged: null });
 
     const res = await post();
 
     expect(res.json()).toEqual({ status: "replayed", event_id: EVENT });
-    expect(mocks.getOrganizationStatus).not.toHaveBeenCalled();
+    expect(mocks.queueIntake).not.toHaveBeenCalled();
+  });
+
+  it("the queue does not take the work: an error, so that the gateway repeats", async () => {
+    mocks.queueIntake.mockRejectedValueOnce(new Error("synthetic: queue away"));
+
+    expect((await post()).statusCode).toBe(500);
   });
 
   it("a push without a tenant reads no status", async () => {

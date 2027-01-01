@@ -7,10 +7,14 @@
  *     TWO body shapes discriminadas pelo conteúdo:
  *       (a) {verification_challenge: string} → 200 {challenge: echo}, NO HMAC.
  *       (b) {event_id, event_type, tenant_id, occurred_at, data} → HMAC
- *           validate + dedupe Redis SETNX 24h + normalize + persist em
- *           received_events + audit_events. An event of a disabled
- *           organization is answered 200 {status: discarded} and stored
- *           nowhere.
+ *           validate + normalize, then the event is kept with its audit
+ *           line, its message and what it still needs, in one transaction
+ *           (`keepInboundEvent`), and its work is queued. 200 only then:
+ *           `accepted` the first time, `replayed` when it was all there.
+ *           Postgres decides what was seen, never Redis. An event of a
+ *           disabled organization is answered 200 {status: discarded} and
+ *           stored nowhere; one of a tenant no organization has yet is a
+ *           404, and the gateway brings it again.
  *
  *   GET /api/v1/health/metaapi
  *     Staff-auth only (qualquer role). Verifica:
@@ -30,9 +34,9 @@ import type { FastifyInstance, FastifyPluginAsync, FastifyRequest } from "fastif
 import { sql } from "drizzle-orm";
 
 import { getDb } from "@/db/client.js";
-import { INGESTION_EVENT_QUEUE, getIngestionEventQueue } from "@/lib/queues.js";
-import { getRedis } from "@/lib/redis.js";
-import { upsertChannelConnection } from "@/modules/channels/repository.js";
+import { whenQueued } from "@/lib/queues.js";
+import { forgetChannelConnection } from "@/modules/channels/repository.js";
+import { queueIntake } from "@/modules/orchestration/intake-queue.js";
 import { getOrganizationStatus } from "@/modules/organizations/repository.js";
 import { errors } from "@/shared/errors.js";
 import { logger } from "@/shared/logger.js";
@@ -41,15 +45,14 @@ import {
   metaapiInboundEventDedupeHitsTotal,
   metaapiSubscriptionStatus,
 } from "@/shared/metrics.js";
-import { uuidv7 } from "@/shared/uuid.js";
 
 import { mintJwt } from "./client.js";
 import { extractInboundMedia, extractInboundMessage } from "./inbound-dispatch.js";
+import { keepInboundEvent, type InboundMessage } from "./inbound.repository.js";
 import { normalizeMetaApiEvent } from "./normalize.js";
 import {
   findOrgByMetaApiTenant,
   findSubscriptionById,
-  insertMessageRecord,
   listOrgsMissingMetaApiTenant,
 } from "./repository.js";
 import {
@@ -59,9 +62,6 @@ import {
 } from "./schemas.js";
 import { handleVerificationChallenge, validateBevoxSignature } from "./service.js";
 import { errorSummary } from "@/shared/error-log.js";
-
-const DEDUPE_PREFIX = "metaapi:event:";
-const DEDUPE_TTL_SECONDS = 24 * 60 * 60; // 24h
 
 /** Extrai (externalAccountId, externalConversationId) heurístico do data shape. */
 function extractIds(envelope: MetaApiEventEnvelope): {
@@ -101,6 +101,15 @@ function extractIds(envelope: MetaApiEventEnvelope): {
     }
   }
   return { externalAccountId, externalConversationId };
+}
+
+/** The customer's message an event carries, when it has text or media and a known channel. */
+function messageOf(envelope: MetaApiEventEnvelope, provider: string): InboundMessage | null {
+  const extracted = extractInboundMessage(envelope);
+  const media = extractInboundMedia(envelope);
+  if (extracted === null || (provider !== "wa" && provider !== "ig")) return null;
+  if (extracted.contentText === null && media === null) return null;
+  return { provider, extracted, media };
 }
 
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
@@ -173,15 +182,6 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
       throw errors.unauthenticated("Invalid Bevox signature");
     }
 
-    // Dedupe via event_id Redis SETNX TTL 24h.
-    const dedupeKey = `${DEDUPE_PREFIX}${envelope.event_id}`;
-    const isNew = await getRedis().set(dedupeKey, "1", "EX", DEDUPE_TTL_SECONDS, "NX");
-    if (isNew === null) {
-      metaapiInboundEventDedupeHitsTotal.inc();
-      metaapiInboundEventsTotal.inc({ event_type: envelope.event_type, status: "replayed" });
-      return reply.status(200).send({ status: "replayed", event_id: envelope.event_id });
-    }
-
     // Resolve tenant → organization (when tenant_id present in envelope).
     let organizationId: string | null = null;
     if (envelope.tenant_id) {
@@ -210,103 +210,27 @@ const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
       }
     }
 
-    // Normalize + persist em received_events (idempotent via ON CONFLICT).
+    // Kept whole, or not at all; then the work is queued. 200 only after both:
+    // on any error the gateway repeats, and the repeat does what is missing.
     const { externalAccountId, externalConversationId } = extractIds(envelope);
     const normalized = normalizeMetaApiEvent(envelope, {
       externalAccountId,
       externalConversationId,
     });
+    const kept = await keepInboundEvent({
+      normalized,
+      organizationId,
+      subscriptionId: sub.subscriptionId,
+      externalAccountId,
+      message: messageOf(envelope, normalized.normalizedPayloadJson.provider),
+    });
+    if (kept.connectionChanged !== null) void forgetChannelConnection(kept.connectionChanged);
+    if (kept.owed !== null) await whenQueued(queueIntake(kept.owed));
 
-    const receivedEventId = uuidv7();
-    await db.execute(
-      sql`INSERT INTO received_events
-            (id, source, source_event_key, event_type, payload_json,
-             normalized_payload_json, signature_valid)
-          VALUES (${receivedEventId}, ${normalized.source}, ${normalized.sourceEventKey},
-                  ${normalized.eventType},
-                  ${JSON.stringify(normalized.payloadJson)}::jsonb,
-                  ${JSON.stringify(normalized.normalizedPayloadJson)}::jsonb,
-                  TRUE)
-          ON CONFLICT (source, source_event_key) DO NOTHING`,
-    );
-
-    // Audit event — entity_type='metaapi_event'.
-    await db.execute(
-      sql`INSERT INTO audit_events
-            (id, organization_id, entity_type, entity_id, action,
-             actor_type, after_json)
-          VALUES (${uuidv7()}, ${organizationId}, 'metaapi_event',
-                  ${envelope.event_id}, 'metaapi.event.accepted', 'system',
-                  ${JSON.stringify({
-                    event_type: envelope.event_type,
-                    tenant_id: envelope.tenant_id,
-                    organization_id: organizationId,
-                    subscription_id: sub.subscriptionId,
-                  })}::jsonb)`,
-    );
-
-    // P4/P3c: plug AI dispatch flow for message.received events. Persist quando
-    // há texto OU media (media-only no longer dropped — M5-P3c CRITICAL fix).
-    // Try/catch + DEL dedupe key on caught exception: garante Meta retry
-    // refaz dispatch (sem DEL, retry vê "replayed" e dispatch silently lost).
-    // received_events + audit_events ON CONFLICT idempotent; safe replay.
-    if (envelope.event_type === "message.received" && organizationId) {
-      const extracted = extractInboundMessage(envelope);
-      const media = extractInboundMedia(envelope);
-      const provider = normalized.normalizedPayloadJson.provider;
-      if (
-        extracted &&
-        (provider === "wa" || provider === "ig") &&
-        (extracted.contentText !== null || media)
-      ) {
-        try {
-          // (a) Seed channel_connections row if missing (Agent #3 HIGH-1 fix).
-          // Idempotent UPSERT on (provider, external_account_id) — safe replay.
-          // Says nothing of the channel's configuration, so it stays as it is.
-          await upsertChannelConnection({
-            organizationId,
-            provider,
-            externalAccountId,
-            status: "connected",
-          });
-
-          // (b) Persist message_records row (ON CONFLICT idempotent).
-          await insertMessageRecord({
-            receivedEventId,
-            conversationKey: normalized.normalizedPayloadJson.conversation_key,
-            externalMessageId: extracted.externalMessageId,
-            direction: extracted.direction,
-            contentText: extracted.contentText, // may be null (media-only)
-            messageCreatedAt: extracted.messageCreatedAt,
-            senderSnapshotJson: extracted.senderSnapshotJson,
-            mediaJson: media, // null when no media
-          });
-
-          // (c) Enqueue ingestion-event for AI dispatch worker.
-          await getIngestionEventQueue().add(INGESTION_EVENT_QUEUE, {
-            received_event_id: receivedEventId,
-            conversation_key: normalized.normalizedPayloadJson.conversation_key,
-            event_type: envelope.event_type,
-            organization_id: organizationId,
-            external_account_id: externalAccountId,
-          });
-        } catch (err) {
-          // Agent #3 HIGH-2 fix: DEL dedupe key so Meta retry refaz dispatch.
-          // Without DEL, retry would be short-circuited as "replayed" and lost.
-          // Wrap DEL em .catch noop: se Redis flap entre SETNX+DEL, original
-          // err preserva root cause em 5xx response (24h TTL eventually frees
-          // the dedupe key) — Agent closeout SEV-M-1 fix.
-          await getRedis()
-            .del(dedupeKey)
-            .catch(() => {});
-          throw err;
-        }
-      }
-    }
-
-    metaapiInboundEventsTotal.inc({ event_type: envelope.event_type, status: "accepted" });
-
-    return reply.status(200).send({ status: "accepted", event_id: envelope.event_id });
+    if (!kept.isNew) metaapiInboundEventDedupeHitsTotal.inc();
+    const status = kept.isNew ? "accepted" : "replayed";
+    metaapiInboundEventsTotal.inc({ event_type: envelope.event_type, status });
+    return reply.status(200).send({ status, event_id: envelope.event_id });
   });
 
   // ----- GET /api/v1/health/metaapi -----

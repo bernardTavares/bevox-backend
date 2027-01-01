@@ -368,7 +368,7 @@ describe("deliverToChannel — the names a message has at the gateway", () => {
       customerId: "cust1",
       conversationKey: "key-1",
     });
-    const kept = vi.spyOn(repo, "insertMessageRecord").mockResolvedValue(undefined);
+    const kept = vi.spyOn(repo, "insertMessageRecord").mockResolvedValue(true);
     const audit = vi.spyOn(repo, "insertMessageAudit");
     const send = vi.spyOn(client, "sendMessage");
     for (const answer of answers) send.mockResolvedValueOnce(answer);

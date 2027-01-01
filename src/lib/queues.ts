@@ -27,6 +27,7 @@ import {
   GOOGLE_PUSH_QUEUE,
 } from "@/modules/calendar/google/constants.js";
 import { WAITLIST_MATCH_QUEUE } from "@/modules/calendar/waitlist/constants.js";
+import { errors } from "@/shared/errors.js";
 import { uuidv7 } from "@/shared/uuid.js";
 
 import { createBullMQConnection } from "./redis.js";
@@ -92,6 +93,35 @@ export function getIngestionEventQueue(): Queue {
     });
   }
   return ingestionEvent;
+}
+
+/** One event is one intake, however often it is queued. */
+export const ingestionJobId = (receivedEventId: string): string => `intake-${receivedEventId}`;
+
+/**
+ * How long a request waits for the queue: with what it did before, less than
+ * the ten seconds the gateway waits for the request.
+ */
+const QUEUED_WITHIN_MS = 5_000;
+
+/**
+ * Waits until the queue has taken the job, or fails. A queue's connection
+ * keeps a command for as long as Redis is away, and the request would wait
+ * with it. A job that enters after the failure does no harm when its name is
+ * the one the next try gives it.
+ */
+export async function whenQueued(adding: Promise<unknown>): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, refuse) => {
+    timer = setTimeout(() => refuse(errors.upstreamUnavailable()), QUEUED_WITHIN_MS);
+  });
+  // Nobody is listening any more when it fails after that.
+  adding.catch(() => undefined);
+  try {
+    await Promise.race([adding, late]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 let bufferCutoff: Queue | null = null;
