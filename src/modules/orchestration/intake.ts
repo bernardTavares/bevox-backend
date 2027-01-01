@@ -1,34 +1,22 @@
 /**
- * Intake handler — consumes bevox.ingestion.event (B1). Resolves channel
- * + customer (C seam), upserts conversation+pipeline, opens/extends the
- * buffer window (debounce), schedules the delayed cutoff job. Idempotent
- * by conversation_key.
+ * Intake handler — consumes bevox.ingestion.event (B1). Takes the customer's
+ * message into its conversation and its window (`takeMessageIn`, one
+ * transaction), then schedules the window's cutoff. A job that runs again
+ * finds the message where it was put and schedules the same cutoff.
  */
 
 import type { Job } from "bullmq";
 
 import { env } from "@/config/env.js";
 import { getBufferCutoffQueue } from "@/lib/queues.js";
-import {
-  findChannelConnection,
-  resolveOrCreateCustomerChannel,
-} from "@/modules/channels/repository.js";
+import { findChannelConnection } from "@/modules/channels/repository.js";
 
 import { CUTOFF_JOB_NAME, cutoffJobId } from "./constants.js";
-import {
-  getSenderSnapshot,
-  openOrExtendBufferWindow,
-  resolveBufferSeconds,
-  upsertConversationAndPipeline,
-} from "./repository.js";
+import type { IngestionEventJob } from "./intake-mark.js";
+import { takeMessageIn } from "./intake.repository.js";
+import { resolveBufferSeconds } from "./repository.js";
 
-export interface IngestionEventJob {
-  received_event_id: string;
-  conversation_key: string;
-  event_type: string;
-  organization_id: string;
-  external_account_id: string;
-}
+export type { IngestionEventJob } from "./intake-mark.js";
 
 /**
  * conversation_key canonical format (Marco 4 P4+):
@@ -61,59 +49,30 @@ export async function handleIngestionEvent(job: Job<IngestionEventJob>): Promise
   const { provider, externalConversationId } = parseConversationKey(data.conversation_key);
 
   const channel = await findChannelConnection(provider, data.external_account_id);
-  if (!channel) return; // unknown channel: B1 already 401s at ingress; defensive no-op
-
-  const senderSnapshot = await getSenderSnapshot(data.received_event_id);
-  // Canon §8.2: dedup the Customer per CONTACT, not per conversation.
-  // Inbound handler persists provider contact id em `message_records
-  // .sender_snapshot_json` (WA `contacts[0].wa_id` ou IG `sender.id`).
-  // Fallback to conversation_key only for sender-less events
-  // (status/assignment) — degraded but safe.
-  //
-  // **Crítico para o outbound (auditoria 2026-06-02 CRÍT #1):** o
-  // `phoneNumber` e `displayName` extraídos aqui populam
-  // `customer_channels.phone_number`, que é o que `executions/seams.ts:
-  // deliverToChannel` usa pra resolver o destinatário do envio outbound.
-  // Sem eles, `customerPhone = primary_phone ?? channel_phone` resolve
-  // NULL e o outbound retorna `skipped_missing_recipient` —
-  // a resposta da IA nunca chega ao WhatsApp do cliente.
-  const externalUserId = senderSnapshot?.contactId ?? data.conversation_key;
-
-  const { customerId, customerChannelId } = await resolveOrCreateCustomerChannel({
-    organizationId: data.organization_id,
-    provider,
-    externalUserId,
-    displayName: senderSnapshot?.displayName ?? null,
-    phoneNumber: senderSnapshot?.phoneNumber ?? null,
-  });
-
-  const ctx = await upsertConversationAndPipeline({
-    conversationKey: data.conversation_key,
-    organizationId: data.organization_id,
-    channelConnectionId: channel.id,
-    externalConversationId,
-    customerId,
-    customerChannelId,
-  });
+  if (!channel) return; // the webhook connects the channel before it queues; defensive no-op
 
   const bufferSeconds = resolveBufferSeconds(
     channel.routing_config_json,
     env().BUFFER_CUTOFF_SECONDS,
   );
-
-  const { bufferWindowId, messageCount } = await openOrExtendBufferWindow({
-    conversationId: ctx.conversationId,
-    conversationKey: data.conversation_key,
+  const taken = await takeMessageIn({
+    eventId: data.received_event_id,
     organizationId: data.organization_id,
+    conversationKey: data.conversation_key,
+    provider,
+    externalConversationId,
     channelConnectionId: channel.id,
     bufferSeconds,
   });
 
   await getBufferCutoffQueue().add(
     CUTOFF_JOB_NAME,
-    { buffer_window_id: bufferWindowId, conversation_id: ctx.conversationId },
+    { buffer_window_id: taken.buffer_window_id, conversation_id: taken.conversation_id },
     // One job per message, id without ":" (see cutoffJobId). The check is
     // idempotent: a job for a window already closed is a no-op.
-    { delay: bufferSeconds * 1000, jobId: cutoffJobId(bufferWindowId, messageCount) },
+    {
+      delay: bufferSeconds * 1000,
+      jobId: cutoffJobId(taken.buffer_window_id, taken.message_count),
+    },
   );
 }

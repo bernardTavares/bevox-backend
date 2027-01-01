@@ -41,6 +41,12 @@ export function uuidv7(): string {
   )}-${hex.slice(20)}`;
 }
 
+/** The smallest UUIDv7 of an instant: where the ids made from then on begin. */
+export function uuidv7Floor(ms: number): string {
+  const hex = ms.toString(16).padStart(12, "0");
+  return `${hex.slice(0, 8)}-${hex.slice(8)}-7000-8000-000000000000`;
+}
+
 /**
  * Extrai o timestamp em ms de um UUIDv7.
  * Útil para debug e auditoria. Não validar correctness do v7 aqui — assumimos

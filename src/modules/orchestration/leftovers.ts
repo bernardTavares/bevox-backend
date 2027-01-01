@@ -6,19 +6,27 @@
  *    would ever free: no message of its customer would reach the AI again;
  *  - a message that arrived while the AI was busy and whose cutoff was never
  *    scheduled when the conversation was freed: it would wait until the
- *    customer wrote once more.
+ *    customer wrote once more;
+ *  - a message that was kept and never taken into its conversation, and a
+ *    window whose cutoff never ran: Redis lost the job, or gave it up after
+ *    the last of its runs failed.
  *
  * What is found is older than `LEFT_AFTER_SECONDS`: a live process does these
  * writes one right after the other.
  */
 import { handoffAiConversationToQueue } from "@/integration/harness-callbacks.repository.js";
+import { getBufferCutoffQueue } from "@/lib/queues.js";
 import { errorForLog } from "@/shared/error-log.js";
 import { logger } from "@/shared/logger.js";
 
+import { CUTOFF_JOB_NAME } from "./constants.js";
 import { settlePendingWindow } from "./guard.js";
+import { queueIntake } from "./intake-queue.js";
+import { findOwedIntakes } from "./intake.repository.js";
 import {
   findExecutionsWithForgottenWindow,
   findHeldByEnded,
+  findWindowsPastCutoff,
   handoffConversationOnTimeout,
   releaseConversationGuard,
   type HeldByEnded,
@@ -54,7 +62,7 @@ async function each<T>(items: T[], idOf: (item: T) => string, fn: (item: T) => P
       await fn(item);
     } catch (err) {
       logger().error(
-        { err: errorForLog(err), execution_id: idOf(item) },
+        { err: errorForLog(err), id: idOf(item) },
         "guard: a conversation left behind could not be put right",
       );
     }
@@ -72,5 +80,20 @@ export async function settleLeftConversations(): Promise<void> {
     }),
     (executionId) => executionId,
     settlePendingWindow,
+  );
+  await each(
+    await findOwedIntakes(LEFT_AFTER_SECONDS, BATCH),
+    (owed) => owed.received_event_id,
+    queueIntake,
+  );
+  await each(
+    await findWindowsPastCutoff({
+      afterSeconds: LEFT_AFTER_SECONDS,
+      withinSeconds: FORGOTTEN_WITHIN_SECONDS,
+      limit: BATCH,
+    }),
+    (window) => window.buffer_window_id,
+    // Without a name: the cutoff's own is taken by the job that did not do it.
+    (window) => getBufferCutoffQueue().add(CUTOFF_JOB_NAME, window),
   );
 }
